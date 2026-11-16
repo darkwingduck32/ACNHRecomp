@@ -40,6 +40,7 @@ extern char** environ;
 #endif
 
 #include "launcher.h"
+#include "project_links.h"
 #include "sha256.h"
 
 namespace launcher {
@@ -285,7 +286,7 @@ void update_check_start() {
         std::string json;
         if (!dir.empty() && run_ok({"curl", "-sSfL", "--connect-timeout", "10", "--max-time", "20", "-H",
                     "Accept: application/vnd.github+json", "-A", "ACNHRecomp-launcher", "-o", s8(out),
-                    "https://api.github.com/repos/Nycolazs/ACNHRecomp/releases/latest"}))
+                    nx::project::release_api}))
             json = read_all(out);
         if (!dir.empty()) fs::remove_all(dir, ec);
         std::string tag = json_string(json, "tag_name"), url = json_string(json, "html_url");
@@ -297,13 +298,14 @@ void update_check_start() {
         g_update.done = true;
         g_update.available = newer;
         g_update.version = tag;
-        g_update.url = url.rfind("https://github.com/Nycolazs/ACNHRecomp/", 0) == 0
-                           ? url : "https://github.com/Nycolazs/ACNHRecomp/releases/latest";
+        g_update.url = url.rfind(nx::project::repository_prefix, 0) == 0
+                           ? url : nx::project::latest_release;
         // The package for this computer, with GitHub's digest of it ("sha256:<hex>"): without both, no update in place.
         const size_t at = newer ? json.find("\"" + package_name(tag) + "\"") : std::string::npos;
         const std::string asset = json_string_after(json, at, "browser_download_url");
         const std::string digest = json_string_after(json, at, "digest");
-        if (asset.rfind("https://github.com/Nycolazs/ACNHRecomp/releases/download/", 0) == 0 &&
+        const std::string download_prefix = std::string(nx::project::repository_prefix) + "releases/download/";
+        if (asset.rfind(download_prefix, 0) == 0 &&
             asset.find("..") == std::string::npos && asset.find('%') == std::string::npos &&
             digest.rfind("sha256:", 0) == 0 && digest.size() == 7 + 64) {
             g_update.asset_url = asset;

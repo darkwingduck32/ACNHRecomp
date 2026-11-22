@@ -91,6 +91,10 @@ bool sdl_start() {
     g_main_thread = std::this_thread::get_id();
     // One app id with the launcher: Wayland and the taskbars find the icon in io.github.acnhrecomp.desktop.
     SDL_SetAppMetadata("ACNHRecomp", NX_VERSION_STRING, "io.github.acnhrecomp");
+#ifdef _WIN32
+    // The embedded ROG Ally X controller can be visible through Raw Input while XInput reports no device.
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RAWINPUT, "1", SDL_HINT_DEFAULT);
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return false;
@@ -217,21 +221,26 @@ const InputOptions& input_options() {
 }
 
 SDL_Gamepad* g_gamepad = nullptr;
+uint64_t g_next_gamepad_scan = 0;
 
 static void sample_input() {
     PadState p;
     const InputOptions& opt = input_options();
     SDL_Gamepad*& pad = g_gamepad;
-    if (!pad) {
-        int n = 0;
-        SDL_JoystickID* ids = SDL_GetGamepads(&n);
-        if (ids && n > 0) pad = SDL_OpenGamepad(ids[0]);
-        SDL_free(ids);
-        if (pad) nx::log("input: controller %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "?");
-    }
     if (pad && !SDL_GamepadConnected(pad)) {
         SDL_CloseGamepad(pad);
         pad = nullptr;
+        g_next_gamepad_scan = 0;
+    }
+    // Hotplug events trigger discovery immediately. Back off between retries when no gamepad can be opened.
+    const uint64_t now = SDL_GetTicks();
+    if (!pad && now >= g_next_gamepad_scan) {
+        g_next_gamepad_scan = now + 250;
+        int n = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&n);
+        for (int i = 0; ids && i < n && !pad; ++i) pad = SDL_OpenGamepad(ids[i]);
+        SDL_free(ids);
+        if (pad) nx::log("input: controller %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "?");
     }
     if (pad) {
         // SDL names buttons by position (south/east/...). Console layout: the game's A is the east button, as on a
@@ -296,7 +305,6 @@ static void sample_input() {
         const bool* k = SDL_GetKeyboardState(nullptr);
         if (k[SDL_SCANCODE_F6]) p.buttons |= kFreeCameraZoom;
         if (k[SDL_SCANCODE_F7]) p.buttons |= kFreeCameraReset;
-        const uint64_t now = SDL_GetTicks();
         auto held = [&](int sc) {
             return sc > 0 && k[sc] && (!nx::plat::key_types(sc) || nx::plat::keyboard_state_known() ||
                                        now - down_since[sc] >= kTypeWaitMs);
@@ -317,7 +325,6 @@ static void sample_input() {
     }
     if (focused) {
         const bool* k = SDL_GetKeyboardState(nullptr);
-        const uint64_t now = SDL_GetTicks();
         for (int u = 4; u < 232; u++) {
             if (!k[u]) {
                 down_since[u] = 0;
@@ -633,6 +640,10 @@ void sdl_main_loop() {
         while (SDL_PollEvent(&e)) {
             nx::ui::ui_event(e);
             switch (e.type) {
+            case SDL_EVENT_GAMEPAD_ADDED:
+            case SDL_EVENT_GAMEPAD_REMAPPED:
+                g_next_gamepad_scan = 0;
+                break;
             case SDL_EVENT_QUIT:
                 nx::log("platform: quit requested (window closed)");
                 nx::olsc_backup_on_exit();

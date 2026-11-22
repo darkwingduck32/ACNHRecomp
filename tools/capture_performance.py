@@ -14,7 +14,6 @@ import zipfile
 
 
 REPO = Path(__file__).resolve().parents[1]
-GAME = REPO / "private/game"
 PLAYER = REPO / "private/acnh/build/acnh.exe"
 
 
@@ -26,20 +25,41 @@ def save_hashes(folder):
     return {p.relative_to(folder): digest(p) for p in folder.rglob("*") if p.is_file()}
 
 
-def prepare(root):
-    save = GAME / "user/device_save"
+def game_folder():
+    if os.environ.get("NX_DATA_ROOT"):
+        return Path(os.environ["NX_DATA_ROOT"]).resolve()
+    source = REPO / "private/acnh/game_source.txt"
+    if source.is_file():
+        game = Path(source.read_text(encoding="utf-8-sig").strip())
+        if (game / "user/device_save/main.dat").is_file():
+            return game
+    return REPO / "private/game"
+
+
+def prepare(root, game):
+    import _winapi
+
+    save = game / "user/device_save"
     copy = root / "user/device_save"
     shutil.copytree(save, copy)
     if not (copy / "main.dat").is_file() or save_hashes(copy) != save_hashes(save):
         raise RuntimeError("The save changed during copying or is incomplete. Close the game and retry.")
     # The runtime writes config, shader caches, mod data and saves only in the test root.
-    for name in ("romfs", "exefs", "spirv", "aoc", "game", "analysis"):
-        if (GAME / name).exists():
-            subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(root / name), str(GAME / name)], check=True)
-    for name in ("cache", "mods"):
-        if (GAME / name).exists():
-            shutil.copytree(GAME / name, root / name)
-    for p in [GAME / n for n in ("game.ini", "users.txt", "config.ini")] + list(GAME.glob("pipelines_*")):
+    for name in ("romfs", "exefs", "aoc", "game", "analysis"):
+        if (game / name).exists():
+            _winapi.CreateJunction(str(game / name), str(root / name))
+    for name in ("romfs.pak", "spirv.pak"):
+        if (game / name).is_file():
+            try:
+                os.link(game / name, root / name)
+            except OSError:
+                shutil.copy2(game / name, root / name)
+    for name in ("spirv", "cache", "mods", "user/profiles"):
+        if (game / name).exists():
+            shutil.copytree(game / name, root / name)
+    if (game / "user/device_save.size").is_file():
+        shutil.copy2(game / "user/device_save.size", root / "user")
+    for p in [game / n for n in ("game.ini", "users.txt", "config.ini")] + list(game.glob("pipelines_*")):
         if p.is_file():
             shutil.copy2(p, root / p.name)
 
@@ -49,7 +69,7 @@ def main():
     reports.mkdir(exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=reports))
     print(f"Preparing a playable save copy in {root}", flush=True)
-    prepare(root)
+    prepare(root, game_folder())
     log = root / "runtime.log"
     env = dict(os.environ, NX_DATA_ROOT=str(root), NX_LOG=str(log), NX_MOD_FETCH="0", NX_DEBUG_FILES="0",
                NX_GPU_PROFILE="3", NX_FRAME_PROFILE="1", NX_SAMPLE="97",

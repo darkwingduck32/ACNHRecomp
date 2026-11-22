@@ -74,7 +74,12 @@ bool g_intel_windows_legacy = false;
 std::atomic<bool> g_fifo{false};    // the swapchain presents in FIFO (VSync): present_vsync_paced
 bool g_display_timing = false;      // VK_GOOGLE_display_timing enabled
 bool g_integrated = false;
+#if defined(_WIN32)
+bool g_acnh_amd_phoenix = false;
+#endif
+#if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
 bool g_nvidia = false;  // the device's vendor is NVIDIA (the settings screen offers DLSS)
+#endif
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
 // Reads past a buffer binding (vk_robust_buffer_access2, vk_robust_buffer_align, vk_oob_reads_not_zero):
@@ -236,7 +241,12 @@ bool init() {
     p_vkGetPhysicalDeviceProperties(g_physical, &props);
     p_vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
     g_integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+#if defined(_WIN32)
+    g_acnh_amd_phoenix = props.vendorID == 0x1002 && props.deviceID == 0x15bf && !std::strcmp(game::kInfo.id, "acnh");
+#endif
+#if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
     g_nvidia = props.vendorID == 0x10de;
+#endif
     // An integrated GPU shares the package's power budget with the CPU: ask the desktop for its performance profile
     // (NX_POWER_PROFILE=1: also with a discrete GPU; 0: never). frame_stats.cpp.
     if (g_integrated || (std::getenv("NX_POWER_PROFILE") && std::getenv("NX_POWER_PROFILE")[0] == '1'))
@@ -765,7 +775,16 @@ bool vk_robust_buffer_access2() { return g_robust2; }
 uint64_t vk_robust_buffer_align() { return g_robust2 ? g_robust2_align : 16; }
 bool vk_oob_reads_not_zero() { return g_oob_not_zero && !g_robust2; }
 bool gpu_is_integrated() { return g_integrated; }
+bool acnh_amd_phoenix() {
+#if defined(_WIN32)
+    return g_acnh_amd_phoenix;
+#else
+    return false;
+#endif
+}
+#if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
 bool gpu_is_nvidia() { return g_nvidia; }
+#endif
 bool gpu_require_subgroup32() { return g_require_sg32; }
 
 uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer) {
@@ -1469,14 +1488,16 @@ void gpu_present(uint64_t texture, const int32_t* crop, int interval) {
     std::unique_lock lk(g_gpu);
     framegen_update();  // the settings screen's choice, the same for all of this frame's presents (nvn_framegen.cpp)
     g_replay_presents++;
+    uint64_t frame_work_ns;
     {  // this frame's replay work and uploads, from the window's running sums (log_timing clears them)
         static uint64_t work0 = 0, up0 = 0, pres0 = 0, fence0 = 0;
         uint64_t work = g_timing.replay_ns + g_timing.encode_ns + g_timing.fence_ns, up = g_timing.upload_bytes;
         uint64_t pres = g_timing.present_ns, fence = g_timing.fence_ns;
-        present_hitch_check(work >= work0 ? work - work0 : work, up >= up0 ? up - up0 : up,
+        frame_work_ns = work >= work0 ? work - work0 : work;
+        present_hitch_check(frame_work_ns, up >= up0 ? up - up0 : up,
                             pres >= pres0 ? pres - pres0 : pres, fence >= fence0 ? fence - fence0 : fence);
         pres0 = pres, fence0 = fence;
-        plat::frame_replay_work(int64_t(work >= work0 ? work - work0 : work));  // ADPF and the thermal governor
+        plat::frame_replay_work(int64_t(frame_work_ns));  // ADPF and the thermal governor
         work0 = work, up0 = up;
     }
     PresentTimer timer;
@@ -1544,12 +1565,24 @@ void gpu_present(uint64_t texture, const int32_t* crop, int interval) {
     // A display faster than the game: the frame again each refresh between two. Not with AMD frame generation, whose
     // own frame fills that refresh: a repeat was a game frame to it, and each one waited out its pacing (40 fps).
     if (present_vsync_paced() && interval > 0 && !ffx_fg_on()) {
-        const int repeats = std::max(1, int(std::lround(double(interval) * plat::display_refresh_hz() / 60.0))) - 1;
-        for (int k = 0; k < repeats && g_swapchain && !plat::window_minimized(); k++)
+        const int hz = plat::display_refresh_hz();
+        const int repeats = std::max(1, int(std::lround(double(interval) * hz / 60.0))) - 1;
+        // At 120 Hz the Ally normally queues four copies of a 30 Hz frame. If replay already
+        // consumed the frame period, another copy only delays the next game frame.
+        static const bool default_pacing = std::getenv("NX_VSYNC_PACING") == nullptr;
+        const bool adaptive = default_pacing && acnh_amd_phoenix() && hz == 120;
+        static uint64_t previous_end = 0;  // protected by g_gpu
+        const uint64_t period = uint64_t(interval) * 1'000'000'000 / 60;
+        for (int k = 0; k < repeats && g_swapchain && !plat::window_minimized(); k++) {
+            // A FIFO wait can itself last a frame in a light scene. Keep its normal refresh cadence.
+            if (adaptive && frame_work_ns >= period / 2 && previous_end &&
+                plat::monotonic_ns() - previous_end >= period) break;
             present_image(crop, [&](VkCommandBuffer, bool& real) {
                 real = false;
                 return src;
             });
+        }
+        previous_end = adaptive ? plat::monotonic_ns() : 0;
     }
 }
 

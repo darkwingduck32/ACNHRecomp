@@ -180,7 +180,7 @@ bool dlss_evaluate(const TemporalInputs& in) {
 
 void dlss_vk_extensions(std::vector<std::string>&, std::vector<std::string>&) {}
 bool dlss_init(std::string&) { return false; }
-bool dlss_create(VkCommandBuffer, uint32_t, uint32_t) { return false; }
+bool dlss_create(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
 void dlss_destroy() {}
 bool dlss_evaluate(const TemporalInputs&) { return false; }
 

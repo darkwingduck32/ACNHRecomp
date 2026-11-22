@@ -53,7 +53,9 @@
 namespace nx::nvn {
 float uw_factor();      // nvn_ultrawide.cpp: the picture's aspect over 16:9
 float uw_resolution();  // and its rows over the game's
+#if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
 bool gpu_is_nvidia();   // nvn_vk.cpp: the device in use is NVIDIA's (DLSS)
+#endif
 }  // namespace nx::nvn
 
 namespace nx::ui {
@@ -1143,16 +1145,23 @@ void page_video() {
     // Anti-aliasing method stays essential; its quality knobs live under Advanced.
     const std::string temporal = config_get("video.temporal", "off"), aa = config_get("video.antialiasing", "off");
 #if defined(_WIN32)
-    const bool nvidia = nvn::gpu_is_nvidia();
-    const std::string method = temporal != "off" ? temporal : aa == "fxaa" ? "fxaa" : "off";
+    auto temporal_available = [](const std::string& selected) {
+#if defined(NX_NVIDIA_OPTIMIZATIONS)
+        return selected != "off";
 #else
-    const bool nvidia = false;
+        return selected == "fsr";
+#endif
+    };
+    const std::string method = temporal_available(temporal) ? temporal : aa == "fxaa" ? "fxaa" : "off";
+#else
     const std::string method = aa == "fxaa" ? "fxaa" : "off";
 #endif
     row("video.aa", "video.aa.desc", [&](float w) {
         Choices methods;
 #if defined(_WIN32)
-        if (nvidia || method == "dlaa") methods.push_back({"dlaa", tr("video.aa.dlss")});
+#if defined(NX_NVIDIA_OPTIMIZATIONS)
+        if (nvn::gpu_is_nvidia() || method == "dlaa") methods.push_back({"dlaa", tr("video.aa.dlss")});
+#endif
         methods.push_back({"fsr", tr("video.aa.fsr")});
 #endif
         methods.push_back({"fxaa", tr("video.aa.fxaa")});
@@ -1173,7 +1182,7 @@ void page_video() {
     if (lsfg || fg == "lsfg") fg_choices.push_back({"lsfg", tr("video.framegen.lsfg")});
 #if defined(_WIN32)
     // AMD FSR 3 (nvn_temporal.cpp): needs DLSS or FSR anti-aliasing (their depth and motion vectors).
-    const bool temporal_on = config_get("video.temporal", "off") != "off";
+    const bool temporal_on = temporal_available(config_get("video.temporal", "off"));
     if (temporal_on || fg == "fsr") fg_choices.push_back({"fsr", tr("video.framegen.fsr")});
 #else
     const bool temporal_on = false;

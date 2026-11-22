@@ -99,7 +99,7 @@ uint32_t upload_memory_type(uint32_t bits) {
     const VkMemoryPropertyFlags plain = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const char* e = std::getenv("NX_RING_CACHED");
     bool cached = e && e[0] == '1';
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
     if (!e && std::strcmp(game::kInfo.id, "acnh") == 0) {
         VkPhysicalDeviceProperties props{};
         p_vkGetPhysicalDeviceProperties(vk_physical(), &props);

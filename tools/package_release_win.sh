@@ -10,6 +10,7 @@
 # usage: tools/package_release_win.sh <version> <SDL3 VC prefix> <movie libraries prefix> <Vulkan-Headers include>
 #   <SDL3 VC prefix>: SDL's SDL3-devel-<x.y.z>-VC.zip, extracted (https://github.com/libsdl-org/SDL/releases)
 #   <movie libraries prefix>: vcpkg's installed/x64-windows-static-md-release (libvpx, libvorbis)
+#   NX_NVIDIA_OPTIMIZATIONS=OFF builds and packages without the NVIDIA tuning and DLSS SDK.
 #                                                    -> private/release/ACNHRecomp-<version>-windows-x64.zip
 # needs: clang-cl, cmake, ninja, zip (or 7z), and the environment of vcvars64.bat; Python 3 and the .NET 10 SDK (the
 #        shader tool, NativeAOT, links with the Visual Studio C++ tools), and the network (zig from ziglang.org)
@@ -20,6 +21,8 @@ VER=${1:?$USAGE}
 SDL=${2:?$USAGE}
 MOVIE=${3:?$USAGE}
 VKH=${4:?$USAGE}
+NVIDIA_OPTIMIZATIONS=${NX_NVIDIA_OPTIMIZATIONS:-ON}
+case "$NVIDIA_OPTIMIZATIONS" in ON|OFF) ;; *) echo "NX_NVIDIA_OPTIMIZATIONS must be ON or OFF"; exit 1 ;; esac
 [ -f "$SDL/lib/x64/SDL3.dll" ] || { echo "$SDL/lib/x64/SDL3.dll not found"; exit 1; }
 [ -n "$VCToolsRedistDir" ] || { echo "run it in a Visual Studio x64 environment (vcvars64.bat)"; exit 1; }
 git diff --quiet HEAD -- || { echo "uncommitted changes: commit first (the package is made from HEAD)"; exit 1; }
@@ -48,17 +51,19 @@ for h in api/include/ffx_api.h api/include/ffx_api_types.h api/include/vk/ffx_ap
 get ffx/LICENSE.md "$FFX_URL/docs/license.md"
 for d in amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll amd_fidelityfx_framegeneration_vk.dll; do
     get "ffx/bin/$d" "$FFX_URL/signedbin/$d"; done
-for h in nvsdk_ngx.h nvsdk_ngx_defs.h nvsdk_ngx_defs_vk.h nvsdk_ngx_helpers.h nvsdk_ngx_helpers_vk.h nvsdk_ngx_params.h \
-         nvsdk_ngx_vk.h; do get "dlss/include/$h" "$DLSS_URL/include/$h"; done
-get dlss/LICENSE.txt "$DLSS_URL/LICENSE.txt"
-get dlss/lib/nvsdk_ngx_d.lib "$DLSS_URL/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
-get dlss/bin/nvngx_dlss.dll "$DLSS_URL/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+if [ "$NVIDIA_OPTIMIZATIONS" = ON ]; then
+    for h in nvsdk_ngx.h nvsdk_ngx_defs.h nvsdk_ngx_defs_vk.h nvsdk_ngx_helpers.h nvsdk_ngx_helpers_vk.h nvsdk_ngx_params.h \
+             nvsdk_ngx_vk.h; do get "dlss/include/$h" "$DLSS_URL/include/$h"; done
+    get dlss/LICENSE.txt "$DLSS_URL/LICENSE.txt"
+    get dlss/lib/nvsdk_ngx_d.lib "$DLSS_URL/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
+    get dlss/bin/nvngx_dlss.dll "$DLSS_URL/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+fi
 
 echo "== launcher and player (clang-cl)"
 # Configured every time: CMake looks for the FidelityFX and DLSS SDKs when it configures.
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DNX_GAME=acnh \
         -DNX_GEN_DIR="$PWD/$BUILD/no-gen" -DCMAKE_BUILD_TYPE=Release -DNX_GAME_FROM_FOLDER=ON \
-        "-DCMAKE_PREFIX_PATH=$SDL;$MOVIE" "-DNX_VULKAN_INCLUDE=$VKH" >/dev/null
+        "-DCMAKE_PREFIX_PATH=$SDL;$MOVIE" "-DNX_VULKAN_INCLUDE=$VKH" "-DNX_NVIDIA_OPTIMIZATIONS=$NVIDIA_OPTIMIZATIONS" >/dev/null
 cmake --build "$BUILD" --target acnhrecomp_launcher acnh acnh_prepare
 
 R=$OUT/ACNHRecomp
@@ -69,13 +74,17 @@ cp "$BUILD/acnh_prepare.exe" "$R/acnh_prepare.exe"
 cp "$SDL/lib/x64/SDL3.dll" "$R/"
 # The FidelityFX and DLSS DLLs the player loads at run time (the build copies them beside acnh.exe only when it
 # compiled FSR / DLAA / FFX frame generation in), and their licences.
-for d in amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll amd_fidelityfx_framegeneration_vk.dll nvngx_dlss.dll; do
-    [ -f "$BUILD/$d" ] || { echo "$BUILD/$d not found: the player was built without FidelityFX / DLSS"; exit 1; }
+for d in amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll amd_fidelityfx_framegeneration_vk.dll; do
+    [ -f "$BUILD/$d" ] || { echo "$BUILD/$d not found: the player was built without FidelityFX"; exit 1; }
     cp "$BUILD/$d" "$R/"
 done
 mkdir -p "$R/licenses"
 cp private/third_party/ffx/LICENSE.md "$R/licenses/FidelityFX-LICENSE.md"
-cp private/third_party/dlss/LICENSE.txt "$R/licenses/DLSS-LICENSE.txt"
+if [ "$NVIDIA_OPTIMIZATIONS" = ON ]; then
+    [ -f "$BUILD/nvngx_dlss.dll" ] || { echo "$BUILD/nvngx_dlss.dll not found: the player was built without DLSS"; exit 1; }
+    cp "$BUILD/nvngx_dlss.dll" "$R/"
+    cp private/third_party/dlss/LICENSE.txt "$R/licenses/DLSS-LICENSE.txt"
+fi
 cp "$SDL/LICENSE.txt" "$R/licenses/SDL3-LICENSE.txt"
 for dep in libvpx libvorbis libogg; do
     cp "$MOVIE/share/$dep/copyright" "$R/licenses/$dep-LICENSE.txt"

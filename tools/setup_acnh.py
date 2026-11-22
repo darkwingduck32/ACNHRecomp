@@ -347,6 +347,8 @@ def main():
     ap.add_argument("--game", default="", help="the game folder: exefs/ and romfs/ (and aoc/) of your own dump")
     ap.add_argument("--mod", action="append", default=[])
     ap.add_argument("--out", default="")
+    ap.add_argument("--no-nvidia-optimizations", action="store_true",
+                    help="build without NVIDIA tuning and skip the Windows DLSS SDK")
     ap.add_argument("--no-build", action="store_true",
                     help="stop before compiling the desktop game (for tools/android_install.sh: Android compiles its own)")
     a = ap.parse_args()
@@ -393,12 +395,13 @@ def main():
         files += [("ffx", "LICENSE.md", f"{base}/docs/license.md")]
         files += [("ffx", f"bin/{d}", f"{base}/signedbin/{d}") for d in (
             "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_framegeneration_vk.dll")]
-        files += [("dlss", f"include/{h}", f"{nv}/include/{h}") for h in (
-            "nvsdk_ngx.h", "nvsdk_ngx_defs.h", "nvsdk_ngx_defs_vk.h", "nvsdk_ngx_helpers.h", "nvsdk_ngx_helpers_vk.h",
-            "nvsdk_ngx_params.h", "nvsdk_ngx_vk.h")]
-        files += [("dlss", "LICENSE.txt", f"{nv}/LICENSE.txt"),
-                  ("dlss", "lib/nvsdk_ngx_d.lib", f"{nv}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"),
-                  ("dlss", "bin/nvngx_dlss.dll", f"{nv}/lib/Windows_x86_64/rel/nvngx_dlss.dll")]
+        if not a.no_nvidia_optimizations:
+            files += [("dlss", f"include/{h}", f"{nv}/include/{h}") for h in (
+                "nvsdk_ngx.h", "nvsdk_ngx_defs.h", "nvsdk_ngx_defs_vk.h", "nvsdk_ngx_helpers.h", "nvsdk_ngx_helpers_vk.h",
+                "nvsdk_ngx_params.h", "nvsdk_ngx_vk.h")]
+            files += [("dlss", "LICENSE.txt", f"{nv}/LICENSE.txt"),
+                      ("dlss", "lib/nvsdk_ngx_d.lib", f"{nv}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"),
+                      ("dlss", "bin/nvngx_dlss.dll", f"{nv}/lib/Windows_x86_64/rel/nvngx_dlss.dll")]
         for top, rel, url in files:
             out = os.path.join(T, top, *rel.split("/"))
             if not os.path.exists(out):
@@ -653,7 +656,8 @@ def main():
         say(f"done: the game is ready for tools/android_install.sh (the desktop build was skipped: --no-build)")
         return
     say(f"build (-j{jobs}; the first build compiles ~5 CPU-hours of code, about {300 // jobs + 10} minutes here)")
-    extra = [f"-DNX_GEN_DIR={os.path.join(G, 'gen')}"]
+    extra = [f"-DNX_NVIDIA_OPTIMIZATIONS={'OFF' if a.no_nvidia_optimizations else 'ON'}",
+             f"-DNX_GEN_DIR={os.path.join(G, 'gen')}"]
     if WIN:
         extra.append(f"-DCMAKE_PREFIX_PATH={os.path.join(T, f'SDL3-{SDL3}')};{MOVIE_LIBS}")
     elif MAC:

@@ -465,7 +465,7 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             vb.stageFlags |= stage_bit(s->stage);
         }
     ProgramLayout pl;
-    // On by default on Android and macOS (NX_DYNAMIC_UBO=0/1 overrides). On the Mac every frame once came out black
+    // On by default on Android, macOS and selected Windows GPUs (NX_DYNAMIC_UBO=0/1 overrides). On the Mac every frame once came out black
     // and the GPU hung a few thousand frames in (2026-10-01), with MoltenVK's Metal argument buffers on; with them off
     // (platform_mac.cpp) the island, menus, day and night drew right over ~40,000 frames (2026-10-26), and the sets
     // made per submit fell from ~27,000 to ~1,100 in a heavy island scene (replay -1 ms a frame).
@@ -476,10 +476,13 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
 #if defined(__ANDROID__) || defined(__APPLE__)
         if (e && e[0] == '0') return 0u;
 #elif defined(_WIN32)
+        bool enabled_by_default = acnh_amd_phoenix();
+#if defined(NX_NVIDIA_OPTIMIZATIONS)
         // ACNH's low-angle island view on NVIDIA: ~11,400 sets -> ~270,
-        // replay ~31.7 -> ~27 ms. Keep other Windows game/GPU defaults and
-        // retain NX_DYNAMIC_UBO=0 as the diagnostic fallback.
-        if (e ? e[0] != '1' : (p.vendorID != 0x10de || std::strcmp(game::kInfo.id, "acnh"))) return 0u;
+        // replay ~31.7 -> ~27 ms.
+        enabled_by_default |= p.vendorID == 0x10de && !std::strcmp(game::kInfo.id, "acnh");
+#endif
+        if (e ? e[0] != '1' : !enabled_by_default) return 0u;
 #else
         if (!e || e[0] != '1') return 0u;
 #endif
@@ -487,10 +490,37 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             p.limits.maxDescriptorSetUniformBuffersDynamic);
         return p.limits.maxDescriptorSetUniformBuffersDynamic;
     }();
-    uint64_t dynamic = 0;
+    uint64_t candidates = 0;
     for (auto& [n, b] : sets[0])
-        if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.descriptorCount == 1 && n < 64) dynamic |= 1ull << n;
-    if (dynamic && uint32_t(__builtin_popcountll(dynamic)) <= max_dynamic) {
+        if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.descriptorCount == 1 && n < 64)
+            candidates |= 1ull << n;
+    uint64_t dynamic = 0;
+    if (uint32_t(__builtin_popcountll(candidates)) <= max_dynamic) {
+        dynamic = candidates;
+    } else if (max_dynamic && acnh_amd_phoenix()) {
+        // Phoenix can bind eight dynamic UBOs. Keep vertex uniforms suitable for instancing
+        // dynamic first, then fill the remaining slots in binding order.
+        uint64_t instance_uniforms = 0;
+        for (const ShaderInfo* s : stages) {
+            if (s->stage != ShaderStage::Vertex || !s->masks_known) continue;
+            for (const DescriptorBinding& b : s->refl.bindings) {
+                if (b.set != 0 || b.binding >= 64 || !(candidates >> b.binding & 1) ||
+                    b.nvn.source != NvnSource::UniformBlock || b.nvn.index < 0 || b.nvn.index >= 18 ||
+                    !s->uniform_extent[b.binding] || (s->dynamic_uniforms >> b.binding & 1))
+                    continue;
+                if (sets[0].at(b.binding).stageFlags == VK_SHADER_STAGE_VERTEX_BIT)
+                    instance_uniforms |= 1ull << b.binding;
+            }
+        }
+        for (uint32_t i = 0; i < max_dynamic && candidates; ++i) {
+            const uint64_t preferred = instance_uniforms ? instance_uniforms : candidates;
+            const uint64_t bit = 1ull << __builtin_ctzll(preferred);
+            dynamic |= bit;
+            candidates &= ~bit;
+            instance_uniforms &= ~bit;
+        }
+    }
+    if (dynamic) {
         for (auto& [n, b] : sets[0])
             if (n < 64 && dynamic >> n & 1) b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         pl.dynamic = dynamic;

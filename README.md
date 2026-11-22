@@ -164,8 +164,7 @@ A pre-commit hook ([tools/check_no_game_data.sh](tools/check_no_game_data.sh)) r
 files, keys, shader binaries, recompiled game code or binary blobs. Everything derived from your dump stays in
 `private/`, which is ignored by git.
 
-This project was built with AI: nearly all new code, tools and documentation were written by Claude (Anthropic,
-via Claude Code), directed and tested by a person. Its base, SuperMarioWonderRecomp, was also AI-assisted.
+ACNHRecomp used AI assistance for nearly all new code, tools and documentation, with human direction and testing. Its base, SuperMarioWonderRecomp, was also AI-assisted.
 
 ## Requirements
 
@@ -367,6 +366,15 @@ python3 tools/setup_acnh.py --game ~/ACNH-game          # Windows: py tools\setu
 
 To add DLC later, put it in the game folder's `aoc/` and run the setup again. `tools/setup_acnh.sh` runs the same
 script, for scripts that call it by that name.
+
+For a Windows build targeting the ROG Ally X, pass `--no-nvidia-optimizations` to setup or
+`-DNX_NVIDIA_OPTIMIZATIONS=OFF` to CMake. This disables NVIDIA-specific renderer defaults and Windows DLAA.
+The setup flag also skips the DLSS SDK download. The default build includes NVIDIA support.
+
+Both builds detect the Ally X's AMD Phoenix GPU (`1002:15bf`) and enable draw merging and dynamic uniform
+buffers in ACNH. On its 120 Hz display the runtime also skips duplicate presentations when replay runs late.
+For comparisons, `NX_DRAW_MERGE=0` and `NX_DYNAMIC_UBO=0` disable each draw optimization independently.
+`NX_VSYNC_PACING=1` restores the original display pacing.
 
 `--out <folder>` puts the game's files (import, generated code, build, logs) in that folder instead of
 `private/acnh`; start the game from such a folder with `NX_DATA_ROOT=<folder> <folder>/build/acnh`.

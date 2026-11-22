@@ -82,6 +82,8 @@ if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
+option(NX_NVIDIA_OPTIMIZATIONS "Enable Windows NVIDIA Vulkan optimizations and optional DLSS support" ON)
+
 # Unit tests of runtime pieces that build without the game (docs/nvn/WINDOWS-PLAN.md, "Test plan"): ctest.
 option(NX_TESTS "Build the standalone unit tests" OFF)
 if(NX_TESTS AND NOT ANDROID)
@@ -613,7 +615,11 @@ else()
     # Temporal AA's DLAA (nvn_temporal_dlss.cpp): NVIDIA's DLSS SDK (NGX headers, its static library for the /MD
     # runtime, nvngx_dlss.dll beside the exe), which tools/setup_acnh.py fetches into private/third_party/dlss.
     set(NX_DLSS_DIR "${CMAKE_SOURCE_DIR}/private/third_party/dlss")
-    if(EXISTS "${NX_DLSS_DIR}/include/nvsdk_ngx_vk.h" AND EXISTS "${NX_DLSS_DIR}/lib/nvsdk_ngx_d.lib")
+    if(NX_NVIDIA_OPTIMIZATIONS)
+        target_compile_definitions(${NX_GAME} PRIVATE NX_NVIDIA_OPTIMIZATIONS)
+    endif()
+    if(NX_NVIDIA_OPTIMIZATIONS AND EXISTS "${NX_DLSS_DIR}/include/nvsdk_ngx_vk.h"
+       AND EXISTS "${NX_DLSS_DIR}/lib/nvsdk_ngx_d.lib")
         target_include_directories(${NX_GAME} PRIVATE "${NX_DLSS_DIR}/include")
         target_compile_definitions(${NX_GAME} PRIVATE NX_DLSS)
         target_link_libraries(${NX_GAME} PRIVATE "${NX_DLSS_DIR}/lib/nvsdk_ngx_d.lib")

@@ -60,7 +60,7 @@ bool extension_uniform_host_patch(const ShaderInfo *shader, int bank) {
 std::optional<VkDescriptorBufferInfo> extension_uniform_patch(const ShaderInfo *shader,
                                                               const DescriptorBinding &binding, const uint8_t *source,
                                                               uint64_t size, uint64_t padded) {
-    if (!source || !shader || size > 65536 || padded > 65536 || padded < size || written_overlaps(source, size))
+    if (!source || !shader || size > 65536 || padded > 65536 || padded < size)
         return {};
     const auto &handlers = ordered();
     const uint64_t generation = config_generation();
@@ -68,6 +68,9 @@ std::optional<VkDescriptorBufferInfo> extension_uniform_patch(const ShaderInfo *
     bool cache = true, any = false;
     for (const auto &extension : handlers)
         if (extension.matches(shader, binding)) {
+            // Most bindings have no transform and do not need a written-range lookup here.
+            if (!any && written_overlaps(source, size))
+                return {};
             any = true;
             cache &= extension.cacheable && extension.cacheable(shader, binding);
         }

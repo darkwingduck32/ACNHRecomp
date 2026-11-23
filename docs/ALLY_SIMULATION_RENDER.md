@@ -4,6 +4,8 @@
 
 ## Start on another host
 
+`perf/rog-ally-x` now caps outdoor zoom-out at 2× as a frame-drop workaround. Full rotation and the 0.25× close limit are retained. The 74/86 result below describes the earlier 3× build. The engine investigation branch starts from that baseline and retains 3× for comparison. The capped build has no separate route score yet.
+
 The playable baseline is on `perf/rog-ally-x`. Continue the investigation on `investigation/acnh-simulation-render-rate`. Build ACNH 3.0.3 from your own game folder using the setup instructions in the README. On Windows the Ally build command is:
 
 ```powershell

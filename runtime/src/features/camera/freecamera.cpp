@@ -479,9 +479,9 @@ void freecamera_install(const ModuleInfo* module, FuncEntry* functions) {
         if (const char* initial=std::getenv("NX_FREECAMERA_ZOOM")) {
             char* end=nullptr;
             const float zoom=std::strtof(initial,&end);
-            if (end!=initial && *end=='\0' && std::isfinite(zoom) && zoom>=.25f && zoom<=3) {
-                orbit.zoom=zoom;
-                log("freecamera: diagnostic initial zoom %.2f",double(zoom));
+            if (end!=initial && *end=='\0' && std::isfinite(zoom) && zoom>=.25f) {
+                orbit.zoom=std::min(zoom,freecamera::max_zoom);
+                log("freecamera: diagnostic initial zoom %.2f",double(orbit.zoom));
             }
         }
         break;

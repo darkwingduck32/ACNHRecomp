@@ -6,6 +6,8 @@
 
 namespace nx::freecamera {
 constexpr float pi = 3.14159265358979323846f;
+inline constexpr int max_zoom_percent = 200;
+inline constexpr float max_zoom = max_zoom_percent / 100.f;
 enum class CameraSpace { other, world, drum };
 inline CameraSpace camera_space(uint64_t caller) {
     // The alternate drum branch builds a temporary WORLD camera on the stack.
@@ -55,7 +57,7 @@ struct Orbit {
         dt = std::clamp(dt, 0.0f, 0.05f);
         yaw = std::remainder(yaw + horizontal * dt * 1.8f, 2 * pi);
         pitch = std::clamp(pitch + vertical * dt, limits.min, limits.max);
-        zoom = std::clamp(zoom * std::exp(distance * dt), 0.25f, 3.0f);
+        zoom = std::clamp(zoom * std::exp(distance * dt), 0.25f, max_zoom);
     }
     bool identity() const { return yaw == 0 && pitch == 0 && zoom == 1; }
     bool apply(const float pos[3], const float at[3], float result[3]) const {
@@ -87,7 +89,7 @@ struct Controls {
         pressed = stick_button;
         if (reset || click) {
             orbit = {};
-            orbit.zoom = std::clamp(reset_zoom, .25f, 3.f);
+            orbit.zoom = std::clamp(reset_zoom, .25f, max_zoom);
             return;
         }
         const bool zoom = zoom_key || stick_button;

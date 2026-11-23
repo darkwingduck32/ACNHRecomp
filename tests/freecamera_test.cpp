@@ -47,6 +47,14 @@ int main() {
         controls.update(orbit, true, false, false, false, 0, 0, .02f, custom.reset_zoom);
         check(orbit.zoom == 1.75f, "R3 click reset must use the same configured distance");
         Orbit normal, fast, inverted;
+        Orbit capped;
+        Controls cap_controls;
+        for (int i = 0; i < 120; ++i)
+            cap_controls.update(capped, true, false, false, true, 0, -1, .05f);
+        check(capped.zoom == 2.f, "Holding zoom out must stop at 2x");
+        cap_controls.update(capped, true, true, false, false, 0, 0, .05f, 3.f);
+        check(capped.zoom == 2.f && preferences(31, 300, 100, 100, false).reset_zoom == 2.f,
+              "Reset and saved 300 percent preferences must respect the 2x cap");
         Controls a, b, c;
         a.update(normal, true, false, false, false, 1, 1, .02f);
         b.update(fast, true, false, false, false, 1, 1, .02f, 1, 2, 1);

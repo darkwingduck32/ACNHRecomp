@@ -12,7 +12,7 @@ struct IntOption {
 };
 inline constexpr IntOption kCameraOptions[] = {
     {"camera.fov_degrees", "camera.fov", "camera.fov.desc", 20, 80, 31, "%d deg"},
-    {"camera.reset_zoom_pct", "camera.reset_zoom", "camera.reset_zoom.desc", 25, 300, 100, "%d%%"},
+    {"camera.reset_zoom_pct", "camera.reset_zoom", "camera.reset_zoom.desc", 25, max_zoom_percent, 100, "%d%%"},
 };
 inline constexpr IntOption kOrbitOptions[] = {
     {"camera.orbit_speed_pct", "camera.orbit_speed", "camera.orbit_speed.desc", 25, 300, 100, "%d%%"},
@@ -28,7 +28,7 @@ struct Preferences {
     bool invert_vertical = false;
 };
 inline Preferences preferences(int fov, int zoom, int orbit_speed, int zoom_speed, bool invert) {
-    return {std::clamp(fov, 20, 80) * pi / 180, std::clamp(zoom, 25, 300) / 100.f,
+    return {std::clamp(fov, 20, 80) * pi / 180, std::clamp(zoom, 25, max_zoom_percent) / 100.f,
             std::clamp(orbit_speed, 25, 300) / 100.f, std::clamp(zoom_speed, 25, 300) / 100.f, invert};
 }
 } // namespace nx::freecamera

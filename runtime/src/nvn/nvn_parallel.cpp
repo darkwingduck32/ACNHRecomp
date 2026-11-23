@@ -44,18 +44,12 @@ void flatten(const CmdList& list, int depth, size_t top, std::vector<Flat>& out)
     for (const Cmd& c : list.cmds) {
         if (c.op == Cmd::CallList) {
             if (depth < 8)
-                if (CmdList* l = submit_command_list(c.a[0])) flatten(*l, depth + 1, top, out);
+                for (uint64_t handle : list.called_handles(c))
+                    if (CmdList* l = submit_command_list(handle)) flatten(*l, depth + 1, top, out);
             continue;
         }
         out.push_back({&c, &list, top});
     }
-}
-
-bool targets_differ(const Cmd& a, const Cmd& b) {
-    if (a.n != b.n) return true;
-    for (int k = 0; k < 9; k++)
-        if (a.a[k] != b.a[k]) return true;
-    return false;
 }
 
 struct PlanStats {
@@ -84,7 +78,8 @@ void parallel_plan_frame(const std::vector<std::shared_ptr<CmdList>>& lists) {
     for (size_t k = 0; k < lists.size(); k++) flatten(*lists[k], 0, k, flat);
     constexpr uint64_t kBig = 64;  // draws: a segment worth a worker
     constexpr int kWorkers = 3;
-    const Cmd* targets = nullptr;
+    Targets targets;
+    bool have_targets = false;
     uint64_t seg_draws = 0;
     // Simulated schedule, in draws: A walks (small segments cost their draws on A, a big one goes to the worker free
     // first); an update that overlaps what in-flight segments read waits for them all.
@@ -118,10 +113,15 @@ void parallel_plan_frame(const std::vector<std::shared_ptr<CmdList>>& lists) {
     for (const Flat& f : flat) {
         const Cmd& c = *f.cmd;
         switch (c.op) {
-            case Cmd::SetRenderTargets:
-                if (targets && targets_differ(*targets, c)) end_segment(), g_plan.breaks_targets++;
-                targets = &c;
+            case Cmd::SetRenderTargets: {
+                Targets next = recorded_targets(c, *f.list);
+                if (have_targets && (targets.color_count != next.color_count || targets.depth != next.depth ||
+                    std::memcmp(targets.colors, next.colors, sizeof targets.colors) != 0))
+                    end_segment(), g_plan.breaks_targets++;
+                targets = next;
+                have_targets = true;
                 break;
+            }
             case Cmd::DispatchCompute: end_segment(), g_plan.breaks_dispatch++, wait_all(); break;
             case Cmd::CopyTextureToTexture:
             case Cmd::CopyBufferToTexture:
@@ -333,7 +333,8 @@ void walk_state(Targets& st, size_t k) {
                 if (st.colors[t]) image_of(st.colors[t]);
             if (st.depth) image_of(st.depth);
             break;
-        default: draw_command(none, c, *g_flat[k].list, st); break;  // state; ReportCounter writes its counter
+        case Cmd::BindUniformBuffer: replay::bind_uniform(*replay::g_state, c); break;
+        default: draw_command(none, c, *g_flat[k].list); break;  // state; ReportCounter writes its counter
     }
 }
 

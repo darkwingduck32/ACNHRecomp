@@ -57,6 +57,12 @@ bool extension_uniform_host_patch(const ShaderInfo *shader, int bank) {
             return true;
     return false;
 }
+bool extension_uniform_may_own(const ShaderInfo *shader, int bank) {
+    for (const auto &extension : ordered())
+        if (extension.host_owned && (!extension.may_own || extension.may_own(shader, bank)))
+            return true;
+    return false;
+}
 std::optional<VkDescriptorBufferInfo> extension_uniform_patch(const ShaderInfo *shader,
                                                               const DescriptorBinding &binding, const uint8_t *source,
                                                               uint64_t size, uint64_t padded) {
@@ -89,6 +95,13 @@ std::optional<VkDescriptorBufferInfo> extension_uniform_patch(const ShaderInfo *
     for (const auto &extension : handlers) {
         if (!extension.matches(shader, binding))
             continue;
+        // A later transform reads earlier edits. A single matching transform can
+        // go directly from the guest block to the mapped upload without a scratch copy.
+        if (!accepted.empty()) {
+            if (current.empty())
+                current.assign(source, source + size);
+            accepted.apply(current);
+        }
         auto patch = extension.transform(shader, binding, current.empty() ? source : current.data(), size);
         if (patch.empty() && patch.valid())
             continue;
@@ -98,15 +111,14 @@ std::optional<VkDescriptorBufferInfo> extension_uniform_patch(const ShaderInfo *
                 log("uniform extension %s rejected: overlapping or invalid edits", extension.id.c_str());
             continue;
         }
-        if (current.empty())
-            current.assign(source, source + size);
-        patch.apply(current);
     }
     if (accepted.empty())
         return {};
     Upload upload = upload_alloc(padded, 256);
-    std::memset(upload.ptr, 0, padded);
-    std::memcpy(upload.ptr, current.data(), size);
+    std::memcpy(upload.ptr, source, size);
+    if (padded > size)
+        std::memset(upload.ptr + size, 0, padded - size);
+    accepted.apply({upload.ptr, static_cast<size_t>(size)});
     VkDescriptorBufferInfo info{upload.buffer, upload.offset, padded};
     (*misses)++;
     (*bytes) += padded;

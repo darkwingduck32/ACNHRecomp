@@ -455,6 +455,8 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     auto it = cache.find(stages);
     if (it != cache.end()) return (*front)[stages] = last = &*it, last->second;
     std::map<uint32_t, VkDescriptorSetLayoutBinding> sets[4];
+    ProgramLayout pl;
+    uint64_t support_written = 0;
     for (const ShaderInfo* s : stages)
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set >= 4) continue;
@@ -463,8 +465,22 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             vb.descriptorType = VkDescriptorType(b.type);
             vb.descriptorCount = std::max(1u, b.count);
             vb.stageFlags |= stage_bit(s->stage);
+            if (b.set >= 2) continue;
+            // Every stage reads the same host viewport and scale data. When the
+            // stages share its binding, one descriptor write serves both.
+            if (b.set == 0 && b.binding < 64) {
+                const uint64_t bit = 1ull << b.binding;
+                if (b.nvn.source == NvnSource::SupportBuffer && vb.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                    if (support_written & bit) continue;
+                    support_written |= bit;
+                } else {
+                    support_written &= ~bit;
+                }
+            }
+            pl.buffers.push_back({s, &b});
+            if (s->stage == ShaderStage::Compute && b.nvn.source == NvnSource::StorageBuffer)
+                pl.compute_storage.push_back({s, &b});
         }
-    ProgramLayout pl;
     // On by default on Android, macOS and selected Windows GPUs (NX_DYNAMIC_UBO=0/1 overrides). On the Mac every frame once came out black
     // and the GPU hung a few thousand frames in (2026-10-01), with MoltenVK's Metal argument buffers on; with them off
     // (platform_mac.cpp) the island, menus, day and night drew right over ~40,000 frames (2026-10-26), and the sets
@@ -538,7 +554,7 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     const VkPushConstantRange motion{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, kMotionPushSize};
     if (temporal_object_motion_on()) ci.pushConstantRangeCount = 1, ci.pPushConstantRanges = &motion;
     p_vkCreatePipelineLayout(vk_device(), &ci, nullptr, &pl.layout);
-    return cache[stages] = pl;
+    return cache[stages] = std::move(pl);
 }
 
 // ---- graphics pipelines ---------------------------------------------------------------------------------------------
@@ -871,6 +887,9 @@ VkPipeline pipeline_for(const PipelineKey& canon, const ProgramLayout& layout, b
         note_pipeline_alias();
         return it->second;
     }
+    // A merged run can draw every instance using its already-bound plain
+    // pipeline. Build this optional specialization without holding the frame.
+    const bool fallback = canon.inst_binding != 0 && pool().threads > 0;
     if (auto it = g_inflight.find(ck); it != g_inflight.end()) {
         std::shared_ptr<PipeTask> t = it->second;
         if (t->state.load() != 2) {
@@ -879,14 +898,14 @@ VkPipeline pipeline_for(const PipelineKey& canon, const ProgramLayout& layout, b
             // the queue, and after 150 ms the replay builds it itself if no worker took it yet. One a worker is
             // building is skipped for up to a second: a single pipeline took ~450-600 ms on the M1 (Metal compiling a
             // large shader), and waiting for it froze the island that long when leaving the house.
-            if (async_skip()) {
+            if (fallback || async_skip()) {
                 const uint64_t now = plat::monotonic_ns();
                 if (!t->wanted_ns) {
                     t->wanted_ns = now;
                     if (t->state.load() == 0) enqueue(t, true);
                 }
                 const uint64_t limit = t->state.load() == 1 ? 1'000'000'000ull : 150'000'000ull;
-                if (now - t->wanted_ns < limit) return *pending = true, VK_NULL_HANDLE;
+                if (fallback || now - t->wanted_ns < limit) return *pending = true, VK_NULL_HANDLE;
             }
             const uint64_t t0 = plat::monotonic_ns();
             t->wait();
@@ -898,7 +917,7 @@ VkPipeline pipeline_for(const PipelineKey& canon, const ProgramLayout& layout, b
     }
     warm_record(canon);
     auto build = prepare_graphics_pipeline(canon, layout);
-    if (async_skip()) {
+    if (fallback || async_skip()) {
         auto t = std::make_shared<PipeTask>();
         t->build = std::move(build);
         t->wanted_ns = plat::monotonic_ns();
@@ -984,7 +1003,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     bool pending = false;
     VkPipeline p = pipeline_for(canon, layout, &pending);
     if (pending) {
-        note_pipeline_skipped();
+        if (!key.inst_binding) note_pipeline_skipped();
         return VK_NULL_HANDLE;  // not remembered: asked again by the next draw
     }
     last = &*cache.emplace(k, p).first;
@@ -993,7 +1012,7 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
 }
 
 // Once per submit (replay thread): collect finished compiles, and start the pipelines of earlier sessions
-// (pipelines_*.keys) whose shaders the game has loaded by now.
+// (pipelines_*.keys). On the Ally the translated stages can be prepared before the guest registers the program.
 void pipeline_warm_step() {
     std::lock_guard lk(cache_mutex());
     adopt_finished();
@@ -1016,17 +1035,33 @@ void pipeline_warm_step() {
         if (remaining) log("nvn/vk: prewarm: %zu pipelines from earlier sessions", remaining);
     }
     if (!remaining) return;
+    // A full scan considers every saved pipeline for the shaders currently loaded.
+    // A missing stage can only become available when another shader is published.
+    static uint64_t seen_shaders = 0;
+    static size_t to_scan = 0;
+    const uint64_t shaders = loaded_shader_count();
+    if (shaders != seen_shaders) {
+        seen_shaders = shaders;
+        to_scan = recs.size();
+    }
+    if (!to_scan) return;
     const uint64_t t0 = plat::monotonic_ns();
     constexpr uint64_t kBudgetNs = 1000000;  // replay-thread time per submit spent preparing builds
-    for (size_t scanned = 0; scanned < std::min<size_t>(recs.size(), 64) && g_prewarm_inflight < 32; scanned++) {  // 64 lookups per submit: the shaders of other courses never load
+    auto stage = [](const auto& name) {
+        const std::string hash(name, std::find(std::begin(name), std::end(name), '\0'));
+        return acnh_amd_phoenix() ? shader_for_prewarm(hash) : shader_by_hash(hash);
+    };
+    for (size_t scanned = 0; scanned < 64 && to_scan && g_prewarm_inflight < 32; scanned++) {
         if (plat::monotonic_ns() - t0 > kBudgetNs) break;
         size_t i = cursor++ % recs.size();
+        --to_scan;
         if (done[i]) continue;
         WarmRec& r = recs[i];
-        const ShaderInfo* vs = shader_by_hash(r.vs);
-        const ShaderInfo* fs = r.fs[0] ? shader_by_hash(r.fs) : nullptr;
+        const ShaderInfo* vs = stage(r.vs);
+        const ShaderInfo* fs = r.fs[0] ? stage(r.fs) : nullptr;
         if (!vs || (r.fs[0] && !fs)) continue;  // the game has not loaded them yet
         done[i] = true, remaining--;
+        if (vs->stage != ShaderStage::Vertex || (fs && fs->stage != ShaderStage::Fragment)) continue;
         PipelineKey key = r.key;
         key.vs = vs, key.fs = fs;
         PKey ck = bytes_of(key);

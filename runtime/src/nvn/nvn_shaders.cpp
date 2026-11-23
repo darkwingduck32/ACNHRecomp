@@ -13,6 +13,7 @@
 #include <cstring>
 
 #ifndef NX_SHADERS_STANDALONE
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -141,33 +142,58 @@ void support_buffer_set_viewport(SupportBuffer& sb, float width, float height, b
 
 // ---- one stage ------------------------------------------------------------------------------------------------------
 
-bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
-                      const std::string* resources, ShaderInfo& out, std::string* error) {
+static bool valid_code_control(const ShaderControl& c, std::string* error) {
     auto fail = [&](std::string why) {
         if (error) *error = std::move(why);
         return false;
     };
-    out = ShaderInfo{};
-    out.control = read_control(control);
-    const ShaderControl& c = out.control;
     if (!c.valid) return fail("control section without magic 0x98761234");
     if (c.code_size == 0 || c.code_size > 16u << 20) return fail("implausible code block size");
-    out.hash = shader_hash(code, c.code_size);
+    if (c.const_size && uint64_t(c.const_offset) + c.const_size > c.code_size)
+        return fail("constant data outside the code block");
+    return true;
+}
+
+bool reflect_shader_stage(const std::string& hash, std::vector<uint32_t> spirv, const std::string* resources,
+                          ShaderInfo& out, std::string* error) {
+    out = ShaderInfo{};
+    out.hash = hash;
     if (!reflect_spirv(spirv.data(), spirv.size(), out.refl, error)) return false;
     out.stage = out.refl.stage;
     out.spirv = std::move(spirv);
-    if (c.const_size) {
-        if (uint64_t(c.const_offset) + c.const_size > c.code_size) return fail("constant data outside the code block");
-        out.constants.assign(code + c.const_offset, code + c.const_offset + c.const_size);
-    }
-    if (out.stage == ShaderStage::Compute)
-        for (int i = 0; i < 3; i++) out.local_size[i] = std::max<uint32_t>(1, c.local_size[i]);
     if (resources) {
         std::vector<HarnessResource> list;
-        if (!parse_harness_resources(*resources, list)) return fail("unreadable resources record");
-        if (!apply_harness(out.refl, list)) return fail("resources record does not match the SPIR-V");
+        if (!parse_harness_resources(*resources, list)) {
+            if (error) *error = "unreadable resources record";
+            return false;
+        }
+        if (!apply_harness(out.refl, list)) {
+            if (error) *error = "resources record does not match the SPIR-V";
+            return false;
+        }
     }
     return true;
+}
+
+bool bind_shader_code(const uint8_t* code, const ShaderControl& c, ShaderInfo& out, std::string* error) {
+    if (!valid_code_control(c, error)) return false;
+    out.control = c;
+    if (c.const_size) out.constants.assign(code + c.const_offset, code + c.const_offset + c.const_size);
+    else out.constants.clear();
+    if (out.stage == ShaderStage::Compute)
+        for (int i = 0; i < 3; i++) out.local_size[i] = std::max<uint32_t>(1, c.local_size[i]);
+    return true;
+}
+
+bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
+                      const std::string* resources, ShaderInfo& out, std::string* error) {
+    const ShaderControl c = read_control(control);
+    if (!valid_code_control(c, error)) {
+        out = ShaderInfo{};
+        return false;
+    }
+    return reflect_shader_stage(shader_hash(code, c.code_size), std::move(spirv), resources, out, error) &&
+           bind_shader_code(code, c, out, error);
 }
 
 const char* stage_name(ShaderStage s) {
@@ -313,8 +339,10 @@ bool read_spirv(const std::string& hash, std::string& out, int hdr = -1) {
 }
 
 struct Cache {
+    std::atomic<uint64_t> loaded{0};
     std::mutex lock;
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> by_hash;  // null: no usable .spv (logged once)
+    std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> prepared;  // held until the guest registers the stage
     std::unordered_map<std::string, std::string> resources;                // results.tsv, hash -> resources
     bool resources_loaded = false;
 };
@@ -333,11 +361,53 @@ const ShaderInfo* shader_by_hash(const std::string& hash) {
     return it == k.by_hash.end() ? nullptr : it->second.get();
 }
 
+uint64_t loaded_shader_count() { return cache().loaded.load(std::memory_order_relaxed); }
+
+static std::unique_ptr<ShaderInfo> load_stage(Cache& k, const std::string& hash, const std::string& bytes) {
+    std::vector<uint32_t> words(bytes.size() / 4);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    auto res = k.resources.find(hash);
+    auto info = std::make_unique<ShaderInfo>();
+    std::string error;
+    const std::string* record = res == k.resources.end() ? nullptr : &res->second;
+    if (!reflect_shader_stage(hash, std::move(words), record, *info, &error)) {
+        log("nvn: shader %s: %s", hash.c_str(), error.c_str());
+        return nullptr;
+    }
+    info->dynamic_uniforms = dynamic_uniform_bindings(info.get());
+    info->written_storage = written_storage_bindings(info.get());
+    uniform_read_extents(info->spirv, info->uniform_extent);
+    // NX_DEPTH_PASS_COLOUR=1: an effect's depth pass writes its yellow too, as before (A/B).
+    static const bool depth_pass_colour = std::getenv("NX_DEPTH_PASS_COLOUR") && std::getenv("NX_DEPTH_PASS_COLOUR")[0] == '1';
+    info->depth_pass = info->stage == ShaderStage::Fragment && !depth_pass_colour && writes_depth_pass_yellow(info->spirv);
+    info->masks_known = true;
+    if (std::lock_guard lk(g_hdr_lock); g_hdr_replaced.count(hash)) info->hdr_replacement = true;
+    // Only pipeline builds read the words again (shader_spirv): they are dropped here and read back from the .spv,
+    // which keeps ~90 MB of SPIR-V for ~2,300 shaders out of RAM.
+    info->spirv = {};
+    return info;
+}
+
+const ShaderInfo* shader_for_prewarm(const std::string& hash) {
+    if (hash.size() != 16 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) return nullptr;
+    Cache& k = cache();
+    std::lock_guard lk(k.lock);
+    if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) return it->second.get();
+    if (!k.resources_loaded) return nullptr;
+    auto [it, inserted] = k.prepared.try_emplace(hash);
+    if (inserted) {
+        std::string bytes;
+        if (read_spirv(hash, bytes) && !bytes.empty() && bytes.size() % 4 == 0)
+            it->second = load_stage(k, hash, bytes);
+    }
+    return it->second.get();
+}
+
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     if (!code_host || !control) return nullptr;
     auto* ctrl = reinterpret_cast<const uint8_t*>(control);
     ShaderControl c = read_control(ctrl);
-    if (!c.valid || c.code_size == 0 || c.code_size > 16u << 20) {
+    if (!valid_code_control(c, nullptr)) {
         log("nvn: shader control %llx: bad section (magic %08x, code size %#x)", (unsigned long long)control,
             rd32(ctrl), c.code_size);
         return nullptr;
@@ -360,50 +430,39 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
             log("nvn: no %sresults.tsv: storage buffers of translated shaders cannot be bound", dir.c_str());
     }
     std::unique_ptr<ShaderInfo>& slot = k.by_hash[hash];
-    std::string bytes;
-    if (!read_spirv(hash, bytes) || bytes.size() % 4 || bytes.empty()) {
-        log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
-            (unsigned long long)control, dir.c_str(), hash.c_str());
-        if (std::getenv("NX_DUMP_SHADER_MISSES")) {  // for translating shaders the offline inventory missed
-            std::string out = plat::data_root() + "/shader_misses/";
-            plat::make_dirs(out);
-            if (FILE* f = plat::fopen_utf8(out + "code_" + hash + ".bin", "wb")) {
-                std::fwrite(code, 1, c.code_size, f);
-                std::fclose(f);
+    auto prepared = k.prepared.find(hash);
+    if (prepared != k.prepared.end() && prepared->second) {
+        // ProgramLayout retains pointers into this stage's reflection. Attach the guest fields in place.
+        slot = std::move(prepared->second);
+        k.prepared.erase(prepared);
+    } else {
+        std::string bytes;
+        if (!read_spirv(hash, bytes) || bytes.size() % 4 || bytes.empty()) {
+            log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
+                (unsigned long long)control, dir.c_str(), hash.c_str());
+            if (std::getenv("NX_DUMP_SHADER_MISSES")) {  // for translating shaders the offline inventory missed
+                std::string out = plat::data_root() + "/shader_misses/";
+                plat::make_dirs(out);
+                if (FILE* f = plat::fopen_utf8(out + "code_" + hash + ".bin", "wb")) {
+                    std::fwrite(code, 1, c.code_size, f);
+                    std::fclose(f);
+                }
+                if (FILE* f = plat::fopen_utf8(out + "ctrl_" + hash + ".bin", "wb")) {
+                    std::fwrite(ctrl, 1, 0x880, f);
+                    std::fclose(f);
+                }
             }
-            if (FILE* f = plat::fopen_utf8(out + "ctrl_" + hash + ".bin", "wb")) {
-                std::fwrite(ctrl, 1, 0x880, f);
-                std::fclose(f);
-            }
+            return nullptr;
         }
-        return nullptr;
+        slot = load_stage(k, hash, bytes);
+        if (!slot) return nullptr;
     }
-    std::vector<uint32_t> words(bytes.size() / 4);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
-    auto res = k.resources.find(hash);
-    auto info = std::make_unique<ShaderInfo>();
-    std::string error;
-    const std::string* record = res == k.resources.end() ? nullptr : &res->second;
-    if (!make_shader_info(code, ctrl, std::move(words), record, *info, &error)) {
-        log("nvn: shader %s: %s", hash.c_str(), error.c_str());
-        return nullptr;
-    }
+    bind_shader_code(code, c, *slot, nullptr);  // control validated before hashing
     if (g_trace)
         log("nvn: shader %s %s: %zu bindings, %zu inputs, %zu outputs, c[1] %u bytes", hash.c_str(),
-            stage_name(info->stage), info->refl.bindings.size(), info->refl.inputs.size(), info->refl.outputs.size(),
-            uint32_t(info->constants.size()));
-    info->dynamic_uniforms = dynamic_uniform_bindings(info.get());
-    info->written_storage = written_storage_bindings(info.get());
-    uniform_read_extents(info->spirv, info->uniform_extent);
-    // NX_DEPTH_PASS_COLOUR=1: an effect's depth pass writes its yellow too, as before (A/B).
-    static const bool depth_pass_colour = std::getenv("NX_DEPTH_PASS_COLOUR") && std::getenv("NX_DEPTH_PASS_COLOUR")[0] == '1';
-    info->depth_pass = info->stage == ShaderStage::Fragment && !depth_pass_colour && writes_depth_pass_yellow(info->spirv);
-    info->masks_known = true;
-    if (std::lock_guard lk(g_hdr_lock); g_hdr_replaced.count(hash)) info->hdr_replacement = true;
-    // Only pipeline builds read the words again (shader_spirv): they are dropped here and read back from the .spv,
-    // which keeps ~90 MB of SPIR-V for ~2,300 shaders out of RAM.
-    info->spirv = {};
-    slot = std::move(info);
+            stage_name(slot->stage), slot->refl.bindings.size(), slot->refl.inputs.size(), slot->refl.outputs.size(),
+            uint32_t(slot->constants.size()));
+    k.loaded.fetch_add(1, std::memory_order_relaxed);
     return slot.get();
 }
 

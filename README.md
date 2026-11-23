@@ -371,10 +371,14 @@ For a Windows build targeting the ROG Ally X, pass `--no-nvidia-optimizations` t
 `-DNX_NVIDIA_OPTIMIZATIONS=OFF` to CMake. This disables NVIDIA-specific renderer defaults and Windows DLAA.
 The setup flag also skips the DLSS SDK download. The default build includes NVIDIA support.
 
-Both builds detect the Ally X's AMD Phoenix GPU (`1002:15bf`) and enable draw merging and dynamic uniform
-buffers in ACNH. On its 120 Hz display the runtime also skips duplicate presentations when replay runs late.
+The [Ally performance baseline and simulation/render handoff](docs/ALLY_SIMULATION_RENDER.md)
+includes the measured routes, the open 30 fps goal and the first engine timing experiment.
+
+Both builds detect the Ally X's AMD Phoenix GPU (`1002:15bf`) and enable draw merging, dynamic uniform
+buffers and a dedicated command replay thread in ACNH. On its 120 Hz display the game timer sets the frame interval
+and FIFO VSync presents each game frame once when frame generation is off.
 For comparisons, `NX_DRAW_MERGE=0` and `NX_DYNAMIC_UBO=0` disable each draw optimization independently.
-`NX_VSYNC_PACING=1` restores the original display pacing.
+`NX_VSYNC_PACING=1` restores display pacing and `NX_REPLAY_THREAD=0` selects inline replay.
 
 `--out <folder>` puts the game's files (import, generated code, build, logs) in that folder instead of
 `private/acnh`; start the game from such a folder with `NX_DATA_ROOT=<folder> <folder>/build/acnh`.

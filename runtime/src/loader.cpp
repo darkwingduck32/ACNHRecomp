@@ -39,6 +39,7 @@ struct Thunk {
     bool leaf = false;  // a host libc routine (below): called straight, without the name bookkeeping
 };
 std::vector<Thunk> g_thunks;
+std::atomic<size_t> g_published_thunks{0};  // readers use immutable entries in the reserved storage
 std::unordered_map<std::string, uint64_t> g_thunk_by_name;
 
 std::unordered_map<std::string, HleFn>& registry() {
@@ -278,6 +279,7 @@ uint64_t hle_address_or(const char* name, HleFn fallback) {
     HleFn fn = hle_lookup(name);
     uint64_t addr = kThunkBase + g_thunks.size() * 16;
     g_thunks.push_back({name, fn ? fn : fallback, fn && is_leaf(fn)});
+    g_published_thunks.store(g_thunks.size(), std::memory_order_release);
     g_thunk_by_name[name] = addr;
     return addr;
 }
@@ -298,7 +300,7 @@ std::string describe(uint64_t addr) {
     char buf[512];
     if (addr - kThunkBase < kThunkSize) {
         size_t i = (addr - kThunkBase) / 16;
-        snprintf(buf, sizeof buf, "hle:%s", i < g_thunks.size() ? g_thunks[i].name.c_str() : "?");
+        snprintf(buf, sizeof buf, "hle:%s", i < g_published_thunks.load(std::memory_order_acquire) ? g_thunks.data()[i].name.c_str() : "?");
         return buf;
     }
     const LoadedModule* m = module_at(addr);
@@ -403,6 +405,21 @@ inline uint32_t cache_slot(uint64_t rel) {
 }
 
 [[gnu::noinline]] void call_slow(CPU& c, uint64_t t) {
+    // Host thunks occupy their own address range. NVN calls reach them directly.
+    uint64_t off = t - kThunkBase;
+    if (off < kThunkSize && off / 16 < g_published_thunks.load(std::memory_order_acquire)) {
+        const Thunk& th = g_thunks.data()[off / 16];
+        if (th.leaf && !g_trace) {
+            th.fn(c);
+            return;
+        }
+        if (g_trace) log("hle %s", th.name.c_str());
+        const char* prev = t_missing_name;
+        t_missing_name = th.name.c_str();
+        th.fn(c);
+        t_missing_name = prev;
+        return;
+    }
     if (auto it = hle_call_overrides().find(t); it != hle_call_overrides().end()) {
         it->second(c);
         return;
@@ -428,20 +445,6 @@ inline uint32_t cache_slot(uint64_t rel) {
             fn(c);
             return;
         }
-    }
-    uint64_t off = t - kThunkBase;
-    if (off < kThunkSize && off / 16 < g_thunks.size()) {
-        const Thunk& th = g_thunks[off / 16];
-        if (th.leaf && !g_trace) {
-            th.fn(c);
-            return;
-        }
-        if (g_trace) log("hle %s", th.name.c_str());
-        const char* prev = t_missing_name;
-        t_missing_name = th.name.c_str();
-        th.fn(c);
-        t_missing_name = prev;
-        return;
     }
     fatal("call to %llx (%s), lr %s", (unsigned long long)t, describe(t).c_str(), describe(c.x[30]).c_str());
 }

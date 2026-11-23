@@ -236,6 +236,10 @@ struct ShaderInfo {
     bool hdr_replacement = false;
 };
 
+// A saved graphics pipeline can reflect its translated stage before the guest registers the code.
+bool reflect_shader_stage(const std::string& hash, std::vector<uint32_t> spirv, const std::string* resources,
+                          ShaderInfo& out, std::string* error);
+bool bind_shader_code(const uint8_t* code, const ShaderControl& control, ShaderInfo& out, std::string* error);
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the
 // block's results.tsv resources column, or null (storage buffer c[0] offsets then stay -1).
 bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
@@ -253,6 +257,8 @@ const char* source_name(NvnSource s);
 // per hash). Hashing costs a pass over the block: call it when the program is set, not per draw.
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control);
 const ShaderInfo* shader_by_hash(const std::string& hash);  // one already loaded, or null
+const ShaderInfo* shader_for_prewarm(const std::string& hash);  // graphics reflection, before the guest sets its program
+uint64_t loaded_shader_count();
 #endif
 
 }  // namespace nx::nvn

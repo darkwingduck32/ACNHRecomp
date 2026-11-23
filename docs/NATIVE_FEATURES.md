@@ -99,6 +99,9 @@ revision. Call `invalidate_uniform_extensions()` when other feature state change
 Transforms dependent on other bound buffers or changing camera state should stay
 uncached. `host_owned` declares ownership needed by replay routing and must be
 consistent with matching and replay routing for the current feature state.
+An optional `may_own` predicate lets draw merging skip repeated ownership checks
+for shader banks the extension can never patch. Its result must be independent
+of the current camera, configuration and frame.
 
 ## Build inputs and compatibility
 

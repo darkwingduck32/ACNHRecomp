@@ -1,4 +1,4 @@
-// The replay's Vulkan recording on a thread of its own (NX_VK_DEFER=1; off by default, see enabled()). The replay
+// The replay's Vulkan recording on a thread of its own (automatic on ACNH on AMD Phoenix with asynchronous replay, or forced with NX_VK_DEFER=1). The replay
 // thread decides every draw (state, uploads, sets, pipelines) and used to also make the vkCmd* and
 // vkUpdateDescriptorSets calls, which on MoltenVK build its command objects and argument buffers: ~4-5 ms of a 60 fps frame's ~14 ms on a hot M1 Air
 // (NX_DRAW_TIMING). While a submit is replayed (VkDeferScope), those calls made on the replay thread are copied, with
@@ -42,13 +42,14 @@ uint64_t ring_bytes() {
     static const uint64_t n = [] {
         const char* e = std::getenv("NX_VK_DEFER_RING_KB");
         uint64_t kb = e ? std::strtoull(e, nullptr, 10) : 1024;
-        return std::max<uint64_t>(kb, 256) << 10;
+        return std::clamp<uint64_t>(kb, 256, 1u << 20) << 10;
     }();
     return n;
 }
 #define kRingBytes ring_bytes()
 uint8_t* g_ring = nullptr;
-std::atomic<uint64_t> g_head{0}, g_tail{0};  // bytes written by the replay thread / executed by the recorder
+alignas(64) std::atomic<uint64_t> g_head{0};
+alignas(64) std::atomic<uint64_t> g_tail{0};  // bytes written by the replay thread / executed by the recorder
 std::atomic<bool> g_sleeping{false};
 std::mutex g_lock;
 std::condition_variable g_cv;
@@ -64,14 +65,14 @@ struct Header {
 // The real entry points, called by the recorder (or in place).
 struct Real {
 #define X(name) PFN_vk##name name = nullptr;
-    X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdCopyImageToBuffer)
+    X(CmdFillBuffer) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdCopyImageToBuffer)
     X(CmdCopyBufferToImage) X(CmdCopyImage) X(CmdCopyBuffer) X(CmdBlitImage) X(CmdBindPipeline)
     X(CmdBindDescriptorSets) X(UpdateDescriptorSets) X(CmdSetViewport) X(CmdSetScissor) X(CmdPushConstants)
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdWriteTimestamp) X(CmdResetQueryPool)
     X(CmdBeginQuery) X(CmdEndQuery) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBeginRendering)
     X(CmdEndRendering) X(CmdSetStencilWriteMask) X(CmdSetStencilReference) X(CmdSetStencilCompareMask)
     X(CmdSetDepthBias) X(CmdSetBlendConstants) X(CmdClearAttachments) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer)
-    X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) X(QueueSubmit) X(QueueWaitIdle)
+    X(BeginCommandBuffer) X(EndCommandBuffer) X(AllocateCommandBuffers) X(ResetCommandPool) X(ResetDescriptorPool) X(ResetCommandBuffer) X(QueueSubmit) X(QueueWaitIdle)
     X(DeviceWaitIdle) X(QueuePresentKHR) X(DestroyImageView) X(DestroyImage) X(DestroyBuffer) X(DestroyFramebuffer)
     X(DestroySampler) X(DestroyPipeline) X(FreeMemory) X(DestroyRenderPass)
 #undef X
@@ -107,8 +108,8 @@ void recorder() {
             const Header* h = reinterpret_cast<const Header*>(g_ring + tail % kRingBytes);
             if (h->exec) h->exec(reinterpret_cast<const uint8_t*>(h + 1));
             tail += h->size;
-            g_tail.store(tail, std::memory_order_release);
         }
+        g_tail.store(tail, std::memory_order_release);
         g_cv.notify_all();  // a drain may be waiting
     }
 }
@@ -121,32 +122,64 @@ void wake() {
 }
 
 // Room for `bytes` of payload; the caller fills it and calls publish(). Never straddles the end of the ring.
-uint8_t* g_reserved = nullptr;
-uint64_t g_reserved_size = 0;
+alignas(64) uint64_t g_producer = 0;  // written only by the replay thread
+uint64_t g_published = 0, g_observed_tail = 0, g_reserved_size = 0;
+uint64_t g_publish_bytes = 1;
+
+void publish_pending() {
+    if (g_published == g_producer) return;
+    g_published = g_producer;
+    g_head.store(g_published, std::memory_order_seq_cst);
+    wake();
+}
+
+void wait_for_space(uint64_t end) {
+    if (end - g_observed_tail <= kRingBytes) return;
+    publish_pending();
+    while (end - (g_observed_tail = g_tail.load(std::memory_order_acquire)) > kRingBytes)
+        std::this_thread::yield();
+}
+
 uint8_t* reserve(Exec exec, size_t bytes) {
     const uint64_t size = (sizeof(Header) + bytes + 15) & ~15ull;
-    uint64_t head = g_head.load(std::memory_order_relaxed);
-    uint64_t at = head % kRingBytes;
-    if (at + size > kRingBytes) {  // skip to the start
-        const uint64_t skip = kRingBytes - at;
-        while (head + skip + size - g_tail.load(std::memory_order_acquire) > kRingBytes) std::this_thread::yield();
-        Header* h = reinterpret_cast<Header*>(g_ring + at);
-        h->exec = nullptr, h->size = uint32_t(skip);
-        head += skip;
-        g_head.store(head, std::memory_order_release);
-        at = 0;
+    const uint64_t capacity = kRingBytes;
+    if (size > capacity) {
+        // The recorder owns the full payload until it executes this small ring entry.
+        struct LargeCall { Exec exec; void* payload; };
+        void* payload = ::operator new(bytes);
+        auto* entry = reserve([](const uint8_t* p) {
+            const auto& call = *reinterpret_cast<const LargeCall*>(p);
+            call.exec(static_cast<const uint8_t*>(call.payload));
+            ::operator delete(call.payload);
+        }, sizeof(LargeCall));
+        const LargeCall call{exec, payload};
+        std::memcpy(entry, &call, sizeof(call));
+        return static_cast<uint8_t*>(payload);
     }
-    while (head + size - g_tail.load(std::memory_order_acquire) > kRingBytes) wake(), std::this_thread::yield();
-    Header* h = reinterpret_cast<Header*>(g_ring + at);
-    h->exec = exec, h->size = uint32_t(size);
+    uint64_t offset = (capacity & (capacity - 1)) ? g_producer % capacity : g_producer & (capacity - 1);
+    if (offset + size > capacity) {
+        // Publish the padding separately so a capacity-sized call can start at zero.
+        const uint64_t skip = capacity - offset;
+        wait_for_space(g_producer + skip);
+        auto* padding = reinterpret_cast<Header*>(g_ring + offset);
+        padding->exec = nullptr;
+        padding->size = uint32_t(skip);
+        g_producer += skip;
+        publish_pending();
+        offset = 0;
+    }
+    wait_for_space(g_producer + size);
+    auto* header = reinterpret_cast<Header*>(g_ring + offset);
+    header->exec = exec;
+    header->size = uint32_t(size);
     g_reserved_size = size;
-    return g_reserved = reinterpret_cast<uint8_t*>(h + 1);
+    return reinterpret_cast<uint8_t*>(header + 1);
 }
 
 void publish() {
-    g_head.store(g_head.load(std::memory_order_relaxed) + g_reserved_size, std::memory_order_seq_cst);
-    g_deferred_calls++;
-    wake();
+    g_producer += g_reserved_size;
+    ++g_deferred_calls;
+    if (g_producer - g_published >= g_publish_bytes) publish_pending();
 }
 
 // A bump allocator over a reserved payload: the call's arguments, then copies of what they point to.
@@ -195,6 +228,8 @@ void enqueue(F fn, Args... args) {
         enqueue(R.name, ARGS_UNPACK ARGS);                            \
     }
 #define ARGS_UNPACK(...) __VA_ARGS__
+SIMPLE(CmdFillBuffer, (VkCommandBuffer cb, VkBuffer buf, VkDeviceSize offset, VkDeviceSize size, uint32_t data),
+       (cb, buf, offset, size, data))
 SIMPLE(CmdBindPipeline, (VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p), (cb, bp, p))
 SIMPLE(CmdDraw, (VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi), (cb, vc, ic, fv, fi))
 SIMPLE(CmdDrawIndexed, (VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t fin),
@@ -341,6 +376,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_QueueSubmit(VkQueue q, uint32_t n, const VkSubm
     a->si.pWaitDstStageMask = w.array(s->pWaitDstStageMask, s->waitSemaphoreCount);
     a->si.pSignalSemaphores = w.array(s->pSignalSemaphores, s->signalSemaphoreCount);
     publish();
+    publish_pending();
     return VK_SUCCESS;
 }
 
@@ -350,6 +386,9 @@ VKAPI_ATTR VkResult VKAPI_CALL W_QueueSubmit(VkQueue q, uint32_t n, const VkSubm
         if (t_defer) vk_defer_drain();                                  \
         return R.name ARGS;                                             \
     }
+SYNC(VkResult, AllocateCommandBuffers, (VkDevice d, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* result), (d, info, result))
+SYNC(VkResult, ResetCommandPool, (VkDevice d, VkCommandPool pool, VkCommandPoolResetFlags flags), (d, pool, flags))
+SYNC(VkResult, ResetDescriptorPool, (VkDevice d, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags), (d, pool, flags))
 SYNC(VkResult, ResetCommandBuffer, (VkCommandBuffer cb, VkCommandBufferResetFlags f), (cb, f))
 SYNC(VkResult, QueueWaitIdle, (VkQueue q), (q))
 SYNC(VkResult, DeviceWaitIdle, (VkDevice d), (d))
@@ -566,28 +605,59 @@ VKAPI_ATTR void VKAPI_CALL W_UpdateDescriptorSets(VkDevice d, uint32_t nw, const
 }
 #undef IN_PLACE
 
+bool automatic_recording = false;
+bool heavy_replay = false;
+
 bool enabled() {
-    static const bool on = [] {
-        // Off by default until it is measured to help: the replay got faster (14 -> 8 ms on a hot M1 Air at 60 fps),
-        // but frames then waited ~8 ms on fences and the frame rate did not rise. NX_VK_DEFER=1: on.
-        // Android too: it once helped there (S20 FE, replay 29 -> 25.8 ms), but once the game frame's present left
-        // the replay thread (nvn_vk.cpp, the presenter) the replay waited for the recording thread at every submit
-        // instead: off, the island went from 28.6 fps with frames 36-50 ms apart to a flat 30.0.
-        const char* e = std::getenv("NX_VK_DEFER");
-        return e && e[0] == '1';
-    }();
-    return on;
+    if (const char* override = std::getenv("NX_VK_DEFER")) return override[0] == '1';
+    automatic_recording = acnh_amd_phoenix() && async_gpu();
+    return automatic_recording;
 }
 
 }  // namespace
 
+// One replay thread owns these counters. Aggregate all submits belonging to a game frame.
+void note_defer_replay_cost(uint64_t frame, uint64_t cost) {
+    if (!g_ring || !automatic_recording) return;
+    constexpr unsigned sample_frames = 8;
+    constexpr uint64_t ns_per_ms = 1000000;
+    constexpr uint64_t enter_threshold_ns = 25500000;
+    constexpr uint64_t exit_threshold_ns = 20500000;
+    static uint64_t previous = UINT64_MAX;
+    static uint64_t frame_cost = 0;
+    static uint64_t sum = 0;
+    static unsigned count = 0;
+    if (previous != frame) {
+        if (previous != UINT64_MAX) {
+            sum += std::min<uint64_t>(frame_cost, 50 * ns_per_ms);
+            if (++count == sample_frames) {
+                const bool before = heavy_replay;
+                if (sum >= sample_frames * enter_threshold_ns) heavy_replay = true;
+                else if (sum <= sample_frames * exit_threshold_ns) heavy_replay = false;
+                if (before != heavy_replay)
+                    log("adaptive recorder: frame %llu, replay %.2f ms, recording %s",
+                        (unsigned long long)frame, double(sum) / (sample_frames * ns_per_ms), heavy_replay ? "ordered" : "direct");
+                sum = 0;
+                count = 0;
+            }
+        }
+        previous = frame;
+        frame_cost = 0;
+    }
+    frame_cost += cost;
+}
+
 // After the device's functions are loaded: the wrappers take the place of the entry points they cover.
 void vk_defer_install() {
     if (!enabled() || g_ring) return;
+    g_ring = static_cast<uint8_t*>(std::malloc(kRingBytes));
+    if (!g_ring) return;
+    // Share command batches between the replay and recording cores on the Ally.
+    g_publish_bytes = acnh_amd_phoenix() ? 2048 : 1;
 #define SWAP(name)                         \
     R.name = p_vk##name;                   \
     if (R.name) p_vk##name = W_##name;
-    SWAP(CmdPipelineBarrier) SWAP(CmdClearColorImage) SWAP(CmdClearDepthStencilImage) SWAP(CmdCopyImageToBuffer)
+    SWAP(CmdFillBuffer) SWAP(CmdPipelineBarrier) SWAP(CmdClearColorImage) SWAP(CmdClearDepthStencilImage) SWAP(CmdCopyImageToBuffer)
     SWAP(CmdCopyBufferToImage) SWAP(CmdCopyImage) SWAP(CmdCopyBuffer) SWAP(CmdBlitImage) SWAP(CmdBindPipeline)
     SWAP(CmdBindDescriptorSets) SWAP(UpdateDescriptorSets) SWAP(CmdSetViewport) SWAP(CmdSetScissor)
     SWAP(CmdPushConstants) SWAP(CmdDraw) SWAP(CmdDrawIndexed) SWAP(CmdDispatch) SWAP(CmdDispatchIndirect)
@@ -595,17 +665,17 @@ void vk_defer_install() {
     SWAP(CmdEndRenderPass) SWAP(CmdBeginRendering) SWAP(CmdEndRendering) SWAP(CmdSetStencilWriteMask)
     SWAP(CmdSetStencilReference) SWAP(CmdSetStencilCompareMask) SWAP(CmdSetDepthBias) SWAP(CmdSetBlendConstants)
     SWAP(CmdClearAttachments) SWAP(CmdBindVertexBuffers) SWAP(CmdBindIndexBuffer) SWAP(BeginCommandBuffer)
-    SWAP(EndCommandBuffer) SWAP(ResetCommandBuffer) SWAP(QueueSubmit) SWAP(QueueWaitIdle) SWAP(DeviceWaitIdle)
+    SWAP(EndCommandBuffer) SWAP(AllocateCommandBuffers) SWAP(ResetCommandPool) SWAP(ResetDescriptorPool) SWAP(ResetCommandBuffer) SWAP(QueueSubmit) SWAP(QueueWaitIdle) SWAP(DeviceWaitIdle)
     SWAP(QueuePresentKHR) SWAP(DestroyImageView) SWAP(DestroyImage) SWAP(DestroyBuffer) SWAP(DestroyFramebuffer)
     SWAP(DestroySampler) SWAP(DestroyPipeline) SWAP(FreeMemory) SWAP(DestroyRenderPass)
 #undef SWAP
-    g_ring = static_cast<uint8_t*>(std::malloc(kRingBytes));
     std::thread(recorder).detach();
-    log("nvn/vk: Vulkan recording on its own thread (NX_VK_DEFER=1)");
+    log("nvn/vk: Vulkan recorder ready (%s)", automatic_recording ? "adaptive" : "forced");
 }
 
 void vk_defer_drain() {
     if (!g_ring) return;
+    if (t_defer) publish_pending();
     const uint64_t head = g_head.load(std::memory_order_seq_cst);
     if (g_tail.load(std::memory_order_acquire) == head) return;
     g_drains++;
@@ -620,7 +690,7 @@ void vk_defer_drain() {
 
 bool vk_defer_active() { return deferring(); }
 
-VkDeferScope::VkDeferScope() : on_(g_ring != nullptr) {
+VkDeferScope::VkDeferScope() : on_(g_ring && (!automatic_recording || heavy_replay)) {
     if (on_) t_defer = true;
 }
 VkDeferScope::~VkDeferScope() {

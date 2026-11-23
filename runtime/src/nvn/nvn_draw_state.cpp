@@ -44,7 +44,7 @@ bool redundant_fixed_state(const State& s, const Cmd& c, const CmdList& list) {
 }
 }
 
-void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const Targets& targets) {
+void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     State& s = (*g_state);
     static const bool ab=std::getenv("NX_STATE_DEDUP_AB")!=nullptr;
     static const bool enabled=[] {
@@ -58,13 +58,10 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
     switch (c.op) {  // data only: the draws' resolution stays (g_state_gen)
         case Cmd::SetViewport:
         case Cmd::SetScissor:
-        case Cmd::BindUniformBuffer:
         case Cmd::BindStorageBuffer:
         case Cmd::BindVertexBuffer:
         case Cmd::UpdateUniformBuffer:
-        case Cmd::ReportCounter:
-        case Cmd::DrawArrays:
-        case Cmd::DrawElements: break;
+        case Cmd::ReportCounter: break;
         case Cmd::BindDeferred:
             if (c.mask <= 1) (*g_state_gen)++;  // textures, images (2, 3: uniform and storage buffers)
             break;
@@ -75,6 +72,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
     };
     switch (c.op) {
         case Cmd::SetViewport:
+            s.other_merge_inputs_touched = true;
             std::memcpy(s.viewport, c.i, sizeof s.viewport), s.has_viewport = true;
             break;
         case Cmd::SetRasterizerDiscard: s.rasterizer_discard = c.n != 0; break;
@@ -84,19 +82,19 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
         case Cmd::DispatchCompute: dispatch_call(cb, c); break;
         case Cmd::SetRenderEnable: s.render_enable = c.n != 0; break;
         case Cmd::SetScissor:
+            s.other_merge_inputs_touched = true;
             std::memcpy(s.scissor, c.i, sizeof s.scissor), s.has_scissor = true;
             break;
         case Cmd::SetDepthRange:
             s.depth_near = c.f[0], s.depth_far = c.f[1];
             break;
         case Cmd::BindProgram: s.program = c.a[0]; break;
-        case Cmd::BindUniformBuffer:
-            if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 18) s.uniforms[c.i[0]][c.i[1]] = {c.a[0], c.a[1]};
-            break;
         case Cmd::BindStorageBuffer:
+            s.other_merge_inputs_touched = true;
             if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 16) s.storage[c.i[0]][c.i[1]] = {c.a[0], c.a[1]};
             break;
         case Cmd::BindDeferred: {
+            s.other_merge_inputs_touched = true;
             const DeferredValues* dv = current_deferred();
             auto it = dv ? dv->find(c.a[0]) : DeferredValues::const_iterator{};
             uint32_t words = c.mask >= 2 ? 2 : 1;
@@ -120,6 +118,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             if (c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 32) s.textures[c.i[0]][c.i[1]] = c.a[0];
             break;
         case Cmd::BindVertexBuffer:
+            s.other_merge_inputs_touched = true;
             if (c.i[0] >= 0 && c.i[0] < 16) s.vertex_buffers[c.i[0]] = {c.a[0], c.a[1]};
             break;
         case Cmd::SetTexturePool: s.texture_pool = c.a[0]; break;
@@ -190,8 +189,6 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             }
             break;
         }
-        case Cmd::DrawArrays: draw_call(cb, targets, c.n, false, c); break;
-        case Cmd::DrawElements: draw_call(cb, targets, c.n, true, c); break;
         default: raster_command(c); break;
     }
 }

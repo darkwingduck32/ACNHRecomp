@@ -21,6 +21,10 @@
 
 #include "nvn.h"
 #include "nvn_shaders.h"
+#if defined(_WIN32)
+#include "nvn_cmd_storage.h"
+#include "nvn_vk.h"
+#endif
 
 namespace nx::nvn {
 
@@ -30,7 +34,7 @@ namespace {
 
 struct CommandBuffer : Object {
     std::mutex lock;
-    std::shared_ptr<CmdList> recording = std::make_shared<CmdList>();
+    CmdList recording;
     // The memory the game hands over (AddCommandMemory / AddControlMemory) and what recording "uses" of it. Engines
     // look at the used amounts right after EndRecording (a list that used nothing is dropped, never submitted) and
     // at the free ones (to add memory in time), so usage grows with the commands recorded, survives EndRecording
@@ -41,6 +45,10 @@ struct CommandBuffer : Object {
     uint64_t command_memory = 0;                  // the memory added last: its GPU address (see AddCommandMemory)
     uint64_t command_pool = 0;                    // its NVNmemoryPool*
 };
+
+#if defined(_WIN32)
+thread_local CommandStorage spare_commands;
+#endif
 
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
 
@@ -154,7 +162,15 @@ void CommandBufferFinalize(CPU& c) { destroy(c.x[0]); }
 void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
-        cb->recording = std::make_shared<CmdList>();
+        cb->recording.cmds.clear();
+#if defined(_WIN32)
+        if (acnh_amd_phoenix()) spare_commands.restore(c.x[0], cb->recording.cmds);
+#endif
+        cb->recording.blobs.clear();
+        cb->recording.calls.clear();
+        cb->recording.uniform_addresses.clear();
+        cb->recording.combined_calls = 0;
+        cb->recording.own_dispatches = 0;
     }
 }
 
@@ -185,7 +201,7 @@ void memory_query(CPU& c) {
     }
     std::lock_guard lk(cb->lock);
     uint64_t size = Command ? cb->command_size : cb->control_size;
-    uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording->cmds.size(),
+    uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording.command_count(),
                       Command ? kCommandBytes : kControlBytes);
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
@@ -208,17 +224,36 @@ void CommandBufferEndRecording(CPU& c) {  // NVNcommandHandle
     const uint64_t cb_guest = c.x[0];
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
-        size_t n = cb->recording->cmds.size() + 1;  // + the end of the list, so even an empty one used something
+        CmdList& recording = cb->recording;
+        size_t n = recording.command_count() + 1;  // + the end of the list
         start = cb->command_memory + cb->command_base;
         pool = cb->command_pool;
         cb->command_base = used(cb->command_size, cb->command_base, n, kCommandBytes);
         end = std::max(cb->command_memory + cb->command_base, start + 1);
         cb->control_base = used(cb->control_size, cb->control_base, n, kControlBytes);
-        list.swap(cb->recording);
+        // Keep the recorder's scratch space across frames. Each published handle owns an
+        // exact-sized snapshot. Hand unusually large allocations over to the handle instead.
+        if (recording.cmds.capacity() * sizeof(Cmd) > 16 * 1024 * 1024) {
+            list->cmds.swap(recording.cmds);
+        } else {
+            list->cmds.assign(recording.cmds.begin(), recording.cmds.end());
+            recording.cmds.clear();
+#if defined(_WIN32)
+            if (acnh_amd_phoenix()) spare_commands.retain(cb_guest, recording.cmds);
+#endif
+        }
+        list->blobs.swap(recording.blobs);
+        list->calls.swap(recording.calls);
+        list->uniform_addresses.swap(recording.uniform_addresses);
+        list->combined_calls = recording.combined_calls;
+        recording.combined_calls = 0;
+        list->own_dispatches = recording.own_dispatches;
+        recording.own_dispatches = 0;
+        list->scanned_size = list->cmds.size();
     }
     list->epoch = current_epoch();
     g_ends++;
-    g_end_cmds += list->cmds.size();
+    g_end_cmds += list->command_count();
     uint64_t h = g_next_handle++;
     list->handle = h;
     if (skin_lists_on()) {
@@ -226,7 +261,7 @@ void CommandBufferEndRecording(CPU& c) {  // NVNcommandHandle
         for (const Cmd& k : list->cmds) {
             list->skinned += k.op == Cmd::BindProgram && skinned_program(k.a[0]);
             draws += k.op == Cmd::DrawArrays || k.op == Cmd::DrawElements;
-            calls += k.op == Cmd::CallList;
+            if (k.op == Cmd::CallList) calls += list->called_handles(k).size();
         }
         if (list->skinned && g_skin_lists++ < 40)
             log("skinlists: recorded handle %llx in cmd %llx: %u skinned binds, %zu draws, %zu calls, %zu cmds",
@@ -246,7 +281,7 @@ void CommandBufferEndRecording(CPU& c) {  // NVNcommandHandle
         size_t draws = 0, calls = 0;
         for (auto& k : list->cmds) {
             draws += k.op == Cmd::DrawArrays || k.op == Cmd::DrawElements;
-            calls += k.op == Cmd::CallList;
+            if (k.op == Cmd::CallList) calls += list->called_handles(k).size();
         }
         log("nvn list: end %llx -> handle %llu: %zu cmds, %zu draws, %zu calls, lr %s", (unsigned long long)c.x[0],
             (unsigned long long)h, list->cmds.size(), draws, calls, describe(c.x[30]).c_str());
@@ -366,18 +401,19 @@ void SetRenderTargets(CPU& c) {
             describe(c.x[30]).c_str());
     Cmd cmd{Cmd::SetRenderTargets};
     uint32_t n = std::min<uint32_t>(uint32_t(c.x[1]), 8);
-    cmd.n = n;
-    for (uint32_t k = 0; k < n && c.x[2]; k++) cmd.a[k] = ld<uint64_t>(c.x[2] + 8 * k);
-    cmd.a[8] = c.x[4];  // depth/stencil
+    Targets targets;
+    targets.color_count = n;
+    for (uint32_t k = 0; k < n && c.x[2]; k++) targets.colors[k] = ld<uint64_t>(c.x[2] + 8 * k);
+    targets.depth = c.x[4];
     // The views pick the level and layer rendered to (a bloom chain renders each mip of one texture in turn).
-    TargetViews tv;
+    TargetViews& tv = targets.views;
     for (uint32_t k = 0; k < n && c.x[3]; k++) {
         ViewInfo v = read_view(c, ld<uint64_t>(c.x[3] + 8 * k));
         tv.level[k] = uint8_t(v.base_level), tv.layer[k] = uint16_t(v.min_layer), tv.format[k] = uint16_t(v.format);
     }
     ViewInfo dv = read_view(c, c.x[5]);
     tv.level[8] = uint8_t(dv.base_level), tv.layer[8] = uint16_t(dv.min_layer), tv.format[8] = uint16_t(dv.format);
-    record(c.x[0], cmd, &tv, sizeof tv);
+    record(c.x[0], cmd, &targets, sizeof targets);
 }
 
 void ClearColor(CPU& c) {
@@ -445,20 +481,33 @@ void SetScissor(CPU& c) {
 void CallCommands(CPU& c) {
     uint32_t n = uint32_t(c.x[1]);
     g_calls += n;
-    for (uint32_t k = 0; k < n; k++) {
-        Cmd cmd{Cmd::CallList};
-        cmd.a[0] = ld<uint64_t>(c.x[2] + 8 * k);
-        record(c.x[0], cmd);
-        if (skin_lists_on())
-            if (auto l = peek_list(cmd.a[0]); l && l->skinned && g_skin_calls++ < 40)
-                log("skinlists: handle %llx called from cmd %llx", (unsigned long long)cmd.a[0],
-                    (unsigned long long)c.x[0]);
+    auto* cb = get<CommandBuffer>(c.x[0]);
+    if (!cb) {
+        g_no_cb += n;
+        return;
     }
+    std::lock_guard lk(cb->lock);
+    if (!n) return;
+    CmdList& list = cb->recording;
+    const size_t first = list.calls.size();
+    bool group_uniforms = false;
+#if defined(_WIN32)
+    // Plans consume the original bind stream. Windows serial replay expands groups
+    // for chunking and live traces. Hardware detection can finish after recording starts.
+    static const bool eligible = !parallel_plan_on() && !skin_lists_on();
+    group_uniforms = eligible && acnh_amd_phoenix();
+#endif
+    list.append_calls(reinterpret_cast<const void*>(c.x[2]), n, group_uniforms);
+    if (skin_lists_on())
+        for (uint64_t handle : std::span(list.calls).subspan(first))
+            if (auto l = peek_list(handle); l && l->skinned && g_skin_calls++ < 40)
+                log("skinlists: handle %llx called from cmd %llx", (unsigned long long)handle,
+                    (unsigned long long)c.x[0]);
 }
 
 }  // namespace
 
-void record(uint64_t guest, Cmd cmd, const void* blob, size_t size) {
+void record(uint64_t guest, const Cmd& cmd, const void* blob, size_t size) {
     auto* cb = get<CommandBuffer>(guest);
     if (!cb) {
         g_no_cb++;
@@ -466,19 +515,16 @@ void record(uint64_t guest, Cmd cmd, const void* blob, size_t size) {
     }
     std::lock_guard lk(cb->lock);
     if (blob) {
-        cmd.blob = uint32_t(cb->recording->blobs.size());
         auto* p = static_cast<const uint8_t*>(blob);
-        cb->recording->blobs.emplace_back(p, p + size);
+        cb->recording.blobs.emplace_back(p, p + size);
     }
-    CmdList& l = *cb->recording;
+    CmdList& l = cb->recording;
     // count_dispatches' scan (nvn_frames.cpp) kept up here, one compare per command on the recording thread: the
     // game records its lists again every frame, so the replay thread scanned every command of the frame (~6% of it).
-    if (l.scanned_size == l.cmds.size()) {
-        if (cmd.op == Cmd::DispatchCompute) l.own_dispatches++;
-        if (cmd.op == Cmd::CallList) l.calls.push_back(cmd.a[0]);
-        l.scanned_size++;
-    }
+    if (cmd.op == Cmd::DispatchCompute) l.own_dispatches++;
+    if (cmd.op == Cmd::CallList) l.calls.push_back(cmd.a[0]);
     l.cmds.push_back(cmd);
+    if (blob) l.cmds.back().blob = uint32_t(l.blobs.size() - 1);
 }
 
 // A handle's list for the traces, without marking it used (which would keep it from being dropped).
@@ -513,15 +559,22 @@ void skin_list_replayed(const CmdList& list, int depth) {
         } else if (k.op == Cmd::DrawArrays || k.op == Cmd::DrawElements) {
             std::snprintf(b, sizeof b, " D%u", uint32_t(k.op == Cmd::DrawElements ? k.i[0] : k.i[1]));
         } else if (k.op == Cmd::CallList) {
-            auto l = peek_list(k.a[0]);
-            size_t draws = 0, progs = 0;
-            for (const Cmd& j : l ? l->cmds : std::vector<Cmd>{})
-                draws += j.op == Cmd::DrawArrays || j.op == Cmd::DrawElements, progs += j.op == Cmd::BindProgram;
-            if (l)
-                std::snprintf(b, sizeof b, " C%llx(%zuc%zud%zup)", (unsigned long long)k.a[0], l->cmds.size(),
-                              draws, progs);
-            else
-                std::snprintf(b, sizeof b, " C%llx(GONE)", (unsigned long long)k.a[0]);
+            for (uint64_t handle : list.called_handles(k)) {
+                auto l = peek_list(handle);
+                size_t draws = 0, progs = 0;
+                if (l) {
+                    for (const Cmd& j : l->cmds) {
+                        draws += j.op == Cmd::DrawArrays || j.op == Cmd::DrawElements;
+                        progs += j.op == Cmd::BindProgram;
+                    }
+                    std::snprintf(b, sizeof b, " C%llx(%zuc%zud%zup)", (unsigned long long)handle,
+                                  l->command_count(), draws, progs);
+                } else {
+                    std::snprintf(b, sizeof b, " C%llx(GONE)", (unsigned long long)handle);
+                }
+                s += b;
+            }
+            b[0] = 0;
         } else {
             std::snprintf(b, sizeof b, " %u", unsigned(k.op));
         }

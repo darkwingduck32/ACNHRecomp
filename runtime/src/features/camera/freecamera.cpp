@@ -130,7 +130,7 @@ void foreground_refresh(CPU& cpu) {
         (unsigned long long)seen,(unsigned long long)g_frame.load(std::memory_order_relaxed));
 }
 NX_HOOK(camera303::offset_10d660c, foreground_refresh);
-struct Terrain { std::array<int32_t, 4> base, last; };
+struct Terrain { std::array<int32_t, 4> base, last, native; };
 std::unordered_map<uint64_t, Terrain> terrain;
 bool enabled() { return camera_enabled(); }
 
@@ -218,7 +218,7 @@ void update_visibility(bool on) {
 }
 void terrain_update(CPU& cpu) {
     const uint64_t object = cpu.x[0];
-    original_terrain(cpu); // includes camera303's existing scale when enabled
+    const auto unscaled = update_terrain_with_native_bounds(cpu, original_terrain);
     const VmInfo vm = vm_query(object);
     if (!(vm.perm & 2) || object < vm.addr || vm.size < 0x1a40 || object-vm.addr > vm.size-0x1a40) return;
     std::lock_guard guard(lock);
@@ -226,7 +226,11 @@ void terrain_update(CPU& cpu) {
     auto* hi = reinterpret_cast<int32_t*>(object+0x1a38);
     std::array<int32_t, 4> current{lo[0], lo[1], hi[0], hi[1]};
     auto found = terrain.find(object);
-    if (found != terrain.end() && current == found->second.last) current = found->second.base;
+    auto native = unscaled.value_or(current);
+    if (!unscaled && found != terrain.end() && current == found->second.last) {
+        current = found->second.base;
+        native = found->second.native;
+    }
     const int64_t w = int64_t(current[2])-current[0]+1, d = int64_t(current[3])-current[1]+1;
     if (w < 18 || w > 76 || d < 6 || d > 28) return;
     const uint64_t frame=g_frame.load(std::memory_order_relaxed);
@@ -246,14 +250,16 @@ void terrain_update(CPU& cpu) {
     freecamera::Bounds footprint;
     if (reach>=20 && perspective_bounds(reach,footprint)) {
         if (terrain.size()>16) terrain.clear();
-        const auto result=freecamera::expand_surface_tiles(current,field_x,field_z,footprint);
-        terrain[object]=Terrain{current,result};
+        // The 2x rectangle is a fallback for a missing projection. When the
+        // actual frustum is known, cover it and all native streaming dependencies.
+        const auto result=freecamera::expand_surface_tiles(native,field_x,field_z,footprint);
+        terrain[object] = Terrain{current, result, native};
         lo[0]=result[0];lo[1]=result[1];hi[0]=result[2];hi[1]=result[3];
         return;
     }
     if (std::abs(orbit.yaw) < .00001f) {
         lo[0] = current[0]; lo[1] = current[1]; hi[0] = current[2]; hi[1] = current[3];
-        terrain[object] = Terrain{current, current};
+        terrain[object] = Terrain{current, current, native};
         return;
     }
     // Field terrain tiles are 10 world units. Rotate around the field target,
@@ -269,7 +275,7 @@ void terrain_update(CPU& cpu) {
     if (xmin < INT32_MIN || xmax > INT32_MAX || zmin < INT32_MIN || zmax > INT32_MAX) return;
     const std::array<int32_t, 4> result{int32_t(std::floor(xmin+1e-6)), int32_t(std::floor(zmin+1e-6)), int32_t(std::ceil(xmax-1e-6))-1, int32_t(std::ceil(zmax-1e-6))-1};
     if (terrain.size() > 16) terrain.clear();
-    terrain[object] = Terrain{current, result};
+    terrain[object] = Terrain{current, result, native};
     static bool logged = false;
     if (!logged) {
         log("freecamera: terrain footprint %lldx%lld -> %lldx%lld at yaw %.1f", (long long)w, (long long)d,
@@ -286,6 +292,38 @@ void terrain_instance_capacity(CPU& cpu) {
     log("freecamera: terrain instance capacity 10000 -> 40000 before allocation");
 }
 NX_HOOK(camera303::offset_1462bb8, terrain_instance_capacity);
+uint64_t land_default_tile_address = 0;
+bool readable_land_data(uint64_t address, uint64_t size) {
+    if (!address) return false;
+    const auto vm=vm_query(address);
+    return (vm.perm&1) && address>=vm.addr && vm.size>=size && address-vm.addr<=vm.size-size;
+}
+bool include_land_region(std::array<int32_t,4>& domain, uint64_t origin, uint64_t extent) {
+    for (int axis=0; axis<2; ++axis) {
+        const int32_t first=ld<int32_t>(origin+4*axis);
+        const uint32_t count=ld<uint32_t>(extent+4*axis);
+        const int64_t last=int64_t(first)+count-1;
+        if (!count || last>INT32_MAX) return false;
+        domain[axis]=std::min(domain[axis],first);
+        domain[axis+2]=std::max(domain[axis+2],int32_t(last));
+    }
+    return true;
+}
+std::array<int32_t,4> mapped_land_tiles(uint64_t job, const std::array<int32_t,4>& requested) {
+    if (!readable_land_data(land_default_tile_address,0x10) ||
+        ld<uint32_t>(land_default_tile_address+0xc)!=0 || !readable_land_data(job,0x110))
+        return requested;
+    const auto map=ld<uint64_t>(job+0x100), aux=ld<uint64_t>(job+0x108);
+    if (!readable_land_data(map,0x30)) return requested;
+    std::array<int32_t,4> domain{ld<int32_t>(map+0x18),ld<int32_t>(map+0x1c),
+                                 ld<int32_t>(map+0x28),ld<int32_t>(map+0x2c)};
+    if (domain[0]>domain[2] || domain[1]>domain[3]) return requested;
+    if (aux && (!readable_land_data(aux,0xa8) ||
+                !include_land_region(domain,aux+0x28,aux+0x18) ||
+                (ld<uint8_t>(aux+0x88) && !include_land_region(domain,aux+0x98,aux+0xa0))))
+        return requested;
+    return freecamera::land_work_tiles(requested,domain);
+}
 void land_bounds_update(CPU& cpu) {
     if (!camera_view_active()) return;
     const uint64_t object=cpu.x[19];
@@ -303,7 +341,8 @@ void land_bounds_update(CPU& cpu) {
         reach=std::max(reach,*std::max_element(v.base.begin(),v.base.end()));
     freecamera::Bounds bounds;
     if (!perspective_bounds(reach,bounds)) return;
-    const auto result=freecamera::expand_surface_tiles({lo[0],lo[1],hi[0],hi[1]},field_x,field_z,bounds);
+    const auto result=mapped_land_tiles(object,freecamera::expand_surface_tiles(
+        {lo[0],lo[1],hi[0],hi[1]},field_x,field_z,bounds));
     static const bool trace=std::getenv("NX_FREECAMERA_TRACE")!=nullptr;
     static uint64_t next_log=0;
     const uint64_t frame=g_frame.load(std::memory_order_relaxed);
@@ -311,9 +350,8 @@ void land_bounds_update(CPU& cpu) {
         next_log=frame+120;
         log("freecamera: land bounds old %d %d %d %d new %d %d %d %d at frame %llu",
             lo[0],lo[1],hi[0],hi[1],result[0],result[1],result[2],result[3],(unsigned long long)frame);
-        const uint64_t map=ld<uint64_t>(object+0x100);
-        const VmInfo mv=vm_query(map);
-        if ((mv.perm&1) && map>=mv.addr && mv.size>=0x30 && map-mv.addr<=mv.size-0x30)
+        const uint64_t map=readable_land_data(object,0x108) ? ld<uint64_t>(object+0x100) : 0;
+        if (readable_land_data(map,0x30))
             log("freecamera: land map %llx job %llx covers %d %d %d %d",
                 (unsigned long long)map,(unsigned long long)object,ld<int32_t>(map+0x18),
                 ld<int32_t>(map+0x1c),ld<int32_t>(map+0x28),ld<int32_t>(map+0x2c));
@@ -409,6 +447,10 @@ void freecamera_install(const ModuleInfo* module, FuncEntry* functions) {
     if (entry + 16 > module->text_size) return;
     const uint32_t words[] = {camera303::instruction_2d470801, camera303::instruction_2d480c00, camera303::instruction_1e232020, camera303::instruction_2d491404};
     if (std::memcmp(reinterpret_cast<void*>(module->base + entry), words, sizeof words)) return;
+    if (camera303::land_default_check+sizeof(camera303::land_default_check_words)<=module->text_size &&
+        !std::memcmp(reinterpret_cast<void*>(module->base+camera303::land_default_check),
+                     camera303::land_default_check_words,sizeof(camera303::land_default_check_words)))
+        land_default_tile_address=module->base+camera303::land_default_tile;
     orbit.zoom = preferences().reset_zoom;
     freecamera_fruit_install(module, camera_models_active());
     // Install validated adapters once; live state gates their execution.

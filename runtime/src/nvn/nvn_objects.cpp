@@ -6,9 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <set>
 
 #include "nvn.h"
+#include "nvn_pool_textures.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 
@@ -128,7 +128,7 @@ void MemoryPoolInitialize(CPU& c) {
 }
 
 void MemoryPoolFinalize(CPU& c) {
-    wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread may still read it
+    wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread may still read it
     worker_finish();                    // the replay thread may still read it
     gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
     if (auto* p = get<MemoryPool>(c.x[0])) pool_unregister(p), command_memory_released(p->gpu, p->size), zero_copy_release(*p);
@@ -183,9 +183,9 @@ void MemoryPoolMapVirtual(CPU& c) {
 }
 
 // Textures by memory pool, to find the ones a flushed range covers.
-std::map<uint64_t, std::set<uint64_t>>& pool_textures() {
-    static std::map<uint64_t, std::set<uint64_t>> m;
-    return m;
+PoolTextures& texture_index() {
+    static PoolTextures index;
+    return index;
 }
 
 // Guest memory is host memory, so buffers need nothing. Textures are copies on the GPU (untiled at first use): a
@@ -194,8 +194,9 @@ std::map<uint64_t, std::set<uint64_t>>& pool_textures() {
 void MemoryPoolFlushMappedRange(CPU& c) {
     uint64_t pool = c.x[0], off = c.x[1], size = c.x[2];
     std::lock_guard lk(objects_lock());
-    auto it = pool_textures().find(pool);
-    if (it == pool_textures().end()) return;
+    const auto& pools = texture_index().pools();
+    auto it = pools.find(pool);
+    if (it == pools.end()) return;
     for (uint64_t guest : it->second) {
         auto o = objects().find(guest);
         auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
@@ -208,7 +209,7 @@ void MemoryPoolFlushMappedRange(CPU& c) {
 }
 // The CPU is about to read what the GPU wrote: with NX_ASYNC_GPU, compute results still in flight are waited for.
 void MemoryPoolInvalidateMappedRange(CPU&) {
-    wait_submits_so_far(kWaitFinalize);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
+    wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread: its results first (nvn_queue.cpp)
     worker_finish();  // compute results reach guest memory when their submit is replayed and done
     gpu_wait(gpu_write_back_serial());
 }
@@ -318,7 +319,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     uw_widen_texture(t);  // screen-sized render targets get the screen scale's size (nvn_ultrawide.cpp)
     if (old) {
         std::lock_guard lk(objects_lock());
-        pool_textures()[t.pool].insert(guest);
+        texture_index().insert(t.pool, guest);
     }
     // Packaged (BNTX) textures were tiled offline with a block height often one step below the default
     // (docs/nvn/TILING.md). The layout the builder returns does not carry it (it reads 1 for every texture in
@@ -356,7 +357,7 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         note_replaced(guest);
         keep_for_slots(guest);
         hand_image_to_snapshots(guest);
-        pool_textures()[t.pool].insert(guest);
+        texture_index().insert(t.pool, guest);
         publish_locked(guest, std::move(fresh));
     }
     c.x[0] = 1;
@@ -385,8 +386,8 @@ uint64_t keep_for_slots(uint64_t guest) {
     for (auto [pool, id] : reg->second) {
         auto po = objects().find(pool);
         auto* d = po == objects().end() ? nullptr : dynamic_cast<DescriptorPool*>(po->second.get());
-        auto slot = d ? d->textures.find(id) : decltype(d->textures.end()){};
-        if (!d || slot == d->textures.end() || slot->second != guest) continue;
+        auto slot = d ? d->slots.find(id) : decltype(d->slots.end()){};
+        if (!d || slot == d->slots.end() || slot->second.texture != guest) continue;
         if (!kept) {
             auto o = objects().find(guest);
             if (o == objects().end() || !dynamic_cast<Texture*>(o->second.get())) break;
@@ -399,13 +400,12 @@ uint64_t keep_for_slots(uint64_t guest) {
             objects()[kept] = std::move(moved);
             g_registered[kept];
         }
-        slot->second = kept;
+        slot->second.texture = kept;
         g_registered[kept].push_back({pool, id});
         if (g_registered[kept].size() == 1) g_kept_order.push_back({kept, plat::monotonic_ns()});
     }
     g_registered.erase(guest);
-    for (auto& [pool, set] : pool_textures())
-        if (set.erase(guest) && kept) set.insert(kept);
+    texture_index().remove(guest, kept);
     return kept;
 }
 
@@ -423,7 +423,7 @@ void expire_kept() {
         g_kept_order.pop_front();
         if (!t) continue;
         g_registered.erase(key);
-        for (auto& [pool, set] : pool_textures()) set.erase(key);
+        texture_index().remove(key);
         defer_object(std::move(o->second));
         objects().erase(o);
         g_released_kept++;
@@ -440,7 +440,7 @@ void TextureFinalize(CPU& c) {
         note_replaced(guest);  // a replay in flight keeps resolving it (#55)
         hand_image_to_snapshots(guest);
         uint64_t kept = keep_for_slots(guest);
-        for (auto& [pool, set] : pool_textures()) set.erase(guest);
+        texture_index().remove(guest);
         expire_kept();
         if (kept) return;
         if (!old) {  // in the same section (#55)
@@ -527,10 +527,13 @@ void release_kept(uint64_t key) {
         for (auto [pool, id] : reg->second) {
             auto po = objects().find(pool);
             auto* d = po == objects().end() ? nullptr : dynamic_cast<DescriptorPool*>(po->second.get());
-            if (d && d->textures.count(id) && d->textures[id] == key) return;  // still named
+            if (d) {
+                auto slot = d->slots.find(id);
+                if (slot != d->slots.end() && slot->second.texture == key) return;  // still named
+            }
         }
     g_registered.erase(key);
-    for (auto& [pool, set] : pool_textures()) set.erase(key);
+    texture_index().remove(key);
     if (auto o = objects().find(key); o != objects().end()) defer_object(std::move(o->second)), objects().erase(o);
     g_released_kept++;
 }
@@ -629,24 +632,20 @@ void TexturePoolRegister(CPU& c) {
     if (auto* d = get<DescriptorPool>(c.x[0])) {
         std::lock_guard lk(objects_lock());
         uint32_t id = uint32_t(c.x[1]);
-        PoolEntry before;  // what a replay in flight still has to see in this slot (nvn_incarnation.cpp)
-        if (auto it = d->textures.find(id); it != d->textures.end()) before.has = true, before.texture = it->second;
-        if (auto it = d->snapshots.find(id); it != d->snapshots.end()) before.snapshot = it->second;
-        if (auto it = d->views.find(id); it != d->views.end()) before.has_view = true, before.view = it->second;
-        note_pool_change(c.x[0], id, before);
-        uint64_t old = before.texture;
-        d->textures[id] = c.x[2];
-        if (auto s = d->snapshots.find(uint32_t(c.x[1])); s != d->snapshots.end()) drop_snapshot(s->second);
-        if (uint64_t snap = make_snapshot(c.x[2])) d->snapshots[uint32_t(c.x[1])] = snap;
+        auto& entry = d->slots[id];
+        note_pool_change(c.x[0], id, entry);
+        uint64_t old = entry.texture;
+        entry.has = true;
+        entry.texture = c.x[2];
+        if (entry.snapshot) drop_snapshot(entry.snapshot);
+        if (uint64_t snap = make_snapshot(c.x[2])) entry.snapshot = snap;
         auto& slots = g_registered[c.x[2]];  // re-registered every frame: keep each slot once
         std::pair<uint64_t, uint32_t> slot{c.x[0], uint32_t(c.x[1])};
         if (std::find(slots.begin(), slots.end(), slot) == slots.end()) slots.push_back(slot);
         if (old && old != c.x[2]) release_kept(old);
         // A view setting only a base level, first layer or format counts too (it was dropped: level 0 sampled).
-        if (v.base_level || v.levels || v.min_layer || v.layers || v.swizzle || v.format)
-            d->views[uint32_t(c.x[1])] = v;
-        else
-            d->views.erase(uint32_t(c.x[1]));
+        entry.has_view = v.base_level || v.levels || v.min_layer || v.layers || v.swizzle || v.format;
+        entry.view = v;
     }
 }
 
@@ -735,7 +734,7 @@ void textures_written(uint64_t addr, uint64_t size) {
     using namespace nx::nvn;
     std::lock_guard lk(objects_lock());
     int found = 0, imaged = 0;
-    for (auto& [pool, guests] : pool_textures())
+    for (auto& [pool, guests] : texture_index().pools())
         for (uint64_t guest : guests) {
             auto o = objects().find(guest);
             auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
@@ -751,7 +750,7 @@ void textures_written(uint64_t addr, uint64_t size) {
         log("nvn: %llx+%llx written behind the GPU: %d textures over it, %d with an image", (unsigned long long)addr,
             (unsigned long long)size, found, imaged);
         if (!found)
-            for (auto& [pool, guests] : pool_textures())
+            for (auto& [pool, guests] : texture_index().pools())
                 for (uint64_t guest : guests) {
                     auto o = objects().find(guest);
                     auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
@@ -770,7 +769,7 @@ void textures_written(uint64_t addr, uint64_t size) {
 uint64_t texture_at_memory(uint64_t addr) {
     using namespace nx::nvn;
     std::lock_guard lk(objects_lock());
-    for (auto& [pool, guests] : pool_textures())
+    for (auto& [pool, guests] : texture_index().pools())
         for (uint64_t guest : guests) {
             auto o = objects().find(guest);
             auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());

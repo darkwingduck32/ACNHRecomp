@@ -20,6 +20,8 @@ struct Range {
 struct State {
     uint64_t program = 0;
     Range uniforms[kStages][18], storage[kStages][16], vertex_buffers[16];
+    uint32_t vertex_uniforms_touched = 0;
+    bool other_merge_inputs_touched = true;
     uint64_t textures[kStages][32] = {};  // NVN texture handles by sampler binding
     uint64_t images[kStages][16] = {};    // NVN image handles by image binding (BindImage)
     uint64_t texture_pool = 0, sampler_pool = 0;
@@ -43,6 +45,14 @@ struct State {
     bool alpha_to_coverage = false;  // BindMultisampleState (G7)
     float depth_bounds_range[2] = {0, 1};
 };
+
+inline void bind_uniform(State& s, const Cmd& c) {
+    const int stage = c.i[0], bank = c.i[1];
+    if (stage < 0 || stage >= kStages || bank < 0 || bank >= 18) return;
+    s.uniforms[stage][bank] = {c.a[0], c.a[1]};
+    if (stage == 0) s.vertex_uniforms_touched |= 1u << bank;
+    else s.other_merge_inputs_touched = true;
+}
 
 struct Stats {
     uint64_t total = 0, no_program = 0, no_vertex = 0, no_pipeline = 0, no_indices = 0, done = 0, to_window = 0;
@@ -86,6 +96,8 @@ void draw_part(int k);  // NX_DRAW_TIMING (nvn_draw.cpp): the time since the las
 bool ab_new();          // NX_AB (nvn_draw.cpp): the change under test is on
 uint64_t submit_start_ns();  // host ns at the start of the submit being replayed
 bool draw_call(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, const Cmd& c);
+void draw_uniform_run(VkCommandBuffer cb, const Targets& t, const Cmd& draw, Cmd uniform,
+                      std::span<const uint64_t> addresses);
 void dispatch_call(VkCommandBuffer cb, const Cmd& c);
 }  // namespace nx::nvn
 
@@ -164,7 +176,6 @@ struct BufferWrite {
 };
 uint32_t sets_set0_writes(BufferWrite* out, uint32_t max);
 // A uniform block binding's buffer (as build_sets makes it) from the range bound for it.
-bool uniform_host_patch(const ShaderInfo* shader, int bank);
 VkDescriptorBufferInfo uniform_info(VkCommandBuffer cb, const ShaderInfo* s, const DescriptorBinding& b, const Range& r);
 VkDescriptorSet sets_write_set(VkDescriptorSetLayout layout, const BufferWrite* w, uint32_t n);  // NX_SET_CACHE (the fast path needs it)
 Upload zero_stream();  // 64 zero bytes for vertex binding 15

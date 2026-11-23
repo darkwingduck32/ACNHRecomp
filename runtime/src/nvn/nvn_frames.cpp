@@ -458,21 +458,37 @@ bool submit_part(VkCommandBuffer cb, VkFence fence, VkSemaphore wait, VkSemaphor
 // every command of the frame took ~4% of the replay thread on the S23.
 uint32_t count_dispatches(const CmdList& list, int depth) {
     auto& l = const_cast<CmdList&>(list);
-    if (l.scanned_size != l.cmds.size()) {
-        l.own_dispatches = 0, l.calls.clear();
-        for (const Cmd& c : l.cmds) {
-            if (c.op == Cmd::DispatchCompute) l.own_dispatches++;
-            if (c.op == Cmd::CallList) l.calls.push_back(c.a[0]);
-        }
-        l.scanned_size = l.cmds.size();
-    }
     // Once per plan: the game calls the same lists from many places (~4000 draws a frame through a few hundred
     // lists), and the walk over every call path was 9% of the replay thread at 60 fps.
     if (l.counted_plan == g_plan_serial) return l.counted_total;
-    uint32_t n = l.own_dispatches;
-    if (depth < 8)
-        for (uint64_t h : l.calls)
-            if (auto called = submit_command_list(h)) n += count_dispatches(*called, depth + 1);
+    uint32_t n = 0;
+    uint64_t previous_handle = 0;
+    uint32_t previous_count = 0;
+    bool have_previous = false;
+    const bool cache = call_table_on();
+    auto add_call = [&](uint64_t handle) {
+        // The same mesh list may be called thousands of times with new uniforms.
+        // Count every invocation, including nested dispatches, after one lookup.
+        if (have_previous && handle == previous_handle) {
+            n += previous_count;
+        } else if (auto called = submit_command_list(handle)) {
+            previous_count = count_dispatches(*called, depth + 1);
+            n += previous_count;
+            previous_handle = handle;
+            have_previous = cache;
+        }
+    };
+    if (l.scanned_size == l.cmds.size()) {
+        n = l.own_dispatches;
+        if (depth < 8) for (uint64_t handle : l.calls) add_call(handle);
+    } else {
+        // Manually assembled lists have no precomputed call or dispatch counts.
+        for (const Cmd& c : l.cmds) {
+            if (c.op == Cmd::DispatchCompute) ++n;
+            if (c.op == Cmd::CallList && depth < 8)
+                for (uint64_t handle : l.called_handles(c)) add_call(handle);
+        }
+    }
     l.counted_plan = g_plan_serial, l.counted_total = n;
     return n;
 }

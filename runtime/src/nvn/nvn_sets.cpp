@@ -65,10 +65,8 @@ void lookup_handle(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, Vie
         // A slot empty at the mark was registered after the lists were recorded but before the submit: the current
         // entry (NVN reads descriptors when the GPU runs; DEBUG.md #64). NX_MARK_EMPTY_OLD=1: the empty entry.
         if (tp && (!pool_entry_at((*g_state).texture_pool, tid, replay_tls().mark, e) || (!e.has && !mark_empty_old()))) {
-            e = {};
-            if (auto it = tp->textures.find(tid); it != tp->textures.end()) e.has = true, e.texture = it->second;
-            if (auto it = tp->snapshots.find(tid); it != tp->snapshots.end()) e.snapshot = it->second;
-            if (auto it = tp->views.find(tid); it != tp->views.end()) e.has_view = true, e.view = it->second;
+            auto current = tp->slots.find(tid);
+            e = current != tp->slots.end() ? current->second : PoolEntry{};
         }
         SamplerSlot ss;
         // A slot empty at the mark was registered after the lists were recorded but before the submit (NVN reads
@@ -122,8 +120,7 @@ std::string explain_texture_slot(uint64_t handle) {
     std::shared_lock lk(objects_lock());
     PoolEntry e;
     bool at_mark = pool_entry_at((*g_state).texture_pool, tid, replay_tls().mark, e);
-    auto cur = tp->textures.find(tid);
-    auto cs = tp->snapshots.find(tid);
+    auto cur = tp->slots.find(tid);
     auto desc = [](uint64_t key) {
         auto o = objects().find(key);
         auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
@@ -137,8 +134,8 @@ std::string explain_texture_slot(uint64_t handle) {
                   (unsigned long long)current_epoch());
     std::string s = b;
     if (at_mark) s += "at mark " + (e.has ? desc(e.texture) : std::string("empty")) + " snap " + desc(e.snapshot) + "; ";
-    s += "current " + (cur != tp->textures.end() ? desc(cur->second) : std::string("none")) + " snap " +
-         (cs != tp->snapshots.end() ? desc(cs->second) : std::string("none")) + "}";
+    s += "current " + (cur != tp->slots.end() ? desc(cur->second.texture) : std::string("none")) + " snap " +
+         (cur != tp->slots.end() && cur->second.snapshot ? desc(cur->second.snapshot) : std::string("none")) + "}";
     return s;
 }
 
@@ -355,8 +352,9 @@ VkDescriptorBufferInfo buffer_of(VkCommandBuffer cb, const void* bytes, uint64_t
         return {u.buffer, u.offset, n};
     }
     Upload u = upload_alloc(n, 256);
-    std::memset(u.ptr, 0, n);
-    if (bytes && size) std::memcpy(u.ptr, bytes, size);
+    const uint64_t copied = bytes ? size : 0;
+    if (copied) std::memcpy(u.ptr, bytes, copied);
+    if (n > copied) std::memset(u.ptr + copied, 0, n - copied);
     // Only what a compute shader may have written goes back. Host scratch data came here too and was "written back"
     // after the submit to the stack address it had been built at (the support buffer and c[0] of every stage of every
     // draw, into a dead frame; with NX_ASYNC_GPU from whichever thread retired the submit). NX_DRAW_SLOW keeps that.
@@ -366,10 +364,6 @@ VkDescriptorBufferInfo buffer_of(VkCommandBuffer cb, const void* bytes, uint64_t
 }
 
 }  // namespace
-
-bool uniform_host_patch(const ShaderInfo* shader, int bank) {
-    return extension_uniform_host_patch(shader,bank);
-}
 
 // A uniform block binding's buffer, from the bound range (build_sets; draw merging's run continuation, nvn_draw.cpp).
 VkDescriptorBufferInfo uniform_info(VkCommandBuffer cb, const ShaderInfo* s, const DescriptorBinding& b, const Range& r) {
@@ -620,84 +614,80 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     };
     // The written ranges first (nvn_written.cpp): two bindings of one dispatch that meet get one copy, and bindings
     // that read what the dispatch writes see it, as on the GPU.
-    for (const ShaderInfo* s : shaders)
-        for (const DescriptorBinding& b : s->refl.bindings) {
-            const uint8_t* p;
-            uint64_t size;
-            if (b.set < 2 && b.nvn.source == NvnSource::StorageBuffer && storage(s, b, api_stage(s->stage), p, size) &&
-                p && size && !written_separate())
-                written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
-        }
-    for (const ShaderInfo* s : shaders) {
-        int st = api_stage(s->stage);
-        for (const DescriptorBinding& b : s->refl.bindings) {
-            if (b.set >= 2) continue;
-            VkDescriptorBufferInfo info{};
-            switch (b.nvn.source) {
-                case NvnSource::SupportBuffer: info = support(); break;
-                case NvnSource::ConstantData: info = buffer_of(cb, s->constants.data(), s->constants.size()); break;
-                case NvnSource::UniformBlock:
-                case NvnSource::UniformAsStorage: {
-                    const Range& r = b.nvn.index >= 0 && b.nvn.index < 18 ? (*g_state).uniforms[st][b.nvn.index] : Range{};
-                    const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
-                    if (static const bool tr8 = std::getenv("NX_TRACE_C8") != nullptr; tr8 && s->stage == ShaderStage::Fragment && b.nvn.index == 5 && p) {
-                        static int shown = 0;
-                        if (shown++ % 5000 == 0) {  // tile light counts of the uber shaders' c8: word at 8196 + tile * 256
-                            const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
-                            std::string line;
-                            uint32_t nonzero = 0;
-                            for (uint32_t t = 0; t < 144 && (8196 + t * 256 + 4) <= r.size; t++) {
-                                uint32_t c = w[(8196 + t * 256) / 4];
-                                nonzero += c != 0;
-                                if (t < 24) line += " " + std::to_string(c);
-                            }
-                            uint64_t nz = 0, first = UINT64_MAX;
-                            for (uint64_t k = 0; k < r.size / 4; k++)
-                                if (w[k]) nz++, first = std::min<uint64_t>(first, k);
-                            log("c8 @%llx: fs %s size %llu overlaps_written %d tiles with lights %u; nonzero words %llu first at %lld; counts:%s",
-                                (unsigned long long)r.address, s->hash.c_str(), (unsigned long long)r.size, int(written_overlaps(p, r.size)), nonzero,
-                                (unsigned long long)nz, (long long)first, line.c_str());
+    for (auto [s, binding] : layout.compute_storage) {
+        const uint8_t* p;
+        uint64_t size;
+        if (storage(s, *binding, api_stage(s->stage), p, size) && p && size && !written_separate())
+            written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 0x10000));
+    }
+    for (auto [s, binding] : layout.buffers) {
+        const int st = api_stage(s->stage);
+        const DescriptorBinding& b = *binding;
+        VkDescriptorBufferInfo info{};
+        switch (b.nvn.source) {
+            case NvnSource::SupportBuffer: info = support(); break;
+            case NvnSource::ConstantData: info = buffer_of(cb, s->constants.data(), s->constants.size()); break;
+            case NvnSource::UniformBlock:
+            case NvnSource::UniformAsStorage: {
+                const Range& r = b.nvn.index >= 0 && b.nvn.index < 18 ? (*g_state).uniforms[st][b.nvn.index] : Range{};
+                if (static const bool tr8 = std::getenv("NX_TRACE_C8") != nullptr; tr8 && s->stage == ShaderStage::Fragment && b.nvn.index == 5 && r.address) {
+                    static int shown = 0;
+                    const uint8_t* p = guest_bytes(r.address);
+                    if (p && shown++ % 5000 == 0) {  // tile light counts of the uber shaders' c8: word at 8196 + tile * 256
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
+                        std::string line;
+                        uint32_t nonzero = 0;
+                        for (uint32_t t = 0; t < 144 && (8196 + t * 256 + 4) <= r.size; t++) {
+                            uint32_t c = w[(8196 + t * 256) / 4];
+                            nonzero += c != 0;
+                            if (t < 24) line += " " + std::to_string(c);
                         }
+                        uint64_t nz = 0, first = UINT64_MAX;
+                        for (uint64_t k = 0; k < r.size / 4; k++)
+                            if (w[k]) nz++, first = std::min<uint64_t>(first, k);
+                        log("c8 @%llx: fs %s size %llu overlaps_written %d tiles with lights %u; nonzero words %llu first at %lld; counts:%s",
+                            (unsigned long long)r.address, s->hash.c_str(), (unsigned long long)r.size, int(written_overlaps(p, r.size)), nonzero,
+                            (unsigned long long)nz, (long long)first, line.c_str());
                     }
-                    info = uniform_info(cb, s, b, r);
-                    break;
                 }
-                case NvnSource::StorageBuffer: {
-                    const uint8_t* p;
-                    uint64_t size;
-                    bool written = storage(s, b, st, p, size);
-                    if (!written && s->stage != ShaderStage::Compute && written_overlaps(p, size)) written_count_bind();
-                    // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
-                    // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
-                    info = buffer_of(cb, p, size, written ? 0x10000 : pad_min(0x10000), written);
-                    break;
-                }
-                case NvnSource::DriverConstants: {
-                    if (const uint8_t* block = shared ? constants_block(s->stage, st) : nullptr) {
-                        Upload u = dedup_upload(block, 0x1000, 0x1000, 256);
-                        info = {u.buffer, u.offset, 0x1000};
-                        break;
-                    }
-                    auto c0 = driver_constants(s->stage, st);
-                    info = buffer_of(cb, c0.data(), c0.size(), 16, false, false);
-                    break;
-                }
-                default: info = buffer_of(cb, nullptr, 0x1000, 16, false, false); break;
+                info = uniform_info(cb, s, b, r);
+                break;
             }
-            VkDescriptorType type = VkDescriptorType(b.type);
-            if (b.set == 0 && b.binding < 64 && layout.dynamic >> b.binding & 1) {  // the offset goes with the bind
-                d.dynamic |= 1ull << b.binding, d.dynamic_offset[b.binding] = uint32_t(info.offset);
-                info.offset = 0, type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            case NvnSource::StorageBuffer: {
+                const uint8_t* p;
+                uint64_t size;
+                bool written = storage(s, b, st, p, size);
+                if (!written && s->stage != ShaderStage::Compute && written_overlaps(p, size)) written_count_bind();
+                // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
+                // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
+                info = buffer_of(cb, p, size, written ? 0x10000 : pad_min(0x10000), written);
+                break;
             }
-            buffers.push_back(info);
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = set_of(b.set);
-            w.dstBinding = b.binding;
-            w.descriptorCount = 1;
-            w.descriptorType = type;
-            w.pBufferInfo = &buffers.back();
-            writes.push_back(w);
+            case NvnSource::DriverConstants: {
+                if (const uint8_t* block = shared ? constants_block(s->stage, st) : nullptr) {
+                    Upload u = dedup_upload(block, 0x1000, 0x1000, 256);
+                    info = {u.buffer, u.offset, 0x1000};
+                    break;
+                }
+                auto c0 = driver_constants(s->stage, st);
+                info = buffer_of(cb, c0.data(), c0.size(), 16, false, false);
+                break;
+            }
+            default: info = buffer_of(cb, nullptr, 0x1000, 16, false, false); break;
         }
+        VkDescriptorType type = VkDescriptorType(b.type);
+        if (b.set == 0 && b.binding < 64 && layout.dynamic >> b.binding & 1) {  // the offset goes with the bind
+            d.dynamic |= 1ull << b.binding, d.dynamic_offset[b.binding] = uint32_t(info.offset);
+            info.offset = 0, type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        }
+        buffers.push_back(info);
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set_of(b.set);
+        w.dstBinding = b.binding;
+        w.descriptorCount = 1;
+        w.descriptorType = type;
+        w.pBufferInfo = &buffers.back();
+        writes.push_back(w);
     }
     draw_part(6);
     if (*g_keep_set2) return;  // the fast path: set 2 kept, no storage images (it is not taken with them)

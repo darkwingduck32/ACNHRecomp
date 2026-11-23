@@ -1,0 +1,22 @@
+route,scene,start_present,end_present
+day,westward walk,1740,1980
+day,southward run,2040,2220
+day,moderate zoom walk,2340,2520
+day,walking orbit,2580,2700
+day,northward run,2760,2940
+day,full zoom orbit,3420,3540
+day,full zoom walk,3540,3780
+day,pitched full zoom run,3900,4140
+day,reset zoom walk,4320,4500
+day,turned view walk,4680,4920
+evening,outside home,1680,2040
+evening,home interior,2700,3180
+evening,walk south,3600,3840
+evening,run east,3900,4200
+evening,turn & walk,4260,4560
+evening,wide zoom,4680,4920
+evening,wide orbit,4980,5280
+evening,pitched view,5340,5580
+evening,orbit & walk,5700,6000
+evening,close zoom,6120,6360
+evening,walk west,6420,6660

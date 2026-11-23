@@ -1,9 +1,12 @@
 #pragma once
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 namespace nx {
 struct ModuleInfo;
+struct CPU;
 struct FuncEntry;
 namespace plat { struct PadState; }
 // Opt-in ACNH runtime mod. Called before stick-direction synthesis and the temporal snapshot.
@@ -19,5 +22,7 @@ float freecamera_zoom_depth_offset();
 float freecamera_directional_glare_scale(const float* direction, float exponent);
 void freecamera_lookat(uint64_t camera, uint64_t caller);
 void camera_install_terrain(const ModuleInfo* module, FuncEntry* functions);
+// Run the installed terrain update, returning the native rectangle if the scale fallback expanded it.
+std::optional<std::array<int32_t,4>> update_terrain_with_native_bounds(CPU& cpu, void (*update)(CPU&));
 void freecamera_install(const ModuleInfo* module, FuncEntry* functions);
 }

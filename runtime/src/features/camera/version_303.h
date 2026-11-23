@@ -64,6 +64,10 @@ inline constexpr uint32_t instruction_d10383ff = 0xd10383ff;
 inline constexpr uint32_t instruction_d10483ff = 0xd10483ff;
 inline constexpr uint32_t instruction_d65f03c0 = 0xd65f03c0;
 inline constexpr uint32_t instruction_f90007e8 = 0xf90007e8;
+inline constexpr uint64_t land_default_tile = 0x50a50f0;
+inline constexpr uint64_t land_default_check = 0x11fccf0;
+inline constexpr uint32_t land_default_check_words[] = {
+    0xb001f54b, 0x9103c16b, 0xb9400d6a, 0x6a2a01ff, 0x54fff5a1};
 // Reviewed mFovy.f32 leaves in Param/Camera/CameraParams.byml. Apply the
 // preference before native camera/frustum construction, not at GPU projection
 // update time. Room, UI, dialogue and photo presets retain their own lenses.

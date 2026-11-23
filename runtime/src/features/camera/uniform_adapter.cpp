@@ -17,6 +17,28 @@ struct LightingSettings {
     bool glare = true, soft = true;
 };
 PerThread<LightingSettings> g_lighting;
+// ShaderInfo objects live for the session. Camera state is live, but the
+// shader hashes and the fog profile installed at module load are immutable.
+struct CameraShader {
+    const ShaderInfo* shader = nullptr;
+    unsigned sky_banks = 0;
+    bool fog = false;
+};
+const CameraShader& camera_shader(const ShaderInfo* shader) {
+    static thread_local CameraShader entries[64];
+    auto& entry = entries[(uintptr_t(shader) >> 5) & 63];
+    if (entry.shader == shader) return entry;
+    entry = {shader};
+    const bool fragment = shader->stage == ShaderStage::Fragment;
+    entry.fog = freecamera_fog_shader(shader->hash, fragment);
+    if (!fragment) {
+        if (shader->hash == camera303::shader_fce7966c1f0b7193) entry.sky_banks = (1u << 1) | (1u << 3);
+        else if (shader->hash == camera303::shader_3ebba4ffae3ffdd3 || shader->hash == camera303::shader_0f62b0e3657eeab0)
+            entry.sky_banks = 1u << 1;
+        else if (shader->hash == camera303::shader_cabdc233d975169b) entry.sky_banks = 1u << 2;
+    }
+    return entry;
+}
 void trace_sky_patch(const ShaderInfo *shader, int bank) {
     static const bool trace = std::getenv("NX_FREECAMERA_TRACE") != nullptr;
     if (!trace)
@@ -36,18 +58,18 @@ void trace_sky_patch(const ShaderInfo *shader, int bank) {
 } // namespace
 // The merger gathers raw guest blocks. Such a block must not replace a host
 // upload whose sky/fog values were adapted to the free camera.
-bool camera_uniform_host_patch(const ShaderInfo *shader, int bank) {
+bool camera_uniform_may_own(const ShaderInfo *shader, int bank) {
     // Most terrain instance blocks cannot contain sky/fog constants. Reject
     // those before reading the cross-thread camera heartbeat on every tile.
     if (!shader || shader->stage != ShaderStage::Vertex || bank < 1 || bank > 3)
         return false;
-    const auto &hash = shader->hash;
-    const bool sky = bank == 1
-                         ? hash == camera303::shader_fce7966c1f0b7193 || hash == camera303::shader_3ebba4ffae3ffdd3 ||
-                               hash == camera303::shader_0f62b0e3657eeab0
-                     : bank == 2 ? hash == camera303::shader_cabdc233d975169b
-                                 : hash == camera303::shader_fce7966c1f0b7193;
-    return (sky && camera_sky_active()) || (bank == 2 && freecamera_fog_shader(hash) && camera_view_active());
+    const auto& use = camera_shader(shader);
+    return (use.sky_banks & (1u << bank)) || (bank == 2 && use.fog);
+}
+bool camera_uniform_host_patch(const ShaderInfo *shader, int bank) {
+    if (!camera_uniform_may_own(shader, bank)) return false;
+    const auto& use = camera_shader(shader);
+    return ((use.sky_banks & (1u << bank)) && camera_sky_active()) || (bank == 2 && use.fog && camera_view_active());
 }
 
 BytePatch camera_uniform_patch(const ShaderInfo *s, const DescriptorBinding &b, const uint8_t *p, uint64_t size) {
@@ -190,18 +212,18 @@ bool camera_uniform_cacheable(const ShaderInfo *shader, const DescriptorBinding 
         return false;
     return binding.nvn.source == NvnSource::UniformBlock &&
            ((shader->stage == ShaderStage::Fragment && binding.nvn.index == 4 &&
-             freecamera_fog_shader(shader->hash, true)) ||
-            (shader->stage == ShaderStage::Vertex && binding.nvn.index == 2 && freecamera_fog_shader(shader->hash)));
+             camera_shader(shader).fog) ||
+            (shader->stage == ShaderStage::Vertex && binding.nvn.index == 2 && camera_shader(shader).fog));
 }
 bool camera_uniform_matches(const ShaderInfo *shader, const DescriptorBinding &binding) {
     if (!shader || binding.nvn.source != NvnSource::UniformBlock)
         return false;
     if (shader->stage == ShaderStage::Fragment)
-        return binding.nvn.index == 4 && freecamera_fog_shader(shader->hash, true) && camera_view_active();
+        return binding.nvn.index == 4 && camera_shader(shader).fog && camera_view_active();
     return camera_uniform_host_patch(shader, binding.nvn.index);
 }
 void register_camera_uniform_extension() {
     register_uniform_extension({"acnh.camera", 0, camera_uniform_host_patch, camera_uniform_matches,
-                                camera_uniform_cacheable, camera_uniform_patch, false});
+                                camera_uniform_cacheable, camera_uniform_patch, false, camera_uniform_may_own});
 }
 } // namespace nx::nvn::replay

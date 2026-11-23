@@ -158,6 +158,10 @@ if(NX_TESTS AND NOT ANDROID)
         target_link_libraries(prepare_launcher_test PRIVATE SDL3::SDL3 Threads::Threads nx_prepare_io)
         if(WIN32)
             target_link_libraries(prepare_launcher_test PRIVATE ole32 shell32 uuid)
+            add_custom_command(TARGET prepare_launcher_test POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        $<TARGET_FILE:SDL3::SDL3> $<TARGET_FILE_DIR:prepare_launcher_test>
+                VERBATIM)
         endif()
         if(MSVC)
             target_compile_options(prepare_launcher_test PRIVATE /utf-8)

@@ -45,12 +45,16 @@ void submit_lists_reset() { g_call_gen++, g_call_used = 0, g_kept.clear(); }
 
 // A raw pointer: the submit keeps the list alive until it ends (a shared_ptr returned by value was an atomic increment
 // and decrement per call, thousands a frame). NX_CALL_TABLE=0: every call looks up.
-CmdList* submit_command_list(uint64_t handle) {
-    static const bool off = [] {
+bool call_table_on() {
+    static const bool on = [] {
         const char* e = std::getenv("NX_CALL_TABLE");
-        return e && e[0] == '0';
+        return !(e && e[0] == '0');
     }();
-    if (off) {
+    return on;
+}
+
+CmdList* submit_command_list(uint64_t handle) {
+    if (!call_table_on()) {
         auto l = command_list(handle);
         if (l) g_kept.push_back(l);
         return l.get();
@@ -97,27 +101,23 @@ int live_trace_cmds() {
 
 // One command as replay_list replays it, CallList apart (nvn_parallel.cpp replays a flattened frame with it).
 void replay_cmd(VkCommandBuffer& cb, Targets& st, const Cmd& c, const CmdList& list) {
-    if (c.op == Cmd::SetRenderTargets || c.op == Cmd::CopyTextureToTexture || c.op == Cmd::CopyBufferToTexture ||
-        c.op == Cmd::CopyTextureToBuffer)
-        (*replay::g_state_gen)++;
-    if (c.op == Cmd::SetRenderTargets || c.op == Cmd::ClearColor || c.op == Cmd::ClearDepthStencil ||
-        c.op == Cmd::CopyTextureToTexture || c.op == Cmd::CopyBufferToTexture || c.op == Cmd::CopyTextureToBuffer)
-        draw_merge_flush();
     switch (c.op) {
         case Cmd::SetRenderTargets: {  // the pass ends only when a draw or clear needs other targets
+            (*replay::g_state_gen)++;
+            draw_merge_flush();
             static const bool always = std::getenv("NX_TARGETS_BREAK") != nullptr;  // bisecting: the old way
             if (always) draw_end_rendering(cb, 7);
-            st.color_count = c.n;
-            for (uint32_t k = 0; k < 8; k++) st.colors[k] = k < c.n ? c.a[k] : 0;
-            st.depth = c.a[8];
-            st.views = {};
-            if (c.blob < list.blobs.size() && list.blobs[c.blob].size() == sizeof(TargetViews))
-                std::memcpy(&st.views, list.blobs[c.blob].data(), sizeof st.views);
+            st = recorded_targets(c, list);
             break;
         }
         case Cmd::ClearColor:
-        case Cmd::ClearDepthStencil: draw_clear(cb, st, c); break;
+        case Cmd::ClearDepthStencil:
+            draw_merge_flush();
+            draw_clear(cb, st, c);
+            break;
         case Cmd::CopyTextureToTexture:
+            (*replay::g_state_gen)++;
+            draw_merge_flush();
             draw_end_rendering(cb, 5);
             if (gpu_profile_on()) gpu_profile_mark(cb, "texture copies");
             replay_copy(cb, c, list);
@@ -125,52 +125,96 @@ void replay_cmd(VkCommandBuffer& cb, Targets& st, const Cmd& c, const CmdList& l
             break;
         case Cmd::CopyBufferToTexture:
         case Cmd::CopyTextureToBuffer:
+            (*replay::g_state_gen)++;
+            draw_merge_flush();
             draw_end_rendering(cb, 5);
             replay_buffer_copy(cb, c, list);
             break;
-        default:
-            draw_command(cb, c, list, st);
-            // NX_PIPELINED: after the submit's last dispatch the rest goes into a second command buffer.
-            if (c.op == Cmd::DispatchCompute) cb = frame_after_dispatch(cb);
+        case Cmd::BindUniformBuffer: replay::bind_uniform(*replay::g_state, c); break;
+        case Cmd::DrawArrays:
+        case Cmd::DrawElements: draw_call(cb, st, c.n, c.op == Cmd::DrawElements, c); break;
+        case Cmd::DispatchCompute:
+            draw_command(cb, c, list);
+            cb = frame_after_dispatch(cb);
             break;
+        default: draw_command(cb, c, list); break;
     }
 }
 
-void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth) {
+VkCommandBuffer replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth) {
     if (skin_lists_on()) skin_list_replayed(list, depth);
     static int live_n = 0;
     if (depth == 0 && live_n <= 0) live_n = live_trace_cmds();
     const bool chunking = frame_chunking();
-    for (const Cmd& c : list.cmds) {
+    static const char* tc = std::getenv("NX_TRACE_CMDS");
+    // A field submit repeatedly calls the same single-draw list with new uniforms.
+    // Its first lookup pins it for this submit. Chunking and command/list traces
+    // must still visit the child through the ordinary recursive path.
+    const bool direct_draws = call_table_on() && !chunking && !tc && !live_n && !skin_lists_on();
+    const Cmd* last_draw = nullptr;
+    uint64_t last_handle = 0;
+    auto before_cmd = [&](const Cmd& c, uint64_t a0, uint64_t a1) {
         // Only chunked replay can change command buffers here. Dispatches update
         // cb in replay_cmd and called lists update it below. Avoid three calls
         // per state/binding command when early chunks are disabled (desktop).
         if (chunking) cb = frame_chunk(frame_cb(cb), (*replay::g_stats).done, pass_open());
         // NX_TRACE_CMDS=<first draw>: the ops replayed from that draw on (20000), with n, mask and a[0].
-        static const char* tc = std::getenv("NX_TRACE_CMDS");
         static const uint64_t tc_from = tc ? std::strtoull(tc, nullptr, 10) : 0;
         static int tc_n = 0;
         if ((tc && (*replay::g_stats).done >= tc_from && tc_n++ < 20000) || (live_n > 0 && live_n-- > 0))
             log("cmd after draw %llu: op %u n %u mask %x a0 %llx a1 %llx i %d %d %d %d f %g %g %g %g depth %d",
-                (unsigned long long)(*replay::g_stats).done, unsigned(c.op), c.n, c.mask, (unsigned long long)c.a[0],
-                (unsigned long long)c.a[1], c.i[0], c.i[1], c.i[2], c.i[3], c.f[0], c.f[1], c.f[2], c.f[3], depth);
+                (unsigned long long)(*replay::g_stats).done, unsigned(c.op), c.n, c.mask, (unsigned long long)a0,
+                (unsigned long long)a1, c.i[0], c.i[1], c.i[2], c.i[3], c.f[0], c.f[1], c.f[2], c.f[3], depth);
+    };
+    for (const Cmd& c : list.cmds) {
         if (c.op == Cmd::CallList) {
-            if (depth < 8) {
-                if (auto l = submit_command_list(c.a[0])) {
-                    replay_list(cb, st, *l, depth + 1);
-                    cb = frame_cb(cb);  // NX_PIPELINED: the called list may have split the submit
-                } else {
-                    static uint64_t missing = 0;
-                    if (++missing <= 20 || missing % 1000 == 0)
-                        log("nvn: called handle %llx is unknown (%llu calls of unknown handles): %s",
-                            (unsigned long long)c.a[0], (unsigned long long)missing,
-                            explain_handle(c.a[0]).c_str());
+            const auto handles = list.called_handles(c);
+            const auto addresses = list.call_uniform_addresses(c);
+            const Cmd plain_call{Cmd::CallList};
+            const Cmd& traced_call = addresses.empty() ? c : plain_call;
+            Cmd uniform{Cmd::BindUniformBuffer};
+            uniform.i[0] = c.i[0];
+            uniform.i[1] = c.i[1];
+            uniform.a[1] = c.n;
+            for (size_t i = 0; i < handles.size(); ++i) {
+                const uint64_t handle = handles[i];
+                if (!addresses.empty()) {
+                    uniform.a[0] = addresses[i];
+                    before_cmd(uniform, uniform.a[0], uniform.a[1]);
+                    replay::bind_uniform(*replay::g_state, uniform);
+                }
+                before_cmd(traced_call, handle, 0);
+                if (depth >= 8) continue;
+                if (!last_draw || handle != last_handle) {
+                    auto l = submit_command_list(handle);
+                    if (!l) {
+                        static uint64_t missing = 0;
+                        if (++missing <= 20 || missing % 1000 == 0)
+                            log("nvn: called handle %llx is unknown (%llu calls of unknown handles): %s",
+                                (unsigned long long)handle, (unsigned long long)missing, explain_handle(handle).c_str());
+                        continue;
+                    }
+                    if (!direct_draws || l->cmds.size() != 1 ||
+                        (l->cmds.front().op != Cmd::DrawElements && l->cmds.front().op != Cmd::DrawArrays)) {
+                        cb = replay_list(cb, st, *l, depth + 1);
+                        continue;
+                    }
+                    last_draw = &l->cmds.front();
+                    last_handle = handle;
+                }
+                draw_call(cb, st, last_draw->n, last_draw->op == Cmd::DrawElements, *last_draw);
+                if (addresses.size() > 1) {
+                    // Every remaining handle names this same pinned draw. Only its uniform changes.
+                    draw_uniform_run(cb, st, *last_draw, uniform, addresses.subspan(i + 1));
+                    break;
                 }
             }
             continue;
         }
+        before_cmd(c, c.a[0], c.a[1]);
         replay_cmd(cb, st, c, list);
     }
+    return cb;  // a dispatch or early chunk in any called list may have changed it
 }
 
 }  // namespace nx::nvn

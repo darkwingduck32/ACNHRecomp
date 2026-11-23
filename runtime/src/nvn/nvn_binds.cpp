@@ -200,7 +200,8 @@ DeferredValues deferred_snapshot(const std::vector<std::shared_ptr<CmdList>>& li
         if (!l) continue;
         for (const Cmd& c : l->cmds) {
             if (c.op == Cmd::CallList && depth < 8) {
-                todo.push_back({command_list(c.a[0]), depth + 1});
+                for (uint64_t handle : l->called_handles(c))
+                    todo.push_back({command_list(handle), depth + 1});
             } else if (c.op == Cmd::BindDeferred && c.n <= 64 && !v.count(c.a[0])) {
                 uint32_t words = c.mask >= 2 ? 2 : 1;  // ranges {address, size}, handles
                 std::vector<uint64_t> vals(size_t(c.n) * words);

@@ -192,7 +192,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
                     switch (k.op) {
                         case Cmd::SetRenderTargets:
                             flush();
-                            std::snprintf(b, sizeof b, " RT:%llx", (unsigned long long)(k.n ? k.a[0] : 0));
+                            std::snprintf(b, sizeof b, " RT:%llx", (unsigned long long)recorded_targets(k, l).colors[0]);
                             line += b;
                             break;
                         case Cmd::ClearColor: flush(), line += " clear"; break;
@@ -205,17 +205,20 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
                         case Cmd::DrawElements: draws++; break;
                         case Cmd::CallList:
                             flush();
-                            if (depth < 2)
-                                if (auto sub = command_list(k.a[0])) {
-                                    log("submit: %*s%s", depth * 2, "", line.c_str());
-                                    line.clear();
-                                    log("submit: %*s[call %llx: %zu cmds]", depth * 2 + 2, "", (unsigned long long)k.a[0],
-                                        sub->cmds.size());
-                                    outline(*sub, depth + 1);
-                                    break;
+                            for (uint64_t handle : l.called_handles(k)) {
+                                if (depth < 2) {
+                                    if (auto sub = command_list(handle)) {
+                                        log("submit: %*s%s", depth * 2, "", line.c_str());
+                                        line.clear();
+                                        log("submit: %*s[call %llx: %zu cmds]", depth * 2 + 2, "", (unsigned long long)handle,
+                                            sub->command_count());
+                                        outline(*sub, depth + 1);
+                                        continue;
+                                    }
                                 }
-                            std::snprintf(b, sizeof b, " call:%llx(gone)", (unsigned long long)k.a[0]);
-                            line += b;
+                                std::snprintf(b, sizeof b, " call:%llx(gone)", (unsigned long long)handle);
+                                line += b;
+                            }
                             break;
                         default: break;
                     }

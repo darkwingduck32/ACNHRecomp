@@ -261,6 +261,14 @@ int main() {
     const std::array<int32_t,4> negative_tiles{-100,-100,100,100};
     check(expand_surface_tiles(negative_tiles,-5,-5,Bounds{20,20,20,20})==negative_tiles,
           "A smaller camera footprint must preserve an existing larger rectangle");
+    using TileRect = std::array<int32_t,4>;
+    const TileRect maps{16,16,143,111};
+    check(land_work_tiles({0,57,127,174},maps)==TileRect{16,57,127,111},
+          "Land jobs retain all mapped rows and columns");
+    check(land_work_tiles({0,-5,40,60},maps)==TileRect{0,16,40,60},
+          "Keep the native extra tile at the original left edge when its row intersects the maps");
+    check(land_work_tiles({150,20,170,40},maps)==TileRect{150,20,170,40},
+          "A disjoint job must keep valid native loop bounds");
     check(!view_bounds(ground_eye,ground_target,0,1,0,0,300,0,0,0,footprint),"Invalid projection must use fallback");
     float horizon_height = -1;
     check(sky_horizon_height(-pi/6, 0, .3f, horizon_height) == false,

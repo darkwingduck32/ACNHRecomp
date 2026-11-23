@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
             rows++;
             std::string code, ctrl;
             if (!read_file(dir.path() / col("code_file"), code) || !read_file(dir.path() / col("ctrl_file"), ctrl) ||
-                ctrl.size() < 0x880) {
+                ctrl.size() < 0x758) {  // read_control ends at the 32-bit shared size at 0x754.
                 fail("%s: missing files (%s)", col("id"), dir.path().string());
                 continue;
             }
@@ -196,10 +196,28 @@ int main(int argc, char** argv) {
             ShaderInfo info;
             std::string err;
             const std::string* record = res == resources.end() ? nullptr : &res->second;
+            ShaderInfo prepared;
+            if (!reflect_shader_stage(hash, words, record, prepared, &err)) {
+                fail("%s: prewarm reflection: %s", hash, err);
+                continue;
+            }
+            const auto* bindings = prepared.refl.bindings.data();
+            if (prepared.control.valid || !prepared.constants.empty())
+                fail("%s: prewarm stage already carries guest data", hash);
+            ShaderControl invalid = sc;
+            invalid.const_offset = invalid.code_size;
+            invalid.const_size = 1;
+            if (bind_shader_code(cb, invalid, prepared, &err) || prepared.control.valid)
+                fail("%s: accepted constants outside the guest code", hash);
+            if (!bind_shader_code(cb, sc, prepared, &err) || prepared.refl.bindings.data() != bindings)
+                fail("%s: binding guest code invalidated prewarmed bindings", hash);
             if (!make_shader_info(cb, cc, std::move(words), record, info, &err)) {
                 fail("%s: make_shader_info: %s", hash, err);
                 continue;
             }
+            if (prepared.hash != info.hash || prepared.stage != info.stage || prepared.constants != info.constants ||
+                std::memcmp(prepared.local_size, info.local_size, sizeof info.local_size))
+                fail("%s: staged shader disagrees with the ordinary load", hash);
             std::string want = col("stage") == "pixel" ? "fragment" : col("stage");
             if (stage_name(info.stage) != want || tsv_stage[hash] != want)
                 fail("%s: stage %s", hash, std::string(stage_name(info.stage)) + " vs " + want);

@@ -3,6 +3,16 @@
 #include <array>
 
 namespace nx::freecamera {
+inline std::array<int32_t,4> land_work_tiles(const std::array<int32_t,4>& requested,
+                                            const std::array<int32_t,4>& domain) {
+    std::array<int32_t,4> result{
+        std::max(requested[0],domain[0]), std::max(requested[1],domain[1]),
+        std::min(requested[2],domain[2]), std::min(requested[3],domain[3])};
+    if (result[0]>result[2] || result[1]>result[3]) return requested;
+    // The inclusive native counter visits (left, bottom + 1) after the last row.
+    if (result[3]<domain[3]) result[0]=requested[0];
+    return result;
+}
 // Expand a native inclusive 10-unit tile rectangle to cover the camera view.
 // Retain native coverage: its jobs can include off-screen dependencies, and a
 // finite camera distance budget must never trim those away at screen corners.

@@ -11,12 +11,14 @@
 #include "nvn_per_thread.h"
 #include <type_traits>
 #include <cstdint>
+#include <cstring>
 #include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <unordered_map>
 #include <string>
 #include <thread>
@@ -93,8 +95,10 @@ inline std::atomic<std::thread::id> g_replay_thread{};  // not pthread_t: Window
 inline ReplayTls* g_replay_tls = nullptr;
 inline ReplayTls g_worker_replay_tls[kReplaySlots];  // the parallel replay's workers' (nvn_per_thread.h): no TLS
 inline ReplayTls& replay_tls() {
+#if !defined(_WIN32)
     if (const int s = replay_slot()) return g_worker_replay_tls[s];
     if (g_replay_tls && std::this_thread::get_id() == g_replay_thread.load(std::memory_order_relaxed)) return *g_replay_tls;
+#endif
     return t_replay;
 }
 bool resolve_cache_on();  // NX_RESOLVE_CACHE (nvn_incarnation.cpp)
@@ -297,15 +301,6 @@ struct ViewInfo {
 };
 ViewInfo read_view(CPU& c, uint64_t view);  // nvn_objects.cpp; a null view gives the defaults
 
-struct DescriptorPool : Object {  // an NVNtexturePool or NVNsamplerPool
-    uint64_t pool = 0, offset = 0;
-    uint32_t count = 0;
-    std::map<uint32_t, uint64_t> textures;     // id -> guest NVNtexture*
-    std::map<uint32_t, uint64_t> snapshots;    // id -> host key of a copy of the texture as registered (nvn_objects.cpp)
-    std::map<uint32_t, ViewInfo> views;        // id -> the registering view, when it selects anything
-    std::map<uint32_t, SamplerInfo> samplers;  // id -> sampler state
-};
-
 // A texture pool slot as a replay must see it (nvn_incarnation.cpp, DEBUG.md #56): the game registers the next
 // frame's slots from its recording thread while a submit is replayed, so each change records the entry it replaces.
 struct PoolEntry {
@@ -313,6 +308,14 @@ struct PoolEntry {
     uint64_t texture = 0, snapshot = 0;
     ViewInfo view;
 };
+
+struct DescriptorPool : Object {  // an NVNtexturePool or NVNsamplerPool
+    uint64_t pool = 0, offset = 0;
+    uint32_t count = 0;
+    std::unordered_map<uint32_t, PoolEntry> slots;
+    std::map<uint32_t, SamplerInfo> samplers;  // id -> sampler state
+};
+
 void note_pool_change(uint64_t pool, uint32_t id, const PoolEntry& before);  // objects_lock held exclusively
 // objects_lock held: the slot's entry at `mark` when it changed since (false: the current entry is the one).
 bool pool_entry_at(uint64_t pool, uint32_t id, uint64_t mark, PoolEntry& out);
@@ -370,10 +373,10 @@ struct Cmd {
         SetAlphaRef,           // f[0]: the alpha test's reference (nvn_spirv_alpha.cpp)
     } op;
     uint32_t n = 0, mask = 0;
-    uint64_t a[9] = {};  // textures (render targets: colors then depth), handles, GPU addresses, sizes, ...
+    uint32_t blob = 0;  // index into CmdList::blobs (render targets, decoded state, inline data)
+    uint64_t a[3] = {};  // handles, GPU addresses, sizes, offsets
     float f[4] = {};
     int32_t i[4] = {};
-    uint32_t blob = 0;  // index into CmdList::blobs (decoded state, inline data)
 };
 // ClearColor / ClearDepthStencil mask bit: from a NX_CLEAR_ONCE_AT site, replayed only for the first such clear of its
 // image since the last present (nvn_cmd.cpp, nvn_clears.cpp).
@@ -392,6 +395,59 @@ struct CmdList {
     uint64_t counted_plan = 0;  // count_dispatches' total with the lists it calls, for frame plan counted_plan
     uint32_t counted_total = 0;
     std::vector<uint64_t> calls;
+    // A grouped CallList binds one uniform before each invocation of the same handle.
+    // a[0..1] locate the calls as usual. a[2] indexes uniform_addresses, n is the
+    // common byte size, and i[0..1] are the original stage and bank.
+    static constexpr uint32_t kCallWithUniform = 1;
+    std::vector<uint64_t> uniform_addresses;
+    size_t combined_calls = 0;
+    void append_calls(const void* source, uint32_t n, bool group_uniforms = false) {
+        if (!n) return;
+        const size_t first = calls.size();
+        // Adjacent calls use the array already needed for submit planning. Keep
+        // their guest memory usage while avoiding a full state command per handle.
+        calls.resize(first + n);
+        std::memcpy(calls.data() + first, source, size_t(n) * sizeof(uint64_t));
+        if (group_uniforms && n == 1 && !cmds.empty() && cmds.back().op == Cmd::BindUniformBuffer &&
+            cmds.back().a[1] <= UINT32_MAX) {
+            Cmd& u = cmds.back();
+            const size_t index = uniform_addresses.size();
+            uniform_addresses.push_back(u.a[0]);
+            Cmd* prev = cmds.size() >= 2 ? &cmds[cmds.size() - 2] : nullptr;
+            if (prev && prev->op == Cmd::CallList && prev->mask == kCallWithUniform &&
+                prev->n == u.a[1] && prev->i[0] == u.i[0] && prev->i[1] == u.i[1] &&
+                calls[prev->a[0]] == calls[first]) {
+                ++prev->a[1];
+                cmds.pop_back();
+                combined_calls += 2;
+            } else {
+                u.op = Cmd::CallList;
+                u.mask = kCallWithUniform;
+                u.n = uint32_t(u.a[1]);
+                u.a[0] = first;
+                u.a[1] = 1;
+                u.a[2] = index;
+                ++combined_calls;
+            }
+        } else if (!cmds.empty() && cmds.back().op == Cmd::CallList && !cmds.back().mask && cmds.back().a[1]) {
+            cmds.back().a[1] += n;
+            combined_calls += n;
+        } else {
+            Cmd& batch = cmds.emplace_back(Cmd::CallList);
+            batch.a[0] = first;
+            batch.a[1] = n;
+            combined_calls += n - 1;
+        }
+    }
+    size_t command_count() const { return cmds.size() + combined_calls; }
+    std::span<const uint64_t> call_uniform_addresses(const Cmd& c) const {
+        if (c.op != Cmd::CallList || c.mask != kCallWithUniform) return {};
+        return std::span(uniform_addresses).subspan(size_t(c.a[2]), size_t(c.a[1]));
+    }
+    std::span<const uint64_t> called_handles(const Cmd& c) const {
+        if (!c.a[1]) return {c.a, 1};  // individually recorded call
+        return {calls.data() + c.a[0], size_t(c.a[1])};
+    }
 };
 // NX_TRACE_SKINLISTS (nvn_cmd.cpp): follows the lists that bind skinned programs, from recording to replay.
 bool skin_lists_on();
@@ -426,17 +482,31 @@ struct PolygonInfo {
 // toward the camera (DEBUG.md #60). NX_EQUAL_SLACK=<units> (default 4, 0: off); the slope term is 1 per unit of it.
 bool equal_slack_pass(const DepthStencilInfo& d);
 
-struct TargetViews {  // SetRenderTargets' blob: level and layer per color target (0..7) and depth (8)
+struct TargetViews {  // level and layer per color target (0..7) and depth (8)
     uint8_t level[9] = {};
     uint16_t layer[9] = {};
     uint16_t format[9] = {};  // the views' NVN formats (0: the texture's own)
 };
 
+struct Targets {
+    uint64_t colors[8] = {};
+    uint32_t color_count = 0;
+    uint64_t depth = 0;
+    TargetViews views;
+};
+
+inline Targets recorded_targets(const Cmd& cmd, const CmdList& list) {
+    Targets targets;
+    if (cmd.blob < list.blobs.size() && list.blobs[cmd.blob].size() == sizeof targets)
+        std::memcpy(&targets, list.blobs[cmd.blob].data(), sizeof targets);
+    return targets;
+}
+
 std::shared_ptr<CmdList> command_list(uint64_t handle);  // a recorded handle's commands (nvn_cmd.cpp)
 std::string explain_handle(uint64_t handle);             // why a handle has no list (NX_CMD_DROPS=1: what dropped it)
 void command_memory_released(uint64_t gpu, uint64_t size);  // a pool finalized: the lists recorded in it go
 // Appends to the command buffer (guest NVNcommandBuffer*) being recorded; `blob` is copied into the list.
-void record(uint64_t cmdbuf, Cmd cmd, const void* blob = nullptr, size_t size = 0);
+void record(uint64_t cmdbuf, const Cmd& cmd, const void* blob = nullptr, size_t size = 0);
 
 // ---- the GPU (nvn_vk.cpp) -------------------------------------------------------------------------------------
 

@@ -17,6 +17,10 @@
 
 namespace nx {
 
+#if defined(_WIN32)
+namespace nvn { bool acnh_amd_phoenix(); }
+#endif
+
 // NX_DISPLAY_HZ=<hz> (30..360; study fps-unlock-1710): the host vsync event and the present unit run at <hz> instead of
 // 60. Experimental: Wonder's logic steps one 1/60 s unit per present interval, so above 60 the game runs fast.
 uint64_t display_period_ns() {
@@ -119,6 +123,17 @@ void real_vsync() {
     g_tick_period = uint64_t(period * k);
     g_per_tick = k;
     for (uint64_t n = 0;;) {
+#if defined(_WIN32)
+        // This display can vary its refresh cadence during gameplay. Keep the
+        // guest's 60 Hz event independent of it when using the Ally timer.
+        static const bool default_clock = !std::getenv("NX_REAL_VSYNC") && !std::getenv("NX_VSYNC_PACING");
+        if (default_clock && k == 2 && nvn::acnh_amd_phoenix()) {
+            g_per_tick = 0;
+            g_tick_period = 0;
+            log("vi: using a timed 60 Hz event on the 120 Hz Phoenix display");
+            return;
+        }
+#endif
         uint64_t now = plat::wait_vblank();
         if (!now) break;
         double d = double(now - prev);

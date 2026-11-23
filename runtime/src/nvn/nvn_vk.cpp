@@ -36,6 +36,7 @@ void vblank_hold();  // hle_vi.cpp: waits for the vblank before the one the imag
 }
 
 namespace nx::nvn {
+void note_defer_replay_cost(uint64_t frame, uint64_t cost);
 
 using namespace nx::vk;
 
@@ -75,7 +76,7 @@ std::atomic<bool> g_fifo{false};    // the swapchain presents in FIFO (VSync): p
 bool g_display_timing = false;      // VK_GOOGLE_display_timing enabled
 bool g_integrated = false;
 #if defined(_WIN32)
-bool g_acnh_amd_phoenix = false;
+std::atomic<bool> g_acnh_amd_phoenix{false};
 #endif
 #if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
 bool g_nvidia = false;  // the device's vendor is NVIDIA (the settings screen offers DLSS)
@@ -990,7 +991,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
         g_cb = frame_cb(g_cb);
     } else {
         for (size_t k = 0; k < lists.size(); k++) {
-            replay_list(g_cb, st, *lists[k], 0);
+            g_cb = replay_list(g_cb, st, *lists[k], 0);
             // After the last list with a dispatch, unless nothing follows it (replay_list may have split inside a list).
             g_cb = k == split_after && k + 1 < lists.size() ? frame_split(g_cb) : frame_cb(g_cb);
         }
@@ -1000,7 +1001,10 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     g_timing.submits++;
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
     // the replay thread's own CPU time over the same span: the rest of the replay time it was off the CPU
-    g_timing.replay_cpu_ns += thread_cpu_ns() - cpu0;
+    const uint64_t cpu_end = thread_cpu_ns();
+    const uint64_t replay_cpu = cpu_end >= cpu0 && cpu0 ? cpu_end - cpu0 : 0;
+    g_timing.replay_cpu_ns += replay_cpu;
+    note_defer_replay_cost(g_frame.load(std::memory_order_relaxed), replay_cpu);
     g_timing.upload_bytes += async ? frame_upload_used() : g_upload_used;
     gpu_profile_mark(g_cb, "end");
     if (async)  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
@@ -1279,6 +1283,14 @@ struct PresentParts {
     }
 };
 
+// FIFO already displays each image at vblank. On the Ally's 120 Hz screen the
+// game timer supplies the interval without holding the replay thread or submitting repeats.
+bool ally_timer_pacing() {
+    static const bool use_default = std::getenv("NX_VSYNC_PACING") == nullptr;
+    return use_default && acnh_amd_phoenix() && g_fifo.load() && !framegen_wanted() &&
+           plat::display_refresh_hz() == 120;
+}
+
 // One image to the swapchain: acquired, `record(cb, real)` (recorded first; returns the image to show, and whether it
 // is one of the game's frames: those are counted and dumped), the present pass or the blit of it, the settings screen,
 // the submit and the present.
@@ -1413,7 +1425,7 @@ void present_image(const int32_t* crop, Record&& record) {
     VkPresentTimeGOOGLE when{uint32_t(display_timing_next(real)), 0};
     // On the display's vblank its interval asks for (hle_vi.cpp). Not with AMD frame generation: its swapchain paces
     // the game's frames and its own between them; both holding cost a 60 fps game a third of its frames (40 fps).
-    if (real && !ffx_fg_on()) vblank_hold();
+    if (real && !ffx_fg_on() && !ally_timer_pacing()) vblank_hold();
     parts.mark(3);
     if (handed) {
         // The fence is for the image after this one (the repeat) when it is this frame's own.
@@ -1480,7 +1492,8 @@ bool refresh_is_multiple_of_60() {
 
 bool present_vsync_paced() {
     static const bool off = std::getenv("NX_VSYNC_PACING") && std::getenv("NX_VSYNC_PACING")[0] == '0';
-    return !off && g_fifo.load() && !framegen_wanted() && !plat::headless() && refresh_is_multiple_of_60();
+    return !off && g_fifo.load() && !framegen_wanted() && !plat::headless() &&
+           !ally_timer_pacing() && refresh_is_multiple_of_60();
 }
 
 void gpu_present(uint64_t texture, const int32_t* crop, int interval) {
@@ -1567,22 +1580,12 @@ void gpu_present(uint64_t texture, const int32_t* crop, int interval) {
     if (present_vsync_paced() && interval > 0 && !ffx_fg_on()) {
         const int hz = plat::display_refresh_hz();
         const int repeats = std::max(1, int(std::lround(double(interval) * hz / 60.0))) - 1;
-        // At 120 Hz the Ally normally queues four copies of a 30 Hz frame. If replay already
-        // consumed the frame period, another copy only delays the next game frame.
-        static const bool default_pacing = std::getenv("NX_VSYNC_PACING") == nullptr;
-        const bool adaptive = default_pacing && acnh_amd_phoenix() && hz == 120;
-        static uint64_t previous_end = 0;  // protected by g_gpu
-        const uint64_t period = uint64_t(interval) * 1'000'000'000 / 60;
         for (int k = 0; k < repeats && g_swapchain && !plat::window_minimized(); k++) {
-            // A FIFO wait can itself last a frame in a light scene. Keep its normal refresh cadence.
-            if (adaptive && frame_work_ns >= period / 2 && previous_end &&
-                plat::monotonic_ns() - previous_end >= period) break;
             present_image(crop, [&](VkCommandBuffer, bool& real) {
                 real = false;
                 return src;
             });
         }
-        previous_end = adaptive ? plat::monotonic_ns() : 0;
     }
 }
 

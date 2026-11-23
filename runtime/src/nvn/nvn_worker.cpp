@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "nvn.h"
+#include "nvn_vk.h"
 #include "platform.h"
 
 namespace nx {
@@ -29,13 +30,13 @@ uint64_t g_enqueued = 0, g_done = 0;
 bool g_started = false;
 
 bool enabled() {
-    static const bool on = [] {
-        // Off unless NX_REPLAY_THREAD=1: with the replay a frame behind, the course's render passes multiplied
-        // (1.3 M ended by target changes against 125 k) and it ran slower (docs/nvn/DEBUG.md #40).
+    static const int override_mode = [] {
         const char* e = std::getenv("NX_REPLAY_THREAD");
-        return e && e[0] == '1';
+        return e ? int(e[0] == '1') : -1;
     }();
-    return on;
+    // Device identification happens during initialization, before the first
+    // frame. Other games keep their existing inline replay.
+    return override_mode >= 0 ? override_mode != 0 : acnh_amd_phoenix();
 }
 
 void run() {

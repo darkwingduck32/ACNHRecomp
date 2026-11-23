@@ -310,27 +310,18 @@ bool frame_readback_lit(const GpuImage& img);  // the frame read back has someth
 bool debug_snapshots_pending();  // NX_SNAP_*: this submit recorded snapshots (it is then waited for)
 
 // nvn_draw.cpp: replays one draw-related command; ends the render pass it may have open when asked.
-struct Targets {
-    uint64_t colors[8] = {};
-    uint32_t color_count = 0;
-    uint64_t depth = 0;
-    TargetViews views;  // level and layer of each (index 8: depth)
-};
 // Field by field: a memcmp also compared the padding after color_count, which a copy need not keep.
 inline bool targets_same(const Targets& a, const Targets& b) {
-    if (a.color_count != b.color_count || a.depth != b.depth) return false;
-    for (uint32_t k = 0; k < 9; k++) {
-        if (k < 8 && a.colors[k] != b.colors[k]) return false;
-        if (a.views.level[k] != b.views.level[k] || a.views.layer[k] != b.views.layer[k] ||
-            a.views.format[k] != b.views.format[k])
-            return false;
-    }
-    return true;
+    return a.color_count == b.color_count && a.depth == b.depth &&
+           std::memcmp(a.colors, b.colors, sizeof a.colors) == 0 &&
+           std::memcmp(a.views.level, b.views.level, sizeof a.views.level) == 0 &&
+           std::memcmp(a.views.layer, b.views.layer, sizeof a.views.layer) == 0 &&
+           std::memcmp(a.views.format, b.views.format, sizeof a.views.format) == 0;
 }
 void draw_begin_submit();
 void draw_end_submit();  // after the GPU finished the submit
 void draw_log_stats();
-void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const Targets& targets);
+void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list);
 // reason (counted in the `nvn passes ended` log): 0 submit end, 1 draw, 2 dispatch, 3 clear of other targets,
 // 4 clear larger than the pass, 5 copy, 6 snapshot, 7 SetRenderTargets (NX_TARGETS_BREAK).
 void draw_end_rendering(VkCommandBuffer cb, int reason = 0);  // before transfers (clears, copies, present) and at the end
@@ -370,8 +361,9 @@ void draw_merge_flush();  // the held-back merged draw, before anything else is 
 bool mask_clear(VkCommandBuffer cb, const Targets& t, uint32_t slot, uint32_t mask, const float rgba[4],
                 const VkRect2D& rect);
 // nvn_replay.cpp: a command list into `cb` (`depth`: CallList nesting).
-void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth);
+VkCommandBuffer replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth);
 CmdList* submit_command_list(uint64_t handle);
+bool call_table_on();
 bool parallel_plan_on();  // nvn_parallel.cpp (docs/PARALLEL_REPLAY.md)
 void parallel_plan_frame(const std::vector<std::shared_ptr<CmdList>>& lists);  // command_list(), once per handle per submit (kept alive by it)
 void submit_lists_reset();  // at each submit's start (draw_begin_submit)

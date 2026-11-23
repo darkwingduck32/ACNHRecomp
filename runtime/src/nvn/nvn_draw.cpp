@@ -14,6 +14,7 @@
 #include <unordered_map>
 
 #include "nvn_draw_state.h"
+#include "nvn_extensions.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 #include "features/runtime.h"
@@ -635,6 +636,7 @@ struct Merge {
     // stride of the gathered copies), and each instance's bytes in guest memory.
     uint32_t nb = 0, slot[2] = {}, binding[2] = {}, range[2] = {};
     int bank[2] = {};  // their uniform bank in the vertex stage
+    bool may_patch[2] = {};
     struct Src {
         const uint8_t* p;
         uint32_t size;
@@ -687,6 +689,11 @@ void merge_flush() {
     if (m.n == 1) return merge_emit(m, 1);
     (*g_merge_runs)++, (*g_merge_draws) += m.n;
     const ProgramLayout& layout = *m.prep->layout;
+    PipelineKey key = m.prep->key;
+    key.inst_binding = key.inst_step = 0;
+    for (uint32_t j = 0; j < m.nb; j++)
+        key.inst_binding |= (m.binding[j] + 1) << 8 * j, key.inst_step |= (m.range[j] / 16) << 16 * j;
+    VkPipeline instanced = graphics_pipeline(key, layout);
     BufferWrite w[64];
     std::memcpy(w, m.writes, m.nwrites * sizeof(BufferWrite));
     uint32_t offsets[64];
@@ -701,7 +708,10 @@ void merge_flush() {
             if (len < stride) std::memset(to + len, 0, stride - len);
         }
         for (uint32_t k = 0; k < m.nwrites; k++)
-            if (w[k].binding == m.binding[j]) w[k].info.buffer = u.buffer, w[k].info.range = uint64_t(m.n) * stride;
+            if (w[k].binding == m.binding[j]) {
+                w[k].info.buffer = u.buffer;
+                w[k].info.range = instanced ? uint64_t(m.n) * stride : stride;
+            }
         offsets[m.slot[j]] = uint32_t(u.offset);
     }
     VkDescriptorSet s0 = sets_write_set(layout.sets[0], w, m.nwrites);
@@ -710,14 +720,9 @@ void merge_flush() {
         if (logged++ < 3) log("nvn: draw merging: no descriptor set for a run of %u draws (left out)", m.n);
         return;
     }
-    PipelineKey key = m.prep->key;
-    key.inst_binding = key.inst_step = 0;
-    for (uint32_t j = 0; j < m.nb; j++)
-        key.inst_binding |= (m.binding[j] + 1) << 8 * j, key.inst_step |= (m.range[j] / 16) << 16 * j;
-    pipeline_skip_allowed(true);  // still compiling: the run is drawn draw by draw meanwhile
-    if (VkPipeline p = graphics_pipeline(key, layout)) {
-        p_vkCmdBindPipeline(m.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-        (*g_bound).pipeline = p;
+    if (instanced) {
+        p_vkCmdBindPipeline(m.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, instanced);
+        (*g_bound).pipeline = instanced;
         p_vkCmdBindDescriptorSets(m.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.layout, 0, 1, &s0, m.sets.noff, offsets);
         merge_emit(m, m.n);
     } else {  // the plain pipeline (bound) reads instance k's copies at their own offsets
@@ -733,7 +738,9 @@ void merge_flush() {
 }
 
 void merge_snapshot(Merge& m, const Cmd& c) {
-    const State& s = *g_state;
+    State& s = *g_state;
+    s.vertex_uniforms_touched = 0;
+    s.other_merge_inputs_touched = false;
     std::memcpy(m.uniforms, s.uniforms, sizeof m.uniforms);
     std::memcpy(m.storage, s.storage, sizeof m.storage);
     std::memcpy(m.vertex_buffers, s.vertex_buffers, sizeof m.vertex_buffers);
@@ -745,9 +752,9 @@ void merge_snapshot(Merge& m, const Cmd& c) {
 // Notes where instance m.n's block j is (the range bound for its bank); false: not gathered (no memory, or written by
 // a dispatch of this submit: its copy is composed on the GPU).
 bool merge_source(Merge& m, uint32_t j, const Range& r) {
-    if (uniform_host_patch(m.prep->vs, m.bank[j])) return false;
+    if (m.may_patch[j] && extension_uniform_host_patch(m.prep->vs, m.bank[j])) return false;
     const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
-    const uint32_t size = uint32_t(std::min<uint64_t>(p ? r.size : 0, 0x10000));
+    const uint32_t size = uint32_t(std::min<uint64_t>(p ? r.size : 0, m.range[j]));
     if (!p || written_overlaps(p, size)) return false;
     write_back_before_read(p, size, "merge");
     m.src[j][m.n] = {p, size};
@@ -762,21 +769,27 @@ bool merge_continues(VkCommandBuffer cb, const Prepared& prep, bool indexed, con
         (*g_bound_gen) != m.bound_gen || m.indexed != indexed || c.i[0] != m.i[0] || c.i[1] != m.i[1] || c.i[2] != 0 ||
         c.i[3] > 1 || (indexed && c.a[0] != m.a0) || m.epoch != *g_upload_epoch)
         return false;
-    const State& s = *g_state;
+    State& s = *g_state;
+    uint32_t moving_banks = 0;
     for (uint32_t j = 0; j < m.nb; j++) {
         if (uint64_t(m.n + 1) * m.range[j] > 0x10000) return false;  // maxUniformBufferRange
+        moving_banks |= 1u << m.bank[j];
         m.uniforms[0][m.bank[j]] = s.uniforms[0][m.bank[j]];
     }
-    if (std::memcmp(m.uniforms, s.uniforms, sizeof m.uniforms) != 0 ||
-        std::memcmp(m.storage, s.storage, sizeof m.storage) != 0 ||
-        std::memcmp(m.vertex_buffers, s.vertex_buffers, sizeof m.vertex_buffers) != 0 ||
-        std::memcmp(m.viewport, s.viewport, sizeof m.viewport) != 0 ||
-        std::memcmp(m.scissor, s.scissor, sizeof m.scissor) != 0 || m.has_viewport != s.has_viewport ||
-        m.has_scissor != s.has_scissor)
+    // Most terrain draws rebind just the per-instance vertex uniforms.
+    if ((s.other_merge_inputs_touched || (s.vertex_uniforms_touched & ~moving_banks)) &&
+        (std::memcmp(m.uniforms, s.uniforms, sizeof m.uniforms) != 0 ||
+         std::memcmp(m.storage, s.storage, sizeof m.storage) != 0 ||
+         std::memcmp(m.vertex_buffers, s.vertex_buffers, sizeof m.vertex_buffers) != 0 ||
+         std::memcmp(m.viewport, s.viewport, sizeof m.viewport) != 0 ||
+         std::memcmp(m.scissor, s.scissor, sizeof m.scissor) != 0 || m.has_viewport != s.has_viewport ||
+         m.has_scissor != s.has_scissor))
         return false;
     for (uint32_t j = 0; j < m.nb; j++)
         if (!merge_source(m, j, s.uniforms[0][m.bank[j]])) return false;
     if (m.epoch != *g_upload_epoch) return false;  // a late write-back
+    s.vertex_uniforms_touched = 0;
+    s.other_merge_inputs_touched = false;
     m.n++;
     return true;
 }
@@ -847,8 +860,14 @@ bool merge_extends(VkCommandBuffer cb, const Prepared& prep, bool indexed, const
             if (!range || range % 16) return why(12);
             if (vs->uniform_extent[b] > range) return why(13);
             if (!instance_patchable(vs, b)) return why(19);
+            // The patched vertex shader reads constant offsets in this block,
+            // and the fragment shader does not use it. Advance by just the
+            // readable prefix, aligned for the plain pipeline's dynamic offset.
+            const uint32_t alignment = uint32_t(zero_copy_uniform_align());
+            range = (vs->uniform_extent[b] + alignment - 1) & ~(alignment - 1);
             if (uint64_t(2) * range > 0x10000) return why(14);
             m.slot[j] = slots[j], m.binding[j] = b, m.range[j] = range, m.bank[j] = block->nvn.index;
+            m.may_patch[j] = extension_uniform_may_own(vs, m.bank[j]);
         }
         m.nb = nb;
         m.n = 0;  // the first draw's blocks, as the snapshot taken with it has them
@@ -1566,6 +1585,39 @@ bool draw_call(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed
         g_draws_by_target[k]++;
     }
     return r;
+}
+
+void draw_uniform_run(VkCommandBuffer cb, const Targets& t, const Cmd& leaf, Cmd uniform,
+                      std::span<const uint64_t> addresses) {
+    const bool indexed = leaf.op == Cmd::DrawElements;
+    Merge& m = *g_merge;
+    uint32_t limit = 0;
+    for (uint64_t address : addresses) {
+        uniform.a[0] = address;
+        replay::bind_uniform(*replay::g_state, uniform);
+        // Within this group only one vertex uniform changes. Once the full draw
+        // path extends a matching run, its targets, geometry and other bindings
+        // hold for the rest of this group. Texture handles and source bytes can
+        // still change. Check those on each draw, including late write-backs.
+        if (m.n < limit && m.epoch == *g_upload_epoch && prepared_holds(*m.prep)) {
+            const Range& source = g_state->uniforms[0][m.bank[0]];
+            if (merge_source(m, 0, source) && m.epoch == *g_upload_epoch) {
+                m.uniforms[0][m.bank[0]] = source;
+                g_state->vertex_uniforms_touched = 0;
+                ++m.n;
+                ++*g_merge_quick;
+                ++*g_fast_hits;
+                ++g_stats->done;
+                ++g_stats->total;
+                continue;
+            }
+        }
+        limit = 0;
+        const uint32_t previous = m.n;
+        if (draw_call(cb, t, leaf.n, indexed, leaf) && m.on && previous >= 2 && m.n == previous + 1 &&
+            m.nb == 1 && uniform.i[0] == 0 && uniform.i[1] == m.bank[0])
+            limit = std::min(kMergeMax, 0x10000u / m.range[0]);
+    }
 }
 
 void draw_timing_submit() {

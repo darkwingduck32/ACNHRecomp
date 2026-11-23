@@ -12,26 +12,27 @@ namespace nx {
 Fn g_camera_terrain_update = nullptr;
 int g_camera_terrain_scale = 1;
 
-void camera_terrain_update(CPU& c) {
+static std::optional<std::array<int32_t,4>> update_scaled_terrain(CPU& c) {
     const uint64_t object = c.x[0];
     g_camera_terrain_update(c);
-    if (!camera_enabled()) return;
+    if (!camera_enabled()) return {};
     const VmInfo vm = vm_query(object);
     if (!(vm.perm & 2) || object < vm.addr || vm.size < 0x1a40 ||
-        object - vm.addr > vm.size - 0x1a40) return;
+        object - vm.addr > vm.size - 0x1a40) return {};
     auto* low = reinterpret_cast<int32_t*>(object + 0x1a28);
     auto* high = reinterpret_cast<int32_t*>(object + 0x1a38);
     // The manager also exists in UI/indoor stages. Only a populated, small
     // outdoor tile window is eligible; preserve invalid/empty sentinel bounds.
     const int64_t width = int64_t(high[0]) - low[0] + 1;
     const int64_t depth = int64_t(high[1]) - low[1] + 1;
-    if ((width != 18 && width != 19) || (depth != 6 && depth != 7)) return;
+    if ((width != 18 && width != 19) || (depth != 6 && depth != 7)) return {};
+    const std::array<int32_t,4> native{low[0], low[1], high[0], high[1]};
     for (int axis = 0; axis < 2; ++axis) {
         const int64_t count = int64_t(high[axis]) - low[axis] + 1;
         const int64_t extra = count * (g_camera_terrain_scale - 1);
         const int64_t first = int64_t(low[axis]) - extra / 2;
         const int64_t last = int64_t(high[axis]) + (extra - extra / 2);
-        if (first < INT32_MIN || last > INT32_MAX) return;
+        if (first < INT32_MIN || last > INT32_MAX) return {};
     }
     for (int axis = 0; axis < 2; ++axis) {
         const int64_t count = int64_t(high[axis]) - low[axis] + 1;
@@ -39,6 +40,15 @@ void camera_terrain_update(CPU& c) {
         low[axis] -= int32_t(extra / 2);
         high[axis] += int32_t(extra - extra / 2);
     }
+    return native;
+}
+
+void camera_terrain_update(CPU& c) { update_scaled_terrain(c); }
+
+std::optional<std::array<int32_t,4>> update_terrain_with_native_bounds(CPU& c, void (*update)(CPU&)) {
+    if (update == camera_terrain_update) return update_scaled_terrain(c);
+    update(c);
+    return {};
 }
 
 void camera_install_terrain(const ModuleInfo* mi, FuncEntry* funcs) {

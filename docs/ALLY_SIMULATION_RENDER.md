@@ -1,10 +1,10 @@
 # ACNH simulation and rendering on the ROG Ally
 
-**The 30 fps goal is open.** On the Z1 Extreme, the ordered-replay baseline reached the 30 fps threshold in 74 of 86 measured gameplay windows (86.0%). The target is at least 78 of these 86 windows, with comparable gameplay coverage, the full 360° camera and the full 3× zoom range. These routes sample gameplay on one island. A different save, game event, heading or host can change the workload.
+**The full-range 30 fps goal is open.** On the Z1 Extreme, the ordered-replay baseline reached the 30 fps threshold in 74 of 86 measured gameplay windows (86.0%). The target is at least 78 of these 86 windows, with comparable gameplay coverage, the full 360° camera and the full 3× zoom range. These routes sample gameplay on one island. A different save, game event, heading or host can change the workload.
 
 ## Start on another host
 
-`perf/rog-ally-x` now caps outdoor zoom-out at 2× as a frame-drop workaround. Full rotation and the 0.25× close limit are retained. The 74/86 result below describes the earlier 3× build. The engine investigation branch starts from that baseline and retains 3× for comparison. The capped build has no separate route score yet.
+`perf/rog-ally-x` now caps outdoor zoom-out at 2× as a frame-drop workaround. Full rotation and the 0.25× close limit are retained. The 74/86 result below describes the earlier 3× build. The engine investigation branch starts from that baseline and retains 3× for comparison. The capped Release reached 29/32 by day and 49/54 by evening, or **78/86 (90.7%)** on the same two scripted routes. Both runs used the installed executable and all window endpoints were present. Peak observed zoom was 2? on both routes. All four pitched daytime windows passed. The five evening windows with simultaneous orbit and movement measured 23.94?27.66 fps. Daytime headings differed by up to 25? from the 3? run, so these scores describe each configuration as played. [2? window durations](benchmarks/ally/zoom-cap-2x.csv)
 
 The playable baseline is on `perf/rog-ally-x`. Continue the investigation on `investigation/acnh-simulation-render-rate`. Build ACNH 3.0.3 from your own game folder using the setup instructions in the README. On Windows the Ally build command is:
 

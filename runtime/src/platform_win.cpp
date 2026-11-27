@@ -6,13 +6,17 @@
 // runs the SDL event loop.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <dxgi.h>
 #include <timeapi.h>
 
@@ -94,12 +98,92 @@ void sleep_ns(int64_t ns) {
 
 void yield() { SwitchToThread(); }
 
+namespace {
+// Set once when Vulkan identifies the ACNH Phoenix player.
+struct ReplayCores {
+    DWORD_PTR game = 0, replay = 0, workers = 0, process = 0;
+};
+ReplayCores replay_cores;
+std::atomic<bool> replay_cores_ready = false;
+
+void place_thread(HANDLE thread, const wchar_t* name) {
+    if (!replay_cores_ready.load(std::memory_order_acquire)) return;
+    DWORD_PTR mask = 0;
+    if (!std::wcscmp(name, L"game")) mask = replay_cores.game;
+    else if (!std::wcscmp(name, L"nvn replay")) mask = replay_cores.replay;
+    else {
+        const bool guest =
+            name[0] == L'g' && name[1] && std::wcsspn(name + 1, L"0123456789abcdef") == std::wcslen(name + 1);
+        if (guest || !std::wcsncmp(name, L"nvn ", 4)) mask = replay_cores.workers;
+    }
+    GROUP_AFFINITY current{};
+    // Respect thread affinities already set by the host.
+    if (mask && GetThreadGroupAffinity(thread, &current) && !current.Group && current.Mask == replay_cores.process)
+        SetThreadAffinityMask(thread, mask);
+}
+
+bool select_replay_cores(ReplayCores& placement) {
+    DWORD_PTR allowed, system;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) || allowed != system) return false;
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (!bytes) return false;
+    std::vector<unsigned char> data(bytes);
+    auto* first = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, first, &bytes)) return false;
+    DWORD_PTR cores[8]{}, all = 0;
+    size_t count = 0;
+    for (DWORD at = 0; at < bytes;) {
+        auto* entry = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(data.data() + at);
+        const auto& core = entry->Processor;
+        if (entry->Relationship != RelationProcessorCore || core.GroupCount != 1 || core.GroupMask[0].Group ||
+            count == 8 || !entry->Size || entry->Size > bytes - at) return false;
+        DWORD_PTR mask = core.GroupMask[0].Mask;
+        if (std::popcount(mask) != 2 || (all & mask)) return false;
+        cores[count++] = mask;
+        all |= mask;
+        at += entry->Size;
+    }
+    if (count != 8 || all != allowed) return false;
+    // Each frame's two busiest threads get separate physical cores, including their SMT siblings.
+    // Other guest workers can still run across six cores. Leave driver, audio and OS threads to Windows.
+    placement = {cores[2], cores[3], all & ~(cores[2] | cores[3]), allowed};
+    return true;
+}
+}  // namespace
+
+void configure_acnh_phoenix_threads() {
+    static const bool configured = [] {
+        if (!select_replay_cores(replay_cores)) return false;
+        replay_cores_ready.store(true, std::memory_order_release);
+        // Threads already named before Vulkan startup need the same placement as later guest workers.
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 entry{sizeof(THREADENTRY32)};
+            for (BOOL ok = Thread32First(snapshot, &entry); ok; ok = Thread32Next(snapshot, &entry)) {
+                if (entry.th32OwnerProcessID != GetCurrentProcessId()) continue;
+                HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, FALSE, entry.th32ThreadID);
+                if (!thread) continue;
+                PWSTR name = nullptr;
+                if (GetProcessIdOfThread(thread) == GetCurrentProcessId() && SUCCEEDED(GetThreadDescription(thread, &name)) && name)
+                    place_thread(thread, name);
+                LocalFree(name);
+                CloseHandle(thread);
+            }
+            CloseHandle(snapshot);
+        }
+        return true;
+    }();
+    (void)configured;
+}
+
 // Thread names show in debuggers, profilers and crash dumps (G7).
 void set_thread_name(const char* name) {
     int n = MultiByteToWideChar(CP_UTF8, 0, name, -1, nullptr, 0);
     std::wstring w(size_t(n > 0 ? n : 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, name, -1, w.data(), n);
     SetThreadDescription(GetCurrentThread(), w.c_str());
+    place_thread(GetCurrentThread(), w.c_str());
 }
 
 int64_t current_thread_id() { return int64_t(GetCurrentThreadId()); }

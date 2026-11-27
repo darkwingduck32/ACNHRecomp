@@ -53,6 +53,9 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size);
 void sleep_ns(int64_t ns);
 void yield();
 void set_thread_name(const char* name);
+#if defined(_WIN32)
+void configure_acnh_phoenix_threads();
+#endif
 int64_t current_thread_id();  // the host OS thread id
 // Samples the given threads (thread CPU time, 1 kHz) for `seconds`: host pc, a few host frames and the guest lr
 // (read through guest_lr[k], the thread's x30). Writes one line per sample to `path`:

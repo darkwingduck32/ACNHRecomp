@@ -244,6 +244,7 @@ bool init() {
     g_integrated = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
 #if defined(_WIN32)
     g_acnh_amd_phoenix = props.vendorID == 0x1002 && props.deviceID == 0x15bf && !std::strcmp(game::kInfo.id, "acnh");
+    if (g_acnh_amd_phoenix) plat::configure_acnh_phoenix_threads();
 #endif
 #if defined(_WIN32) && defined(NX_NVIDIA_OPTIMIZATIONS)
     g_nvidia = props.vendorID == 0x10de;

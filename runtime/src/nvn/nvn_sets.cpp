@@ -8,6 +8,9 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#if defined(__x86_64__) && defined(__SSE4_2__)
+#include <nmmintrin.h>
+#endif
 
 #include "nvn_draw_state.h"
 #include "nvn_ultrawide.h"
@@ -400,8 +403,7 @@ struct Descriptors {
     std::vector<uint8_t> set_index;  // the set of each write (its dstSet is filled when the set is known)
     std::vector<VkDescriptorBufferInfo> buffers;
     std::vector<VkDescriptorImageInfo> images;
-    std::vector<SetWrite> key;  // scratch for the set cache
-    std::vector<SetWrite> key0;  // set 0's writes as the last resolve_sets compared them (draw merging)
+    std::vector<SetWrite> keys[4];  // set 0 also supplies the writes used by draw merging
     uint64_t dynamic = 0;              // set 0 bindings given a dynamic offset (ProgramLayout::dynamic)
     uint32_t dynamic_offset[64] = {};  // their ring offsets, by binding
 };
@@ -458,37 +460,47 @@ PerThread<LastSet[4]> g_last_set;
 
 void resolve_sets(const ProgramLayout& layout) {
     Descriptors& d = (*g_sets);
+    VkDescriptorSet new_sets[4]{};
+    for (auto& key : d.keys) key.clear();
+    for (size_t i = 0; i < d.writes.size(); i++) {
+        const uint32_t k = d.set_index[i];
+        const VkWriteDescriptorSet& w = d.writes[i];
+        SetWrite e;
+        e.binding = w.dstBinding, e.type = uint32_t(w.descriptorType);
+        if (w.pBufferInfo)
+            e.a = handle_bits(w.pBufferInfo->buffer), e.b = w.pBufferInfo->offset, e.c = w.pBufferInfo->range;
+        else if (w.pImageInfo)
+            e.a = handle_bits(w.pImageInfo->imageView), e.b = handle_bits(w.pImageInfo->sampler),
+            e.c = uint64_t(w.pImageInfo->imageLayout);
+        d.keys[k].push_back(e);
+    }
     for (uint32_t k = 0; k < 4; k++) {
         if (k == 2 && *g_keep_set2) {
             d.sets[2] = *g_keep_set2;
             continue;
         }
-        d.key.clear();
-        for (size_t i = 0; i < d.writes.size(); i++) {
-            if (d.set_index[i] != k) continue;
-            const VkWriteDescriptorSet& w = d.writes[i];
-            SetWrite e;
-            e.binding = w.dstBinding, e.type = uint32_t(w.descriptorType);
-            if (w.pBufferInfo)
-                e.a = handle_bits(w.pBufferInfo->buffer), e.b = w.pBufferInfo->offset, e.c = w.pBufferInfo->range;
-            else if (w.pImageInfo)
-                e.a = handle_bits(w.pImageInfo->imageView), e.b = handle_bits(w.pImageInfo->sampler),
-                e.c = uint64_t(w.pImageInfo->imageLayout);
-            d.key.push_back(e);
-        }
-        if (k == 0) d.key0 = d.key;
+        const auto& key = d.keys[k];
         d.sets[k] = VK_NULL_HANDLE;
-        if (d.key.empty()) continue;
+        if (key.empty()) continue;
         LastSet& last = (*g_last_set)[k];
-        if (last.generation == (*g_set_generation) && last.layout == layout.sets[k] && last.key.size() == d.key.size() &&
-            std::memcmp(last.key.data(), d.key.data(), d.key.size() * sizeof(SetWrite)) == 0) {
+        if (last.generation == (*g_set_generation) && last.layout == layout.sets[k] && last.key.size() == key.size() &&
+            std::memcmp(last.key.data(), key.data(), key.size() * sizeof(SetWrite)) == 0) {
             d.sets[k] = last.set, (*g_set_hits)++, (*g_set_hits_by)[k]++;
             continue;
         }
         uint64_t h = handle_bits(layout.sets[k]) * 0x9E3779B97F4A7C15ull;
-        for (const SetWrite& e : d.key)
+#if defined(__x86_64__) && defined(__SSE4_2__)
+        uint64_t ranges = 0;
+        for (const SetWrite& e : key) {
+            h = _mm_crc32_u64(_mm_crc32_u64(h, uint64_t(e.binding) << 32 | e.type), e.a);
+            ranges = _mm_crc32_u64(_mm_crc32_u64(ranges, e.b), e.c);
+        }
+        h = (h ^ (ranges * 0x9E3779B97F4A7C15ull)) * 0xC2B2AE3D27D4EB4Full;
+#else
+        for (const SetWrite& e : key)
             for (uint64_t v : {uint64_t(e.binding) << 32 | e.type, e.a, e.b, e.c})
                 h = (h ^ v) * 0x100000001B3ull, h ^= h >> 31;
+#endif
         CachedSet* slot = nullptr;
         for (uint32_t probe = uint32_t(h >> 32);; probe++) {
             CachedSet& c = (*g_set_cache)[probe & (kSetSlots - 1)];
@@ -496,29 +508,32 @@ void resolve_sets(const ProgramLayout& layout) {
                 slot = &c;
                 break;
             }
-            if (c.hash == h && c.layout == layout.sets[k] && c.n == d.key.size() &&
-                std::memcmp(&(*g_set_arena)[c.at], d.key.data(), d.key.size() * sizeof(SetWrite)) == 0) {
+            if (c.hash == h && c.layout == layout.sets[k] && c.n == key.size() &&
+                std::memcmp(&(*g_set_arena)[c.at], key.data(), key.size() * sizeof(SetWrite)) == 0) {
                 d.sets[k] = c.set, (*g_set_hits)++, (*g_set_hits_by)[k]++;
                 break;
             }
         }
-        auto remember = [&] { last.generation = (*g_set_generation), last.layout = layout.sets[k], last.set = d.sets[k], last.key = d.key; };
+        auto remember = [&] { last.generation = (*g_set_generation), last.layout = layout.sets[k], last.set = d.sets[k], last.key = key; };
         if (d.sets[k]) {
             remember();
             continue;
         }
         d.sets[k] = descriptor_set(layout.sets[k]), (*g_set_misses)++, (*g_set_misses_by)[k]++;
-        for (size_t i = 0; i < d.writes.size(); i++)
-            if (d.set_index[i] == k) d.writes[i].dstSet = d.sets[k];
+        new_sets[k] = d.sets[k];
         if (d.sets[k]) remember();
         if (!d.sets[k] || (*g_set_used) >= kSetSlots / 2) continue;
-        *slot = {(*g_set_generation), h, layout.sets[k], uint32_t((*g_set_arena).size()), uint32_t(d.key.size()), d.sets[k]};
-        (*g_set_arena).insert((*g_set_arena).end(), d.key.begin(), d.key.end());
+        *slot = {(*g_set_generation), h, layout.sets[k], uint32_t((*g_set_arena).size()), uint32_t(key.size()), d.sets[k]};
+        (*g_set_arena).insert((*g_set_arena).end(), key.begin(), key.end());
         (*g_set_used)++;
     }
     size_t kept = 0;  // the writes of new sets only
-    for (size_t i = 0; i < d.writes.size(); i++)
-        if (d.writes[i].dstSet) d.writes[kept++] = d.writes[i];
+    for (size_t i = 0; i < d.writes.size(); i++) {
+        if (VkDescriptorSet dest = new_sets[d.set_index[i]]) {
+            d.writes[i].dstSet = dest;
+            d.writes[kept++] = d.writes[i];
+        }
+    }
     d.writes.resize(kept);
 }
 
@@ -742,9 +757,9 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
 bool sets_cache_enabled() { return set_cache_on(); }
 uint32_t sets_set0_writes(BufferWrite* out, uint32_t max) {
     const Descriptors& d = *g_sets;
-    if (d.key0.size() > max) return 0;
+    if (d.keys[0].size() > max) return 0;
     uint32_t n = 0;
-    for (const SetWrite& e : d.key0) {
+    for (const SetWrite& e : d.keys[0]) {
         const VkDescriptorType t = VkDescriptorType(e.type);
         if (t != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && t != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
             t != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && t != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)

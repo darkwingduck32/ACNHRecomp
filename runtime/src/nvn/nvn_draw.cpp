@@ -757,6 +757,11 @@ bool merge_source(Merge& m, uint32_t j, const Range& r) {
     const uint32_t size = uint32_t(std::min<uint64_t>(p ? r.size : 0, m.range[j]));
     if (!p || written_overlaps(p, size)) return false;
     write_back_before_read(p, size, "merge");
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    // The instance data is gathered when this run is flushed. Bring its first
+    // cache line in while the replay resolves subsequent draws.
+    if (size) __builtin_prefetch(p);
+#endif
     m.src[j][m.n] = {p, size};
     return true;
 }

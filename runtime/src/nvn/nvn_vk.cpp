@@ -1283,12 +1283,13 @@ struct PresentParts {
     }
 };
 
-// FIFO already displays each image at vblank. On the Ally's 120 Hz screen the
-// game timer supplies the interval without holding the replay thread or submitting repeats.
+// FIFO keeps the last image visible between game frames. Pace the guest on the
+// Ally panel and 60 Hz displays without re-running the upscale for each refresh.
 bool ally_timer_pacing() {
     static const bool use_default = std::getenv("NX_VSYNC_PACING") == nullptr;
-    return use_default && acnh_amd_phoenix() && g_fifo.load() && !framegen_wanted() &&
-           plat::display_refresh_hz() == 120;
+    if (!use_default || !acnh_amd_phoenix() || !g_fifo.load() || framegen_wanted()) return false;
+    const int hz = plat::display_refresh_hz();
+    return hz == 60 || hz == 120;
 }
 
 // One image to the swapchain: acquired, `record(cb, real)` (recorded first; returns the image to show, and whether it

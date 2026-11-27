@@ -96,6 +96,7 @@ void draw_part(int k);  // NX_DRAW_TIMING (nvn_draw.cpp): the time since the las
 bool ab_new();          // NX_AB (nvn_draw.cpp): the change under test is on
 uint64_t submit_start_ns();  // host ns at the start of the submit being replayed
 bool draw_call(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, const Cmd& c);
+bool keep_repeated_texture_binding();
 void draw_uniform_run(VkCommandBuffer cb, const Targets& t, const Cmd& draw, Cmd uniform,
                       std::span<const uint64_t> addresses);
 void dispatch_call(VkCommandBuffer cb, const Cmd& c);

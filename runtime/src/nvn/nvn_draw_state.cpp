@@ -55,6 +55,9 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
         const bool active=!ab || (g_frame.load(std::memory_order_relaxed)/600)%2;
         if(active && redundant_fixed_state(s,c,list)) return;
     }
+    if (c.op == Cmd::BindTexture && c.i[0] >= 0 && c.i[0] < kStages && c.i[1] >= 0 && c.i[1] < 32 &&
+        s.textures[c.i[0]][c.i[1]] == c.a[0] && keep_repeated_texture_binding())
+        return;
     switch (c.op) {  // data only: the draws' resolution stays (g_state_gen)
         case Cmd::SetViewport:
         case Cmd::SetScissor:

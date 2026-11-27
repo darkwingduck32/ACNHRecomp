@@ -579,6 +579,8 @@ void draw_issue(VkCommandBuffer cb, const Targets& t, bool indexed, const Cmd& c
 // handles read from uniform buffers the same, the screen scale's generation. NX_FAST_DRAW=0: off.
 struct Prepared {
     bool valid = false;
+    bool repeated_texture = false;
+    uint64_t object_generation = 0;
     uint64_t gen = 0, uw_gen = 0;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     Targets t{}, tt{};
@@ -911,6 +913,8 @@ bool fast_draw_on() {
 
 // Whether the prepared draw still holds (the generation and the targets compared by the caller).
 bool prepared_holds(const Prepared& p) {
+    if (p.repeated_texture && p.object_generation != objects_lock().generation.load(std::memory_order_acquire))
+        return false;
     if (p.uw_gen != uw_generation()) return false;
     for (const Prepared::Tex& x : p.textures)
         if (x.tex->dirty.load(std::memory_order_acquire) || x.tex->has_writes.load(std::memory_order_acquire) ||
@@ -991,6 +995,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         }
         return true;
     }
+    const uint64_t object_generation = acnh_amd_phoenix() ? objects_lock().generation.load(std::memory_order_acquire) : 0;
     (*g_fast_misses)++;
     merge_flush();
     prep.valid = false;
@@ -1354,6 +1359,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     // Prepared for the next draws of the same state (the fast path above). Not when anything here was pending
     // (uploads, layout changes, a sampled target of this pass, pending clears) or debug overrides changed the shaders.
     if (!gathered && !data_dep && swapped.empty() && *g_rendering && !*t_bail && fast_draw_on()) {
+        prep.object_generation = object_generation;
+        prep.repeated_texture = false;
         prep.valid = true;
         prep.gen = *g_state_gen, prep.uw_gen = uw_generation(), prep.cb = cb, prep.mode = mode;
         prep.t = t, prep.tt = tt;
@@ -1455,6 +1462,8 @@ void draw_begin_worker(bool fresh) {
 }
 
 void draw_begin_submit() {
+    // Descriptor registrations are resolved at this submit's replay mark.
+    g_prep->object_generation = 0;
     draw_timing_submit();
     (*g_rendering) = false;
     (*g_vertex_pending) = false, (*g_vertex_visible_at) = (*g_pass_serial);  // each command buffer begins with a full barrier
@@ -1562,6 +1571,16 @@ void pass_begin(VkCommandBuffer cb, const Targets& t) { begin_rendering(cb, t); 
 // and scissor (nvn_mask_clear.cpp): the next draw sets everything again.
 uint64_t bound_generation() { return *g_bound_gen; }
 void draw_merge_flush() { merge_flush(); }
+
+bool keep_repeated_texture_binding() {
+    Prepared& p = *g_prep;
+    if (!p.object_generation || !p.valid || p.gen != *g_state_gen || !replay_tls().mark ||
+        p.object_generation != objects_lock().generation.load(std::memory_order_acquire))
+        return false;
+    // The handle still names the prepared descriptors. Check for concurrent registrations again at the next draw.
+    p.repeated_texture = true;
+    return true;
+}
 void pass_mark_written(uint32_t bits) { (*g_pass_written) |= bits, (*g_bound) = Bound{}, (*g_bound_gen)++; }
 
 bool replay::pass_wrote(const GpuImage* img) {

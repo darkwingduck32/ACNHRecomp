@@ -37,12 +37,13 @@ struct BudgetTable {
     const char* clear_once_at;   // and those kept once per frame for each target
     uint64_t code_at = 0;        // where the table alone does not tell the build: a word of main's code there
     uint32_t code_word = 0;
+    uint64_t scene_extra = 0;
 };
 constexpr BudgetTable kBudgetTables[] = {
     // 3.0.3: 3.0.2's table at 3.0.2's address, its code 0x10 further from main+31c3b50 on (games/acnh/v3_0_3.cpp):
     // told apart by the model animation's fmul s8, s1, s0 (3.0.2: main+38b2b34).
     {"3.0.3", 0x404d658, {0xa8df000, 0x9900000, 0x4a271f8, 0x900000, 0x23d00000, 0x65e00000},
-     "37fb50c", "37fb754", 0x38b2b44, 0x1e200828},
+     "37fb50c", "37fb754", 0x38b2b44, 0x1e200828, 8ull << 20},
     {"3.0.2", 0x404d658, {0xa8df000, 0x9900000, 0x4a271f8, 0x900000, 0x23d00000, 0x65e00000},
      "37fb4fc", "37fb744"},
     {"2.0.7", 0x39906a8, {0xa7df000, 0x9900000, 0x4a271f8, 0x900000, 0x23d00000, 0x65e00000},
@@ -59,7 +60,7 @@ uint64_t main_base() {
     return m ? m->base : 0;
 }
 
-// The known build whose budget table is in place (read before widen_sys_budget changes it), or null.
+// The known build whose budget table is in place (read before widen_budgets changes it), or null.
 const BudgetTable* budget_build() {
     static const BudgetTable* found = [] {
         const LoadedModule* m = module_at(find_symbol("nnMain"));
@@ -77,10 +78,17 @@ const BudgetTable* budget_build() {
     return found;
 }
 
-void widen_sys_budget(const BudgetTable& b) {
+void widen_budgets(const BudgetTable& b) {
     uint64_t t = main_base() + b.offset;
     st<uint64_t>(t, b.values[0] + kSysExtra);
-    st<uint64_t>(t + 8 * 5, b.values[5] - kSysExtra);
+    // Kapp'n's open-sea cloud drawer on 3.0.3 allocates two sets of 90,000 vertices
+    // (12 + 8 + 16 bytes per vertex) and a 4-byte index per vertex from Scene.
+    if (b.scene_extra) {
+        st<uint64_t>(t + 8 * 4, b.values[4] + b.scene_extra);
+        log("acnh %s: cScene budget %#llx -> %#llx (from cOthers)", b.version,
+            (unsigned long long)b.values[4], (unsigned long long)(b.values[4] + b.scene_extra));
+    }
+    st<uint64_t>(t + 8 * 5, b.values[5] - kSysExtra - b.scene_extra);
     log("acnh %s: cSys budget %#llx -> %#llx (from cOthers)", b.version, (unsigned long long)b.values[0],
         (unsigned long long)(b.values[0] + kSysExtra));
 }
@@ -131,7 +139,7 @@ NX_HOOK(0x6d659c, phive_half_built);
 
 void game::after_init() {
     const BudgetTable* b = budget_build();
-    if (b) widen_sys_budget(*b);
+    if (b) widen_budgets(*b);
     else log("acnh: memory budget table of this build not known: left alone (docs/VERSIONS.md)");
     if (b) bind_clears(*b);
     else log("acnh: main is not a known build: the clear-on-bind fix is left out (docs/VERSIONS.md)");

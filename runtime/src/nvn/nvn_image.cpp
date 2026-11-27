@@ -1,6 +1,8 @@
 // The VkImage behind an NVN texture, and its layout transitions (split from nvn_vk.cpp). Under the GPU lock.
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
+#include <list>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -61,7 +63,83 @@ bool image_supported(VkImageCreateInfo& ci, uint32_t nvn_format) {
     return false;
 }
 
+// Only optimal-tiled images share these blocks. Each slot meets the image's alignment
+// and stays occupied until the last GPU submit using the image has retired.
+struct ImageBlock {
+    VkDeviceMemory memory;
+    uint32_t type;
+    VkDeviceSize stride;
+    uint64_t occupied;
+    uint64_t available_mask;
+};
+std::list<ImageBlock> image_blocks;
+
+bool allocate_image_memory(GpuImage& img) {
+    VkMemoryRequirements req{};
+    VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+    const bool pool = acnh_amd_phoenix() && p_vkGetImageMemoryRequirements2;
+    if (pool) {
+        VkImageMemoryRequirementsInfo2 info{VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2};
+        info.image = img.image;
+        VkMemoryRequirements2 result{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dedicated};
+        p_vkGetImageMemoryRequirements2(vk_device(), &info, &result);
+        req = result.memoryRequirements;
+    } else {
+        p_vkGetImageMemoryRequirements(vk_device(), img.image, &req);
+    }
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    constexpr VkDeviceSize max_slot = 1 << 20;
+    if (pool && !dedicated.requiresDedicatedAllocation && !dedicated.prefersDedicatedAllocation &&
+        req.size <= max_slot && req.alignment <= max_slot) {
+        const VkDeviceSize stride = std::bit_ceil(std::max(req.size, req.alignment));
+        auto it = std::find_if(image_blocks.begin(), image_blocks.end(), [&](const ImageBlock& block) {
+            return block.type == ai.memoryTypeIndex && block.stride == stride && block.occupied != block.available_mask;
+        });
+        if (it == image_blocks.end()) {
+            const unsigned slots = unsigned(std::min<VkDeviceSize>(64, (8 << 20) / stride));
+            ai.allocationSize = slots * stride;
+            VkDeviceMemory memory;
+            if (p_vkAllocateMemory(vk_device(), &ai, nullptr, &memory) == VK_SUCCESS) {
+                const uint64_t mask = UINT64_MAX >> (64 - slots);
+                image_blocks.push_front({memory, ai.memoryTypeIndex, stride, 0, mask});
+                it = image_blocks.begin();
+            }
+        }
+        if (it != image_blocks.end()) {
+            img.memory_slot = std::countr_zero(~it->occupied & it->available_mask);
+            it->occupied |= uint64_t(1) << img.memory_slot;
+            img.memory = it->memory;
+            return check(p_vkBindImageMemory(vk_device(), img.image, img.memory, stride * img.memory_slot),
+                         "vkBindImageMemory");
+        }
+    }
+    VkMemoryDedicatedAllocateInfo only{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    only.image = img.image;
+    if (dedicated.requiresDedicatedAllocation || dedicated.prefersDedicatedAllocation) ai.pNext = &only;
+    ai.allocationSize = req.size;
+    return check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img.memory), "vkAllocateMemory") &&
+           check(p_vkBindImageMemory(vk_device(), img.image, img.memory, 0), "vkBindImageMemory");
+}
+
 }  // namespace
+
+void release_image_memory(GpuImage& img) {
+    if (!img.memory) return;
+    if (img.memory_slot != UINT32_MAX) {
+        auto it = std::find_if(image_blocks.begin(), image_blocks.end(),
+                               [&](const ImageBlock& block) { return block.memory == img.memory; });
+        it->occupied &= ~(uint64_t(1) << img.memory_slot);
+        img.memory_slot = UINT32_MAX;
+        if (it->occupied) {
+            img.memory = VK_NULL_HANDLE;
+            return;
+        }
+        image_blocks.erase(it);
+    }
+    p_vkFreeMemory(vk_device(), img.memory, nullptr);
+    img.memory = VK_NULL_HANDLE;
+}
 
 // The VkImage behind an NVN texture, made on first use. NVN texture targets (GL order): 0 1D, 1 2D, 2 3D, 3 1D array,
 // 4 2D array, 5 2D multisample, 6 2D multisample array, 7 rectangle, 8 cube map, 9 cube map array, 10 buffer.
@@ -274,13 +352,11 @@ GpuImage* image_of(uint64_t guest) {
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!image_supported(ci, t->format)) return nullptr;
     if (!check(p_vkCreateImage(vk_device(), &ci, nullptr, &img->image), "vkCreateImage")) return nullptr;
-    VkMemoryRequirements req{};
-    p_vkGetImageMemoryRequirements(vk_device(), img->image, &req);
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    ai.allocationSize = req.size;
-    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
-    p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    if (!allocate_image_memory(*img)) {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        release_image_memory(*img);
+        return nullptr;
+    }
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};

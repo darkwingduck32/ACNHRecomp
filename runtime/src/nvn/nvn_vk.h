@@ -36,6 +36,7 @@ namespace nx::nvn {
 struct GpuImage {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t memory_slot = UINT32_MAX;  // slot in a shared optimal-image allocation, or a dedicated allocation
     VkImageView view = VK_NULL_HANDLE;  // every level and layer
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -87,6 +88,7 @@ uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryProperty
 
 // The image behind an NVN texture (guest NVNtexture*), made on first use.
 GpuImage* image_of(uint64_t texture);
+void release_image_memory(GpuImage& img);
 // Presents replayed so far (the replay thread's frames, in queue order with the submits).
 extern uint64_t g_replay_presents;
 // NX_1D_IMAGES=1 (bisecting, nvn_pipeline.cpp): NVN 1D and 1D-array textures as Vulkan 1D images, the old way. By

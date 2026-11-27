@@ -1440,3 +1440,23 @@ The user requested source/existing-log investigation only while the normal game
 is in use: no further launches, gameplay input or tests. No culling/model code,
 installed binaries, normal save, or normal settings were changed by this
 investigation. The separate narrative work remains paused.
+
+### Planted tree render-slot regression
+
+A planted cherry tree disappeared
+with its fruit and shadow and reappeared on contact. In the affected session,
+multiple foreground records claimed slot zero of the same render pool.
+That slot was empty. A stale release could also retire a tree occupying the
+claimed slot. The capture began after the indices had diverged.
+
+The 3.0.3 foreground update now checks planted scenery against the render
+pool's item ID and field cell. It can recover the existing index or ask the
+game to register the missing model. The release path resolves ownership before
+freeing a slot. Both instruction hooks are in the camera profile.
+
+On a copied save, retiring a stale reference removed the cherry tree on the
+original build while the player stood still. With the fix, the same retirement
+left the tree visible. A separate test retired the tree's own instance. The game
+registered it again at the same cell without player input. Changing its index
+to zero while its instance still existed recovered its original slot. The tree
+also stayed visible during contact and after the player returned to the area.

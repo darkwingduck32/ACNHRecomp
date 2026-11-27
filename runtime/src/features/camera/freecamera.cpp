@@ -6,6 +6,7 @@
 #include "freecamera.h"
 #include "freecamera_math.h"
 #include "freecamera_visibility.h"
+#include "foreground_303.h"
 #include "freecamera_fruit.h"
 #include "freecamera_fog.h"
 #include "freecamera_ao.h"
@@ -130,6 +131,62 @@ void foreground_refresh(CPU& cpu) {
         (unsigned long long)seen,(unsigned long long)g_frame.load(std::memory_order_relaxed));
 }
 NX_HOOK(camera303::offset_10d660c, foreground_refresh);
+
+Fn register_foreground = nullptr;
+
+bool rooted_foreground(uint64_t record) {
+    // Planted scenery is anchored at the centre of its field footprint.
+    // Flying insects and attached fruit have independent moving transforms.
+    return ld<float>(record + 0x28) == (float(ld<int>(record + 0x18)) + 1) * 5 &&
+           ld<float>(record + 0x30) == (float(ld<int>(record + 0x1c)) + 1) * 5;
+}
+void foreground_reconcile(CPU& cpu) {
+    if (!register_foreground || !cpu.x[19] || !camera_view_active()) return;
+    const uint64_t owner = cpu.x[25], pool = ld<uint64_t>(cpu.x[31] + 0x318);
+    const int count = std::min(ld<int>(owner + 0x24f78), camera303::foreground_capacity);
+    // Spread the audit and retries over the native updates, including when
+    // a dense field temporarily fills the pool.
+    const int slice = int(g_frame.load(std::memory_order_relaxed) % 8);
+    for (int i = slice; i < count; i += 8) {
+        const uint64_t record = owner + 0x278 + 0x78 * i;
+        if (ld<uint32_t>(record + 0x60) != 1 || ld<uint16_t>(record + 0x68) != 8) continue;
+        const unsigned index = ld<unsigned>(record + 0x58);
+        if (index < camera303::foreground_capacity && camera303::owns_foreground_slot(record, pool, index)) continue;
+        if (!rooted_foreground(record)) continue;
+        const int existing = camera303::find_foreground_slot(record, pool);
+        if (existing >= 0) {
+            st<uint32_t>(record + 0x58, existing);
+        } else {
+            // Native registration rebuilds the model and writes its new index
+            // on success. Keep the caller's live guest registers intact.
+            CPU call = cpu;
+            call.x[0] = owner;
+            call.x[1] = record;
+            register_foreground(call);
+            static const bool trace = std::getenv("NX_FREECAMERA_TRACE") != nullptr;
+            if (trace && call.x[0])
+                log("freecamera: restored foreground item %04x at cell %d,%d in slot %u",
+                    unsigned(ld<uint16_t>(record)), ld<int>(record + 0x18), ld<int>(record + 0x1c),
+                    ld<unsigned>(record + 0x58));
+        }
+    }
+}
+NX_HOOK(camera303::foreground_update, foreground_reconcile);
+
+void foreground_release(CPU& cpu) {
+    if (!register_foreground || cpu.zf) return;
+    const uint64_t record = cpu.x[20], pool = cpu.x[0];
+    if (ld<uint32_t>(record + 0x60) != 1 || !rooted_foreground(record)) return;
+    const unsigned index = ld<unsigned>(record + 0x58);
+    if (index < camera303::foreground_capacity && camera303::owns_foreground_slot(record, pool, index)) return;
+    const int existing = camera303::find_foreground_slot(record, pool);
+    if (existing >= 0) st<uint32_t>(record + 0x58, existing);
+    // The lookup has already succeeded in w21. Take the native exit if
+    // this instance is gone, so retiring it cannot erase another tree.
+    else cpu.zf = 1;
+}
+NX_HOOK(camera303::foreground_release, foreground_release);
+
 struct Terrain { std::array<int32_t, 4> base, last, native; };
 std::unordered_map<uint64_t, Terrain> terrain;
 bool enabled() { return camera_enabled(); }
@@ -456,6 +513,13 @@ void freecamera_install(const ModuleInfo* module, FuncEntry* functions) {
     // Install validated adapters once; live state gates their execution.
     freecamera_fog_install(true);
     freecamera_ao_install(module, true);
+    constexpr features::InstructionWord foreground_words[] = {
+        {camera303::foreground_update, 0xb9400308}, {camera303::foreground_release, 0x540000c0},
+        {camera303::foreground_register, 0xd10283ff}};
+    if (features::instructions_match(*module, foreground_words)) {
+        for (size_t i = 0; i < module->func_count; ++i)
+            if (functions[i].offset == camera303::foreground_register) register_foreground = functions[i].fn;
+    }
     for (size_t i = 0; i < module->func_count; i++) {
         if (functions[i].offset != entry) continue;
         if (!features::wrap_function({functions,module->func_count}, entry, lookat_scoped, original_lookat)) break;

@@ -2,6 +2,7 @@
 #include "features/camera/preferences.h"
 #include "features/camera/freecamera_fruit_layout.h"
 #include "features/camera/freecamera_visibility.h"
+#include "features/camera/foreground_303.h"
 #include "features/camera/freecamera_fog.h"
 #include "features/camera/freecamera_sky.h"
 #include "features/camera/freecamera_ao_math.h"
@@ -15,6 +16,26 @@ static void check(bool ok, const char* message) {
 }
 int main() {
     using namespace nx::freecamera;
+    {
+        // Two cherry trees in different cells have the same item ID. The
+        // first slot is valid for one tree even when both records claim it.
+        static std::array<uint8_t, 0x46794> pool_bytes{};
+        std::array<uint8_t, 0x78> record_bytes{};
+        const auto pool = reinterpret_cast<uintptr_t>(pool_bytes.data());
+        const auto record = reinterpret_cast<uintptr_t>(record_bytes.data());
+        const auto first = pool + 0x278, second = first + 0x120;
+        nx::st<int>(pool + 0x46790, 2);
+        for (auto entry : {first, second, record}) nx::st<uint16_t>(entry, 0xeac9);
+        nx::st<int>(first + 0xb0, 198);
+        nx::st<int>(second + 0xb0, 184);
+        nx::st<int>(record + 0x18, 184);
+        check(!nx::camera303::owns_foreground_slot(record, pool, 0), "Another tree owns slot zero");
+        check(nx::camera303::find_foreground_slot(record, pool) == 1, "Recover the existing tree's slot");
+        nx::st<int>(second + 0xfc, 4);
+        check(nx::camera303::find_foreground_slot(record, pool) == -1, "A retired slot requires registration");
+        nx::st<int>(record + 0x18, 198);
+        check(nx::camera303::find_foreground_slot(record, pool) == 0, "Slot zero is a valid owned slot");
+    }
     check(!sky_correction_required(false,true,60,100), "Rooms and UI must retain native sky behavior");
     check(!sky_correction_required(true,false,31,0), "Unmodified camera with orbit disabled retains native sky");
     check(sky_correction_required(true,true,31,0), "Orbit requires sky correction");

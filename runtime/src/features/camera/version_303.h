@@ -5,6 +5,9 @@
 namespace nx::camera303 {
 inline constexpr const char *build_id = "FF1D1C05670DB6021C85B624A710B963";
 inline constexpr uint64_t offset_10d660c = 0x10d660c;
+inline constexpr uint64_t foreground_update = 0x10d79e0;
+inline constexpr uint64_t foreground_release = 0x10e7a2c;
+inline constexpr uint64_t foreground_register = 0x10de4ec;
 inline constexpr uint64_t offset_10e669c = 0x10e669c;
 inline constexpr uint64_t offset_11fe020 = 0x11fe020;
 inline constexpr uint64_t offset_1462bb8 = 0x1462bb8;

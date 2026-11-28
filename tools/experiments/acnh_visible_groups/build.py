@@ -104,7 +104,14 @@ def ninja_manifest(sources):
 
     def edge(name):
         token = "build " + name + ":"
-        return next(entry[entry.index(token):] for entry in edges if token in entry)
+        for entry in edges:
+            lines = entry.splitlines()
+            for index, line in enumerate(lines):
+                if line.startswith("build "):
+                    rule = line.replace("\\", "/")
+                    if rule.startswith(token):
+                        return "\n".join([rule, *lines[index + 1:]])
+        raise ValueError(f"Missing Ninja build edge for {name}")
 
     out = "../.." + "/" + OUTPUT.name
     obj_dir = out + "/obj"

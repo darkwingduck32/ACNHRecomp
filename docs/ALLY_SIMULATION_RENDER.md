@@ -55,6 +55,12 @@ The Large recorder occupied 15.64 ms of a 15.65 ms final PostCalc drain. Other m
 
 The existing actor phases already issue work to two peers and the framework thread. For held-view phases 0, 2 and 3, the mean times from first to last participant arrival at the final barrier were 0.016, 0.007 and 0.027 ms, over 129, 116 and 111 complete groups respectively. Each group processed about 334 actors. Intermediate dependency waits still occurred. Changing final-barrier load balance has little measured upside in this scene. A counter that attributed 42.87 ms of CPU per frame to all non-main guest workers in a separate 2× play run measures overlapping CPU consumption, not a serial delay.
 
+### Terrain workers and kernel wakeups
+
+Three guest workers share land and water tile preparation on the held 2? route. They claim tiles concurrently, bend each sphere into camera space, test visibility, and enqueue visible instances. All 11,298 spheres in one heavy snapshot had distinct complete bounds, but they used only 736 bend angles. A per-worker prototype reused exact sine and cosine results for repeated inputs. On the Ally it hit 95.39% of eligible and fallback calls combined, and all 4,033 live differential checks matched. Across two four-block comparisons with identical cull counts, the three workers together saved 0.61 and 0.52 ms CPU per game frame. Mean frame period changed by ?0.13 and +0.01 ms respectively. The prototype reserved 147,600 extra bytes per host thread, including threads that never culled terrain.
+
+The runtime now signals only the object waiters that can respond to a known event or thread exit. In a separate 210-frame window of the same route, 1,820 signals produced three matching wake requests. A broadcast would have issued 1,823. These counts measure requests to wake a waiter. They do not measure scheduler context switches or a frame-rate change.
+
 ## First investigation on the engine branch
 
 1. **Find a guest simulation tick on 3.0.3.** Trace a candidate top-level field update with a monotonic timestamp, guest call site, thread and sequence number. Correlate it with player movement, animation advance and input sampling in the field. Repeat indoors and in a menu. Verify each candidate's meaning under a pause, transition and render stall. The older native-60 work documents changes to multiple subsystems and version-specific addresses. Verify every hook against this game's build ID and instruction words. [Native 60 Hz investigation](NATIVE60.md)

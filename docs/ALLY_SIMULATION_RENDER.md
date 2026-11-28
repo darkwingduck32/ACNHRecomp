@@ -4,6 +4,8 @@
 
 ## Start on another host
 
+A Windows experiment now carries visible instance groups directly from ACNH 3.0.3's model traversal to ordered replay. In two 2× on-panel comparisons it saved 1.01 ms of game-thread CPU per frame, with little change in mean frame period. The separate player can be built from the regular local Release build. [Visible-group implementation, timings and launch instructions](../tools/experiments/acnh_visible_groups/README.md)
+
 `perf/rog-ally-x` now caps outdoor zoom-out at 2× as a frame-drop workaround. Full rotation and the 0.25× close limit are retained. The 74/86 result below describes the earlier 3× build. The engine investigation branch starts from that baseline and retains 3× for comparison. The capped Release reached 29/32 by day and 49/54 by evening, or **78/86 (90.7%)** on the same two scripted routes. Both runs used the installed executable and all window endpoints were present. Peak observed zoom was 2× on both routes. All four pitched daytime windows passed. The five evening windows with simultaneous orbit and movement measured 23.94–27.66 fps. Daytime headings differed by up to 25° from the 3× run, so these scores describe each configuration as played. [2× window durations](benchmarks/ally/zoom-cap-2x.csv)
 
 The playable baseline is on `perf/rog-ally-x`. Continue the investigation on `investigation/acnh-simulation-render-rate`. Build ACNH 3.0.3 from your own game folder using the setup instructions in the README. On Windows the Ally build command is:
@@ -28,6 +30,30 @@ The day run used the installed player. The evening run used a separate Release l
 The route directory contains the literal `NX_INPUT` strings, scene boundaries and all 86 reference durations. Set `NX_FREECAMERA_TRACE=1` to record pose and `NX_FRAME_PROFILE=1` to investigate waits. The Windows capture tool prepares a save copy and records a runtime log. For cadence, record the monotonic timestamp at entry to `QueuePresentTexture` indexed by its present number. For each nonoverlapping 60-present window, compute `60e9 / (end_ns - start_ns)`. Count a window when the result is at least 29.9. Report missing endpoints separately. Inventory is exercised but excluded from the gameplay score. This historical measure describes guest present cadence. Measuring independent simulation and display cadence requires additional counters. [Route inputs, windows and measurements](benchmarks/ally/) · [Windows capture tool](../tools/capture_performance.py)
 
 The camera integrates stick movement using elapsed time. Identical frame-indexed inputs can end at different headings. Compare yaw, pitch and zoom in moving runs, and use a stationary matched pose to isolate rendering cost. In the slow pitched 3× view, ordered replay consumed about 40 ms of CPU time per frame on a single thread. The final fixed-view culling trial measured 21.32 fps with the existing bound and 21.56 fps with a tighter bound. Its estimated advantage was 0.52 ms per frame with a paired 95% interval from −0.47 to 1.51 ms. The large-geometry upload cache also showed no reliable gain. Parallel replay produced a one-frame image pulse. These trials remain outside the baseline. Resume replay optimization only if a profile identifies a specific cost large enough to change a failing gameplay window.
+
+## Current game-thread profile on the Ally
+
+The November 29 3× diagnostic used the evening route on the Ally's internal panel. It sampled every fourth framework iteration through a light view, orbit/walk, and a final fixed pose. The table uses actual parent-child timestamps on the framework thread. Each actor-manager measurement is included in SceneMgr and each Large recorder measurement is included in PostCalc. The times include instrumentation.
+
+| Game-thread task | Orbit/walk and settling, wall / CPU ms (45 samples) | Held view, wall / CPU ms (300 samples) |
+| --- | ---: | ---: |
+| Framework | 37.17 / 31.60 | 35.49 / 28.65 |
+| SceneMgr | 15.86 / 10.76 | 15.01 / 10.73 |
+| ↳ ActorMultiCalc and actor lifecycle | 10.70 / 9.72 | 10.13 / 9.11 |
+| PostCalc | 18.35 / 17.71 | 17.79 / 16.77 |
+| ↳ Large mode-0 recorder | 16.04 / 14.93 | 15.64 / 14.84 |
+
+The Large recorder's 15.64 ms elapsed time divides into 4.01 ms of instance traversal, 3.13 ms of material handling, 7.66 ms elsewhere in the layer recorder, and 0.84 ms outside those regions. The layer recorder at `main+0x386d190` walks draw buckets and calls setup, per-item and teardown methods. Its 7.66 ms includes callbacks plus profiling overhead. A serial optimization should target repeated work within an identified callback. Sampling before general recompiler changes also matters. In an independent 1,484-stack capture, indirect dispatch outside the already addressed visibility traversal accounted for 46 game-thread samples.
+
+The Large recorder occupied 15.64 ms of a 15.65 ms final PostCalc drain. Other mode-0 jobs overlapped the drain by 0.88 ms in the held view and 0.33 ms during orbit. Moving the whole recorder behind the same join would leave the dependency intact. The parallel experiment with plausible scope is to prepare independent layer inputs on workers, with private output per job, then submit them in guest order. Establish which passes share uniforms, callbacks or compute-written data before choosing a batch.
+
+### Optimization priorities
+
+1. **Specialize the expensive layer callback.** In a separate exact-symbol 2× capture, 146 main-thread stacks contained the layer recorder after excluding the known instance and material functions. All 146 returned through the call at `main+0x386d42c`, and 93 passed through target `main+0x39052e0`. Of those 93 stacks, 72 contained its descendant `main+0x38eec04`. Start there and test any specialization against the ordered guest stream. The target's share of those stacks does not measure its milliseconds in the 3× capture.
+2. **Split the actor manager's serial callback loop by actor type and effect.** A separate 3× run timed the original actor scheduler without the broader callback probe. In 129 held-view manager invocations, mean manager time was 9.87 ms. Building the actor list took 0.12 ms. The ordered interphase callbacks took 2.51 ms. Inspect the callees reached through `main+0x5faa20` from this loop. CPU-only work with immutable inputs and disjoint outputs is a candidate for worker execution followed by an ordered commit. Guest callbacks that acquire locks or mutate shared actors require their existing ordering until their dependencies are established.
+3. **Test parallel rendering preparation at a boundary with owned data.** The layer recorder has considerably more measured work than the standalone dispatch wrappers. Measure overlap from input publication to the final join. Keep target changes and compute writes in original order, compare the recorded stream and touched memory, then measure frame period on the moving route.
+
+The existing actor phases already issue work to two peers and the framework thread. For held-view phases 0, 2 and 3, the mean times from first to last participant arrival at the final barrier were 0.016, 0.007 and 0.027 ms, over 129, 116 and 111 complete groups respectively. Each group processed about 334 actors. Intermediate dependency waits still occurred. Changing final-barrier load balance has little measured upside in this scene. A counter that attributed 42.87 ms of CPU per frame to all non-main guest workers in a separate 2× play run measures overlapping CPU consumption, not a serial delay.
 
 ## First investigation on the engine branch
 

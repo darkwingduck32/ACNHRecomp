@@ -1,0 +1,2 @@
+# Unified diff context lines carry a space for an empty source line.
+runtime.patch text eol=lf whitespace=-blank-at-eol

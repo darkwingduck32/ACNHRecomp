@@ -1,5 +1,6 @@
 #include "nvn.h"
 #include "nvn_cmd_storage.h"
+#include "../tools/experiments/acnh_visible_groups/visible_group.h"
 #include <array>
 #include <vector>
 
@@ -92,5 +93,31 @@ int main() {
     if (small.capacity() >= 4096) return 15;
     spare.restore(1, recording);
     if (recording.data() != allocation) return 16;
+
+    CmdList visible;
+    append_visible_group(visible, 41, 0x100);
+    append_visible_group(visible, 41, 0x300);
+    append_visible_group(visible, 17, 0x500);
+    visible.cmds.emplace_back(Cmd::DispatchCompute);
+    append_visible_group(visible, 17, 0x700);
+    visible.append_calls(ordinary, 2, true);
+    flush_visible_uniform(visible, 0x900);
+    const CmdList submitted = visible;
+    visible = {};
+    if (submitted.command_count() != 12 || submitted.cmds.size() != 6 ||
+        submitted.calls != std::vector<uint64_t>{4, 5} ||
+        submitted.cmds[2].op != Cmd::DispatchCompute || submitted.cmds[5].a[0] != 0x900) return 17;
+    expanded.clear();
+    std::vector<uint64_t> instance_addresses;
+    for (const auto& cmd : submitted.cmds) {
+        if (cmd.op != Cmd::CallList) continue;
+        visit_group_calls(submitted, cmd, [&](uint64_t handle) { expanded.push_back(handle); });
+        if (visible_group(cmd)) {
+            const auto span = visible_uniform_addresses(submitted, cmd);
+            instance_addresses.insert(instance_addresses.end(), span.begin(), span.end());
+        }
+    }
+    if (expanded != std::vector<uint64_t>{41, 41, 17, 17, 4, 5} ||
+        instance_addresses != std::vector<uint64_t>{0x100, 0x300, 0x500, 0x700}) return 18;
     return 0;
 }

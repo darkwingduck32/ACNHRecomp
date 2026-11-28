@@ -1,0 +1,83 @@
+--- a/nvn_vk_defer.cpp
++++ b/nvn_vk_defer.cpp
+@@ -51,6 +51,12 @@
+ alignas(64) std::atomic<uint64_t> g_head{0};
+ alignas(64) std::atomic<uint64_t> g_tail{0};  // bytes written by the replay thread / executed by the recorder
+ std::atomic<bool> g_sleeping{false};
++#if defined(_WIN32) && defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
++#define NX_VK_RECORDER_ADDRESS_WAIT 1
++// Set before the recorder starts; the producer and recorder always use the same wait primitive.
++bool g_wait_on_head = false;
++#endif
++int g_idle_polls = 2000;
+ std::mutex g_lock;
+ std::condition_variable g_cv;
+ thread_local bool t_defer = false;  // this thread is replaying inside a VkDeferScope
+@@ -92,14 +98,23 @@
+         uint64_t head = g_head.load(std::memory_order_acquire);
+         if (head == tail) {
+             // A short spin (the next call is usually a few hundred ns away), then sleep until notified.
+-            for (int k = 0; k < 2000 && head == tail; k++) {
++            for (int k = 0; k < g_idle_polls && head == tail; k++) {
+                 if (k > 200) std::this_thread::yield();
+                 head = g_head.load(std::memory_order_acquire);
+             }
+             if (head == tail) {
+-                std::unique_lock lk(g_lock);
+-                g_sleeping.store(true, std::memory_order_seq_cst);
+-                g_cv.wait(lk, [&] { return g_head.load(std::memory_order_seq_cst) != tail; });
++#ifdef NX_VK_RECORDER_ADDRESS_WAIT
++                if (g_wait_on_head) {
++                    // Pair arming with the producer's publication. wait() checks head again before parking.
++                    g_sleeping.store(true, std::memory_order_seq_cst);
++                    g_head.wait(tail, std::memory_order_seq_cst);
++                } else
++#endif
++                {
++                    std::unique_lock lk(g_lock);
++                    g_sleeping.store(true, std::memory_order_seq_cst);
++                    g_cv.wait(lk, [&] { return g_head.load(std::memory_order_seq_cst) != tail; });
++                }
+                 g_sleeping.store(false, std::memory_order_relaxed);
+                 continue;
+             }
+@@ -116,6 +131,12 @@
+ 
+ void wake() {
+     if (g_sleeping.load(std::memory_order_seq_cst)) {
++#ifdef NX_VK_RECORDER_ADDRESS_WAIT
++        if (g_wait_on_head) {
++            g_head.notify_one();
++            return;
++        }
++#endif
+         std::lock_guard lk(g_lock);
+         g_cv.notify_all();
+     }
+@@ -653,7 +674,15 @@
+     g_ring = static_cast<uint8_t*>(std::malloc(kRingBytes));
+     if (!g_ring) return;
+     // Share command batches between the replay and recording cores on the Ally.
+-    g_publish_bytes = acnh_amd_phoenix() ? 2048 : 1;
++    if (acnh_amd_phoenix()) {
++#ifdef NX_VK_RECORDER_ADDRESS_WAIT
++        g_wait_on_head = true;
++        g_idle_polls = 208;
++        g_publish_bytes = 8192;
++#else
++        g_publish_bytes = 2048;
++#endif
++    }
+ #define SWAP(name)                         \
+     R.name = p_vk##name;                   \
+     if (R.name) p_vk##name = W_##name;
+@@ -671,6 +700,9 @@
+ #undef SWAP
+     std::thread(recorder).detach();
+     log("nvn/vk: Vulkan recorder ready (%s)", automatic_recording ? "adaptive" : "forced");
++#ifdef NX_VK_RECORDER_ADDRESS_WAIT
++    if (g_wait_on_head) log("nvn/vk: recorder idle experiment active (8192-byte batches, atomic wait)");
++#endif
+ }
+ 
+ void vk_defer_drain() {

@@ -102,6 +102,11 @@ if(NX_TESTS AND NOT ANDROID)
     target_link_libraries(background_scan_test PRIVATE Threads::Threads)
     add_test(NAME background_scan COMMAND background_scan_test)
     set_tests_properties(background_scan PROPERTIES TIMEOUT 10)
+    add_executable(kernel_sync_test tests/kernel_sync_test.cpp runtime/src/kernel_sync.cpp)
+    target_include_directories(kernel_sync_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(kernel_sync_test PRIVATE Threads::Threads)
+    add_test(NAME kernel_sync COMMAND kernel_sync_test)
+    set_tests_properties(kernel_sync PROPERTIES TIMEOUT 10)
     add_executable(uniform_reads_test tests/uniform_reads_test.cpp)
     add_executable(instance_link_test tests/instance_link_test.cpp runtime/src/nvn/nvn_spirv_instance.cpp
                    runtime/src/nvn/nvn_spirv_instance_link.cpp)
@@ -335,6 +340,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/bug_report.cpp
     runtime/src/memory.cpp
     runtime/src/kernel.cpp
+    runtime/src/kernel_sync.cpp
     runtime/src/kernel_watch.cpp
     runtime/src/ipc.cpp
     runtime/src/svc_hid.cpp

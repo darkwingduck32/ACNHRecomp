@@ -146,8 +146,7 @@ void real_vsync() {
         g_vb_cv.notify_all();
         if (++n % uint64_t(k)) continue;
         g_tick_period.store(uint64_t(period * k), std::memory_order_relaxed);
-        g_vsync->signaled = true;
-        notify_all();
+        signal_event(*g_vsync);
     }
     g_per_tick = 0;
     g_tick_period = 0;
@@ -162,8 +161,7 @@ void vsync_thread() {
         next += display_period_ns();
         int64_t wait = int64_t(next - plat::monotonic_ns());
         if (wait > 0) plat::sleep_ns(wait);
-        g_vsync->signaled = true;
-        notify_all();
+        signal_event(*g_vsync);
     }
 }
 

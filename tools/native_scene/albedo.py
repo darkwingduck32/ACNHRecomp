@@ -24,12 +24,16 @@ class AlbedoCatalog:
 
 
 def load_albedo(archive: Path, name: str, untiler: Path) -> Texture:
-    from PIL import Image
-
     matches = [texture for texture in find_textures(str(archive)) if texture.name == name]
     if len(matches) != 1:
         raise ValueError(f'expected one BNTX texture named {name!r} in {archive.name}')
-    texture = matches[0]
+    return decode_albedo(matches[0], untiler)
+
+
+def decode_albedo(texture, untiler: Path) -> Texture:
+    from PIL import Image
+
+    name = texture.name
     width, height = texture.width, texture.height
     formats = {0x1A06: (8, 1, 'DXT1'), 0x2006: (16, 7, 'BC7')}
     if (texture.format not in formats or texture.tile_mode != 0 or texture.depth != 1 or texture.layers != 1

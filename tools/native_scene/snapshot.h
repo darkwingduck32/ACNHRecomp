@@ -24,7 +24,7 @@ struct Texture {
     bool operator==(const Texture&) const = default;
 };
 
-inline constexpr uint32_t max_snapshot_textures = 512;
+inline constexpr uint32_t max_snapshot_textures = 1024;
 
 inline uint64_t texture_payload_bytes(const Texture& texture) {
     const uint64_t width = texture.width, height = texture.height;

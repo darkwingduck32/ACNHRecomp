@@ -7,7 +7,7 @@ from struct import pack, unpack
 from tempfile import NamedTemporaryFile
 from typing import Sequence
 
-MAX_SNAPSHOT_TEXTURES = 512
+MAX_SNAPSHOT_TEXTURES = 1024
 
 
 @dataclass(frozen=True)

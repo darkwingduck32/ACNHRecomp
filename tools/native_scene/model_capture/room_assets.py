@@ -253,6 +253,25 @@ def cpp_catalog(room=None, field=None, facilities=()):
                 suffix = f', {entry.get("wall_start", "UINT32_MAX")}, {bind_name}, {meshes_name}'
             elif 'wall_start' in entry:
                 suffix = f', {entry["wall_start"]}'
+            if animations := entry.get('expressions'):
+                animation_name = f'{category}_{name}_expressions'
+                animation_rows = []
+                for animation in animations:
+                    section = animation['section']
+                    frames_name = f'{animation_name}_{section}'
+                    definitions.append(f'inline constexpr MaterialFrame {frames_name}[] = {{')
+                    for variant in animation['variants']:
+                        definitions.append(f'    {{{variant["texture_info"]}, {variant["mesh"]}}},')
+                    definitions.append('};')
+                    animation_rows.append(f'    {{{section}, {animation["material_index"]}, {animation["bntx"]}, '
+                                          f'"{animation["material"]}", {frames_name}}},')
+                definitions.extend((f'inline constexpr MaterialAnimation {animation_name}[] = {{',
+                                    *animation_rows, '};'))
+                if not suffix:
+                    suffix = ', UINT32_MAX'
+                if 'skin_meshes' not in entry:
+                    suffix += ', {}, {}'
+                suffix += f', {animation_name}'
             tables.append(f'    {{"{name}", {entry["first_mesh"]}, {entry["mesh_count"]}, '
                           f'{entry["bones"]}, {str(entry["wall"]).lower()}{suffix}}},')
         tables.append('};')

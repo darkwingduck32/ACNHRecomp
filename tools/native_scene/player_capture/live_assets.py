@@ -83,7 +83,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False):
+             expression_families=False, npc_expressions=False):
     if (mouth_from is not None or eye_from is not None) and not skin_base:
         raise ValueError('face materials require the resident skin selector')
     if eye_frame is not None and eye_from is None:
@@ -104,6 +104,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     facility_logs = (facility_open_log,) if isinstance(facility_open_log, Path) else tuple(facility_open_log or ())
     if len(facilities_from) != len(facility_logs):
         raise ValueError('provide one resource open log for each observed facility capture')
+    if npc_expressions and field_from is None and not facilities_from:
+        raise ValueError('NPC expressions require an observed outdoor model or facility capture')
+    expression_texels = {} if npc_expressions else None
     capture = read_capture(raw, frame=frame)
     equipment = {item.kind: item for item in select_equipment(capture)}
     body_parts = {part.name: part for part in select_player(capture).parts}
@@ -277,7 +280,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
                                                     shell_family=room_shell_family, skin=True)
         room_metadata = dict(room=room)
     if field_from is not None:
-        scene, field = field_assets.append_field_assets(scene, read_capture(field_from), romfs, untiler, field_open_log)
+        scene, field = field_assets.append_field_assets(scene, read_capture(field_from), romfs, untiler, field_open_log,
+                                                        expression_texels=expression_texels)
         field_metadata = dict(field_models=field)
     if roads:
         scene, path_catalog = append_roads(scene, romfs, untiler)
@@ -307,7 +311,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     facilities = {}
     for capture_path, open_log in zip(facilities_from, facility_logs, strict=True):
         scene, facility = field_assets.append_field_assets(scene, read_capture(capture_path), romfs, untiler,
-                                                           open_log, facility=True)
+                                                           open_log, facility=True, expression_texels=expression_texels)
         shell = facility['shell']
         if shell in facilities:
             raise ValueError(f'facility shell {shell} has more than one capture')
@@ -403,6 +407,8 @@ def main():
     parser.add_argument('--eye-frame', type=int, help='Select the source frame that contains all eye observations')
     parser.add_argument('--expression-families', action='store_true',
                         help='Include authored variants selected by current eye and mouth bindings')
+    parser.add_argument('--npc-expressions', action='store_true',
+                        help='Include evaluated NPC eye and mouth albedo animation for outdoor models and facilities')
     args = parser.parse_args()
     output = args.output.resolve()
     if not output.is_relative_to(ROOT / 'private'):
@@ -425,7 +431,7 @@ def main():
                  equipment_from=args.equipment_from,
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
-                 dialogue=args.dialogue, expression_families=args.expression_families)
+                 dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

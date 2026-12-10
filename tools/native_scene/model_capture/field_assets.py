@@ -10,6 +10,7 @@ from ..snapshot import Mesh, SkinInfluence, Texture
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .materials import is_alpha_blend
+from .npc_expressions import append_expression
 from .room_assets import placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 
@@ -24,7 +25,7 @@ ARCHIVE_OPEN = re.compile(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN
 NPC_GARMENT = re.compile(r'NpcSp(Tops|Bottoms)([A-Z][a-z]{2})([A-Za-z0-9]+)')
 
 
-def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False):
+def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False, expression_texels=None):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -120,7 +121,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
             skipped[name] = str(error)
             continue
 
-        sections, parts = [], []
+        sections, parts, facial_materials = [], [], []
         bindings = []
         source_bindings = None
         for section in asset.sections(name):
@@ -177,6 +178,9 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 color_source = color_archive, color
                 mask_source = (mask_archive, mask) if mask_archive else None
                 texture = add_texture(color_source, mask_source)
+                if (expression_texels is not None and name.startswith('Npc') and not mask_source and
+                        color_source == (owner, f'{section.material}_Alb.0')):
+                    facial_materials.append((len(parts), section.material, asset.u16(shape + 82)))
                 parts.append(Mesh(geometry.positions, geometry.indices, geometry.texcoords, texture, cutoff,
                                   skin=skin, joint_count=len(bindings) if skin else 0, alpha_blend=blend))
                 sections.append(dict(shape=section.name, color=color_source, opacity=mask_source,
@@ -192,6 +196,15 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 entry.update(skin_meshes=flags, bindings=bindings)
             entries[name] = entry
             meshes.extend(replace(mesh, joint_count=len(bindings)) if mesh.skin else mesh for mesh in parts)
+            animations = []
+            for section, material, material_index in facial_materials:
+                base_mesh = entry['first_mesh'] + section
+                animation = append_expression(asset, model, material, material_index, meshes[base_mesh], base_mesh,
+                                              meshes, textures, expression_texels, untiler)
+                if animation is not None:
+                    animations.append(dict(section=section, **animation))
+            if animations:
+                entry['expressions'] = animations
         else:
             skipped[name] = sections or 'no supported visible model sections'
     if not entries:

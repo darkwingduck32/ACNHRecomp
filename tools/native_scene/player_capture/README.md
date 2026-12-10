@@ -92,6 +92,12 @@ The live collector checks the selected resident, skin and iris, then matches the
 
 The copied-save desktop route and a reaction exercised four distinct eye pairs and three mouth pairs across 800 presented frames. Both face sections appeared in every archived frame and shared the resident's palette. The catalog contains 16 authored eye pairs and nine mouth pairs, including two eye aliases. [Desktop expression proof](../../../private/native-room-route/proof/native-facial-expressions/desktop-expressions.json)
 
+## NPC expressions
+
+Pass `--npc-expressions` with an outdoor model or facility capture to catalog the authored eye and mouth albedo variants in each observed NPC's BFRES. The evaluator matches the active material's texture and view to the embedded BNTX entry. Each variant uses the section's existing geometry and evaluated skeleton. The preview uses the native albedo pass for these NPC materials.
+
+The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
+
 ## Live equipment variants
 
 Pass `--equipment-from <scene.raw>` to the resident catalog builder to add supported caps, tops and bottoms from an additional resident capture. The capture ties each model and item to its resident equipment slot. The builder loads the corresponding authored textures and skeleton. Repeat the option to include multiple outfits in one catalog.

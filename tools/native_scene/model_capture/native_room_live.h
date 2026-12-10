@@ -1,0 +1,296 @@
+#pragma once
+
+#include "native_capture.h"
+#include "native_models.h"
+#include "live_render.h"
+#include "live_window.h"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <mutex>
+#include <span>
+#include <vector>
+
+namespace native_room_live {
+using native_capture::U;
+using Affine = std::array<float, 12>;
+using WorldColumns = std::array<float, 16>;
+inline constexpr Affine identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+
+struct SkinBind { uint32_t bone; Affine inverse; };
+
+struct MaterialFrame { uint32_t texture_info, mesh; };
+struct MaterialAnimation {
+    uint32_t section, material, archive_offset;
+    std::string_view name;
+    std::span<const MaterialFrame> frames;
+};
+
+struct RoomModel {
+    std::string_view name;
+    uint32_t mesh, count, bones;
+    bool wall;
+    uint32_t wall_start = UINT32_MAX;  // Mixed entrances place removable wall sections last.
+    std::span<const SkinBind> bindings;
+    std::span<const uint8_t> skin_meshes;
+    std::span<const MaterialAnimation> expressions{};
+};
+struct FacilityCatalog {
+    std::string_view shell;
+    std::span<const RoomModel> models;
+};
+#include "live_room_catalog.h"
+#ifndef NX_LIVE_FIELD_MODEL_CATALOG
+inline constexpr std::array<RoomModel, 0> field_models{};
+#endif
+#ifndef NX_LIVE_FACILITY_CATALOGS
+#ifdef NX_LIVE_FACILITY_MODEL_CATALOG
+inline constexpr FacilityCatalog facility_catalogs[] = {{facility_shell, facility_models}};
+#else
+inline constexpr std::array<FacilityCatalog, 0> facility_catalogs{};
+#endif
+#endif
+inline constexpr size_t no_facility = std::size(facility_catalogs);
+
+struct Pose {
+    const RoomModel* model;
+    U resource;
+    Affine transform;
+    std::vector<NativeSceneLiveBone> palette;
+};
+struct Frame {
+    U id = UINT64_MAX;
+    bool floor = false;
+    size_t facility = no_facility;
+    bool conflicting_facilities = false;
+    std::map<U, Pose> poses;
+    std::map<U, Pose> field_poses;
+    std::array<std::map<U, Pose>, no_facility> facility_poses;
+
+    bool interior() const { return floor || facility != no_facility; }
+    bool conflicting_interiors() const {
+        return conflicting_facilities || (floor && facility != no_facility);
+    }
+};
+
+inline std::mutex lock;
+inline std::array<Frame, 3> frames;
+
+inline bool enabled() {
+    static const bool requested = [] {
+        const auto* input = std::getenv("NX_NATIVE_SCENE_LIVE_ROOM");
+        return input && std::string_view(input) == "1";
+    }();
+    return requested;
+}
+
+inline bool field_enabled() {
+    static const bool requested = [] {
+        const auto* input = std::getenv("NX_NATIVE_SCENE_LIVE_FIELD_MODELS");
+        return input && std::string_view(input) == "1";
+    }();
+    return requested;
+}
+
+inline bool world_affine(const WorldColumns& columns, Affine& matrix) {
+    if (!std::ranges::all_of(columns, [](float value) { return std::isfinite(value); }) ||
+        columns[3] != 0 || columns[7] != 0 || columns[11] != 0 || (columns[15] != 0 && columns[15] != 1)) return false;
+    for (size_t row = 0; row < 3; ++row)
+        for (size_t col = 0; col < 4; ++col)
+            matrix[row * 4 + col] = columns[col * 4 + row];
+    return true;
+}
+
+inline bool copy_pose(const native_models::EvaluatedModel& evaluated, Pose& pose) {
+    const auto& model = *pose.model;
+    if (model.bindings.empty()) {
+        WorldColumns root{};
+        native_capture::copy(root.data(), evaluated.root, sizeof(root));
+        return world_affine(root, pose.transform);
+    }
+
+    std::vector<WorldColumns> source(model.bones);
+    if (!native_capture::read_metadata(source.data(), evaluated.root, source.size() * sizeof(WorldColumns)) ||
+        !world_affine(source.front(), pose.transform)) return false;
+    pose.palette.reserve(model.bindings.size());
+    for (const auto& bind : model.bindings) {
+        Affine world{};
+        if (bind.bone >= source.size() || !world_affine(source[bind.bone], world)) return false;
+        NativeSceneLiveBone matrix{};
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 4; ++col) {
+                double value = col == 3 ? world[4 * row + 3] : 0;
+                for (size_t k = 0; k < 3; ++k)
+                    value += double(world[4 * row + k]) * bind.inverse[4 * k + col];
+                matrix.model[4 * row + col] = static_cast<float>(value);
+            }
+        if (!std::ranges::all_of(matrix.model, [](float value) { return std::isfinite(value); })) return false;
+        pose.palette.push_back(matrix);
+    }
+    return true;
+}
+
+inline std::optional<Pose> find_pose(const native_models::EvaluatedModel& evaluated, std::span<const RoomModel> models) {
+    const auto name = evaluated.name();
+    const auto model = std::ranges::lower_bound(models, name, {}, &RoomModel::name);
+    if (model == models.end() || model->name != name || model->bones != evaluated.bone_count) return std::nullopt;
+    Pose pose{&*model, evaluated.resource, {}, {}};
+    if (!copy_pose(evaluated, pose)) return std::nullopt;
+    return pose;
+}
+
+template<class T> inline bool read(T& value, U address) {
+    return native_capture::read_metadata(&value, address, sizeof(value));
+}
+
+inline const MaterialFrame* active_expression(U wrapper, U resource, const MaterialAnimation& animation) {
+    U current_resource = 0, materials = 0, header = 0, label = 0, textures = 0, views = 0;
+    uint32_t magic = 0;
+    uint16_t label_size = 0;
+    std::array<char, 8> name{};
+    std::array<U, 2> active{};
+    if (!read(current_resource, wrapper + 0xd8) || current_resource != resource ||
+        !read(materials, wrapper + 0x120) || !materials) return nullptr;
+    const U material = materials + animation.material * 0x80;
+    if (!read(header, material) || !read(magic, header) || magic != 0x54414d46 ||
+        !read(label, header + 8) || !read(label_size, label) || label_size != animation.name.size() ||
+        label_size >= name.size() || !native_capture::read_metadata(name.data(), label + 2, label_size) ||
+        std::string_view(name.data(), label_size) != animation.name ||
+        !read(textures, material + 0x50) || !read(views, material + 0x58) ||
+        !read(active[0], textures) || !read(active[1], views) || !active[0] || !active[1]) return nullptr;
+    const U archive = resource + animation.archive_offset;
+    uint64_t signature = 0;
+    if (!read(signature, archive) || signature != 0x58544e42 ||
+        !read(magic, archive + 0x20) || magic != 0x2020584e) return nullptr;
+    for (const auto& frame : animation.frames) {
+        const U info = archive + frame.texture_info;
+        std::array<U, 2> bound{};
+        if (!read(bound, info + 0x88) || bound != active) continue;
+        U directory = 0;
+        if (read(magic, info) && magic == 0x49545242 &&
+            read(directory, info + 0x68) && directory == archive + 0x20) return &frame;
+    }
+    return nullptr;
+}
+
+inline void observe(U wrapper) {
+    if (!enabled() && !field_enabled()) return;
+    const U id = native_capture::frame();
+    if (!native_capture::live::frame_window().contains(id)) return;
+    const auto evaluated = native_models::read(wrapper);
+    if (!evaluated) return;
+    auto room = enabled() ? find_pose(*evaluated, room_models) : std::nullopt;
+    auto field = field_enabled() ? find_pose(*evaluated, field_models) : std::nullopt;
+    std::array<std::optional<Pose>, no_facility> facilities;
+    if (enabled()) {
+        const auto name = evaluated->name();
+        if (name.starts_with("Idr") || name.starts_with("Npc") || name.starts_with("Ftr"))
+            for (size_t i = 0; i < facilities.size(); ++i)
+                facilities[i] = find_pose(*evaluated, facility_catalogs[i].models);
+    }
+    if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
+        return;
+
+    std::lock_guard guard(lock);
+    auto& frame = frames[id % frames.size()];
+    if (frame.id != UINT64_MAX && frame.id > id) return;
+    if (frame.id != id) {
+        frame.id = id;
+        frame.floor = false;
+        frame.facility = no_facility;
+        frame.conflicting_facilities = false;
+        frame.poses.clear();
+        frame.field_poses.clear();
+        for (auto& poses : frame.facility_poses) poses.clear();
+    }
+    if (room) {
+        frame.floor |= evaluated->name().starts_with("RoomMdlFloor");
+        frame.poses.insert_or_assign(wrapper, std::move(*room));
+    }
+    if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
+    for (size_t i = 0; i < facilities.size(); ++i) {
+        if (!facilities[i]) continue;
+        if (evaluated->name() == facility_catalogs[i].shell) {
+            frame.conflicting_facilities |= frame.facility != no_facility && frame.facility != i;
+            frame.facility = i;
+        }
+        frame.facility_poses[i].insert_or_assign(wrapper, std::move(*facilities[i]));
+    }
+}
+
+inline bool has_room(U id) {
+    std::lock_guard guard(lock);
+    const auto& frame = frames[id % frames.size()];
+    return frame.id == id && frame.interior();
+}
+
+struct RoomCounts {
+    size_t objects{}, skinned_meshes{};
+    std::string_view facility;
+};
+
+inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
+                         std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
+    std::array<float, 3> eye{};
+    if (view)
+        for (size_t col = 0; col < 3; ++col)
+            for (size_t row = 0; row < 3; ++row)
+                eye[col] -= (*view)[row * 4 + col] * (*view)[row * 4 + 3];
+    std::lock_guard guard(lock);
+    const auto& frame = frames[id % frames.size()];
+    if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
+    const auto original_instances = instances.size(), original_offsets = palette_offsets.size(), original_bones = bones.size();
+    const auto restore = [&] {
+        instances.resize(original_instances);
+        palette_offsets.resize(original_offsets);
+        bones.resize(original_bones);
+        return RoomCounts{};
+    };
+    RoomCounts count;
+    const auto* poses = &frame.field_poses;
+    if (view) {
+        poses = &frame.poses;
+        if (frame.facility != no_facility) {
+            poses = &frame.facility_poses[frame.facility];
+            count.facility = facility_catalogs[frame.facility].shell;
+        }
+    }
+    for (const auto& [wrapper, pose] : *poses) {
+        const auto& [model, resource, transform, palette] = pose;
+        const float side = transform[2] * (eye[0] - transform[3]) + transform[6] * (eye[1] - transform[7])
+                         + transform[10] * (eye[2] - transform[11]);
+        const auto visible = view && side < 0 ? (model->wall ? 0 : std::min(model->count, model->wall_start)) : model->count;
+        if (!visible) continue;
+        if (visible > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size()) return restore();
+        if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+        ++count.objects;
+        uint32_t palette_offset = UINT32_MAX;
+        for (uint32_t i = 0; i < visible; ++i) {
+            const bool skinned = !model->skin_meshes.empty() && model->skin_meshes[i];
+            if (skinned && palette_offset == UINT32_MAX) {
+                if (palette.size() > UINT32_MAX - bones.size()) return restore();
+                palette_offset = static_cast<uint32_t>(bones.size());
+                bones.insert(bones.end(), palette.begin(), palette.end());
+            }
+            uint32_t mesh = model->mesh + i;
+            for (const auto& animation : model->expressions) {
+                if (animation.section != i) continue;
+                const auto* frame = active_expression(wrapper, resource, animation);
+                if (frame) mesh = frame->mesh;
+                static const bool trace = std::getenv("NX_NATIVE_SCENE_NPC_TRACE") != nullptr;
+                if (trace)
+                    std::fprintf(stderr, "native npc face %llu %.*s %.*s %u %u\n",
+                                 static_cast<unsigned long long>(id), int(model->name.size()), model->name.data(),
+                                 int(animation.name.size()), animation.name.data(), mesh, frame ? frame->texture_info : 0);
+            }
+            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(skinned ? identity : transform, instance.model);
+            instances.push_back(instance);
+            palette_offsets.push_back(skinned ? palette_offset : UINT32_MAX);
+            count.skinned_meshes += skinned;
+        }
+    }
+    return count;
+}
+}

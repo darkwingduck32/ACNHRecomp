@@ -135,6 +135,14 @@ inline std::optional<size_t> cell_at(float x, float z, float center) {
 }
 
 #ifdef NX_LIVE_FENCE_CATALOG
+inline bool fences_enabled() {
+    static const bool enabled = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_FENCES");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return enabled;
+}
+
 struct FencePlacement {
     const native_foreground_live::FenceItem* item{};
     uint32_t facing{};
@@ -312,7 +320,7 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
         ++result.roads;
     }
 #ifdef NX_LIVE_FENCE_CATALOG
-    if (foliage) result.fences = append_fences(frame, cache, instances, *foliage);
+    if (foliage && fences_enabled()) result.fences = append_fences(frame, cache, instances, *foliage);
 #endif
     return result;
 }

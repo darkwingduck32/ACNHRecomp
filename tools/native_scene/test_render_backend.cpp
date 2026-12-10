@@ -543,6 +543,44 @@ void test_streamed_rigid_geometry() {
             "streamed animation did not apply the current palette across geometry batches");
 }
 
+void test_streamed_foliage() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
+    };
+    const Mesh ground{{{-.9f, 0, -.9f}, {.9f, 0, -.9f}, {-.9f, 0, .9f}, {.9f, 0, .9f}},
+                      {0, 1, 2, 1, 3, 2}};
+    Mesh leaf{{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
+              {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}};
+    leaf.alpha_cutoff = .5f;
+    leaf.foliage = native_scene::FoliageTextures{0, 1, 2};
+    const std::vector<Texture> textures{
+        {1, 1, {192, 192, 192, 255}},
+        {1, 2, {85, 190, 51, 255, 208, 81, 31, 255}, true, true, true},
+        {2, 1, {0, 0, 0, 255, 255, 255, 255, 255}},
+    };
+    const std::array meshes{ground, leaf};
+    const Texture resident{1, 1, {0, 0, 255, 255}};
+    OffscreenRenderer baked(128, 96, meshes, textures, {.shadows = true});
+    OffscreenRenderer streamed(128, 96, std::span(&ground, 1), std::span(&resident, 1), {.shadows = true});
+    native_scene::Scene asset;
+    asset.meshes = {leaf};
+    asset.textures = textures;
+    require(streamed.register_asset(asset) == 1, "invalid streamed foliage mesh index");
+    auto instances = std::array{place(0, {180, 180, 180, 255}, 0, 0), place(1, {255, 255, 255, 255}, 0, 0)};
+    instances[1].foliage_v = .125f;
+    const native_scene::OutdoorLighting light{
+        {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, 3, 1,
+    };
+    const auto expected = baked.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    const auto uploaded = streamed.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    require(uploaded.rgba == expected.rgba && uploaded.report.shadow_draws == 2,
+            "streamed foliage changed the gradient, opacity test or cast shadow");
+    instances[1].foliage_v = .875f;
+    const auto changed = streamed.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    require(changed.rgba != uploaded.rgba && changed.rgba == baked.render(top_down, instances, {}, {}, {}, {}, {}, light).rgba,
+            "streamed foliage ignored the current atlas row");
+}
+
 void test_viewer_status_cards() {
     constexpr std::uint32_t width = 640, height = 360;
     constexpr uint32_t atlas_slot = 129;
@@ -592,6 +630,7 @@ int main() {
         test_directional_shadows();
 #ifdef _WIN32
         test_streamed_rigid_geometry();
+        test_streamed_foliage();
         test_viewer_status_cards();
 #endif
         std::cout << "Native Vulkan backend rendered flat, textured, curved, and skinned frames with fenced reuse\n";

@@ -63,10 +63,10 @@ def decode_world(romfs, manifest, ids, cache, untiler):
     directory = (romfs / 'Model').resolve()
     cache.mkdir(parents=True, exist_ok=True)
     archives, assets, texture_maps, materials = {}, {}, {}, {}
-    hits = 0
-    for index in ids:
-        recipe = recipes[index]
-        names = {recipe['archive'], *(reference[0] for reference in (recipe['color'], recipe['opacity']) if reference)}
+
+    def cache_key(recipe):
+        sources = (recipe.get('color'), recipe.get('opacity'), recipe.get('gradient'))
+        names = {recipe['archive'], *(source[0] for source in sources if source)}
         digest = sha256(b'ACNH streamed model mesh v1\0' + json.dumps(recipe, sort_keys=True).encode('ascii'))
         for name in sorted(names):
             if not NAME.fullmatch(name):
@@ -78,14 +78,29 @@ def decode_world(romfs, manifest, ids, cache, untiler):
                 with path.open('rb') as source:
                     archives[path] = file_digest(source, 'sha256').digest()
             digest.update(archives[path])
-        key = digest.hexdigest()
-        result = cache / ('world-' + key + '.nxs')
-        if result.is_file():
-            hits += 1
-        else:
-            write_snapshot(result, decode_world_asset(recipe, directory, untiler, assets, texture_maps, materials))
+        return digest.hexdigest()
+
+    hits = writes = 0
+    foreground = set()
+    for index in ids:
+        recipe = recipes[index]
+        try:
+            key = cache_key(recipe)
+            result = cache / ('world-' + key + '.nxs')
+            if result.is_file():
+                hits += 1
+            else:
+                write_snapshot(result, decode_world_asset(recipe, directory, untiler, assets, texture_maps, materials))
+                writes += 1
+            if recipe.get('foreground'):
+                foreground.add(recipe['model'])
+        except (OSError, ValueError) as error:
+            print(f'live world model unavailable {index} {recipe["model"]}: {error}', flush=True)
+            key = '-'
         yield index, key
-    print(f'live world models cache hits={hits} decoded={len(ids) - hits}', flush=True)
+    print(f'live world models cache hits={hits} decoded={writes}', flush=True)
+    if foreground:
+        print('live foreground models ' + ' '.join(sorted(foreground)), flush=True)
 
 
 def main():

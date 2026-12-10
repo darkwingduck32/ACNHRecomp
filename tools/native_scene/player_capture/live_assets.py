@@ -233,6 +233,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     clock_metadata = {}
     minimap_metadata = {}
     foreground_metadata = {}
+    foreground_recipes = {}
     room_metadata = {}
     field_metadata = {}
     road_metadata = {}
@@ -287,7 +288,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         house_metadata = dict(house=house, house_fingerprint=outside_fingerprint(house_from))
     if foreground:
         scene, objects = foreground_assets.append_foreground_catalog(scene, romfs, untiler,
-                                                                     keep_mature_oak=oak_canopy is not None)
+                                                                     keep_mature_oak=oak_canopy is not None,
+                                                                     stream=stream_world)
+        foreground_recipes = objects.pop('recipes', {})
         (output / 'live_foreground_catalog.h').write_text(foreground_assets.cpp_catalog(objects), encoding='ascii')
         foreground_metadata = dict(foreground=objects)
     if room_from is not None:
@@ -371,8 +374,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         scene = replace(scene, meshes=tuple(slots))
     if stream_world:
         recipes = world_recipes(scene, room_metadata.get('room'), field_metadata.get('field_models'), facilities.values())
+        recipes.update(foreground_recipes)
         if not recipes:
-            raise ValueError('streamed world models require room, field or facility metadata')
+            raise ValueError('streamed world models require foreground, room, field or facility metadata')
         world_manifest = write_world_recipes(recipes, output)
     write_snapshot(snapshot, scene)
     digest = sha256(snapshot.read_bytes()).hexdigest()

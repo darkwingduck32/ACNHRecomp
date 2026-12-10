@@ -68,6 +68,8 @@ For standard Island Designer paths, omit `--roads` from the bootstrap and launch
 
 ## Room, facility, and outdoor models
 
-Generate the bootstrap with `--stream-world-models` alongside the room, facility or field metadata you want to use. This retains section, material and skeleton identifiers. Evaluated draws request the needed sections, including NPC expression changes. The viewer loads their geometry, color and opacity from the game archives. It retains them in Vulkan memory during play and reuses decoded sections on later launches when the source archives match.
+Generate the bootstrap with `--stream-world-models` alongside the room, facility or field metadata you want to use. This retains section, material and skeleton identifiers. Evaluated models request the needed sections, including NPC expression changes. The viewer loads their geometry, color and opacity from the game archives. It retains them in Vulkan memory during play and reuses decoded sections on later launches when the source archives match.
+
+Combine `--foreground` with `--stream-world-models` to load supported plants and stones when their item placements appear. The foreground pass uses the existing foliage atlas rows and the authored gradient and opacity maps, including the opacity test in the directional shadow pass.
 
 Use `--live-field-props` with `--asset-untiler` to stream additional rigid structures and props when the game opens their archive and evaluates their model. The source publishes each model's transform. The viewer requests opaque, masked and supported translucent sections from that archive.

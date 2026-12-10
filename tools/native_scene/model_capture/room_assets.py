@@ -16,9 +16,9 @@ from ..house_capture.door import world_matrix
 from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snapshot
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
+from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .materials import is_alpha_blend
 from .skin import IDENTITY, matrix_bindings, vertex_influences
-from .stream_world_assets import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .visibility import section_visibility
 
 

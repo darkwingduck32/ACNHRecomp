@@ -5,7 +5,7 @@ import re
 from tools.maxwell.bntx import parse_bntx
 
 from ..albedo import decode_albedo
-from .stream_world_assets import PLACEHOLDER_TEXTURE
+from .asset_recipe import PLACEHOLDER_TEXTURE
 
 
 def append_expression(asset, model, material, material_index, part, base_mesh, meshes, textures, texels, untiler,

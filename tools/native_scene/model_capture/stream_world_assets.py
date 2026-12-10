@@ -5,28 +5,10 @@ from tools.maxwell.bntx import find_textures
 
 from ..albedo import decode_albedo
 from ..bfres_geometry import _Bfres, _resource_member
-from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture
+from ..snapshot import FoliageTextures, Instance, Mesh, Scene, SkinInfluence, Texture
 from ..tree_capture.canopy import _untile_base
-from ..tree_capture.foreground_assets import SUFFIX
+from ..tree_capture.foreground_assets import SUFFIX, decode_foreground_texture
 from .skin import IDENTITY, matrix_bindings, vertex_influences
-
-
-PLACEHOLDER_TEXTURE = Texture(1, 1, b'\xff\xff\xff\xff')
-PLACEHOLDER_POSITIONS = ((0, 0, 0),) * 3
-PLACEHOLDER_UVS = ((0, 0),) * 3
-PLACEHOLDER_SKIN = (SkinInfluence((0, 0, 0, 0), (255, 0, 0, 0)),) * 3
-
-
-def section_geometry(asset, name, section, shape, textured, stream):
-    if stream:
-        meshes = asset.u64(shape + 24)
-        asset.extent(meshes, 56, 'mesh table')
-        indices = asset.u32(meshes + 44)
-        if not indices or indices % 3:
-            raise ValueError('incomplete triangle list')
-        return PLACEHOLDER_POSITIONS, (0, 1, 2), PLACEHOLDER_UVS if textured else (), indices // 3
-    geometry = asset.decode(name, section, 0, with_texcoords=textured)
-    return geometry.positions, geometry.indices, geometry.texcoords, len(geometry.indices) // 3
 
 
 def world_recipes(scene, room, field, facilities):
@@ -91,22 +73,35 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
     shape = asset.named_record(asset.u64(model+40), asset.u16(model+106), 96, b'FSHP', recipe['shape'])
     color = recipe.get('color')
     opacity = recipe.get('opacity')
+    gradient = recipe.get('gradient')
     if opacity and not color:
         raise ValueError('a streamed model mask requires a color map')
-    texture = None
+    textures = ()
+    foliage = None
     if color:
-        material = tuple(color), tuple(opacity or ())
+        material = bool(recipe.get('foreground')), tuple(color), tuple(opacity or ()), tuple(gradient or ())
         if material not in materials:
-            rgba = decode_albedo(source(color), untiler)
-            if opacity:
-                image = _untile_base(source(opacity), untiler).convert('L')
-                albedo = Image.frombytes('RGBA', (rgba.width, rgba.height), rgba.rgba)
-                albedo = albedo.resize(image.size, Image.Resampling.BILINEAR)
-                albedo.putalpha(image)
-                rgba = Texture(*image.size, albedo.tobytes())
-            materials[material] = rgba
-        texture = materials[material]
-    geometry = asset.decode(name, recipe['shape'], 0, with_texcoords=texture is not None)
+            if gradient:
+                gray = decode_foreground_texture(source(color), untiler)
+                grade = decode_foreground_texture(source(gradient), untiler, gradient=True)
+                mask = (decode_foreground_texture(source(opacity), untiler),) if opacity else ()
+                materials[material] = (gray, grade, *mask)
+            elif recipe.get('foreground'):
+                mask = source(opacity) if opacity else None
+                materials[material] = (decode_foreground_texture(source(color), untiler, mask=mask),)
+            else:
+                rgba = decode_albedo(source(color), untiler)
+                if opacity:
+                    image = _untile_base(source(opacity), untiler).convert('L')
+                    albedo = Image.frombytes('RGBA', (rgba.width, rgba.height), rgba.rgba)
+                    albedo = albedo.resize(image.size, Image.Resampling.BILINEAR)
+                    albedo.putalpha(image)
+                    rgba = Texture(*image.size, albedo.tobytes())
+                materials[material] = (rgba,)
+        textures = materials[material]
+        if gradient:
+            foliage = FoliageTextures(0, 1, 2 if opacity else None)
+    geometry = asset.decode(name, recipe['shape'], 0, with_texcoords=bool(textures))
     skin = ()
     joints = recipe['joints']
     if joints:
@@ -120,9 +115,9 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
             if slot is None:
                 raise ValueError('streamed model rigid attachment differs from its authored matrix slot')
             skin = (SkinInfluence((slot, 0, 0, 0), (255, 0, 0, 0)),) * len(geometry.positions)
-    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0 if texture else None,
-                recipe['cutoff'], skin=skin, joint_count=joints, alpha_blend=recipe['blend'])
-    instance = Instance(0, (1, 1, 1, 1), IDENTITY, 0 if joints else None)
+    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0 if textures and not foliage else None,
+                recipe['cutoff'], skin=skin, joint_count=joints, foliage=foliage, alpha_blend=recipe['blend'])
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY, 0 if joints else None, 0.5 if foliage else None)
     camera = (*IDENTITY, 0, 0, 0, 1)
-    return Scene(1, 1, camera, (mesh,), (instance,), (texture,) if texture else (),
+    return Scene(1, 1, camera, (mesh,), (instance,), textures,
                  bone_palette=(IDENTITY,)*joints)

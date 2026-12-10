@@ -9,11 +9,11 @@ from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..snapshot import Mesh, SkinInfluence, Texture
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
+from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .materials import is_alpha_blend
 from .npc_expressions import append_expression
 from .room_assets import placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
-from .stream_world_assets import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .visibility import section_visibility
 
 

@@ -4,9 +4,10 @@ from struct import unpack_from
 
 from tools.maxwell.bntx import parse_bntx
 
-from ..albedo import load_albedo
+from ..albedo import decode_albedo
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..snapshot import FoliageTextures, Mesh, Texture
+from ..model_capture.asset_recipe import PLACEHOLDER_TEXTURE, section_geometry
 from .canopy import _assignments, _dictionary_names, _untile_base, render_info
 from .selection import _ROOT, foreground_labels
 
@@ -43,9 +44,22 @@ def sections(asset, name, *, include_skin=False, include_attachments=False):
         yield section, shape, material, assign
 
 
-def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True):
+def decode_foreground_texture(source, untiler, *, gradient=False, mask=None):
     from PIL import Image
 
+    if source.format == 0x1a06:
+        albedo = decode_albedo(source, untiler)
+        image = Image.frombytes('RGBA', (albedo.width, albedo.height), albedo.rgba)
+    else:
+        image = _untile_base(source, untiler).convert('RGBA')
+    if mask:
+        opacity = _untile_base(mask, untiler).convert('L')
+        image = image.resize(opacity.size, Image.Resampling.BILINEAR)
+        image.putalpha(opacity)
+    return Texture(image.width, image.height, image.tobytes(), srgb=gradient, clamp=gradient, repeat_v=gradient)
+
+
+def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, stream=False):
     labels = foreground_labels(romfs)
     candidates = {name.casefold(): item_id for item_id, name in labels.items()
                   if name.startswith(('Plt', 'Stone', 'Fence')) and (not keep_mature_oak or item_id != 60000)}
@@ -53,6 +67,7 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True):
     meshes = list(scene.meshes)
     entries = {}
     skipped = {}
+    recipes = {}
     archives = sorted({path for pattern in ('Plt*', 'Stone*', 'Fence*')
                        for path in (romfs / 'Model').glob(pattern + SUFFIX)
                        if not path.name.removesuffix(SUFFIX).endswith(('Anim', 'Snow', 'Sakura'))})
@@ -67,22 +82,18 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True):
             continue
         source = {entry.name: entry for entry in parse_bntx(asset.data, bntx)}
         slots = {}
+        archive = path.name.removesuffix(SUFFIX)
 
         def add(name, *, gradient=False, mask=None):
             key = name, gradient, mask
             if key not in slots:
-                if source[name].format == 0x1a06:
-                    albedo = load_albedo(path, name, untiler)
-                    image = Image.frombytes('RGBA', (albedo.width, albedo.height), albedo.rgba)
+                if stream:
+                    texture = replace(PLACEHOLDER_TEXTURE, srgb=gradient, clamp=gradient, repeat_v=gradient)
                 else:
-                    image = _untile_base(source[name], untiler).convert('RGBA')
-                if mask:
-                    opacity = _untile_base(source[mask], untiler).convert('L')
-                    image = image.resize(opacity.size, Image.Resampling.BILINEAR)
-                    image.putalpha(opacity)
+                    texture = decode_foreground_texture(source[name], untiler, gradient=gradient,
+                                                        mask=source[mask] if mask else None)
                 slots[key] = len(textures)
-                textures.append(Texture(image.width, image.height, image.tobytes(),
-                                        srgb=gradient, clamp=gradient, repeat_v=gradient))
+                textures.append(texture)
             return slots[key]
 
         for name in matching:
@@ -109,18 +120,23 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True):
                                           cutoff != 0.5 or state.get('gsys_alpha_test_func') != 'gequal'))):
                         omitted.append(section.name)
                         continue
-                    geometry = asset.decode(name, section.name, 0, with_texcoords=True)
+                    positions, indices, uv, _ = section_geometry(asset, name, section.name, shape, True, stream)
                     use_grade = (gradient in source and source[color].format == 0x1d01 and
                                  source[gradient].format == 0x0b06)
                     if use_grade:
                         foliage = FoliageTextures(add(color), add(gradient, gradient=True),
                                                   add(opacity) if opacity else None)
-                        mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords,
+                        mesh = Mesh(positions, indices, uv,
                                     alpha_cutoff=cutoff, foliage=foliage)
                     else:
-                        mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords,
+                        mesh = Mesh(positions, indices, uv,
                                     add(color, mask=opacity), cutoff)
                     graded.append(use_grade)
+                    if stream:
+                        recipes[len(meshes)] = dict(archive=archive, model=name, shape=section.name, foreground=True,
+                                                     color=(archive, color), opacity=(archive, opacity) if opacity else None,
+                                                     gradient=(archive, gradient) if use_grade else None, cutoff=cutoff,
+                                                     blend=False, joints=0)
                     meshes.append(mesh)
             except (GeometryError, ValueError) as error:
                 omitted.append(str(error))
@@ -131,8 +147,10 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True):
                 skipped[name] = omitted or ['no supported rigid sections']
     if not entries:
         raise ValueError('no authored rigid foreground objects were decoded')
-    return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), dict(
-        first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
+    report = dict(first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
+    if stream:
+        report['recipes'] = recipes
+    return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
 
 
 def cpp_catalog(report):

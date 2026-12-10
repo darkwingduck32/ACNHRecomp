@@ -1234,14 +1234,10 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device_, &sampler, nullptr, &texture_sampler_), "vkCreateSampler");
-    if (std::ranges::any_of(textures, [](const Texture& texture) { return texture.clamp; })) {
-        sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
-    }
-    if (std::ranges::any_of(textures, [](const Texture& texture) { return texture.repeat_v; })) {
-        sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
-    }
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
+    sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
 
     const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                                1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2246,14 +2242,15 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     uint32_t vertices = 0, indices = 0;
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
+        const bool textured = mesh.texture || mesh.foliage;
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
-            (mesh.grass && !resident_materials) || mesh.foliage || !valid_water_mesh(mesh) ||
+            (mesh.grass && !resident_materials) || !valid_water_mesh(mesh) ||
             mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             (mesh.texture && *mesh.texture >= texture_limit) ||
-            (!mesh.texture && (mesh.joint_count || mesh.alpha_cutoff)) ||
-            mesh.texcoords.size() != (mesh.texture ? mesh.positions.size() : 0) ||
+            (!textured && (mesh.joint_count || mesh.alpha_cutoff)) ||
+            mesh.texcoords.size() != (textured ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
@@ -2262,8 +2259,17 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         skinned |= mesh.joint_count != 0;
         const auto texture = mesh.texture ? std::optional{(resident_materials ? 0 : first_texture) + *mesh.texture} :
                                             std::nullopt;
+        auto foliage = mesh.foliage;
+        if (foliage) {
+            if (resident_materials || texture || mesh.grass || mesh.joint_count ||
+                bool(mesh.alpha_cutoff) != bool(foliage->opacity) || !valid_foliage_textures(*foliage, asset.textures))
+                throw std::invalid_argument("invalid streamed foliage material");
+            foliage->gray += first_texture;
+            foliage->gradient += first_texture;
+            if (foliage->opacity) *foliage->opacity += first_texture;
+        }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
-                           texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, {}, mesh.water,
+                           texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
@@ -2277,7 +2283,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     }
     VkDeviceSize texture_bytes = 0;
     for (const auto& texture : asset.textures) {
-        if (texture.clamp || texture.repeat_v || texture.bc5_signed || !texture.width || !texture.height ||
+        if ((texture.repeat_v && !texture.clamp) || texture.bc5_signed || !texture.width || !texture.height ||
             texture.width > 8192 || texture.height > 8192 ||
             texture_payload_bytes(texture) != texture.rgba.size())
             throw std::invalid_argument("unsupported streamed asset texture");
@@ -2302,6 +2308,13 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         const bool skin = mesh.joint_count != 0;
         if (mesh.water != WaterSurface::none) {
             ensure_pipeline(water_, MaterialPass::water);
+        } else if (mesh.foliage) {
+            if (mesh.alpha_cutoff) {
+                ensure_pipeline(masked_foliage_, MaterialPass::masked_foliage);
+                if (options_.shadows) ensure_pipeline(shadow_masked_, MaterialPass::masked, false, true);
+            } else {
+                ensure_pipeline(foliage_, MaterialPass::foliage);
+            }
         } else if (!mesh.texture) {
             continue;
         } else if (mesh.alpha_blend) {
@@ -2328,7 +2341,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         const auto vertex = VkDeviceSize(offset.first_vertex);
         std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
                     mesh.positions.size() * sizeof(mesh.positions.front()));
-        if (mesh.texture)
+        if (mesh.texture || mesh.foliage)
             std::memcpy(data + geometry.uv_offset + vertex * sizeof(mesh.texcoords.front()), mesh.texcoords.data(),
                         mesh.texcoords.size() * sizeof(mesh.texcoords.front()));
         if (mesh.joint_count)

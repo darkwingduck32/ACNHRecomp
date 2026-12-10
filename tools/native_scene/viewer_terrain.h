@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 namespace native_scene {
@@ -30,13 +31,19 @@ public:
             size_t texture_bytes = 0;
             while (!ready_.empty()) {
                 auto& next = ready_.front();
-                const auto bytes = next.texture ? next.texture->rgba.size() : 0;
+                const auto bytes = std::accumulate(next.textures.begin(), next.textures.end(), size_t{0},
+                    [](size_t total, const Texture& texture) { return total + texture.rgba.size(); });
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
                 ready.ids.push_back(next.id);
-                if (next.texture) {
-                    next.mesh.texture = static_cast<uint32_t>(world.textures.size());
-                    world.textures.push_back(std::move(*next.texture));
+                const auto first_texture = static_cast<uint32_t>(world.textures.size());
+                if (next.mesh.texture && world_) *next.mesh.texture += first_texture;
+                if (auto& foliage = next.mesh.foliage) {
+                    foliage->gray += first_texture;
+                    foliage->gradient += first_texture;
+                    if (foliage->opacity) *foliage->opacity += first_texture;
                 }
+                world.textures.insert(world.textures.end(), std::make_move_iterator(next.textures.begin()),
+                                      std::make_move_iterator(next.textures.end()));
                 ready.meshes.push_back(std::move(next.mesh));
                 texture_bytes += bytes;
                 ready_.pop_front();
@@ -66,7 +73,7 @@ public:
 
     void resolve(TypedSceneFrame& frame) {
         std::vector<uint32_t> new_ids;
-        size_t write = 0, loaded = 0;
+        size_t write = 0, loaded = 0, foliage = 0;
         for (size_t read = 0; read < frame.instances.size(); ++read) {
             auto instance = frame.instances[read];
             if (instance.mesh < selected_.size() && selected_[instance.mesh]) {
@@ -80,6 +87,7 @@ public:
                     continue;
                 }
                 ++loaded;
+                if (!frame.foliage_v.empty() && frame.foliage_v[read] != no_foliage) ++foliage;
             }
             frame.instances[write] = instance;
             if (!frame.palette_offsets.empty()) frame.palette_offsets[write] = frame.palette_offsets[read];
@@ -100,6 +108,10 @@ public:
             reported_ = true;
             std::cout << "live " << label() << " placed frame=" << frame.id << " instances=" << loaded << std::endl;
         }
+        if (foliage && !reported_foliage_) {
+            reported_foliage_ = true;
+            std::cout << "live world foliage placed frame=" << frame.id << " instances=" << foliage << std::endl;
+        }
     }
 
 private:
@@ -111,7 +123,7 @@ private:
     struct Decoded {
         uint32_t id;
         Mesh mesh;
-        std::optional<Texture> texture;
+        std::vector<Texture> textures;
     };
 
     std::string_view label() const { return world_ ? "world models" : "terrain"; }
@@ -169,13 +181,15 @@ private:
         for (uint32_t id : ids) {
             uint32_t received{};
             std::string digest;
-            if (!(response >> received >> digest) || received != id || !frame_stream::valid_digest(digest))
-                throw std::runtime_error("terrain decoder returned the wrong mesh key");
+            if (!(response >> received >> digest) || received != id)
+                throw std::runtime_error("mesh decoder returned the wrong slot");
+            if (world_ && digest == "-") continue;
+            if (!frame_stream::valid_digest(digest)) throw std::runtime_error("mesh decoder returned an invalid key");
             auto snapshot = load_snapshot(cache_ / ((world_ ? "world-" : "terrain-") + digest + ".nxs"));
-            if (snapshot.meshes.size() != 1 || snapshot.textures.size() > 1)
+            if (snapshot.meshes.size() != 1 || snapshot.textures.size() > (world_ ? 3 : 1))
                 throw std::invalid_argument("invalid cached model geometry");
             Decoded decoded{id, std::move(snapshot.meshes.front()), {}};
-            if (world_ && !snapshot.textures.empty()) decoded.texture.emplace(std::move(snapshot.textures.front()));
+            if (world_) decoded.textures = std::move(snapshot.textures);
             ready.push_back(std::move(decoded));
         }
         return ready;
@@ -203,7 +217,7 @@ private:
     std::vector<bool> selected_;
     std::vector<uint32_t> resident_;
     std::vector<bool> requested_;
-    bool world_, reported_{};
+    bool world_, reported_{}, reported_foliage_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::vector<uint32_t> pending_;

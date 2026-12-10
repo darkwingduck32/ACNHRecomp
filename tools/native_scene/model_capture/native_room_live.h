@@ -27,6 +27,8 @@ struct MaterialAnimation {
     std::span<const MaterialFrame> frames;
 };
 
+struct SectionVisibility { uint16_t shape; bool authored; };
+
 struct RoomModel {
     std::string_view name;
     uint32_t mesh, count, bones;
@@ -35,6 +37,8 @@ struct RoomModel {
     std::span<const SkinBind> bindings;
     std::span<const uint8_t> skin_meshes;
     std::span<const MaterialAnimation> expressions{};
+    std::span<const SectionVisibility> visibility{};
+    uint16_t resource_shapes = 0;
 };
 struct FacilityCatalog {
     std::string_view shell;
@@ -142,6 +146,34 @@ inline std::optional<Pose> find_pose(const native_models::EvaluatedModel& evalua
 
 template<class T> inline bool read(T& value, U address) {
     return native_capture::read_metadata(&value, address, sizeof(value));
+}
+
+struct Visibility {
+    std::array<uint32_t, 8> shapes{};
+
+    bool visible(uint16_t shape) const {
+        return shapes[shape / 32] & (1u << (shape % 32));
+    }
+};
+
+inline std::optional<Visibility> read_visibility(U wrapper, U resource, const RoomModel& model) {
+    Visibility result;
+    std::array<U, 256> admitted{};
+    if (model.visibility.empty() || !model.resource_shapes || model.resource_shapes > admitted.size()) return {};
+    // The bone and material callbacks at 0x38d5180 and 0x38d5240 rebuild
+    // this admitted shape list. The original bounds loop reads it at 0x38d7020.
+    U current_resource = 0, list = 0;
+    uint16_t total = 0, count = 0;
+    if (!read(current_resource, wrapper + 0xd8) || current_resource != resource ||
+        !read(total, wrapper + 0x108) || total != model.resource_shapes ||
+        !read(count, wrapper + 0xb6) || count > total || !read(list, wrapper + 8) || !list ||
+        (count && !native_capture::read_metadata(admitted.data(), list, count * sizeof(U)))) return {};
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t shape = 0;
+        if (!admitted[i] || !read(shape, admitted[i] + 0x14) || shape >= total || result.visible(shape)) return {};
+        result.shapes[shape / 32] |= 1u << (shape % 32);
+    }
+    return result;
 }
 
 inline const MaterialFrame* active_expression(U wrapper, U resource, const MaterialAnimation& animation) {
@@ -262,11 +294,26 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                          + transform[10] * (eye[2] - transform[11]);
         const auto visible = view && side < 0 ? (model->wall ? 0 : std::min(model->count, model->wall_start)) : model->count;
         if (!visible) continue;
-        if (visible > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size()) return restore();
-        if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
-        ++count.objects;
+        const auto visibility = read_visibility(wrapper, resource, *model);
+        static const bool trace_visibility = std::getenv("NX_NATIVE_SCENE_VISIBILITY_TRACE") != nullptr;
+        if (trace_visibility && !model->visibility.empty() && model->name.starts_with("Npc"))
+            std::fprintf(stderr, "native shape admission %llu %.*s %llx %.4f %.4f %.4f %08x %u\n",
+                         static_cast<unsigned long long>(id), int(model->name.size()), model->name.data(),
+                         static_cast<unsigned long long>(wrapper), transform[3], transform[7], transform[11],
+                         visibility ? visibility->shapes[0] : 0, unsigned(visibility.has_value()));
+        bool published = false;
         uint32_t palette_offset = UINT32_MAX;
         for (uint32_t i = 0; i < visible; ++i) {
+            if (!model->visibility.empty()) {
+                const auto& section = model->visibility[i];
+                if (!(visibility ? visibility->visible(section.shape) : section.authored)) continue;
+            }
+            if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
+            if (!published) {
+                published = true;
+                if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+                ++count.objects;
+            }
             const bool skinned = !model->skin_meshes.empty() && model->skin_meshes[i];
             if (skinned && palette_offset == UINT32_MAX) {
                 if (palette.size() > UINT32_MAX - bones.size()) return restore();

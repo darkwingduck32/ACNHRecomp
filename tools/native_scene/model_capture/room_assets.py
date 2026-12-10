@@ -18,6 +18,7 @@ from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .materials import is_alpha_blend
 from .skin import matrix_bindings, vertex_influences
+from .visibility import section_visibility
 
 
 MODEL_NAME = re.compile(r'[a-zA-Z0-9_]{1,63}')
@@ -91,7 +92,7 @@ def opened_archives(log):
     return set(re.findall(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN\.zs,', text[start:]))
 
 
-def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False):
+def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False, model_visibility=False):
     from PIL import Image
 
     observed = {pose.name: pose.bone_count for pose in placements(capture)
@@ -191,6 +192,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
                         bindings = matrix_bindings(asset, skeleton)
                     influences = vertex_influences(asset, shape, len(bindings))
                 geom = asset.decode(name, section.name, 0, with_texcoords=color is not None)
+                rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
                 texture = add(color, opacity) if color else None
             except (GeometryError, ValueError) as error:
                 report.append(dict(shape=section.name, omitted=str(error)))
@@ -203,18 +205,20 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
                                   triangles=len(geom.indices) // 3, alpha_blend=blend)
             if color_ref and not color:
                 section_report['missing_albedo'] = color_ref
-            parts.append((wall, mesh, section_report))
+            parts.append((wall, mesh, section_report, rule))
         if parts:
             parts.sort(key=lambda part: part[0])
-            meshes.extend(mesh for _, mesh, _ in parts)
-            walls = sum(wall for wall, _, _ in parts)
+            meshes.extend(mesh for _, mesh, _, _ in parts)
+            walls = sum(wall for wall, _, _, _ in parts)
             entry = dict(first_mesh=first, mesh_count=len(parts), bones=bones, wall=walls == len(parts),
-                         sections=[*report, *(section for _, _, section in parts)])
+                         sections=[*report, *(section for _, _, section, _ in parts)])
             if 0 < walls < len(parts):
                 entry['wall_start'] = len(parts) - walls
-            skin_meshes = [int(mesh.joint_count > 0) for _, mesh, _ in parts]
+            skin_meshes = [int(mesh.joint_count > 0) for _, mesh, _, _ in parts]
             if any(skin_meshes):
                 entry.update(skin_meshes=skin_meshes, bindings=bindings)
+            if model_visibility:
+                entry.update(visibility=[rule for _, _, _, rule in parts], resource_shapes=asset.u16(model + 106))
             entries[name] = entry
         else:
             skipped[name] = report or 'no supported opaque or masked sections'
@@ -240,9 +244,10 @@ def cpp_catalog(room=None, field=None, facilities=()):
             tables.append('#define NX_LIVE_FIELD_MODEL_CATALOG 1')
         tables.append(f'inline constexpr RoomModel {category}_models[] = {{')
         for name, entry in sorted(catalog['entries'].items()):
-            suffix = ''
+            stem = f'{category}_{name}'
+            bind_name = meshes_name = animation_name = visibility_name = '{}'
             if 'skin_meshes' in entry:
-                bind_name, meshes_name = f'{category}_{name}_bind', f'{category}_{name}_skin_meshes'
+                bind_name, meshes_name = f'{stem}_bind', f'{stem}_skin_meshes'
                 definitions.append(f'inline constexpr SkinBind {bind_name}[] = {{')
                 for bone, matrix in entry['bindings']:
                     floats = ', '.join(f'{float(value).hex()}f' for value in matrix)
@@ -250,11 +255,8 @@ def cpp_catalog(room=None, field=None, facilities=()):
                 definitions.append('};')
                 flags = ', '.join(map(str, entry['skin_meshes']))
                 definitions.append(f'inline constexpr uint8_t {meshes_name}[] = {{{flags}}};')
-                suffix = f', {entry.get("wall_start", "UINT32_MAX")}, {bind_name}, {meshes_name}'
-            elif 'wall_start' in entry:
-                suffix = f', {entry["wall_start"]}'
             if animations := entry.get('expressions'):
-                animation_name = f'{category}_{name}_expressions'
+                animation_name = f'{stem}_expressions'
                 animation_rows = []
                 for animation in animations:
                     section = animation['section']
@@ -267,13 +269,16 @@ def cpp_catalog(room=None, field=None, facilities=()):
                                           f'"{animation["material"]}", {frames_name}}},')
                 definitions.extend((f'inline constexpr MaterialAnimation {animation_name}[] = {{',
                                     *animation_rows, '};'))
-                if not suffix:
-                    suffix = ', UINT32_MAX'
-                if 'skin_meshes' not in entry:
-                    suffix += ', {}, {}'
-                suffix += f', {animation_name}'
+            if visibility := entry.get('visibility'):
+                visibility_name = f'{stem}_visibility'
+                definitions.append(f'inline constexpr SectionVisibility {visibility_name}[] = {{')
+                for rule in visibility:
+                    definitions.append(f'    {{{rule["shape"]}, {str(rule["authored"]).lower()}}},')
+                definitions.append('};')
             tables.append(f'    {{"{name}", {entry["first_mesh"]}, {entry["mesh_count"]}, '
-                          f'{entry["bones"]}, {str(entry["wall"]).lower()}{suffix}}},')
+                          f'{entry["bones"]}, {str(entry["wall"]).lower()}, {entry.get("wall_start", "UINT32_MAX")}, '
+                          f'{bind_name}, {meshes_name}, {animation_name}, {visibility_name}, '
+                          f'{entry.get("resource_shapes", 0)}}},')
         tables.append('};')
     if interiors:
         tables.append('#define NX_LIVE_FACILITY_CATALOGS 1')

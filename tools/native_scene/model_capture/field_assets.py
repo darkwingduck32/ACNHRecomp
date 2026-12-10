@@ -13,6 +13,7 @@ from .materials import is_alpha_blend
 from .npc_expressions import append_expression
 from .room_assets import placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
+from .visibility import section_visibility
 
 
 FAMILIES = ('Strc', 'Bridge', 'Slope', 'Plaza', 'EvtobjBbs', 'EvtobjLamp', 'Ftr', 'Npc')
@@ -25,7 +26,8 @@ ARCHIVE_OPEN = re.compile(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN
 NPC_GARMENT = re.compile(r'NpcSp(Tops|Bottoms)([A-Z][a-z]{2})([A-Za-z0-9]+)')
 
 
-def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False, expression_texels=None):
+def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False, expression_texels=None,
+                        model_visibility=False):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -122,12 +124,14 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
             continue
 
         sections, parts, facial_materials = [], [], []
+        visibility = []
         bindings = []
         source_bindings = None
         for section in asset.sections(name):
             if (not section.mesh_count or section.material in HIDDEN_MATERIALS or
                     (facility and section.material in FACILITY_MAP_MATERIALS) or
-                    (section.material == 'mBeak' and section.name.startswith(('FaceBad', 'FaceGood')))):
+                    (not model_visibility and section.material == 'mBeak' and
+                     section.name.startswith(('FaceBad', 'FaceGood')))):
                 continue
             shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96,
                                        b'FSHP', section.name)
@@ -177,6 +181,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                     skin = (weight,) * len(geometry.positions)
                 color_source = color_archive, color
                 mask_source = (mask_archive, mask) if mask_archive else None
+                rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
                 texture = add_texture(color_source, mask_source)
                 if (expression_texels is not None and name.startswith('Npc') and not mask_source and
                         color_source == (owner, f'{section.material}_Alb.0')):
@@ -186,6 +191,8 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 sections.append(dict(shape=section.name, color=color_source, opacity=mask_source,
                                      triangles=len(geometry.indices) // 3, posed=bool(skin),
                                      alpha_blend=blend))
+                if rule is not None:
+                    visibility.append(rule)
             except (OSError, ValueError) as error:
                 sections.append(dict(shape=section.name, omitted=str(error)))
         if parts:
@@ -194,6 +201,8 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                          outdoor=not facility, sections=sections)
             if any(flags):
                 entry.update(skin_meshes=flags, bindings=bindings)
+            if visibility:
+                entry.update(visibility=visibility, resource_shapes=asset.u16(model + 106))
             entries[name] = entry
             meshes.extend(replace(mesh, joint_count=len(bindings)) if mesh.skin else mesh for mesh in parts)
             animations = []

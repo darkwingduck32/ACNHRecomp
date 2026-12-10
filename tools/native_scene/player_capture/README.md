@@ -98,6 +98,12 @@ Pass `--npc-expressions` with an outdoor model or facility capture to catalog th
 
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
+## Evaluated shape visibility
+
+Pass `--model-visibility` with outdoor, facility, or room model captures to use the evaluated model's admitted shape list. The collector matches each catalog section by its authored shape index before emitting a typed instance. It uses the authored visibility flags when the live list cannot be qualified.
+
+The desktop walk captured `FaceBad`, `FaceGood`, and `FaceNothing` on two independently animated NPC models. A controlled run also selected each beak through the game's bone visibility setter. The native viewer used the NPC's existing skinning palette for every selected beak. [Frame verification](../../../private/native-room-route/proof/native-model-admission/native-present-native-model-admission-day.json) · [Same-pose comparison](../../../private/native-room-route/proof/native-model-admission/beak-render-comparison.json)
+
 ## Live equipment variants
 
 Pass `--equipment-from <scene.raw>` to the resident catalog builder to add supported caps, tops and bottoms from an additional resident capture. The capture ties each model and item to its resident equipment slot. The builder loads the corresponding authored textures and skeleton. Repeat the option to include multiple outfits in one catalog.

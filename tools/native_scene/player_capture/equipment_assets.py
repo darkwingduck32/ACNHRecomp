@@ -91,16 +91,22 @@ def load_equipment_asset(equipment, romfs, untiler):
     if len(part.bones) != part.bone_count:
         raise ValueError('equipment requires a complete observed skeleton')
 
-    material = MATERIAL[equipment.kind]
+    if equipment.kind == 'cap' and (part.bone_count != 1 or part.bones[0] != equipment.assembly.world):
+        raise ValueError('cap model or world transform differs from its equipment assembly')
+    return load_worn_model(romfs, untiler, equipment.kind, part.name, item_id, part.bone_count)
+
+
+def load_worn_model(romfs, untiler, kind, name, item_id, bone_count):
+    """Decode the supported garment identified by the live model and item."""
+    material = MATERIAL[kind]
     directory = romfs / 'Model'
-    name = part.name
     resource = item_asset_name(romfs, item_id)
     archive = directory / f'{name}.Nin_NX_NVN.zs'
     maps = directory / f'{resource}.Nin_NX_NVN.zs'
     color = material + '_Alb'
-    if equipment.kind == 'cap':
-        if (resource != name or part.bone_count != 1 or part.bones[0] != equipment.assembly.world):
-            raise ValueError('cap model or world transform differs from its equipment assembly')
+    if kind == 'cap':
+        if resource != name or bone_count != 1:
+            raise ValueError('cap model differs from its equipped item')
         shape, geometry = _rigid_geometry(archive, name, material)
         if color not in geometry.texture_names:
             raise GeometryError('cap does not reference an authored color map')
@@ -111,7 +117,7 @@ def load_equipment_asset(equipment, romfs, untiler):
     model = asset.model(name)
     skeleton = asset.u64(model + 24)
     bindings = matrix_bindings(asset, skeleton)
-    if asset.u16(skeleton + 56) != part.bone_count or len(bindings) > 30 or part.bone_count > 46:
+    if asset.u16(skeleton + 56) != bone_count or len(bindings) > 30 or bone_count > 46:
         raise GeometryError('equipment skeleton differs from the observed or supported layout')
     section, = (s for s in asset.sections(name) if s.material == material)
     if section.mesh_count != 1:

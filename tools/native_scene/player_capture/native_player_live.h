@@ -251,11 +251,18 @@ inline void observe(U frame, uint32_t part, const Owner& owner, U model, U base)
     slot.observed |= mask;
 }
 
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+inline void observe_clothing_root(U frame, U assembly, U base, U type);
+#endif
+
 inline void observe_root(U component, U body, U assembly, U base) {
     if (!enabled() || !component || !body || !assembly) return;
     const U frame = native_capture::frame();
     if (!native_capture::live::frame_window().contains(frame)) return;
     const U type = value_at<U>(value_at<U>(component, 0x48)) - base;
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    observe_clothing_root(frame, assembly, base, type);
+#endif
     for (uint32_t part = 0; part < part_count; ++part) {
         const auto& spec = actor_parts[part];
         if (type != spec.type || spec.evaluated_rigid_bone >= 0 || (spec.slot && !spec.bind.empty())) continue;
@@ -266,47 +273,81 @@ inline void observe_root(U component, U body, U assembly, U base) {
     }
 }
 
-#ifdef NX_LIVE_ASSET_TOOLS
-inline bool live_tools() {
-    static const bool requested = [] {
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+using AssetKind = native_scene::asset_channel::Kind;
+
+struct EquippedSlot {
+    U offset;
+    std::string_view category, model_prefix;
+    AssetKind kind;
+    U primary_type{}, secondary_type{};
+};
+
+inline constexpr std::array equipped_slots{
+    EquippedSlot{held_tool_slot, "Tool", "Tool", AssetKind::held_tool},
+    EquippedSlot{0xbdd0, "cap", "Cap", AssetKind::clothing, 0x4984ad8},
+    EquippedSlot{0xbde8, "tops", "PlayerTops", AssetKind::clothing, 0x4985068, 0x4974ca0},
+    EquippedSlot{0xbdf0, "bottoms", "PlayerBottoms", AssetKind::clothing, 0x49849c8},
+};
+
+inline bool streamed(const EquippedSlot& slot) {
+    static const bool tools = [] {
         const auto* value = std::getenv("NX_NATIVE_SCENE_HELD_TOOLS");
-        return value && std::string_view(value) == "1" && native_furniture_source::enabled();
+        return value && std::string_view(value) == "1";
     }();
-    return requested;
+    static const bool clothing = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_CLOTHING");
+        return value && std::string_view(value) == "1";
+    }();
+    return native_furniture_source::enabled() && (slot.kind == AssetKind::held_tool ? tools : clothing);
 }
 
-struct ToolPose {
+inline bool matches(std::string_view name, const EquippedSlot& slot) {
+    return name.starts_with(slot.model_prefix) || (slot.kind == AssetKind::held_tool && name == "Main");
+}
+
+struct EquipmentPose {
     U frame{};
-    U model{};
+    U model{}, type{};
     uint32_t item{};
     uint16_t count{};
     Owner owner;
     std::array<Matrix, 46> world;
-    bool operator==(const ToolPose&) const = default;
+    bool operator==(const EquipmentPose&) const = default;
 };
 
-inline std::array<ToolPose, 3> tool_poses;
-inline std::array<U, 3> tool_conflicts{UINT64_MAX, UINT64_MAX, UINT64_MAX};
+struct EquipmentLane {
+    U conflict = UINT64_MAX;
+    EquipmentPose pose{};
+};
 
-inline uint32_t held_item(U base) {
+inline std::array<std::array<EquipmentLane, equipped_slots.size()>, 3> equipped_poses;
+
+inline std::pair<U, uint32_t> equipped_item(U base, const EquippedSlot& slot) {
     const auto [table, resident, handle] = resident_zero(base);
     const U component = value_at<U>(resident, 0x60);
-    if (!component) return 0;
-    const U actor = live_actor(table, equipment_handle(component, held_tool_slot));
+    if (!component) return {};
+    const U actor = live_actor(table, equipment_handle(component, slot.offset));
     const auto item = value_at<uint32_t>(value_at<U>(actor, 0x228));
-    return item <= 0xffffu ? item : 0;
+    if (!item || item > 0xffffu) return {};
+    if (slot.kind == AssetKind::held_tool) return {0, item};
+    const U type = value_at<U>(actor) - base;
+    return type == slot.primary_type || (slot.secondary_type && type == slot.secondary_type) ?
+        std::pair{type, item} : std::pair<U, uint32_t>{};
 }
 
-inline void observe_tool(U frame, U model, U base, std::string_view name) {
-    if (!live_tools() || !(name == "Main" || name.starts_with("Tool"))) return;
-    const uint32_t item = held_item(base);
+inline void observe_streamed_equipment(U frame, U model, U base, std::string_view name, size_t index) {
+    const auto& slot = equipped_slots[index];
+    if (!streamed(slot) || !matches(name, slot)) return;
+    const auto [type, item] = equipped_item(base, slot);
     if (!item) return;
-    const PartSpec spec{.name = name, .slot = held_tool_slot, .item_id = item};
+    const PartSpec spec{.name = name, .type = type, .slot = slot.offset, .item_id = item};
     const auto owner = owner_for(base, spec);
     const U skeleton = value_at<U>(model, 0x110);
-    ToolPose fresh{};
+    EquipmentPose fresh{};
     fresh.frame = frame;
     fresh.model = model;
+    fresh.type = type;
     fresh.item = item;
     fresh.count = value_at<uint16_t>(skeleton, 0x50);
     fresh.owner = owner;
@@ -325,44 +366,63 @@ inline void observe_tool(U frame, U model, U base, std::string_view name) {
     }
     if (native_capture::frame() != frame || owner_for(base, spec) != owner) return;
     std::lock_guard guard(poses_lock);
-    auto& stored = tool_poses[frame % tool_poses.size()];
-    if (stored.frame > frame) return;
-    if (stored.frame == frame && stored != fresh) {
-        tool_conflicts[frame % tool_poses.size()] = frame;
+    auto& lane = equipped_poses[frame % equipped_poses.size()][index];
+    if (lane.pose.frame > frame) return;
+    if (lane.pose.frame == frame && lane.pose != fresh) {
+        lane.conflict = frame;
         return;
     }
-    stored = fresh;
+    lane.pose = fresh;
 }
 
-inline void append_tool(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
-                        std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
-    if (!live_tools() || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return;
-    ToolPose pose;
+inline void observe_clothing_root(U frame, U assembly, U base, U type) {
+    for (size_t index = 1; index < equipped_slots.size(); ++index) {
+        const auto& slot = equipped_slots[index];
+        if (slot.category != "cap" || !streamed(slot) || type != slot.primary_type) continue;
+        const auto count = value_at<int32_t>(assembly, 0x30);
+        const auto entries = value_at<U>(assembly, 0x38);
+        if (!entries || count < 1 || count > 32) return;
+        for (int32_t part = 0; part < count; ++part) {
+            const U model = value_at<U>(value_at<U>(entries, 8 * part));
+            const auto name = model_name(model);
+            if (matches(name.view(), slot)) observe_streamed_equipment(frame, model, base, name.view(), index);
+        }
+    }
+}
+
+inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
+                             std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
+    std::array<EquipmentLane, equipped_slots.size()> lanes;
     {
         std::lock_guard guard(poses_lock);
-        const auto lane = frame % tool_poses.size();
-        if (tool_poses[lane].frame != frame || tool_conflicts[lane] == frame) return;
-        pose = tool_poses[lane];
+        lanes = equipped_poses[frame % equipped_poses.size()];
     }
-    const auto name = model_name(pose.model);
-    const PartSpec spec{.name = name.view(), .slot = held_tool_slot, .item_id = pose.item};
-    if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
-        return;
-    const auto reference = native_furniture_source::tool_reference(name.view(), pose.item, pose.count);
-    if (!reference || pose.count > UINT32_MAX - bones.size()) return;
-    NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
-    std::ranges::copy(identity, instance.model);
-    instances.push_back(instance);
-    palette_offsets.push_back(static_cast<uint32_t>(bones.size()));
-    for (size_t i = 0; i < pose.count; ++i)
-        std::ranges::copy(pose.world[i], bones.emplace_back().model);
-    static const bool trace = std::getenv("NX_NATIVE_SCENE_TOOL_STREAM_TRACE") != nullptr;
-    if (trace) {
-        const auto& root = pose.world[0];
-        const auto& tip = pose.world[pose.count - 1];
-        std::fprintf(stderr, "live tool pose %llu %u %u %.4f %.4f %.4f %.4f %.4f %.4f\n",
-                     static_cast<unsigned long long>(frame), pose.item, pose.count,
-                     root[3], root[7], root[11], tip[3], tip[7], tip[11]);
+    for (size_t index = 0; index < equipped_slots.size(); ++index) {
+        const auto& slot = equipped_slots[index];
+        const auto& [conflict, pose] = lanes[index];
+        if (pose.frame != frame || conflict == frame || !streamed(slot) ||
+            instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) continue;
+        const auto name = model_name(pose.model);
+        const PartSpec spec{.name = name.view(), .type = pose.type, .slot = slot.offset, .item_id = pose.item};
+        if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
+            continue;
+        const auto reference = native_furniture_source::equipped_reference(slot.kind, slot.category,
+                                                                          name.view(), pose.item, pose.count);
+        if (!reference || pose.count > UINT32_MAX - bones.size()) continue;
+        NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
+        std::ranges::copy(identity, instance.model);
+        instances.push_back(instance);
+        palette_offsets.push_back(static_cast<uint32_t>(bones.size()));
+        for (size_t i = 0; i < pose.count; ++i)
+            std::ranges::copy(pose.world[i], bones.emplace_back().model);
+        static const bool trace = std::getenv("NX_NATIVE_SCENE_TOOL_STREAM_TRACE") != nullptr;
+        if (trace && slot.kind == AssetKind::held_tool) {
+            const auto& root = pose.world[0];
+            const auto& tip = pose.world[pose.count - 1];
+            std::fprintf(stderr, "live tool pose %llu %u %u %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                         static_cast<unsigned long long>(frame), pose.item, pose.count,
+                         root[3], root[7], root[11], tip[3], tip[7], tip[11]);
+        }
     }
 }
 #endif
@@ -373,8 +433,10 @@ inline void observe_equipment(U model, U base) {
     if (!native_capture::live::frame_window().contains(frame)) return;
     const auto name = model_name(model);
     if (!name.size) return;
-#ifdef NX_LIVE_ASSET_TOOLS
-    observe_tool(frame, model, base, name.view());
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    for (size_t index = 0; index < equipped_slots.size(); ++index)
+        if (equipped_slots[index].category != "cap")
+            observe_streamed_equipment(frame, model, base, name.view(), index);
 #endif
     for (uint32_t part = 1; part < part_count; ++part) {
         const auto& spec = actor_parts[part];
@@ -409,8 +471,10 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     for (uint32_t i = 0; i < part_count; ++i) {
         const auto& pose = copied.parts[i];
         const auto& spec = actor_parts[i];
-#ifdef NX_LIVE_ASSET_TOOLS
-        if (spec.slot == held_tool_slot && live_tools()) continue;
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+        if (std::ranges::any_of(equipped_slots, [&](const auto& slot) {
+                return slot.offset == spec.slot && streamed(slot);
+            })) continue;
 #endif
         const auto owner = owner_for(base, spec);
         const U model = owner.assembly ? select_model(owner.assembly, spec.name) : 0;
@@ -446,8 +510,8 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     instances.insert(instances.end(), prepared.begin(), prepared.begin() + count);
     palette_offsets.insert(palette_offsets.end(), offsets.begin(), offsets.begin() + count);
     bones.insert(bones.end(), palette.begin(), palette.begin() + next);
-#ifdef NX_LIVE_ASSET_TOOLS
-    append_tool(frame_id, base, instances, palette_offsets, bones);
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    append_equipment(frame_id, base, instances, palette_offsets, bones);
 #endif
 #ifdef NX_PLAYER_CATALOG_MOUTH_MESH
     const auto& body_pose = copied.parts[0];

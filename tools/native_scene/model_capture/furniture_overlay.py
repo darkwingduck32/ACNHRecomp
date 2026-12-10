@@ -39,8 +39,8 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
         if not player.resolve().is_relative_to(ROOT / 'private'):
             raise ValueError('expected a private copy of the player header')
         text = player.read_text(encoding='utf-8')
-        if '#define NX_LIVE_ASSET_TOOLS' not in text:
-            player.write_text(f'#define NX_LIVE_ASSET_TOOLS 1\n#include "{header}"\n' + text, encoding='utf-8')
+        if '#define NX_LIVE_EQUIPMENT_ASSETS' not in text:
+            player.write_text(f'#define NX_LIVE_EQUIPMENT_ASSETS 1\n#include "{header}"\n' + text, encoding='utf-8')
     target = source / 'hle_fs.cpp'
     base = Path(mapping.get('hle_fs.cpp', filesystem))
     text = rebase_includes(base.read_text(encoding='utf-8'), base.parent)

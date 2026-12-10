@@ -88,11 +88,12 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     return enroll(request);
 }
 
-inline std::optional<uint32_t> tool_reference(std::string_view model, uint32_t item_id, uint32_t bones) {
-    if (!enabled() || !(model == "Main" || model.starts_with("Tool"))) return {};
+inline std::optional<uint32_t> equipped_reference(native_scene::asset_channel::Kind kind, std::string_view category,
+                                                  std::string_view model, uint32_t item_id, uint32_t bones) {
+    if (!enabled()) return {};
     Asset request;
-    if (!Asset::assign(request.archive, "Tool") || !Asset::assign(request.model, model)) return {};
-    request.kind = native_scene::asset_channel::Kind::held_tool;
+    if (!Asset::assign(request.archive, category) || !Asset::assign(request.model, model)) return {};
+    request.kind = kind;
     request.item_id = item_id;
     request.bone_count = bones;
     std::lock_guard guard(lock);

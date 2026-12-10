@@ -229,6 +229,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
+    if profile.get('stream_clothing') and furniture_untiler is None:
+        raise ValueError('Use --asset-untiler for a bootstrap that streams clothing')
     if save is None:
         if clock is not None or not marker.is_file():
             raise ValueError('Set --save and any --clock value when creating a new session')
@@ -254,6 +256,7 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
             command.extend(('--furniture', str(game / 'romfs'), str(session / 'furniture-cache'),
                             sys.executable, str(furniture_untiler)))
             env['NX_NATIVE_SCENE_FURNITURE'] = env['NX_NATIVE_SCENE_HELD_TOOLS'] = '1'
+            env['NX_NATIVE_SCENE_CLOTHING'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)

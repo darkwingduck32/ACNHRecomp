@@ -1,5 +1,6 @@
 #pragma once
 
+#include "asset_decoder_process.h"
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
@@ -85,7 +86,7 @@ public:
             uint32_t palette_start = UINT32_MAX;
             if (pose) {
                 if (palette >= frame.bone_palette.size() || pose->source_bones > frame.bone_palette.size() - palette)
-                    throw std::invalid_argument("invalid live tool pose");
+                    throw std::invalid_argument("invalid live equipment pose");
                 if (pose->attachment >= 0) {
                     std::ranges::copy(frame.bone_palette[palette + pose->attachment].model, item.model);
                 } else {
@@ -145,7 +146,7 @@ private:
         std::optional<Pose> pose;
     };
 
-    static Pose tool_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
+    static Pose read_asset_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
         static_assert(sizeof(Bind) == 52);
         std::ifstream input(path, std::ios::binary);
         uint32_t count{};
@@ -154,14 +155,14 @@ private:
             !input.read(reinterpret_cast<char*>(&attachment), sizeof(attachment)) ||
             scene.meshes.size() != 1 || count != scene.meshes.front().joint_count ||
             (count && attachment != -1) || (!count && (attachment < 0 || uint32_t(attachment) >= source_bones)))
-            throw std::invalid_argument("invalid cached held tool skeleton");
+            throw std::invalid_argument("invalid cached equipment skeleton");
         Pose result{source_bones, attachment, std::vector<Bind>(count)};
         for (auto& bind : result.binds)
             if (!input.read(reinterpret_cast<char*>(&bind), sizeof(bind)) || bind.bone >= source_bones ||
                 !finite_frame_values(bind.inverse))
-                throw std::invalid_argument("invalid cached held tool binding");
+                throw std::invalid_argument("invalid cached equipment binding");
         if (input.peek() != std::istream::traits_type::eof())
-            throw std::invalid_argument("trailing cached held tool data");
+            throw std::invalid_argument("trailing cached equipment data");
         return result;
     }
 
@@ -188,40 +189,18 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const auto& asset = request.asset;
-        if (asset.kind == asset_channel::Kind::held_tool) command += L" --tool-item " + std::to_wstring(asset.item_id);
+        if (asset.kind != asset_channel::Kind::furniture) command += L" --item " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
                    L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
                    L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-        PROCESS_INFORMATION process{};
-        if (!CreateProcessW(python_.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                            nullptr, nullptr, &startup, &process))
-            throw std::runtime_error("could not launch the furniture decoder");
-        win32_channel::Handle child(process.hProcess), thread(process.hThread);
-        const auto deadline = GetTickCount64() + 45000;
-        DWORD status = WAIT_TIMEOUT;
-        while (!stop.stop_requested() && GetTickCount64() < deadline && status == WAIT_TIMEOUT)
-            status = WaitForSingleObject(child.get(), 100);
-        if (status != WAIT_OBJECT_0) {
-            TerminateProcess(child.get(), 1);
-            WaitForSingleObject(child.get(), 5000);
-            throw std::runtime_error("furniture decode cancelled or timed out");
-        }
-        DWORD exit_code{};
-        if (!GetExitCodeProcess(child.get(), &exit_code) || exit_code)
-            throw std::runtime_error("furniture decoder rejected the asset");
+        run_asset_decoder(python_, std::move(command), stop);
         std::ifstream input(result);
         std::string digest;
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (asset.kind == asset_channel::Kind::held_tool)
-            request.pose = tool_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
+        if (asset.kind != asset_channel::Kind::furniture)
+            request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }
 

@@ -144,8 +144,11 @@ def validate_resident_assets(assets, catalog, *, romfs, river=False, oaks=False,
     if dialogue and (not 0 < dialogue['glyph_count'] <= 512 or not 0 <= dialogue['texture'] < metadata['texture_count']):
         raise ValueError('The dialogue atlas differs from the resident texture catalog')
     variants = metadata.get('equipment_variants', [])
-    face_start = len(catalog) + 4 + len(variants)
-    if (len(variants) > 28 or [entry['mesh'] for entry in variants] != list(range(len(catalog) + 4, face_start))):
+    actor_count = 1 if metadata.get('stream_clothing') else 4
+    variants_start = len(catalog) + actor_count
+    face_start = variants_start + len(variants)
+    if (len(variants) > 32 - actor_count or
+            [entry['mesh'] for entry in variants] != list(range(variants_start, face_start))):
         raise ValueError('The resident equipment variant slots differ from the catalog')
     mouth_mesh = face_start if mouth_base else None
     mouth = metadata.get('mouth')
@@ -249,7 +252,7 @@ def validate_resident_assets(assets, catalog, *, romfs, river=False, oaks=False,
             bool(room_count or facilities) != room or (room_catalog and room_catalog['first_mesh'] != room_start) or
             bool(field_count) != field_models or (field_catalog and field_catalog['first_mesh'] != field_start) or
             (roads and roads['first_mesh'] != road_start) or metadata['mesh_count'] != mesh_end or
-            metadata['palette_count'] != 59 or
+            metadata['palette_count'] != (30 if metadata.get('stream_clothing') else 59) or
             metadata['asset_sha256'] != sha256(assets.read_bytes()).hexdigest()):
         raise ValueError('The resident assets differ from the verified live terrain and player catalog')
     return metadata

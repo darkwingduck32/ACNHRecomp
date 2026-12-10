@@ -51,14 +51,17 @@ def write_bindings(header, index, bindings):
     return name
 
 
-def player_assets(capture, romfs, untiler, *, skin_base=False):
+def player_assets(capture, romfs, untiler, *, skin_base=False, stream_clothing=False):
     """Build four verified authored meshes and their exact pose from one frame."""
     palette = []
     mesh, instance, maps, report = load_player_body(
         capture, romfs, untiler=untiler, bone_palette=palette, skin_base=skin_base,
     )
+    body = (mesh, instance, maps[0], report)
+    if stream_clothing:
+        return (body,), tuple(palette)
     parts = (
-        (mesh, instance, maps[0], report),
+        body,
         load_player_cap(capture, romfs, untiler),
         load_player_tops(capture, romfs, untiler, bone_palette=palette),
         load_player_bottoms(capture, romfs, untiler, bone_palette=palette),
@@ -83,7 +86,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False, npc_expressions=False, model_visibility=False):
+             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False):
+    if stream_clothing and equipment_from:
+        raise ValueError('streamed clothing uses the live equipment item instead of recorded outfit variants')
     if (mouth_from is not None or eye_from is not None) and not skin_base:
         raise ValueError('face materials require the resident skin selector')
     if eye_frame is not None and eye_from is None:
@@ -110,17 +115,19 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         raise ValueError('model visibility requires an observed room, outdoor model or facility capture')
     expression_texels = {} if npc_expressions else None
     capture = read_capture(raw, frame=frame)
-    equipment = {item.kind: item for item in select_equipment(capture)}
     body_parts = {part.name: part for part in select_player(capture).parts}
-    specs = (
-        ('PlayerBody', 'Body__mSkin', 0x497F520, 0, 0, (46, 30, 1), body_parts['PlayerBody']),
-        ('CapHatBaseball0', 'Body__mCap', 0x4984AD8, 0xBDD0, 9763, (1, 0, 1), equipment['cap'].assembly.parts[0]),
-        ('PlayerTopsTopTshirtsH', 'Body__mTops', 0x4985068, 0xBDE8, 12115, (20, 16, 0),
-         equipment['tops'].assembly.parts[0]),
-        ('PlayerBottomsPantsNormal', 'Body__mBottoms', 0x49849C8, 0xBDF0, 4186, (15, 13, 0),
-         equipment['bottoms'].assembly.parts[0]),
-    )
-    parts, palette = player_assets(capture, romfs, untiler, skin_base=skin_base)
+    specs = (('PlayerBody', 'Body__mSkin', 0x497F520, 0, 0, (46, 30, 1), body_parts['PlayerBody']),)
+    if not stream_clothing:
+        equipment = {item.kind: item for item in select_equipment(capture)}
+        specs += (
+            ('CapHatBaseball0', 'Body__mCap', 0x4984AD8, 0xBDD0, 9763, (1, 0, 1),
+             equipment['cap'].assembly.parts[0]),
+            ('PlayerTopsTopTshirtsH', 'Body__mTops', 0x4985068, 0xBDE8, 12115, (20, 16, 0),
+             equipment['tops'].assembly.parts[0]),
+            ('PlayerBottomsPantsNormal', 'Body__mBottoms', 0x49849C8, 0xBDF0, 4186, (15, 13, 0),
+             equipment['bottoms'].assembly.parts[0]),
+        )
+    parts, palette = player_assets(capture, romfs, untiler, skin_base=skin_base, stream_clothing=stream_clothing)
     catalog = terrain_catalog(romfs, river_bed=river_bed, field_grass=field_grass, waterfalls=waterfalls)
     terrain = catalog_snapshot(catalog)
     if terrain_albedo:
@@ -361,6 +368,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
             report['facility'], = facilities.values()
     if variants:
         report['equipment_variants'] = variants
+    if stream_clothing:
+        report['stream_clothing'] = True
     (output / 'live-player-assets.json').write_text(json.dumps(report, indent=2) + '\n', encoding='ascii')
     return report
 
@@ -387,6 +396,7 @@ def main():
                         help='Include supported equipment variants from an additional resident capture')
     parser.add_argument('--held-tool', type=int, action='append', default=[],
                         help='Include a held tool body by its authored item ID')
+    parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
     parser.add_argument('--standard-held-tools', action='store_true',
                         help='Include common fishing, gathering and traversal tools')
     parser.add_argument('--river', action='store_true')
@@ -439,7 +449,7 @@ def main():
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
                  dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions,
-                 model_visibility=args.model_visibility)
+                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

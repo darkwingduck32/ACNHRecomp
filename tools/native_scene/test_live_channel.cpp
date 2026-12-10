@@ -4,6 +4,7 @@
 #include "viewer_input.h"
 
 #include <iostream>
+#include <thread>
 
 namespace {
 using namespace native_scene;
@@ -115,7 +116,8 @@ int main() try {
     SceneChannelReader wrong_catalog(name, wrong);
     rejects([&] { wrong_catalog.next(decoded); }, "foreign catalog was accepted");
     const auto first = receiver.next(decoded);
-    require(first.frame && !first.closed && decoded.id == 1400 && decoded.camera[0] == 0.25f &&
+    require(receiver.transport_version() == 2 && first.frame && !first.closed &&
+            decoded.id == 1400 && decoded.camera[0] == 0.25f &&
             decoded.instances.size() == 1, "first typed frame mismatched");
     require(!receiver.next(decoded).frame, "same frame delivered twice");
     rejects([&] { sender.publish(scene, digest); }, "repeated source ID was accepted");
@@ -125,12 +127,51 @@ int main() try {
     scene.id = 1402;
     scene.camera[0] = 0.5f;
     require(sender.publish(scene, digest), "third publish was lost");
+    const auto caught_up = receiver.next(decoded);
+    require(caught_up.frame && caught_up.recovered && !caught_up.closed && decoded.id == 1401 &&
+            decoded.camera[0] == 0.25f, "consecutive predecessor was lost to a newer publication");
+    const auto recent = receiver.next(decoded);
+    require(recent.frame && !recent.recovered && decoded.id == 1402 && decoded.camera[0] == .5f,
+            "recovering the predecessor lost the latest frame");
+
+    // Hold the current slot as if a reader were suspended while copying it.
+    using scene_channel::Handle;
+    const auto key = scene_channel::prefix(name);
+    Handle map(OpenFileMappingW(FILE_MAP_WRITE, FALSE, (key + L".map").c_str()));
+    require(map.get() != nullptr, "could not open test publication");
+    scene_channel::View shared(MapViewOfFile(map.get(), FILE_MAP_WRITE, 0, 0, sizeof(scene_channel::SharedFrames)));
+    require(shared.get() != nullptr, "could not view test publication");
+    const auto slot = scene_channel::latest_slot(scene_channel::published(shared.as<scene_channel::SharedFrames>()));
+    Handle locked(CreateEventW(nullptr, TRUE, FALSE, nullptr)), resume(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    require(locked.get() && resume.get(), "could not open test slot events");
+    std::jthread stalled([&] {
+        Handle mutex(OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, scene_channel::slot_key(key, slot).c_str()));
+        if (!mutex.get()) return;
+        const scene_channel::Lock lock(mutex.get(), 500);
+        if (!lock) return;
+        SetEvent(locked.get());
+        WaitForSingleObject(resume.get(), 3000);
+    });
+    require(WaitForSingleObject(locked.get(), 500) == WAIT_OBJECT_0, "test reader did not lock the slot");
+    for (uint64_t id = 1403; id <= 1405; ++id) {
+        scene.id = id;
+        require(sender.publish(scene, digest), "stalled reader blocked a publication");
+    }
+    SetEvent(resume.get());
+    stalled.join();
+    const auto jumped = receiver.next(decoded);
+    require(jumped.frame && !jumped.recovered && decoded.id == 1405, "reader drained stale backlog");
+
+    scene.id = 1406;
+    require(sender.publish(scene, digest), "penultimate frame was lost");
+    scene.id = 1407;
+    require(sender.publish(scene, digest), "final frame was lost");
     sender.finish();
     require(WaitForSingleObject(receiver.notification(), 0) == WAIT_OBJECT_0,
             "channel completion did not signal the waiting viewer");
     require(receiver.completed(), "completion polling missed the publisher's final state");
     const auto last = receiver.next(decoded);
-    require(last.frame && last.closed && decoded.id == 1402 && decoded.camera[0] == 0.5f,
+    require(last.frame && last.closed && !last.recovered && decoded.id == 1407 && decoded.camera[0] == 0.5f,
             "latest or end-of-stream marker was lost");
     const auto done = receiver.next(decoded);
     require(!done.frame && done.closed, "closed publisher replayed its last frame");

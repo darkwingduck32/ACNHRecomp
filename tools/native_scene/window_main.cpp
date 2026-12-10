@@ -680,6 +680,7 @@ int wmain(int argc, wchar_t** argv) {
                                     .shadows = shadows});
         std::cout << "device=" << renderer.device_name() << std::endl;
         std::uint64_t frames = 0;
+        std::uint64_t recovered_scene_frames = 0;
         TypedSceneFrame live_frame{};
         RenderFrameInput live_input{};
         bool live_frame_pending = false;
@@ -715,6 +716,7 @@ int wmain(int argc, wchar_t** argv) {
                     const auto progress = status->sample();
                     const auto next = follow->next(live_frame);
                     channel_closed = next.closed;
+                    recovered_scene_frames += next.recovered;
                     if (!next.frame) {
                         if (channel_closed) break;
                         const auto card = std::ranges::find(status_cards, progress.phase);
@@ -804,6 +806,10 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "shadow_frames=" << presenter.shadow_frames << " shadow_draws=" << presenter.shadow_draws << '\n';
             std::cout << "shadow_projection_refits=" << presenter.shadow_projection_refits << '\n';
             std::cout << "culled_shadow_casters=" << presenter.culled_shadow_casters << '\n';
+        }
+        if (follow) {
+            std::cout << "scene_channel_version=" << follow->transport_version() << '\n';
+            std::cout << "recovered_scene_frames=" << recovered_scene_frames << '\n';
         }
         std::cout << "presented_frames=" << frames << '\n';
         return 0;

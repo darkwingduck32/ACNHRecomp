@@ -53,3 +53,11 @@ On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
 Use `--stream-faces` with the resident skin profile to leave eye and mouth meshes out of the bootstrap. The source sends the active albedo and Mix fingerprints with skin and iris selectors. The worker matches the pair against the authored facial archive. The new expression uses the resident body's palette from that same scene frame.
 
 To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore.
+
+To stream the primary house, leave `--house-from` out of the bootstrap and install the house observers on the composed scene before generating the exclusive player.
+
+```powershell
+python -m tools.native_scene.house_capture.stream_house_overlay private/my-composed-scene
+```
+
+Launch with `--live-house` and `--asset-untiler`. The wall and roof use the primary house actor's evaluated transforms. Each rigid door section uses its evaluated hinge or knob transform from the same source frame.

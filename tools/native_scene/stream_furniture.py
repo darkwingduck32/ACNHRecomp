@@ -9,6 +9,7 @@ import re
 
 from tools.maxwell.bntx import find_textures
 
+from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
 from .player_capture.equipment_assets import MATERIAL, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
@@ -153,6 +154,7 @@ def main():
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
     parser.add_argument('--face', type=int)
+    parser.add_argument('--house', type=int)
     parser.add_argument('archive')
     parser.add_argument('model')
     parser.add_argument('body')
@@ -162,7 +164,9 @@ def main():
     parser.add_argument('fabric_digest', type=int)
     args = parser.parse_args()
     try:
-        if args.face is not None:
+        if args.house is not None:
+            scene_path = decode_house(args.romfs, args.untiler, args.cache, args.model, args.house, args.bones)
+        elif args.face is not None:
             scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
                                      args.body_digest, args.fabric_digest)
         elif args.item:

@@ -115,4 +115,15 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
     return enroll(request);
 }
 
+inline std::optional<uint32_t> house_reference(std::string_view name, uint32_t attachment, uint32_t bones) {
+    if (!enabled()) return {};
+    Asset request;
+    if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
+    request.kind = native_scene::asset_channel::Kind::house;
+    request.bone_count = bones;
+    request.item_id = attachment;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 }  // namespace native_furniture_source

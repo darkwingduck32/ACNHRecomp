@@ -13,11 +13,11 @@ from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..camera import vulkan_view_projection
 from ..capture import read_capture
 from ..house_capture.door import world_matrix
-from ..snapshot import Instance, Mesh, Scene, Texture, write_snapshot
+from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snapshot
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .materials import is_alpha_blend
-from .skin import matrix_bindings, vertex_influences
+from .skin import IDENTITY, matrix_bindings, vertex_influences
 from .stream_world_assets import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .visibility import section_visibility
 
@@ -184,14 +184,16 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             bones = asset.u16(skeleton + 56)
             if name in observed and observed[name] != bones:
                 raise GeometryError('authored room skeleton differs from the observed skeleton')
-            model_sections = tuple(sections(asset, name, include_skin=skin))
+            attachments = skin and furniture_archive is not None
+            model_sections = tuple(sections(asset, name, include_skin=skin, include_attachments=attachments))
+            source_bindings = None
         except GeometryError as error:
             skipped[name] = str(error)
             continue
         first = len(meshes)
         report = []
         parts = []
-        bindings = ()
+        bindings = []
         wall_model = name.startswith(ROOM_WALL)
         for section, shape, material, _ in model_sections:
             state = render_info(asset, material, RENDER_FIELDS)
@@ -214,14 +216,31 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 if blend and not (color and opacity):
                     continue
                 influences = ()
-                if asset.data[shape + 90]:
+                skinned = asset.data[shape + 90]
+                joint = asset.u16(shape + 84)
+                if skinned or joint:
                     if color is None:
                         raise GeometryError('skinned room section requires a resolved color map')
-                    if not bindings:
-                        bindings = matrix_bindings(asset, skeleton)
-                    influences = PLACEHOLDER_SKIN if stream else vertex_influences(asset, shape, len(bindings))
+                    if joint >= bones:
+                        raise GeometryError('invalid furniture attachment bone')
+                    if source_bindings is None:
+                        has_remap = asset.u16(skeleton + 58) or asset.u16(skeleton + 60)
+                        source_bindings = matrix_bindings(asset, skeleton) if has_remap else ()
+                        bindings.extend(source_bindings)
                 positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, color is not None,
                                                                       stream)
+                if skinned:
+                    if not source_bindings:
+                        raise GeometryError('missing furniture skin matrices')
+                    influences = PLACEHOLDER_SKIN if stream else vertex_influences(asset, shape, len(source_bindings))
+                elif joint:
+                    bind = joint, IDENTITY
+                    if bind not in bindings:
+                        if len(bindings) == 256:
+                            raise GeometryError('too many distinct furniture bindings')
+                        bindings.append(bind)
+                    weight = SkinInfluence((bindings.index(bind), 0, 0, 0), (255, 0, 0, 0))
+                    influences = (weight,) * len(positions)
                 rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
                 texture = add(color, opacity) if color else None
             except (GeometryError, ValueError) as error:
@@ -244,7 +263,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             parts.append((wall, mesh, section_report, rule))
         if parts:
             parts.sort(key=lambda part: part[0])
-            meshes.extend(mesh for _, mesh, _, _ in parts)
+            meshes.extend(replace(mesh, joint_count=len(bindings)) if mesh.skin else mesh for _, mesh, _, _ in parts)
             walls = sum(wall for wall, _, _, _ in parts)
             entry = dict(first_mesh=first, mesh_count=len(parts), bones=bones, wall=walls == len(parts),
                          sections=[*report, *(section for _, _, section, _ in parts)])

@@ -778,7 +778,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (terrain) terrain->resolve(live_frame);
                     if (world_models) world_models->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
-                    if (furniture) furniture->resolve(live_frame);
+                    if (furniture) furniture->resolve(live_frame, live_meshes);
                     const auto texture_limit = island_layout ? std::max(catalog_textures, island_layout->texture_limit()) : catalog_textures;
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     live_title = progress.phase == scene_status::Phase::title && live_input.id >= progress.frame;

@@ -17,7 +17,7 @@ RENDER_FIELDS = ('gsys_render_state_mode', 'gsys_render_state_blend_mode',
                  'gsys_alpha_test_func', 'gsys_alpha_test_value')
 
 
-def sections(asset, name, *, include_skin=False):
+def sections(asset, name, *, include_skin=False, include_attachments=False):
     model = asset.model(name)
     skeleton = asset.u64(model + 24)
     asset.extent(skeleton, 64, 'foreground skeleton')
@@ -29,7 +29,8 @@ def sections(asset, name, *, include_skin=False):
         raise GeometryError('foreground model requires a rigid identity root')
     for section in asset.sections(name):
         shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', section.name)
-        if not section.mesh_count or asset.u16(shape + 84) or (asset.data[shape + 90] and not include_skin):
+        if (not section.mesh_count or (asset.u16(shape + 84) and not include_attachments) or
+                (asset.data[shape + 90] and not include_skin)):
             continue
         mesh = asset.u64(shape + 24)
         asset.extent(mesh, 56, 'foreground mesh')

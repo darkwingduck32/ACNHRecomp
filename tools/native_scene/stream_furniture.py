@@ -1,4 +1,4 @@
-"""Decode a requested rigid furniture model from the local game archives."""
+"""Decode requested furniture and equipment from the local game archives."""
 from argparse import ArgumentParser
 from dataclasses import replace
 from hashlib import file_digest, sha256
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from struct import pack
 import re
+from tempfile import NamedTemporaryFile
 
 from tools.maxwell.bntx import find_textures
 
@@ -19,6 +20,20 @@ from .terrain_material.stream_road import decode as decode_road
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
+
+
+def write_pose(path, bindings, attachment):
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as output:
+            temporary = Path(output.name)
+            output.write(pack('<Ii', len(bindings), attachment))
+            for bone, inverse in bindings:
+                output.write(pack('<I12f', bone, *inverse))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def remake_matches(path, texture_name, expected):
@@ -70,7 +85,9 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     fabric = selected_remake('Fabric', fabric, fabric_digest)
     variants = tuple(filter(None, (body, fabric)))
     identity = (archive, model, variants, bones) + (('field',) if field else ())
-    digest = sha256(CACHE_SCHEMA + repr(identity).encode('ascii'))
+    animated = bones > 1 and not field
+    schema = b'ACNH posed furniture v1\0' if animated else CACHE_SCHEMA
+    digest = sha256(schema + repr(identity).encode('ascii'))
     for name in (archive, *variants):
         with local(name).open('rb') as source:
             digest.update(file_digest(source, 'sha256').digest())
@@ -84,14 +101,15 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     cache.mkdir(parents=True, exist_ok=True)
     scene_path = cache / (digest.hexdigest() + '.nxs')
     report_path = scene_path.with_suffix('.json')
-    if scene_path.is_file() and report_path.is_file():
+    pose_path = scene_path.with_suffix('.pose')
+    if scene_path.is_file() and report_path.is_file() and (not animated or pose_path.is_file()):
         print(f'live asset disk hit {model} body={body or "-"} fabric={fabric or "-"}', flush=True)
         return scene_path
     scene = Scene(1, 1, IDENTITY, (), ())
     scene, report = _append_models(scene, {model: bones}, (), romfs, untiler, set(variants),
-                                   furniture_archive=archive, field=field)
+                                   furniture_archive=archive, field=field, skin=animated)
     if model not in report['entries']:
-        raise ValueError(f'no supported rigid sections for {model}: {report["skipped"]}')
+        raise ValueError(f'no supported sections for {model}: {report["skipped"]}')
     entry = report['entries'][model]
     if any('omitted' in section for section in entry['sections']):
         raise ValueError(f'incomplete material support for {model}: {entry["sections"]}')
@@ -99,10 +117,15 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
         if not any(any(source and source[0] == variant for source in (section['color'], section['opacity']))
                    for section in entry['sections']):
             raise ValueError(f'no authored material uses reported remake {variant}')
-    write_snapshot(scene_path, replace(scene, instances=tuple(
-        Instance(index, (1, 1, 1, 1), IDENTITY[:12]) for index in range(len(scene.meshes)))))
+    bindings = entry.get('bindings', ())
+    instances = tuple(Instance(index, (1, 1, 1, 1), IDENTITY[:12], 0 if mesh.joint_count else None)
+                      for index, mesh in enumerate(scene.meshes))
+    write_snapshot(scene_path, replace(scene, instances=instances, bone_palette=(IDENTITY[:12],) * len(bindings)))
+    if animated:
+        write_pose(pose_path, bindings, -1 if bindings else 0)
     report_path.write_text(json.dumps({'archive': archive, 'model': model, 'body': body,
-                                      'fabric': fabric, 'sections': entry['sections']}, indent=2)+'\n')
+                                      'fabric': fabric, 'sections': entry['sections'],
+                                      'source_bones': bones, 'joint_count': len(bindings)}, indent=2)+'\n')
     print(f'live asset decoded {model} body={body or "-"} fabric={fabric or "-"} meshes={len(scene.meshes)}', flush=True)
     return scene_path
 
@@ -148,10 +171,7 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
     instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0 if joints else None)
     scene = Scene(1, 1, IDENTITY, (mesh,), (instance,), (texture,), bone_palette=palette)
     write_snapshot(scene_path, scene)
-    with pose_path.open('wb') as output:
-        output.write(pack('<Ii', joints, attachment))
-        for bone, inverse in bindings:
-            output.write(pack('<I12f', bone, *inverse))
+    write_pose(pose_path, bindings, attachment)
     print(f'live {label} decoded {model} item={item} archive={resource} joints={joints}', flush=True)
     return scene_path
 

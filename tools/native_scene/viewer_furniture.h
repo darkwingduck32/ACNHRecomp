@@ -59,7 +59,7 @@ public:
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
 
-    void resolve(TypedSceneFrame& frame) {
+    void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
         const auto references = std::ranges::count_if(frame.instances, [](const auto& item) {
             return item.mesh & asset_channel::dynamic_bit;
         });
@@ -86,7 +86,7 @@ public:
             uint32_t palette_start = UINT32_MAX;
             if (pose) {
                 if (palette >= frame.bone_palette.size() || pose->source_bones > frame.bone_palette.size() - palette)
-                    throw std::invalid_argument("invalid live equipment pose");
+                    throw std::invalid_argument("invalid live asset pose");
                 if (pose->attachment >= 0) {
                     std::ranges::copy(frame.bone_palette[palette + pose->attachment].model, item.model);
                 } else {
@@ -118,9 +118,15 @@ public:
             }
             last_placement_[id] = frame.id;
             for (uint32_t offset = 0; offset < count; ++offset) {
-                item.mesh = first + offset;
-                instances_.push_back(item);
-                palettes_.push_back(palette_start);
+                auto section = item;
+                section.mesh = first + offset;
+                const bool skinned = meshes[section.mesh].joints != 0;
+                if (skinned) {
+                    constexpr std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                    std::ranges::copy(identity, section.model);
+                }
+                instances_.push_back(section);
+                palettes_.push_back(skinned ? palette_start : UINT32_MAX);
                 foliage_.push_back(no_foliage);
             }
         }
@@ -158,9 +164,11 @@ private:
         int32_t attachment{};
         if (!input.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
             !input.read(reinterpret_cast<char*>(&attachment), sizeof(attachment)) ||
-            scene.meshes.size() != 1 || count != scene.meshes.front().joint_count ||
+            count > 256 || std::ranges::any_of(scene.meshes, [count](const Mesh& mesh) {
+                return mesh.joint_count && mesh.joint_count != count;
+            }) || (count && std::ranges::none_of(scene.meshes, [](const Mesh& mesh) { return mesh.joint_count != 0; })) ||
             (count && attachment != -1) || (!count && (attachment < 0 || uint32_t(attachment) >= source_bones)))
-            throw std::invalid_argument("invalid cached equipment skeleton");
+            throw std::invalid_argument("invalid cached asset skeleton");
         Pose result{source_bones, attachment, std::vector<Bind>(count)};
         for (auto& bind : result.binds)
             if (!input.read(reinterpret_cast<char*>(&bind), sizeof(bind)) || bind.bone >= source_bones ||
@@ -210,7 +218,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment)
+        if (equipment || (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }

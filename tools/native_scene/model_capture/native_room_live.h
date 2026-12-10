@@ -63,6 +63,13 @@ struct Pose {
     Affine transform;
     std::vector<NativeSceneLiveBone> palette;
 };
+#ifdef NX_LIVE_FURNITURE
+struct AssetPose {
+    uint32_t mesh;
+    Affine transform;
+    std::vector<NativeSceneLiveBone> palette;
+};
+#endif
 struct Frame {
     U id = UINT64_MAX;
     bool floor = false;
@@ -71,7 +78,7 @@ struct Frame {
     std::map<U, Pose> poses;
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
-    std::map<U, std::pair<uint32_t, Affine>> furniture, field_assets;
+    std::map<U, AssetPose> furniture, field_assets;
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
 
@@ -108,6 +115,34 @@ inline bool world_affine(const WorldColumns& columns, Affine& matrix) {
             matrix[row * 4 + col] = columns[col * 4 + row];
     return true;
 }
+
+#ifdef NX_LIVE_FURNITURE
+inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
+    if (!native_furniture_source::enabled() || evaluated.bone_count > 256 || (field && evaluated.bone_count != 1))
+        return {};
+    WorldColumns root{};
+    AssetPose pose{};
+    if (evaluated.bone_count == 1) {
+        if (!native_capture::read_metadata(root.data(), evaluated.root, sizeof(root)) || !world_affine(root, pose.transform))
+            return {};
+    } else {
+        std::vector<WorldColumns> source(evaluated.bone_count);
+        if (!native_capture::read_metadata(source.data(), evaluated.root, source.size() * sizeof(WorldColumns))) return {};
+        pose.palette.resize(source.size());
+        for (size_t i = 0; i < source.size(); ++i) {
+            Affine world{};
+            if (!world_affine(source[i], world)) return {};
+            std::ranges::copy(world, pose.palette[i].model);
+            if (i == 0) pose.transform = world;
+        }
+    }
+    const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated.resource);
+    const auto reference = native_furniture_source::model_reference(evaluated.name(), evaluated.bone_count, remakes, field);
+    if (!reference) return {};
+    pose.mesh = *reference;
+    return pose;
+}
+#endif
 
 inline bool copy_pose(const native_models::EvaluatedModel& evaluated, Pose& pose) {
     const auto& model = *pose.model;
@@ -225,20 +260,11 @@ inline void observe(U wrapper) {
                 facilities[i] = find_pose(*evaluated, facility_catalogs[i].models);
     }
 #ifdef NX_LIVE_FURNITURE
-    std::optional<std::pair<uint32_t, Affine>> furniture;
+    std::optional<AssetPose> furniture;
     const bool field_asset = field_enabled() && !field && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
-    if ((field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr"))) &&
-        evaluated->bone_count == 1) {
-        const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated->resource);
-        const auto reference = native_furniture_source::model_reference(evaluated->name(), evaluated->bone_count,
-                                                                        remakes, field_asset);
-        WorldColumns root{};
-        Affine transform{};
-        if (reference && native_capture::read_metadata(root.data(), evaluated->root, sizeof(root)) &&
-            world_affine(root, transform))
-            furniture.emplace(*reference, transform);
-    }
+    if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
+        furniture = find_asset_pose(*evaluated, wrapper, field_asset);
     if (!furniture)
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -265,7 +291,7 @@ inline void observe(U wrapper) {
         frame.poses.insert_or_assign(wrapper, std::move(*room));
     }
 #ifdef NX_LIVE_FURNITURE
-    if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, *furniture);
+    if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
 #endif
     if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
     for (size_t i = 0; i < facilities.size(); ++i) {
@@ -321,11 +347,13 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         for (const auto& [wrapper, asset] : dynamic) {
             if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
             if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
-            const auto& [mesh, transform] = asset;
+            const auto& [mesh, transform, palette] = asset;
             NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
             std::ranges::copy(transform, instance.model);
+            if (palette.size() > UINT32_MAX - bones.size()) return restore();
+            palette_offsets.push_back(palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
+            bones.insert(bones.end(), palette.begin(), palette.end());
             instances.push_back(instance);
-            palette_offsets.push_back(UINT32_MAX);
             ++count.objects;
         }
     }

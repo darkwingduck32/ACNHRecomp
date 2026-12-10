@@ -13,7 +13,7 @@ from ..hud_capture.road_picker_assets import add_road_picker
 from ..hud_capture.dialogue_assets import add_dialogue_catalog
 from ..model_capture import field_assets, room_assets
 from ..reference_capture.live_assets import (base_ground_slot, catalog_fingerprint, catalog_snapshot, field_grass_slots,
-                                             terrain_catalog, waterfall_bank_grass_slots, waterfall_slots,
+                                             resident_sections, terrain_catalog, waterfall_bank_grass_slots, waterfall_slots,
                                              with_terrain_albedo)
 from ..reference_capture.overlay import ROOT
 from ..shoreline.selection import append_shoreline, outside_fingerprint
@@ -86,7 +86,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False):
+             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False, stream_terrain=False):
     if stream_faces and (not skin_base or mouth_from is not None or eye_from is not None or expression_families):
         raise ValueError('streamed expressions use live bindings and require the resident skin profile')
     if stream_clothing and equipment_from:
@@ -356,6 +356,18 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
             lines.append('};')
         source = '\n'.join(('namespace native_scene_extras {', *lines, '}', ''))
         (output / 'live_scene_extras.h').write_text(source, encoding='ascii')
+    if stream_terrain:
+        manifest = output / 'live-terrain-models.tsv'
+        slots = list(scene.meshes)
+        rows = []
+        for index, section in enumerate(resident_sections(catalog)):
+            mesh = slots[index]
+            rows.append(f'{index}\t{section.archive}\t{section.model}\t{section.shape}\t{int(mesh.texture is not None)}')
+            slots[index] = replace(mesh, positions=((0, 0, 0),)*3, indices=(0, 1, 2),
+                                   texcoords=((0, 0),)*3 if mesh.texture is not None else ())
+        manifest_bytes = ('\n'.join(rows)+'\n').encode('ascii')
+        manifest.write_bytes(manifest_bytes)
+        scene = replace(scene, meshes=tuple(slots))
     write_snapshot(snapshot, scene)
     digest = sha256(snapshot.read_bytes()).hexdigest()
     header.append(f'inline constexpr std::string_view actor_catalog_sha256 = "{digest}";')
@@ -375,6 +387,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         report['equipment_variants'] = variants
     if stream_clothing:
         report['stream_clothing'] = True
+    if stream_terrain:
+        report['stream_terrain'] = True
+        report['terrain_manifest_sha256'] = sha256(manifest_bytes).hexdigest()
     (output / 'live-player-assets.json').write_text(json.dumps(report, indent=2) + '\n', encoding='ascii')
     return report
 
@@ -401,6 +416,7 @@ def main():
                         help='Include supported equipment variants from an additional resident capture')
     parser.add_argument('--held-tool', type=int, action='append', default=[],
                         help='Include a held tool body by its authored item ID')
+    parser.add_argument('--stream-terrain', action='store_true', help='Load authored ground geometry from the game during play')
     parser.add_argument('--stream-faces', action='store_true', help='Load the live resident eye and mouth expressions')
     parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
     parser.add_argument('--standard-held-tools', action='store_true',
@@ -455,7 +471,7 @@ def main():
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
                  dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions,
-                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces)
+                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces, stream_terrain=args.stream_terrain)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

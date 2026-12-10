@@ -231,8 +231,13 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
-    if (profile.get('stream_clothing') or profile.get('stream_faces')) and furniture_untiler is None:
+    if any(profile.get(flag) for flag in ('stream_clothing','stream_faces','stream_terrain')) and furniture_untiler is None:
         raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
+    terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None
+    if terrain_manifest is not None:
+        with terrain_manifest.open('rb') as input:
+            if file_digest(input, 'sha256').hexdigest() != profile.get('terrain_manifest_sha256'):
+                raise ValueError('The streamed terrain manifest differs from the bootstrap')
     if save is None:
         if clock is not None or not marker.is_file():
             raise ValueError('Set --save and any --clock value when creating a new session')
@@ -267,6 +272,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
             env['NX_NATIVE_SCENE_STREAM_SHORELINE'] = '1'
         if live_house:
             env['NX_NATIVE_SCENE_LIVE_HOUSE'] = env['NX_NATIVE_SCENE_STREAM_HOUSE'] = '1'
+        if terrain_manifest is not None:
+            command.extend(('--live-terrain', str(terrain_manifest)))
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)

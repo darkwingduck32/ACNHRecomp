@@ -1,5 +1,6 @@
 #include "viewer_furniture.h"
 #include "viewer_minimap.h"
+#include "viewer_terrain.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -27,7 +28,7 @@ namespace {
 using namespace native_scene;
 constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
-constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler> [--live-minimap] [--live-shoreline]] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
+constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>]] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
 uint64_t performance_counter_ns() {
@@ -584,6 +585,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     try {
         std::optional<std::filesystem::path> stream_path;
+        std::optional<std::filesystem::path> terrain_manifest;
         std::optional<std::array<std::filesystem::path, 4>> furniture_paths;
         std::optional<std::filesystem::path> deadline_path;
         std::optional<std::filesystem::path> stages_path;
@@ -611,6 +613,8 @@ int wmain(int argc, wchar_t** argv) {
                 live_minimap = true;
             else if (flag == L"--live-shoreline" && !live_shoreline)
                 live_shoreline = true;
+            else if (flag == L"--live-terrain" && !terrain_manifest && index + 1 < argc)
+                terrain_manifest = std::filesystem::absolute(argv[++index]);
             else if (flag == L"--camera-trace" && !camera_path && index + 1 < argc)
                 camera_path = argv[++index];
             else if (flag == L"--deadline-trace" && !deadline_path && index + 1 < argc)
@@ -629,7 +633,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (((input_enabled || deadline_path || camera_path || furniture_paths) && !channel_name) ||
-            ((live_minimap || live_shoreline) && !furniture_paths) ||
+            ((live_minimap || live_shoreline || terrain_manifest) && !furniture_paths) ||
             (camera_path && (camera_path == deadline_path || camera_path == stages_path)) ||
             (stages_path && (!deadline_path || *stages_path == *deadline_path))) {
             std::cerr << usage;
@@ -693,6 +697,8 @@ int wmain(int argc, wchar_t** argv) {
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows});
         std::optional<LiveFurniture> furniture;
+        std::optional<LiveTerrain> terrain;
+        if (terrain_manifest) terrain.emplace(*furniture_paths, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *furniture_paths, live_minimap, live_shoreline);
@@ -737,6 +743,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (channel_closed) break;
                     if (furniture) furniture->poll(renderer, live_meshes);
                     if (island_layout) island_layout->poll(renderer, live_meshes);
+                    if (terrain) terrain->poll(renderer, live_meshes);
                     const auto progress = status->sample();
                     const auto next = follow->next(live_frame);
                     channel_closed = next.closed;
@@ -764,6 +771,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
                     if (deadline_path) scene_received = performance_counter_ns();
+                    if (terrain) terrain->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame);
                     const auto texture_limit = island_layout ? std::max(catalog_textures, island_layout->texture_limit()) : catalog_textures;

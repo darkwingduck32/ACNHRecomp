@@ -76,6 +76,7 @@ public:
     // Call on the render thread after the bootstrap's texture layout exists.
     std::uint32_t register_asset(const Scene& asset);
     std::uint32_t register_texture(const Texture& texture);
+    std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
     // Empty instances clear the frame.

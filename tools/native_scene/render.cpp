@@ -538,7 +538,8 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
-    uint32_t register_asset(const Scene& asset);
+    uint32_t register_asset(const Scene& asset, bool resident_materials = false);
+    uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
     VulkanSceneImage gpu_image() const;
@@ -2231,7 +2232,7 @@ void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) 
     vkCmdBindIndexBuffer(commands_, geometry_.handle, index_offset_, VK_INDEX_TYPE_UINT32);
 }
 
-uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
+uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials) {
     if (!texture_layout_ || asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
         asset.textures.size() > UINT32_MAX - texture_images_.size())
         throw std::invalid_argument("invalid streamed asset catalog");
@@ -2239,6 +2240,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     const auto first_texture = static_cast<uint32_t>(texture_images_.size());
     const auto first_mesh = static_cast<uint32_t>(offsets_.size());
     const auto batch = static_cast<uint32_t>(geometry_batches_.size() + 1);
+    const auto texture_limit = resident_materials ? texture_images_.size() : asset.textures.size();
     std::vector<MeshOffsets> offsets;
     std::vector<Bounds> bounds;
     uint32_t vertices = 0, indices = 0;
@@ -2246,10 +2248,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     for (const auto& mesh : asset.meshes) {
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
-            mesh.grass || mesh.foliage || !valid_water_mesh(mesh) ||
+            (mesh.grass && !resident_materials) || mesh.foliage || !valid_water_mesh(mesh) ||
             mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
-            (mesh.texture && *mesh.texture >= asset.textures.size()) ||
+            (mesh.texture && *mesh.texture >= texture_limit) ||
             (!mesh.texture && (mesh.joint_count || mesh.alpha_cutoff)) ||
             mesh.texcoords.size() != (mesh.texture ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
@@ -2258,9 +2260,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
             !valid_alpha_blend_mesh(mesh))
             throw std::invalid_argument("unsupported streamed mesh");
         skinned |= mesh.joint_count != 0;
-        const auto texture = mesh.texture ? std::optional{first_texture + *mesh.texture} : std::nullopt;
+        const auto texture = mesh.texture ? std::optional{(resident_materials ? 0 : first_texture) + *mesh.texture} :
+                                            std::nullopt;
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
-                           texture, mesh.alpha_cutoff, mesh.joint_count, {}, {}, mesh.water, mesh.alpha_blend, batch});
+                           texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, {}, mesh.water,
+                           mesh.alpha_blend, batch});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2346,6 +2350,25 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     offsets_.insert(offsets_.end(), offsets.begin(), offsets.end());
     live_asset_bytes_ += texture_bytes + geometry_bytes;
     return first_mesh;
+}
+
+uint32_t OffscreenRenderer::Impl::register_terrain(std::span<Mesh> geometry,
+                                                   std::span<const uint32_t> placeholders) {
+    if (geometry.empty() || geometry.size() != placeholders.size())
+        throw std::invalid_argument("streamed terrain and material counts differ");
+    Scene asset;
+    asset.meshes.reserve(geometry.size());
+    for (size_t i = 0; i < geometry.size(); ++i) {
+        const auto& material = offsets_.at(placeholders[i]);
+        auto& mesh = asset.meshes.emplace_back(std::move(geometry[i]));
+        if (material.geometry_batch || material.joint_count || material.foliage || material.alpha_blend)
+            throw std::invalid_argument("invalid streamed terrain material slot");
+        mesh.texture = material.texture;
+        mesh.alpha_cutoff = material.alpha_cutoff;
+        mesh.grass = material.grass;
+        mesh.water = material.water;
+    }
+    return register_asset(asset, true);
 }
 
 void OffscreenRenderer::Impl::append_texture_descriptors(std::span<const Texture> textures) {
@@ -2619,6 +2642,11 @@ OffscreenRenderer::~OffscreenRenderer() = default;
 
 std::uint32_t OffscreenRenderer::register_asset(const Scene& asset) {
     return impl_->register_asset(asset);
+}
+
+std::uint32_t OffscreenRenderer::register_terrain(std::span<Mesh> geometry,
+                                                   std::span<const uint32_t> placeholders) {
+    return impl_->register_terrain(geometry, placeholders);
 }
 
 std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {

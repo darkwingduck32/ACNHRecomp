@@ -383,6 +383,13 @@ void test_grass_material() {
     grass.season = 0;
     require(renderer.render(identity, instances, {}, {}, grass).rgba == first.rgba,
             "grass parameters leaked between fenced frames");
+    auto streamed_geometry = ground;
+    streamed_geometry.grass.reset();
+    const std::array<uint32_t, 1> material{0};
+    const auto slot = renderer.register_terrain(std::span(&streamed_geometry, 1), material);
+    const std::array streamed{place(slot, {255, 255, 255, 255}, 0, .4f)};
+    require(renderer.render(identity, streamed, {}, {}, grass).rgba == first.rgba,
+            "streamed grass geometry changed the resident shader or texture slots");
 }
 
 void test_water_material() {

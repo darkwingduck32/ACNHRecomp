@@ -49,3 +49,5 @@ python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclu
 ```
 
 On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
+
+Use `--stream-faces` with the resident skin profile to leave eye and mouth meshes out of the bootstrap. The source sends the active albedo and Mix fingerprints with skin and iris selectors. The worker matches the pair against the authored facial archive. The new expression uses the resident body's palette from that same scene frame.

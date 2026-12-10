@@ -56,11 +56,16 @@ def select_skin_parameters(capture, game_root):
     if len(ordinals) != 1:
         raise ValueError('expected one stable skin row selector')
     ordinal, = ordinals
+    return ordinal, authored_skin_channels(game_root, ordinal)
+
+
+def authored_skin_channels(game_root, ordinal):
+    """Read the authored preset selected by the live resident."""
     data = (game_root / 'Bcsv/CharaMakeSkinColorParam.bcsv').read_bytes()
     count, stride, columns, endian, version, magic = unpack_from('<IIHBB4s', data)
     start = 28 + columns * 8
     if ((endian, version, magic) != (1, 1, b'VSCB') or len(data) != start + count * stride
-            or ordinal >= count):
+            or not 0 <= ordinal < count):
         raise ValueError('unexpected authored skin row layout or ordinal')
     fields = dict(unpack_from('<II', data, 28 + i * 8) for i in range(columns))
     if (fields.get(_SKIN_ID, stride) + 2 > stride
@@ -72,7 +77,7 @@ def select_skin_parameters(capture, game_root):
     channels = tuple(unpack_from('<f', data, row + fields[key])[0] for key in _SKIN_FIELDS)
     if not all(map(isfinite, channels)):
         raise ValueError('nonfinite authored skin channels')
-    return ordinal, channels
+    return channels
 
 
 def select_skin_const_color0(capture, game_root):

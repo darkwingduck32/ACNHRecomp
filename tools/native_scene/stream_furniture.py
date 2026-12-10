@@ -12,6 +12,7 @@ from tools.maxwell.bntx import find_textures
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
 from .player_capture.equipment_assets import MATERIAL, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
+from .player_capture.stream_face import decode as decode_face
 from .snapshot import Instance, Scene, write_snapshot
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
@@ -151,6 +152,7 @@ def main():
     parser.add_argument('--cache', type=Path, required=True)
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
+    parser.add_argument('--face', type=int)
     parser.add_argument('archive')
     parser.add_argument('model')
     parser.add_argument('body')
@@ -160,7 +162,10 @@ def main():
     parser.add_argument('fabric_digest', type=int)
     args = parser.parse_args()
     try:
-        if args.item:
+        if args.face is not None:
+            scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
+                                     args.body_digest, args.fabric_digest)
+        elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, args.item)
         else:
             scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,

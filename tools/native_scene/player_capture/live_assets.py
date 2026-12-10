@@ -86,7 +86,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False):
+             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False):
+    if stream_faces and (not skin_base or mouth_from is not None or eye_from is not None or expression_families):
+        raise ValueError('streamed expressions use live bindings and require the resident skin profile')
     if stream_clothing and equipment_from:
         raise ValueError('streamed clothing uses the live equipment item instead of recorded outfit variants')
     if (mouth_from is not None or eye_from is not None) and not skin_base:
@@ -198,6 +200,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         skin_metadata = {key: body_report[key] for key in ('skin_base', 'skin_selector', 'skin_const_color0')}
         header.append(f'#define NX_PLAYER_CATALOG_SKIN_SELECTOR {skin_metadata["skin_selector"]}')
     face_metadata = {}
+    if stream_faces:
+        header.append('#define NX_PLAYER_CATALOG_STREAM_FACES 1')
+        face_metadata['stream_faces'] = True
     for role, raw_face, face_frame, loader, define in (
         ('mouth', mouth_from, None, load_mouth_base, cpp_mouth_profile),
         ('eye', eye_from, eye_frame, load_eye_base, cpp_eye_profile),
@@ -396,6 +401,7 @@ def main():
                         help='Include supported equipment variants from an additional resident capture')
     parser.add_argument('--held-tool', type=int, action='append', default=[],
                         help='Include a held tool body by its authored item ID')
+    parser.add_argument('--stream-faces', action='store_true', help='Load the live resident eye and mouth expressions')
     parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
     parser.add_argument('--standard-held-tools', action='store_true',
                         help='Include common fishing, gathering and traversal tools')
@@ -449,7 +455,7 @@ def main():
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
                  dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions,
-                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing)
+                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

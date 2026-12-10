@@ -449,6 +449,37 @@ inline void observe_equipment(U model, U base) {
     }
 }
 
+#if defined(NX_LIVE_EQUIPMENT_ASSETS) && defined(NX_PLAYER_CATALOG_STREAM_FACES)
+inline void append_faces(const Pose& body, const NativeSceneLiveInstance& instance, uint32_t palette,
+                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
+    if (!native_furniture_source::enabled() || palette == rigid) return;
+    const auto skin = value_at<uint8_t>(body.owner.component, 0xc1b0);
+    const auto iris = native_iris_probe::current(body.owner.actor, body.owner.actor_handle, body.owner.component);
+    for (unsigned kind = 0; kind < 2 && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES; ++kind) {
+        if (kind == 0 && (!iris.actor || iris.selector > 255)) continue;
+        const auto albedo = native_face_binding_probe::current(body.model, kind, true);
+        const auto mix = native_face_mix_probe::current(body.model, kind, true);
+        if (!albedo.material || albedo.material != mix.material) continue;
+        const std::string_view material = kind ? "mMouth" : "mEye";
+        const std::string_view color_label(albedo.name.data()), mix_label(mix.name.data());
+        const auto color_prefix = std::string(material) + "_Alb.";
+        const auto mix_prefix = std::string(material) + "_Mix.";
+        if (!color_label.starts_with(color_prefix) || !mix_label.starts_with(mix_prefix)) continue;
+        const auto suffix = color_label.substr(color_prefix.size());
+        if (suffix.empty() || suffix.size() > 2 || suffix != mix_label.substr(mix_prefix.size()) ||
+            !std::ranges::all_of(suffix, [](char n) { return n >= '0' && n <= '9'; })) continue;
+        const auto expression = std::string(material) + "_" + std::string(suffix);
+        const auto selectors = static_cast<uint32_t>(skin) | ((kind ? 0u : iris.selector) << 8);
+        const auto reference = native_furniture_source::face_reference(expression, selectors, albedo.digest, mix.digest);
+        if (!reference) continue;
+        auto part = instance;
+        part.mesh = *reference;
+        instances.push_back(part);
+        offsets.push_back(palette);
+    }
+}
+#endif
+
 inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
                    std::vector<NativeSceneLiveInstance>& instances,
                    std::vector<uint32_t>& palette_offsets,
@@ -512,6 +543,9 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     bones.insert(bones.end(), palette.begin(), palette.begin() + next);
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     append_equipment(frame_id, base, instances, palette_offsets, bones);
+#ifdef NX_PLAYER_CATALOG_STREAM_FACES
+    append_faces(copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
+#endif
 #endif
 #ifdef NX_PLAYER_CATALOG_MOUTH_MESH
     const auto& body_pose = copied.parts[0];

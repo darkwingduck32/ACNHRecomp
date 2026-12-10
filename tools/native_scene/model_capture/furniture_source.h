@@ -100,4 +100,19 @@ inline std::optional<uint32_t> equipped_reference(native_scene::asset_channel::K
     return enroll(request);
 }
 
+inline std::optional<uint32_t> face_reference(std::string_view expression, uint32_t selectors,
+                                              uint64_t albedo, uint64_t mix) {
+    if (!enabled()) return {};
+    Asset request;
+    Asset::assign(request.archive, "PlayerBody");
+    if (!Asset::assign(request.model, expression)) return {};
+    request.kind = native_scene::asset_channel::Kind::face;
+    request.bone_count = 30;
+    request.item_id = selectors;
+    request.body_digest = albedo;
+    request.fabric_digest = mix;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 }  // namespace native_furniture_source

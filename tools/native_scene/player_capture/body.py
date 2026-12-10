@@ -123,13 +123,18 @@ def _smooth_part(asset, model_name, name, world_bones, layout, *, textured, bone
 
 
 def _read_smooth_source(asset, model_name, name, world_bones, layout):
+    if len(world_bones) != layout[0]:
+        raise GeometryError('unexpected player bone and skin matrix layout')
+    return _read_smooth_mesh(asset, model_name, name, layout)
+
+
+def _read_smooth_mesh(asset, model_name, name, layout):
     model = asset.model(model_name)
     skeleton = asset.u64(model + 24)
     asset.extent(skeleton, 64, 'player skeleton')
     bone_count, smooth_count, rigid_count = layout
     if (asset.data[skeleton:skeleton + 4] != b'FSKL'
-            or tuple(asset.u16(skeleton + i) for i in (56, 58, 60)) != layout
-            or len(world_bones) != bone_count):
+            or tuple(asset.u16(skeleton + i) for i in (56, 58, 60)) != layout):
         raise GeometryError('unexpected player bone and skin matrix layout')
     table, matrices = (asset.u64(skeleton + i) for i in (24, 32))
     asset.extent(table, 2 * (smooth_count + rigid_count), 'player skin remap')

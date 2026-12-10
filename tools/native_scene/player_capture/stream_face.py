@@ -1,0 +1,68 @@
+"""Decode the active resident expression from its evaluated texture bindings."""
+from hashlib import file_digest, sha256
+import re
+
+from tools.maxwell.bntx import find_textures
+
+from ..albedo import load_albedo
+from ..bfres_geometry import _Bfres, _resource_member
+from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snapshot
+from .body import _IDENTITY, _read_smooth_mesh
+from .cap import load_bc7_albedo
+from .expression import _EYE, _MOUTH, _matching_textures
+from .eye_base import authored_iris_rgb, bake_eye_texture
+from .face import authored_skin_channels
+from .face_variants import authored_pairs
+from .mouth_base import bake_mouth_texture
+
+PROJECTION = (*_IDENTITY, 0, 0, 0, 1)
+
+
+def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_digest):
+    match = re.fullmatch(r'(mEye|mMouth)_([0-9]{1,2})', expression)
+    if not match or not 0 <= selectors <= 0xffff or not albedo_digest or not mix_digest:
+        raise ValueError('invalid evaluated facial expression')
+    material, suffix = match.groups()
+    eye = material == 'mEye'
+    spec = _EYE if eye else _MOUTH
+    albedo_name, mix_name = (f'{material}_{role}.{suffix}' for role in ('Alb', 'Mix'))
+    model_dir = (romfs / 'Model').resolve()
+    matches = tuple(archive for archive, _, _ in _matching_textures(model_dir, spec, albedo_name, albedo_digest)
+                    if dict(authored_pairs(find_textures(str(archive)), material)).get(suffix)
+                    == (albedo_digest, mix_digest))
+    if not matches:
+        raise ValueError('active face textures do not match an authored pair')
+    archive = matches[0]
+    body = model_dir / 'PlayerBody.Nin_NX_NVN.zs'
+    skin = romfs / 'Bcsv/CharaMakeSkinColorParam.bcsv'
+    iris = romfs / 'Bcsv/CharaMakeEyeColorParam.bcsv'
+    key = sha256(b'ACNH resident expression v1\0' + repr((expression, selectors, albedo_digest, mix_digest)).encode())
+    for path in (archive, body, skin, iris) if eye else (archive, body, skin):
+        with path.open('rb') as stream:
+            key.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (key.hexdigest() + '.nxs')
+    if path.is_file():
+        print(f'live face disk hit {expression} archive={archive.stem}', flush=True)
+        return path
+    skin_channels = authored_skin_channels(romfs, selectors & 0xff)
+    skin_color = (skin_channels[8], skin_channels[7], skin_channels[6], 1.0)
+    extent, levels = ((256, 128), 9) if eye else ((128, 128), 8)
+    mix = load_bc7_albedo(archive, untiler, mix_name, extent, format_code=0x2001, levels=levels)
+    if eye:
+        image = load_bc7_albedo(archive, untiler, albedo_name, extent, levels=levels)
+        texture = bake_eye_texture(Texture(*extent, image.tobytes()), mix.getchannel('R').tobytes(),
+                                   skin_color, authored_iris_rgb(romfs, selectors >> 8))
+    else:
+        texture = bake_mouth_texture(load_albedo(archive, albedo_name, untiler),
+                                     mix.getchannel('R').tobytes(), skin_color)
+    bfres = _Bfres(_resource_member(body, 'output.bfres'))
+    geom, indices, weights, remap, _ = _read_smooth_mesh(bfres, 'PlayerBody', 'Body__'+material, (46, 30, 1))
+    influences = tuple(SkinInfluence(tuple(joint if joint < len(remap) else 0 for joint in joints), tuple(values))
+                       for joints, values in zip(indices, weights, strict=True))
+    mesh = Mesh(geom.positions, geom.indices, geom.texcoords, 0, skin=influences, joint_count=len(remap))
+    instance = Instance(0, (1, 1, 1, 1), _IDENTITY, 0)
+    write_snapshot(path, Scene(1, 1, PROJECTION, (mesh,), (instance,), (texture,),
+                               bone_palette=(_IDENTITY,)*len(remap)))
+    print(f'live face decoded {expression} archive={archive.stem}', flush=True)
+    return path

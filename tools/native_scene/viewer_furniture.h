@@ -54,7 +54,7 @@ public:
         if (first != meshes.size()) throw std::logic_error("live furniture mesh IDs are misaligned");
         const auto uses = mesh_uses(result.scene->meshes);
         meshes.insert(meshes.end(), uses.begin(), uses.end());
-        resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose)};
+        resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose), result.asset.kind == asset_channel::Kind::face};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -81,7 +81,7 @@ public:
             const auto id = item.mesh & ~asset_channel::dynamic_bit;
             if (id >= asset_channel::capacity || foliage != no_foliage)
                 throw std::invalid_argument("invalid live asset instance");
-            const auto& [first, count, pose] = resident_[id];
+            const auto& [first, count, pose, shared_palette] = resident_[id];
             if (!count || count > remaining) continue;
             uint32_t palette_start = UINT32_MAX;
             if (pose) {
@@ -104,6 +104,10 @@ public:
                             }
                     }
                 }
+            } else if (shared_palette) {
+                if (!valid_palette_offset(palette, 30, frame.bone_palette.size()))
+                    throw std::invalid_argument("invalid live resident expression palette");
+                palette_start = palette;
             } else if (palette != UINT32_MAX) {
                 throw std::invalid_argument("rigid live furniture supplied a bone palette");
             }
@@ -144,6 +148,7 @@ private:
     struct Range {
         uint32_t first{}, count{};
         std::optional<Pose> pose;
+        bool shared_palette{};
     };
 
     static Pose read_asset_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
@@ -189,7 +194,9 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const auto& asset = request.asset;
-        if (asset.kind != asset_channel::Kind::furniture) command += L" --item " + std::to_wstring(asset.item_id);
+        const bool equipment = asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing;
+        if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
                    L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
                    L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
@@ -199,7 +206,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (asset.kind != asset_channel::Kind::furniture)
+        if (equipment)
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }

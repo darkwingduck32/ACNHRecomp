@@ -70,7 +70,7 @@ def generate_live(exefs, analysis, generated, overlay, catalog):
     shutil.copyfile(HERE / 'native_player_live.h', overlay / 'native_player_live.h')
     shutil.copyfile(HERE / 'native_face_binding_probe.h', overlay / 'native_face_binding_probe.h')
     definitions = catalog.read_text(encoding='ascii')
-    eye = 'NX_PLAYER_CATALOG_EYE_MESH' in definitions
+    eye = 'NX_PLAYER_CATALOG_EYE_MESH' in definitions or 'NX_PLAYER_CATALOG_STREAM_FACES' in definitions
     if eye or 'NX_PLAYER_CATALOG_MOUTH_MESH' in definitions:
         from .face_binding_probe import enable_capture, patch_site
 

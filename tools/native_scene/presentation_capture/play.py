@@ -231,8 +231,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
-    if profile.get('stream_clothing') and furniture_untiler is None:
-        raise ValueError('Use --asset-untiler for a bootstrap that streams clothing')
+    if (profile.get('stream_clothing') or profile.get('stream_faces')) and furniture_untiler is None:
+        raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
     if save is None:
         if clock is not None or not marker.is_file():
             raise ValueError('Set --save and any --clock value when creating a new session')

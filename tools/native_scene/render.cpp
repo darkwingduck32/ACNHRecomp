@@ -2246,20 +2246,21 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     for (const auto& mesh : asset.meshes) {
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
-            mesh.grass || mesh.foliage || mesh.water != WaterSurface::none ||
+            mesh.grass || mesh.foliage || !valid_water_mesh(mesh) ||
             mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
-            !mesh.texture || *mesh.texture >= asset.textures.size() ||
-            mesh.texcoords.size() != mesh.positions.size() ||
+            (mesh.texture && *mesh.texture >= asset.textures.size()) ||
+            (!mesh.texture && (mesh.joint_count || mesh.alpha_cutoff)) ||
+            mesh.texcoords.size() != (mesh.texture ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
             !valid_alpha_blend_mesh(mesh))
             throw std::invalid_argument("unsupported streamed mesh");
         skinned |= mesh.joint_count != 0;
+        const auto texture = mesh.texture ? std::optional{first_texture + *mesh.texture} : std::nullopt;
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
-                           first_texture + *mesh.texture, mesh.alpha_cutoff, mesh.joint_count, {}, {}, WaterSurface::none,
-                           mesh.alpha_blend, batch});
+                           texture, mesh.alpha_cutoff, mesh.joint_count, {}, {}, mesh.water, mesh.alpha_blend, batch});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2295,7 +2296,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     }
     for (const auto& mesh : offsets) {
         const bool skin = mesh.joint_count != 0;
-        if (mesh.alpha_blend) {
+        if (mesh.water != WaterSurface::none) {
+            ensure_pipeline(water_, MaterialPass::water);
+        } else if (!mesh.texture) {
+            continue;
+        } else if (mesh.alpha_blend) {
             ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
         } else {
             auto& color = mesh.alpha_cutoff ? (skin ? skinned_masked_ : masked_) :
@@ -2319,8 +2324,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
         const auto vertex = VkDeviceSize(offset.first_vertex);
         std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
                     mesh.positions.size() * sizeof(mesh.positions.front()));
-        std::memcpy(data + geometry.uv_offset + vertex * sizeof(mesh.texcoords.front()), mesh.texcoords.data(),
-                    mesh.texcoords.size() * sizeof(mesh.texcoords.front()));
+        if (mesh.texture)
+            std::memcpy(data + geometry.uv_offset + vertex * sizeof(mesh.texcoords.front()), mesh.texcoords.data(),
+                        mesh.texcoords.size() * sizeof(mesh.texcoords.front()));
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
@@ -2329,9 +2335,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     }
     vkUnmapMemory(device_, geometry.buffer.memory);
 
-    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
-    upload_textures(asset.textures, texture_bytes);
-    append_texture_descriptors(asset.textures);
+    if (!asset.textures.empty()) {
+        check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
+        upload_textures(asset.textures, texture_bytes);
+        append_texture_descriptors(asset.textures);
+    }
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());

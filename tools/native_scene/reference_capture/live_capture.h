@@ -68,10 +68,9 @@
 #include <unordered_map>
 #include <utility>
 
-#if defined(NX_COMPILED_NATIVE_LIVE_MINIMAP) && defined(NX_COMPILED_NATIVE_LIVE_FIELD_MAP) && \
-    __has_include("streamed_minimap.h")
+#if defined(NX_COMPILED_NATIVE_LIVE_FIELD_MAP) && __has_include("streamed_minimap.h")
 #include "streamed_minimap.h"
-#define NX_COMPILED_NATIVE_STREAM_MINIMAP 1
+#define NX_COMPILED_NATIVE_STREAM_LAYOUT 1
 #endif
 
 namespace native_capture::live {
@@ -1207,9 +1206,23 @@ struct FramePublication {
             if (bones.empty()) palette_offsets.clear();
         }
 #endif
+#ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
+        uint32_t layout_revision = 0;
+        const bool live_shore = stream_shoreline();
+        if (live_shore && live_mode() == LiveMode::terrain && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES) {
+            layout_revision = publish_island_layout(frame_id);
+            if (layout_revision) {
+                instances.push_back({native_scene::island_layout::shoreline_tag | layout_revision,
+                                     {1, 1, 1, 1}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}});
+                if (!palette_offsets.empty()) palette_offsets.push_back(UINT32_MAX);
+            }
+        }
+#else
+        constexpr bool live_shore = false;
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_SHORE
         if (const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_SHORE");
-            setting && std::string_view(setting) == "1" && live_mode() == LiveMode::terrain) {
+            !live_shore && setting && std::string_view(setting) == "1" && live_mode() == LiveMode::terrain) {
             const auto& shore = native_scene_extras::shore_instances;
             if (instances.size() + std::size(shore) <= NATIVE_SCENE_LIVE_MAX_INSTANCES) {
                 instances.insert(instances.end(), std::begin(shore), std::end(shore));
@@ -1276,9 +1289,14 @@ struct FramePublication {
             const auto map = native_minimap_live::window(frame_id);
             bool appended = false;
             if (map) {
-#ifdef NX_COMPILED_NATIVE_STREAM_MINIMAP
-                if (stream_minimap()) appended = append_streamed_minimap(frame_id, map->rectangle, sprites);
-                else
+#ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
+                if (stream_minimap()) {
+                    if (!layout_revision) layout_revision = publish_island_layout(frame_id);
+                    if (layout_revision) {
+                        append_streamed_minimap(layout_revision, map->rectangle, sprites);
+                        appended = true;
+                    }
+                } else
 #endif
                     appended = fingerprint && native_minimap::append(fingerprint, true, map->map_pos, sprites);
             }

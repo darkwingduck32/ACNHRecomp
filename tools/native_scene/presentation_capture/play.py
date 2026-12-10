@@ -213,7 +213,7 @@ def supervise(player, command, env, logs, channel):
             raise RuntimeError(f'The game source stopped with status {source.returncode}')
 
 
-def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None, live_minimap=False):
+def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None, live_minimap=False, live_shoreline=False):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
     if session.is_relative_to(game) or game.is_relative_to(session):
@@ -221,8 +221,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     if any(not (game / folder).is_dir() for folder in GAME_DIRECTORIES) or any(
             not (game / name).is_file() for name in ('game.ini', 'users.txt')):
         raise ValueError('Choose a prepared game directory with local assets and an account')
-    if live_minimap and furniture_untiler is None:
-        raise ValueError('Use --asset-untiler for the streamed minimap')
+    if (live_minimap or live_shoreline) and furniture_untiler is None:
+        raise ValueError('Use --asset-untiler for streamed island layout assets')
     if furniture_untiler is not None and (not furniture_untiler.is_file() or not (game / 'romfs/Model').is_dir()):
         raise ValueError('Live furniture requires loose Model archives and the local texture untiler')
     if not viewer.is_file():
@@ -262,6 +262,9 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if live_minimap:
             command.append('--live-minimap')
             env['NX_NATIVE_SCENE_LIVE_MINIMAP'] = env['NX_NATIVE_SCENE_STREAM_MINIMAP'] = '1'
+        if live_shoreline:
+            command.append('--live-shoreline')
+            env['NX_NATIVE_SCENE_STREAM_SHORELINE'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)
@@ -278,13 +281,14 @@ def main():
     parser.add_argument('--asset-untiler', '--furniture-untiler', dest='furniture_untiler', type=Path,
                         help='Enable on-demand furniture and held tools with this local texture untiler')
     parser.add_argument('--live-minimap', action='store_true', help='Build the minimap from the active island layout')
+    parser.add_argument('--live-shoreline', action='store_true', help='Load the shore from the active exterior acres')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
              args.player.resolve(), args.viewer.resolve(), args.assets.resolve(),
              clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
              furniture_untiler=args.furniture_untiler.resolve() if args.furniture_untiler else None,
-             live_minimap=args.live_minimap)
+             live_minimap=args.live_minimap, live_shoreline=args.live_shoreline)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
     except KeyboardInterrupt:

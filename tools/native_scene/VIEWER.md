@@ -51,3 +51,5 @@ python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclu
 On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
 
 Use `--stream-faces` with the resident skin profile to leave eye and mouth meshes out of the bootstrap. The source sends the active albedo and Mix fingerprints with skin and iris selectors. The worker matches the pair against the authored facial archive. The new expression uses the resident body's palette from that same scene frame.
+
+To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore.

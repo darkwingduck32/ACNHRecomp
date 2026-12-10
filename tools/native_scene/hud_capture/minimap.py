@@ -56,6 +56,20 @@ def read_terrain(device_save: Path) -> tuple[Tile, ...]:
     return tiles
 
 
+@dataclass(frozen=True)
+class IslandLayout:
+    outside_acres: tuple[int, ...]
+    tiles: tuple[Tile, ...]
+
+    def __post_init__(self):
+        if len(self.outside_acres) != ACRES_WIDE * ACRES_HIGH or len(self.tiles) != WIDTH * HEIGHT:
+            raise ValueError('unexpected island layout extent')
+
+
+def read_island_layout(device_save: Path) -> IslandLayout:
+    return IslandLayout(read_outside_acres(device_save), read_terrain(device_save))
+
+
 def read_unit_models(data: bytes) -> dict[int, str]:
     """Join a saved terrain model selector to the authored model parameter name."""
     if len(data) < 364:
@@ -134,10 +148,28 @@ def _terrain_family(name):
 
 def build_fixture(device_save: Path, romfs: Path, output: Path) -> dict:
     """Write an independent diagnostic raster and lossless typed manifest."""
-    tiles = read_terrain(device_save)
+    return build_layout_fixture(read_island_layout(device_save), romfs, output)
+
+
+def build_layout_fixture(island: IslandLayout, romfs: Path, output: Path) -> dict:
+    """Write the diagnostic representation of an owned island layout snapshot."""
+    report, pixels = rasterize_layout(island, romfs)
+    write_layout_fixture(report, pixels, output)
+    return report
+
+
+def write_layout_fixture(report, pixels, output):
+    output.mkdir(parents=True, exist_ok=True)
+    (output / 'terrain.ppm').write_bytes(f'P6\n{WIDTH} {HEIGHT}\n255\n'.encode('ascii') + pixels)
+    (output / 'minimap.json').write_text(json.dumps(report, separators=(',', ':')) + '\n', encoding='utf-8')
+
+
+def rasterize_layout(island: IslandLayout, romfs: Path):
+    """Return semantic map pixels and the authored layout used to place them."""
+    tiles = island.tiles
+    outside_ids = island.outside_acres
     bcsv = romfs / 'Bcsv'
     models = read_unit_models((bcsv / 'FieldLandMakingUnitModelParam.bcsv').read_bytes())
-    outside_ids = read_outside_acres(device_save)
     acres = pick_shoreline_acres(outside_ids, decode_acre_parts((bcsv / 'FieldOutsideParts.bcsv').read_bytes()))
     used = {tile.model for tile in tiles}
     if missing := used - models.keys():
@@ -172,10 +204,7 @@ def build_fixture(device_save: Path, romfs: Path, output: Path) -> dict:
         tiles=[[tile.model, tile.variation, tile.rotation, tile.road_model,
                 tile.road_variation, tile.road_rotation, tile.elevation] for tile in tiles],
     )
-    output.mkdir(parents=True, exist_ok=True)
-    (output / 'terrain.ppm').write_bytes(f'P6\n{WIDTH} {HEIGHT}\n255\n'.encode('ascii') + pixels)
-    (output / 'minimap.json').write_text(json.dumps(report, separators=(',', ':')) + '\n', encoding='utf-8')
-    return report
+    return report, pixels
 
 
 def main():

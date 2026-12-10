@@ -68,6 +68,12 @@
 #include <unordered_map>
 #include <utility>
 
+#if defined(NX_COMPILED_NATIVE_LIVE_MINIMAP) && defined(NX_COMPILED_NATIVE_LIVE_FIELD_MAP) && \
+    __has_include("streamed_minimap.h")
+#include "streamed_minimap.h"
+#define NX_COMPILED_NATIVE_STREAM_MINIMAP 1
+#endif
+
 namespace native_capture::live {
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 struct TextOverlays {
@@ -1268,8 +1274,14 @@ struct FramePublication {
         if (native_minimap_live::enabled()) {
             static const auto* fingerprint = std::getenv("NX_NATIVE_SCENE_LIVE_MINIMAP_FINGERPRINT");
             const auto map = native_minimap_live::window(frame_id);
-            const bool appended = map && fingerprint &&
-                native_minimap::append(fingerprint, true, map->map_pos, sprites);
+            bool appended = false;
+            if (map) {
+#ifdef NX_COMPILED_NATIVE_STREAM_MINIMAP
+                if (stream_minimap()) appended = append_streamed_minimap(frame_id, map->rectangle, sprites);
+                else
+#endif
+                    appended = fingerprint && native_minimap::append(fingerprint, true, map->map_pos, sprites);
+            }
             std::fprintf(stderr, "native scene live minimap: frame %llu sprites %u\n",
                          static_cast<unsigned long long>(frame_id), unsigned(appended));
         }

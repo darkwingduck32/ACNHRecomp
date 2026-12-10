@@ -1,3 +1,4 @@
+#include "island_layout_channel.h"
 #include "live_channel.h"
 #include "reference_capture/live_window.h"
 #include "scene_status.h"
@@ -22,6 +23,26 @@ template <class F> void rejects(F action, const char* error) {
         return;
     }
     throw std::runtime_error(error);
+}
+
+void check_island_layout(const std::wstring& name) {
+    island_layout::Mailbox reader(name, false);
+    require(!reader.updated(0), "a missing island had a layout update");
+    island_layout::Mailbox writer(name, true);
+    rejects([&] { island_layout::Mailbox second(name, true); }, "second island writer attached");
+    island_layout::Layout layout{};
+    layout.tiles.front() = 25;
+    layout.acres.back() = 42;
+    require(writer.publish(layout) == 1, "initial island revision was lost");
+    const auto initial = reader.updated(0);
+    require(initial && initial->revision == 1 && initial->layout == layout, "island payload was not preserved");
+    require(writer.publish(layout) == 1 && !reader.updated(1), "unchanged layout invalidated the atlas");
+    layout.tiles[6] = 2;
+    require(writer.publish(layout) == 2, "terrain edit did not advance the layout");
+    layout.acres.front() = 38;
+    require(writer.publish(layout) == 3, "shoreline edit did not advance the layout");
+    const auto latest = reader.updated(1);
+    require(latest && latest->revision == 3 && latest->layout == layout, "latest island revision was not coherent");
 }
 
 void check_input(const std::wstring& name) {
@@ -88,6 +109,7 @@ void check_status(const std::wstring& name) {
 
 int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
+    check_island_layout(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

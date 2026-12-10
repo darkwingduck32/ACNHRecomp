@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 
 from tools.maxwell.bntx import parse_bntx
 
-from ..shoreline.selection import SAVE_ACRE_ARRAY, read_outside_acres
+from ..shoreline.selection import SAVE_ACRE_ARRAY
 from ..snapshot import Instance, Mesh, Scene, Sprite, Texture, write_snapshot
 from .decoration import _materials
 from .layout import _layout, _layout_blocks, _sarc_member
-from .minimap import HEIGHT, TILE_FORMAT, WIDTH, build_fixture, read_terrain
+from .minimap import HEIGHT, TILE_FORMAT, WIDTH, rasterize_layout, read_island_layout, write_layout_fixture
 from .text import _resource_slots
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0)
@@ -144,23 +144,42 @@ def _fingerprint(tile_rows, outside_ids):
     return digest.hexdigest()
 
 
-def save_fingerprint(device_save):
-    terrain = read_terrain(device_save)
+def layout_fingerprint(island):
     rows = ((tile.model, tile.variation, tile.rotation, tile.road_model,
-             tile.road_variation, tile.road_rotation, tile.elevation) for tile in terrain)
-    return _fingerprint(rows, read_outside_acres(device_save))
+             tile.road_variation, tile.road_rotation, tile.elevation) for tile in island.tiles)
+    return _fingerprint(rows, island.outside_acres)
+
+
+def save_fingerprint(device_save):
+    return layout_fingerprint(read_island_layout(device_save))
 
 
 def add_minimap_sprite(scene, device_save, romfs, untiler, output, *, show=False, geography=False):
-    """Append catalog data, and emit the preview sprite only on explicit request."""
+    return add_layout_minimap_sprite(scene, read_island_layout(device_save), romfs, untiler, output,
+                                     show=show, geography=geography)
+
+
+def _compose_layout_atlas(report, pixels, romfs, untiler, scratch, geography):
+    """Compose live map pixels without a catalog, generated header or saved raster."""
     from PIL import Image
 
-    report = build_fixture(device_save, romfs, output)
-    with Image.open(output / 'terrain.ppm') as terrain:
-        atlas, rect, coast = _atlas(report, _authored_frame(romfs, untiler, output), terrain,
-                                   geographic_romfs=romfs if geography else None)
+    terrain = Image.frombytes('RGB', (WIDTH, HEIGHT), bytes(pixels))
+    return _atlas(report, _authored_frame(romfs, untiler, scratch), terrain,
+                  geographic_romfs=romfs if geography else None)
+
+
+def compose_layout_atlas(island, romfs, untiler, scratch, *, geography=False):
+    report, pixels = rasterize_layout(island, romfs)
+    return _compose_layout_atlas(report, pixels, romfs, untiler, scratch, geography)
+
+
+def add_layout_minimap_sprite(scene, island, romfs, untiler, output, *, show=False, geography=False):
+    """Append the minimap for an owned island layout snapshot."""
+    report, pixels = rasterize_layout(island, romfs)
+    write_layout_fixture(report, pixels, output)
+    atlas, rect, coast = _compose_layout_atlas(report, pixels, romfs, untiler, output, geography)
     atlas.save(output / 'minimap-atlas.png')
-    fingerprint = _fingerprint(report['tiles'], report['outside_acre_ids'])
+    fingerprint = layout_fingerprint(island)
     slot = len(scene.textures)
     sprite = Sprite(slot, rect, FULL, WHITE)
     rect_cpp = ', '.join(f'{float(value).hex()}f' for value in rect)

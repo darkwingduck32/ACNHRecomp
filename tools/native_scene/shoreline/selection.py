@@ -85,9 +85,13 @@ def read_outside_acres(device_save: Path) -> tuple[int, ...]:
 
 
 def outside_fingerprint(device_save: Path) -> str:
+    return shore_layout_fingerprint(read_outside_acres(device_save))
+
+
+def shore_layout_fingerprint(acres) -> str:
     from hashlib import sha256
 
-    return sha256(SAVE_ACRE_ARRAY.pack(*read_outside_acres(device_save))).hexdigest()
+    return sha256(SAVE_ACRE_ARRAY.pack(*acres)).hexdigest()
 
 
 def decode_acre_parts(data: bytes) -> dict[int, str]:
@@ -138,8 +142,12 @@ def pick_shoreline_acres(acre_ids, parts) -> tuple[Acre, ...]:
 
 def load_shoreline(device_save: Path, game_root: Path, *,
                    include_ocean: bool = False, albedo: AlbedoCatalog | None = None) -> tuple[list[Mesh], list[Instance], dict]:
-    """Return shared mesh data, placed instances, and private coverage by material."""
-    acres = read_outside_acres(device_save)
+    return load_layout_shoreline(read_outside_acres(device_save), game_root,
+                                 include_ocean=include_ocean, albedo=albedo)
+
+
+def load_layout_shoreline(acres, game_root: Path, *, include_ocean=False, albedo=None):
+    """Return authored shoreline meshes and placements for current outside acres."""
     parts = decode_acre_parts((game_root / 'Bcsv/FieldOutsideParts.bcsv').read_bytes())
     placements = pick_shoreline_acres(acres, parts)
     colors = {**COLORS, **dict.fromkeys(OCEAN_MATERIALS, OCEAN_COLOR)} if include_ocean else COLORS

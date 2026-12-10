@@ -1,0 +1,61 @@
+"""Compose and cache a native minimap from a live island layout revision."""
+import argparse
+from hashlib import file_digest, sha256
+from pathlib import Path
+
+from .hud_capture.minimap import HEIGHT, TILE_FORMAT, WIDTH, IslandLayout, Tile
+from .hud_capture.minimap_atlas import IDENTITY, PROJECTION, WHITE, compose_layout_atlas, layout_fingerprint
+from .shoreline.selection import SAVE_ACRE_ARRAY, decode_acre_parts, pick_shoreline_acres
+from .snapshot import Instance, Mesh, Scene, Texture, write_snapshot
+
+
+def decode_layout(source):
+    data = source.read_bytes()
+    tile_size = WIDTH * HEIGHT * TILE_FORMAT.size
+    if len(data) != tile_size + SAVE_ACRE_ARRAY.size:
+        raise ValueError('invalid live island layout size')
+    tiles = tuple(Tile(*row) for row in TILE_FORMAT.iter_unpack(data[:tile_size]))
+    if any(tile.rotation > 3 or tile.road_rotation > 3 for tile in tiles):
+        raise ValueError('invalid live island tile rotation')
+    return IslandLayout(SAVE_ACRE_ARRAY.unpack_from(data, tile_size), tiles)
+
+
+def render(source, romfs, untiler, cache):
+    layout = decode_layout(source)
+    digest = sha256(b'ACNH minimap v1\0' + layout_fingerprint(layout).encode('ascii'))
+    selector_path = romfs / 'Bcsv/FieldOutsideParts.bcsv'
+    acres = pick_shoreline_acres(layout.outside_acres, decode_acre_parts(selector_path.read_bytes()))
+    archives = sorted({f'Model/{acre.archive}.Nin_NX_NVN.zs' for acre in acres})
+    for name in ('Bcsv/FieldLandMakingUnitModelParam.bcsv', 'Bcsv/FieldOutsideParts.bcsv',
+                 'Layout/MapMini.Nin_NX_NVN.zs', 'Layout/LMapMini.Nin_NX_NVN.zs', *archives):
+        with (romfs / name).open('rb') as stream:
+            digest.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    result = cache / ('map-' + digest.hexdigest() + '.nxs')
+    if result.is_file():
+        print('live minimap disk hit', layout_fingerprint(layout), flush=True)
+        return result
+    atlas, _, _ = compose_layout_atlas(layout, romfs, untiler, cache, geography=True)
+    texture = Texture(*atlas.size, atlas.tobytes(), clamp=True)
+    # Reuse the snapshot reader for the texture payload. The viewer uploads only the atlas.
+    triangle = Mesh(((2, 2, 0), (3, 2, 0), (2, 3, 0)), (0, 1, 2))
+    scene = Scene(1, 1, PROJECTION, (triangle,), (Instance(0, WHITE, IDENTITY),), (texture,))
+    write_snapshot(result, scene)
+    print('live minimap decoded', layout_fingerprint(layout), flush=True)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ('input', 'romfs', 'untiler', 'cache', 'result'):
+        parser.add_argument('--' + option, type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        path = render(args.input, args.romfs, args.untiler, args.cache)
+        args.result.write_text(path.stem.removeprefix('map-') + '\n', encoding='ascii')
+    except (OSError, ValueError) as error:
+        parser.exit(1, f'live minimap rejected: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

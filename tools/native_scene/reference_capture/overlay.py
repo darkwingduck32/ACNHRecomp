@@ -159,6 +159,10 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
     if live_base_ground:
         shutil.copyfile(HERE / 'live_capture.h', output / 'live_capture.h')
         shutil.copyfile(HERE / 'live_window.h', output / 'live_window.h')
+        layout_header = (HERE / 'streamed_minimap.h').read_text(encoding='utf-8')
+        layout_channel = (HERE.parent / 'island_layout_channel.h').as_posix()
+        (output / 'streamed_minimap.h').write_text(
+            layout_header.replace('../island_layout_channel.h', layout_channel), encoding='utf-8')
         shutil.copyfile(HERE / 'native_drum_capture.h', output / 'native_drum_capture.h')
         shutil.copyfile(HERE.parent / 'live_probe/live_render.h', output / 'live_render.h')
         shutil.copyfile(HERE.parent / 'outdoor_lighting.h', output / 'outdoor_lighting.h')

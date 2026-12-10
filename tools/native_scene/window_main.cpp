@@ -1,4 +1,5 @@
 #include "viewer_furniture.h"
+#include "viewer_minimap.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -26,7 +27,7 @@ namespace {
 using namespace native_scene;
 constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
-constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler>] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
+constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler> [--live-minimap]] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
 uint64_t performance_counter_ns() {
@@ -592,6 +593,7 @@ int wmain(int argc, wchar_t** argv) {
         bool frustum_cull = false;
         bool shadows = false;
         bool input_enabled = false;
+        bool live_minimap = false;
         for (int index = 2; index < argc; ++index) {
             const std::wstring_view flag(argv[index]);
             if (flag == L"--frustum-cull" && !frustum_cull)
@@ -604,6 +606,8 @@ int wmain(int argc, wchar_t** argv) {
                 furniture_paths.emplace();
                 for (auto& path : *furniture_paths) path = std::filesystem::absolute(argv[++index]);
             }
+            else if (flag == L"--live-minimap" && !live_minimap)
+                live_minimap = true;
             else if (flag == L"--camera-trace" && !camera_path && index + 1 < argc)
                 camera_path = argv[++index];
             else if (flag == L"--deadline-trace" && !deadline_path && index + 1 < argc)
@@ -622,6 +626,7 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         if (((input_enabled || deadline_path || camera_path || furniture_paths) && !channel_name) ||
+            (live_minimap && !furniture_paths) ||
             (camera_path && (camera_path == deadline_path || camera_path == stages_path)) ||
             (stages_path && (!deadline_path || *stages_path == *deadline_path))) {
             std::cerr << usage;
@@ -685,6 +690,8 @@ int wmain(int argc, wchar_t** argv) {
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows});
         std::optional<LiveFurniture> furniture;
+        std::optional<LiveMinimap> minimap;
+        if (live_minimap) minimap.emplace(*channel_name, *furniture_paths);
         if (furniture_paths) {
             const auto& [romfs, cache, python, untiler] = *furniture_paths;
             furniture.emplace(*channel_name, romfs, cache, python, untiler);
@@ -725,6 +732,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
                     if (furniture) furniture->poll(renderer, live_meshes);
+                    if (minimap) minimap->poll(renderer);
                     const auto progress = status->sample();
                     const auto next = follow->next(live_frame);
                     channel_closed = next.closed;
@@ -753,7 +761,9 @@ int wmain(int argc, wchar_t** argv) {
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
                     if (deadline_path) scene_received = performance_counter_ns();
                     if (furniture) furniture->resolve(live_frame);
-                    copy_viewer_frame(live_input, live_frame, live_meshes, catalog_textures);
+                    if (minimap) minimap->resolve(live_frame);
+                    const auto texture_limit = minimap ? std::max(catalog_textures, minimap->texture_limit()) : catalog_textures;
+                    copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     live_title = progress.phase == scene_status::Phase::title && live_input.id >= progress.frame;
                     if (live_title) {
                         title_source_frame = progress.frame;

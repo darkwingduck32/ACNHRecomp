@@ -37,3 +37,15 @@ Recolor selection compares the evaluated material's active texture and view with
 Held tools use the live held-slot item ID and evaluated skeleton to select the local model. The decoder loads the authored mesh, texture and inverse binds as needed. The viewer uses the source frame's bone transforms for both rigid attachments and skinned tools. New tool models can load with no tool meshes in the bootstrap catalog. Rebuild both the viewer and the source when installing the asset registry for held tools.
 
 Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. In a session launched with `--asset-untiler`, the game reports the equipped cap, top and bottoms by slot, item ID and evaluated model. Their local geometry, split color and opacity textures, and authored skin bindings load through the same registry as held tools.
+
+## Live island layout
+
+The minimap uses the current field grid and exterior acre IDs. Changes to terrain, roads or exterior acreage get a new map revision. The viewer composes the atlas from the supplied revision and local game assets on its worker, then caches it by layout and source contents. A frame can display only its own revision. Shoreline placement uses the exterior acre IDs because tile and road edits do not change which coastal archives are placed.
+
+To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
+
+```powershell
+python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclusive-player
+```
+
+On the managed launcher use `--live-minimap` alongside `--asset-untiler`.

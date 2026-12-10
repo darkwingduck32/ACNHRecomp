@@ -539,6 +539,7 @@ public:
 
     void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
     uint32_t register_asset(const Scene& asset);
+    uint32_t register_texture(const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
     VulkanSceneImage gpu_image() const;
     std::optional<GpuRenderTiming> completed_gpu_timing() const;
@@ -569,6 +570,7 @@ private:
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes);
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
+    void append_texture_descriptors(std::span<const Texture> textures);
     void create_descriptor(std::span<const VkDescriptorSetLayoutBinding> bindings, VkDescriptorSetLayout& layout,
                            VkDescriptorPool& pool, VkDescriptorSet& set);
     void write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer, VkDeviceSize size);
@@ -2329,7 +2331,18 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
 
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
     upload_textures(asset.textures, texture_bytes);
-    const auto count = static_cast<uint32_t>(asset.textures.size());
+    append_texture_descriptors(asset.textures);
+    has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
+    bounds_.resize(offsets_.size());
+    bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
+    offsets_.insert(offsets_.end(), offsets.begin(), offsets.end());
+    live_asset_bytes_ += texture_bytes + geometry_bytes;
+    return first_mesh;
+}
+
+void OffscreenRenderer::Impl::append_texture_descriptors(std::span<const Texture> textures) {
+    const auto first_texture = static_cast<uint32_t>(texture_sets_.size());
+    const auto count = static_cast<uint32_t>(textures.size());
     const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2347,15 +2360,28 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     allocation.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device_, &allocation, texture_sets_.data() + first_texture),
           "vkAllocateDescriptorSets (streamed asset)");
-    for (uint32_t i = first_texture; i < texture_sets_.size(); ++i)
-        write_texture_descriptor(texture_sets_[i], 0, i, texture_sampler_);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto sampler = textures[i].repeat_v ? clamp_u_sampler_ : textures[i].clamp ? clamp_sampler_ : texture_sampler_;
+        write_texture_descriptor(texture_sets_[first_texture + i], 0, first_texture + i, sampler);
+    }
     edge_atlases_.resize(texture_sets_.size(), false);
-    has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
-    bounds_.resize(offsets_.size());
-    bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
-    offsets_.insert(offsets_.end(), offsets.begin(), offsets.end());
-    live_asset_bytes_ += texture_bytes + geometry_bytes;
-    return first_mesh;
+}
+
+uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
+    if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
+        texture.bc5_signed || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
+        texture.rgba.size() != texture_payload_bytes(texture))
+        throw std::invalid_argument("invalid streamed overlay texture");
+    if (live_asset_bytes_ + texture.rgba.size() > (256ull << 20))
+        throw std::length_error("streamed overlay exceeds the graphics cache budget");
+    const auto slot = static_cast<uint32_t>(texture_sets_.size());
+    const auto input = std::span(&texture, 1);
+    wait_for_submission();
+    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed overlay)");
+    upload_textures(input, texture.rgba.size());
+    append_texture_descriptors(input);
+    live_asset_bytes_ += texture.rgba.size();
+    return slot;
 }
 
 RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camera,
@@ -2585,6 +2611,10 @@ OffscreenRenderer::~OffscreenRenderer() = default;
 
 std::uint32_t OffscreenRenderer::register_asset(const Scene& asset) {
     return impl_->register_asset(asset);
+}
+
+std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
+    return impl_->register_texture(texture);
 }
 
 std::string_view OffscreenRenderer::device_name() const noexcept {

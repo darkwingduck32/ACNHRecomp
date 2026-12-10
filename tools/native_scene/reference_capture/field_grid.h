@@ -110,21 +110,26 @@ inline void observe(U job, const nx::CPU& state, U stack, U base) {
     observed_frame.store(id, std::memory_order_release);
 }
 
-inline bool read(U id, const Acres& expected_acres, Tiles& tiles, Land& land) {
-    if (observed_frame.load(std::memory_order_acquire) != id) return false;
-    Grid grid;
-    {
-        std::lock_guard guard(grid_lock);
-        if (observed.frame != id) return false;
-        grid = observed;
-    }
-    Acres acres{};
+inline std::optional<Grid> current_grid(U id) {
+    if (observed_frame.load(std::memory_order_acquire) != id) return {};
+    std::lock_guard guard(grid_lock);
+    if (observed.frame != id) return {};
+    return observed;
+}
+
+inline bool copy_layout(const Grid& grid, Acres& acres, Tiles& tiles) {
     return main_island(grid.map, grid.base) && data_pointer(grid.accessor, grid.base) == grid.data &&
            read_metadata(acres.data(), grid.data + (outside_offset - land_map_offset), sizeof(acres)) &&
-           acres == expected_acres &&
            read_metadata(tiles.data(), grid.data, sizeof(tiles)) &&
-           read_land(grid.map, grid.base, land) &&
-           data_pointer(grid.accessor, grid.base) == grid.data && native_capture::frame() == id;
+           data_pointer(grid.accessor, grid.base) == grid.data && native_capture::frame() == grid.frame;
+}
+
+inline bool read(U id, const Acres& expected_acres, Tiles& tiles, Land& land) {
+    const auto grid = current_grid(id);
+    Acres acres{};
+    return grid && copy_layout(*grid, acres, tiles) && acres == expected_acres &&
+           read_land(grid->map, grid->base, land) &&
+           data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
 }
 
 }  // namespace native_field_grid

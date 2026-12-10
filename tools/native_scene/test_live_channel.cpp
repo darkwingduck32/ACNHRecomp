@@ -1,0 +1,141 @@
+#include "live_channel.h"
+#include "reference_capture/live_window.h"
+#include "scene_status.h"
+#include "viewer_input.h"
+
+#include <iostream>
+
+namespace {
+using namespace native_scene;
+constexpr std::string_view digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+constexpr std::string_view wrong = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+void require(bool value, const char* error) {
+    if (!value) throw std::runtime_error(error);
+}
+
+template <class F> void rejects(F action, const char* error) {
+    try {
+        action();
+    } catch (const std::exception&) {
+        return;
+    }
+    throw std::runtime_error(error);
+}
+
+void check_input(const std::wstring& name) {
+    namespace input = viewer_input;
+    input::Reader reader(name);
+    {
+        input::Writer writer(name);
+        rejects([&] { input::Writer second(name); }, "second input writer attached");
+        require(reader.sample() == 0, "initial pad state was held");
+        require(!writer.key(VK_ESCAPE, true), "window close mapped to pad input");
+        writer.key('W', true);
+        writer.key(VK_SPACE, true);
+        auto state = reader.sample();
+        require((state & input::buttons) == 1 && input::axis(state, input::left_y) == 1, "input chord was lost");
+        writer.key('S', true);
+        require(input::axis(reader.sample(), input::left_y) == 0, "opposed stick keys did not cancel");
+        writer.key('W', false);
+        require(input::axis(reader.sample(), input::left_y) == -1, "stick release lost the other key");
+        writer.clear();
+        require(reader.sample() == 0, "pad stayed held after reset");
+        writer.key('W', true);
+    }
+    require(reader.sample() == 0, "pad stayed held after writer close");
+    input::Writer replacement(name);
+    replacement.key('I', true);
+    require(input::axis(reader.sample(), input::right_y) == 1, "replacement input writer was ignored");
+}
+
+void check_status(const std::wstring& name) {
+    using scene_status::Phase;
+    scene_status::Reader reader(name);
+    require(reader.sample().phase == Phase::waiting, "missing source had an active scene status");
+    {
+        scene_status::Writer writer(name);
+        rejects([&] { scene_status::Writer second(name); }, "second status writer attached");
+        writer.update(1400, 0);
+        require(reader.sample().phase == Phase::starting, "source startup status was lost");
+        writer.update(1400, 0, 1400);
+        const auto title = reader.sample();
+        require(title.phase == Phase::title && title.frame == 1400, "ready title status was lost");
+        writer.update(1403, 0, 1400);
+        require(reader.sample().phase == Phase::title, "short title observation gap opened a transition");
+        writer.update(1404, 0, 1400);
+        require(reader.sample().phase == Phase::loading && reader.sample().frame == 1404,
+                "title dismissal did not open a loading transition");
+        writer.update(1405, 1405, 1405);
+        require(reader.sample().phase == Phase::title, "a live backdrop displaced the title prompt");
+        writer.update(1410, 1410, 1405);
+        require(reader.sample().phase == Phase::gameplay, "first available scene was ignored");
+        writer.update(1413, 1410);
+        require(reader.sample().phase == Phase::gameplay, "short publication gap opened a transition");
+        writer.update(1414, 1410);
+        const auto loading = reader.sample();
+        require(loading.phase == Phase::loading && loading.frame == 1414, "sustained gap did not open a transition");
+        writer.update(1418, 1410, 0, 1418);
+        const auto saved = reader.sample();
+        require(saved.phase == Phase::saved && saved.frame == 1418, "save completion was lost during the scene gap");
+        writer.update(1420, 1420);
+        require(reader.sample().phase == Phase::gameplay, "resumed scene did not close the transition");
+    }
+    require(reader.sample().phase == Phase::waiting, "closed source left stale status");
+}
+}
+
+int main() try {
+    const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
+    check_input(name);
+    check_status(name);
+    require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&
+            _wputenv_s(L"NX_NATIVE_SCENE_CHANNEL", name.c_str()) == 0 &&
+            _wputenv_s(L"NX_NATIVE_TERRAIN_FRAME", L"1400") == 0 &&
+            _wputenv_s(L"NX_NATIVE_SCENE_LIVE_FRAMES", L"3") == 0, "external test configuration failed");
+    const auto publication = native_capture::live::frame_window();
+    require(publication.first == 1400 && publication.last == 1402, "publication depended on an in-player renderer DLL");
+    rejects([] { SceneChannelReader invalid(L"Global\\arbitrary", digest); }, "unscoped name accepted");
+    SceneChannelReader receiver(name, digest);
+    TypedSceneFrame decoded{};
+    require(!receiver.next(decoded).frame, "missing publisher supplied a frame");
+    SceneChannelWriter sender(name);
+    rejects([&] { SceneChannelWriter second(name); }, "second publisher attached");
+    require(!receiver.next(decoded).frame, "empty publisher supplied a frame");
+
+    TypedSceneFrame scene{};
+    scene.width = 1280;
+    scene.height = 720;
+    scene.camera[0] = 0.25f;
+    scene.instances.push_back({});
+    scene.id = 1400;
+    require(sender.publish(scene, digest), "first publish was lost");
+    require(receiver.notification() && WaitForSingleObject(receiver.notification(), 0) == WAIT_OBJECT_0,
+            "frame publication did not signal the waiting viewer");
+    SceneChannelReader wrong_catalog(name, wrong);
+    rejects([&] { wrong_catalog.next(decoded); }, "foreign catalog was accepted");
+    const auto first = receiver.next(decoded);
+    require(first.frame && !first.closed && decoded.id == 1400 && decoded.camera[0] == 0.25f &&
+            decoded.instances.size() == 1, "first typed frame mismatched");
+    require(!receiver.next(decoded).frame, "same frame delivered twice");
+    rejects([&] { sender.publish(scene, digest); }, "repeated source ID was accepted");
+
+    scene.id = 1401;
+    require(sender.publish(scene, digest), "second publish was lost");
+    scene.id = 1402;
+    scene.camera[0] = 0.5f;
+    require(sender.publish(scene, digest), "third publish was lost");
+    sender.finish();
+    require(WaitForSingleObject(receiver.notification(), 0) == WAIT_OBJECT_0,
+            "channel completion did not signal the waiting viewer");
+    require(receiver.completed(), "completion polling missed the publisher's final state");
+    const auto last = receiver.next(decoded);
+    require(last.frame && last.closed && decoded.id == 1402 && decoded.camera[0] == 0.5f,
+            "latest or end-of-stream marker was lost");
+    const auto done = receiver.next(decoded);
+    require(!done.frame && done.closed, "closed publisher replayed its last frame");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

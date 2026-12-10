@@ -1,0 +1,176 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace native_scene {
+
+struct DrumParameters {
+    std::array<float, 4> wave;  // X frequency, X amplitude, Z frequency, Z amplitude.
+    std::array<float, 4> drum;  // Angle, Z offset, intensity, radius base.
+};
+
+struct Texture {
+    uint32_t width, height;
+    std::vector<uint8_t> rgba;
+    bool srgb{};
+    bool clamp{};
+    bool repeat_v{};
+    bool bc5_signed{};  // rgba holds the original blocks in this format.
+    bool operator==(const Texture&) const = default;
+};
+
+inline constexpr uint32_t max_snapshot_textures = 512;
+
+inline uint64_t texture_payload_bytes(const Texture& texture) {
+    const uint64_t width = texture.width, height = texture.height;
+    return texture.bc5_signed ? ((width + 3) / 4) * ((height + 3) / 4) * 16 : width * height * 4;
+}
+
+struct GrassTextures {
+    uint32_t mix, gradient;
+    std::optional<uint32_t> normal;
+    bool operator==(const GrassTextures&) const = default;
+};
+
+struct FoliageTextures {
+    uint32_t gray, gradient;
+    std::optional<uint32_t> opacity;
+    bool operator==(const FoliageTextures&) const = default;
+};
+
+struct GrassParameters {
+    std::array<float, 4> project_u, project_v;
+    std::array<float, 4> uv0, uv1;  // Scale U/V and bias U/V.
+    float season;
+};
+
+struct GrassEdgeParameters {
+    uint32_t texture;
+    std::array<float, 3> eye;
+    float ratio;
+};
+
+inline bool valid_grass_textures(const GrassTextures& ids, std::span<const Texture> textures) {
+    return ids.mix < textures.size() && ids.gradient < textures.size() &&
+           !textures[ids.mix].srgb && !textures[ids.mix].clamp && !textures[ids.mix].bc5_signed &&
+           textures[ids.gradient].srgb && textures[ids.gradient].clamp && !textures[ids.gradient].repeat_v &&
+           !textures[ids.gradient].bc5_signed &&
+           (!ids.normal || (*ids.normal < textures.size() && textures[*ids.normal].bc5_signed &&
+                            !textures[*ids.normal].srgb && !textures[*ids.normal].clamp));
+}
+
+inline bool valid_foliage_textures(const FoliageTextures& ids, std::span<const Texture> textures) {
+    const auto plain = [&](uint32_t id) {
+        return id < textures.size() && !textures[id].srgb && !textures[id].clamp && !textures[id].bc5_signed;
+    };
+    return plain(ids.gray) && (!ids.opacity || plain(*ids.opacity)) && ids.gradient < textures.size() &&
+           textures[ids.gradient].srgb && textures[ids.gradient].clamp && textures[ids.gradient].repeat_v &&
+           !textures[ids.gradient].bc5_signed;
+}
+
+inline constexpr float no_foliage = -2;
+
+inline bool valid_foliage_ordinate(float v, bool uses_foliage) {
+    return uses_foliage ? -1 <= v && v <= 2 : v == no_foliage;
+}
+
+using BoneMatrix = std::array<float, 12>;
+inline constexpr uint32_t max_bone_matrices = 65536;
+inline constexpr uint32_t no_bone_palette = UINT32_MAX;
+
+struct SkinInfluence {
+    std::array<uint8_t, 4> joints;
+    std::array<uint8_t, 4> weights;
+    bool operator==(const SkinInfluence&) const = default;
+};
+static_assert(sizeof(SkinInfluence) == 8 && sizeof(BoneMatrix) == 48);
+
+inline bool valid_influence(const SkinInfluence& influence, uint32_t joints) {
+    uint32_t total = 0;
+    for (std::size_t i = 0; i < influence.weights.size(); ++i) {
+        const auto weight = influence.weights[i];
+        if (weight && influence.joints[i] >= joints) return false;
+        total += weight;
+    }
+    return total == 255;
+}
+
+inline bool valid_palette_offset(uint32_t offset, uint32_t joints, std::size_t matrices) {
+    return joints ? joints <= matrices && offset <= matrices - joints : offset == no_bone_palette;
+}
+
+enum class WaterSurface : uint32_t { none, river, ocean, waterfall };
+
+struct Mesh {
+    std::vector<std::array<float, 3>> positions;
+    std::vector<uint32_t> indices;
+    std::vector<std::array<float, 2>> texcoords;
+    std::optional<uint32_t> texture;
+    std::optional<float> alpha_cutoff;
+    std::vector<SkinInfluence> skin;
+    uint32_t joint_count{};
+    std::optional<GrassTextures> grass;
+    std::optional<FoliageTextures> foliage;
+    WaterSurface water{};
+    bool alpha_blend{};
+};
+
+inline bool valid_alpha_blend_mesh(const Mesh& mesh) {
+    return !mesh.alpha_blend || (mesh.texture && !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage &&
+                                 mesh.water == WaterSurface::none);
+}
+
+inline bool valid_water_mesh(const Mesh& mesh) {
+    return mesh.water == WaterSurface::none ||
+           ((mesh.water == WaterSurface::river || mesh.water == WaterSurface::ocean ||
+             mesh.water == WaterSurface::waterfall) &&
+            !mesh.texture && !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && !mesh.joint_count);
+}
+
+struct Instance {
+    uint32_t mesh;
+    std::array<float, 4> rgba;
+    std::array<float, 12> model;
+    uint32_t palette_offset{no_bone_palette};
+    float foliage_v = no_foliage;
+};
+
+struct Sprite {
+    uint32_t texture;
+    std::array<float, 4> rect, uv, rgba;
+};
+inline constexpr uint32_t max_sprites = 4096;
+static_assert(sizeof(Sprite) == 52);
+
+inline bool valid_sprite(const Sprite& sprite, std::size_t textures) {
+    const auto valid_rect = [](const std::array<float, 4>& rect) {
+        return 0 <= rect[0] && rect[0] < rect[2] && rect[2] <= 1 &&
+               0 <= rect[1] && rect[1] < rect[3] && rect[3] <= 1;
+    };
+    if (sprite.texture >= textures || !valid_rect(sprite.rect) || !valid_rect(sprite.uv)) return false;
+    for (float color : sprite.rgba)
+        if (!(0 <= color && color <= 1)) return false;
+    return true;
+}
+
+struct Scene {
+    uint32_t width, height;
+    std::array<float, 16> view_projection;
+    std::vector<Mesh> meshes;
+    std::vector<Instance> instances;
+    std::vector<Texture> textures;
+    std::optional<DrumParameters> drum;
+    std::vector<BoneMatrix> bone_palette;
+    std::optional<GrassParameters> grass;
+    std::vector<Sprite> sprites;
+    std::optional<GrassEdgeParameters> grass_edge;
+};
+
+Scene load_snapshot(const std::filesystem::path& path);
+
+}  // namespace native_scene

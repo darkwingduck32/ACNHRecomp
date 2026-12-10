@@ -1,0 +1,121 @@
+#pragma once
+
+#include "live_render.h"
+#include "../outdoor_lighting.h"
+#include "../snapshot.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace native_scene {
+
+struct RenderFrameInput {
+    uint64_t id{};
+    std::array<float, 16> camera;
+    std::vector<Instance> instances;
+    std::optional<DrumParameters> deformation;
+    std::vector<BoneMatrix> bone_palette;
+    std::optional<GrassParameters> grass;
+    std::vector<Sprite> sprites;
+    std::optional<GrassEdgeParameters> grass_edge;
+    std::optional<OutdoorLighting> lighting;
+};
+
+template<size_t N>
+bool finite_frame_values(const std::array<float, N>& values) {
+    return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+}
+
+struct MeshUse {
+    uint32_t joints;
+    bool grass;
+    bool foliage;
+};
+
+inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
+    std::vector<MeshUse> result;
+    result.reserve(meshes.size());
+    for (const auto& mesh : meshes) result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value()});
+    return result;
+}
+
+inline bool copy_frame_data(RenderFrameInput& frame, const float* camera, const NativeSceneLiveInstance* inputs,
+                            uint32_t count, std::span<const MeshUse> meshes, const NativeSceneLiveFrameInput* parameters,
+                            const float* foliage_v = nullptr) {
+    static_assert(static_cast<float>(NATIVE_SCENE_LIVE_NO_FOLIAGE) == no_foliage);
+    const auto* deformation = parameters ? parameters->drum : nullptr;
+    const auto* pose = parameters ? parameters->pose : nullptr;
+    const auto* grass = parameters ? parameters->grass : nullptr;
+    std::copy_n(camera, frame.camera.size(), frame.camera.begin());
+    if (!finite_frame_values(frame.camera))
+        return false;
+    frame.deformation.reset();
+    if (deformation) {
+        auto& [wave, drum] = frame.deformation.emplace();
+        std::copy_n(deformation->wave, wave.size(), wave.begin());
+        std::copy_n(deformation->drum, drum.size(), drum.begin());
+        if (!finite_frame_values(wave) || !finite_frame_values(drum) || drum[3] <= 0 || (drum[2] != 0 && drum[0] == 0))
+            return false;
+    }
+    frame.bone_palette.clear();
+    if (pose) {
+        if ((count && !pose->palette_offsets) || (pose->bone_count && !pose->bones) ||
+            pose->bone_count > max_bone_matrices ||
+            (pose->bone_count && !std::ranges::any_of(meshes, [](const MeshUse& mesh) { return mesh.joints != 0; })))
+            return false;
+        frame.bone_palette.reserve(pose->bone_count);
+        for (uint32_t i = 0; i < pose->bone_count; ++i) {
+            BoneMatrix& matrix = frame.bone_palette.emplace_back();
+            std::copy_n(pose->bones[i].model, matrix.size(), matrix.begin());
+            if (!finite_frame_values(matrix)) return false;
+        }
+    }
+    frame.grass.reset();
+    if (grass) {
+        if (!std::ranges::any_of(meshes, [](const MeshUse& mesh) { return mesh.grass; })) return false;
+        auto& data = frame.grass.emplace();
+        std::ranges::copy(grass->project_u, data.project_u.begin());
+        std::ranges::copy(grass->project_v, data.project_v.begin());
+        std::ranges::copy(grass->uv0, data.uv0.begin());
+        std::ranges::copy(grass->uv1, data.uv1.begin());
+        data.season = grass->season;
+        if (!finite_frame_values(data.project_u) || !finite_frame_values(data.project_v) || !finite_frame_values(data.uv0) || !finite_frame_values(data.uv1) ||
+            !(data.season >= 0 && data.season <= 1)) return false;
+    }
+    frame.instances.clear();
+    frame.instances.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& input = inputs[i];
+        Instance instance;
+        instance.mesh = input.mesh;
+        std::copy_n(input.rgba, instance.rgba.size(), instance.rgba.begin());
+        std::copy_n(input.model, instance.model.size(), instance.model.begin());
+        if (pose) instance.palette_offset = pose->palette_offsets[i];
+        if (foliage_v) instance.foliage_v = foliage_v[i];
+        if (instance.mesh >= meshes.size() || !finite_frame_values(instance.rgba) || !finite_frame_values(instance.model) ||
+            !valid_palette_offset(instance.palette_offset, meshes[instance.mesh].joints, frame.bone_palette.size()) ||
+            !valid_foliage_ordinate(instance.foliage_v, meshes[instance.mesh].foliage) ||
+            (meshes[instance.mesh].grass && !frame.grass))
+            return false;
+        frame.instances.push_back(instance);
+    }
+    return true;
+}
+
+inline bool copy_sprites(std::vector<Sprite>& overlay, const NativeSceneLiveSprite* sprites,
+                         uint32_t sprite_count, std::size_t texture_count) {
+    overlay.clear();
+    overlay.reserve(sprite_count);
+    for (uint32_t i = 0; i < sprite_count; ++i) {
+        const auto& src = sprites[i];
+        Sprite sprite{src.texture};
+        std::ranges::copy(src.rect, sprite.rect.begin());
+        std::ranges::copy(src.uv, sprite.uv.begin());
+        std::ranges::copy(src.rgba, sprite.rgba.begin());
+        if (!valid_sprite(sprite, texture_count)) return false;
+        overlay.push_back(sprite);
+    }
+    return true;
+}
+
+}  // namespace native_scene

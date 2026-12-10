@@ -1,0 +1,214 @@
+#pragma once
+
+#include "live_render.h"
+#include "outdoor_lighting.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <istream>
+#include <optional>
+#include <ostream>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+namespace native_scene {
+
+// Host-owned scene inputs. This carries no graphics commands or device objects.
+struct TypedSceneFrame {
+    uint64_t id;
+    uint32_t width, height;
+    std::array<float, 16> camera;
+    std::vector<NativeSceneLiveInstance> instances;
+    std::optional<NativeSceneLiveDrum> deformation;
+    std::vector<uint32_t> palette_offsets;
+    std::vector<NativeSceneLiveBone> bone_palette;
+    std::optional<NativeSceneLiveGrass> grass;
+    uint64_t published_ns{};
+    std::vector<NativeSceneLiveSprite> sprites;
+    std::vector<float> foliage_v;
+    std::optional<NativeSceneLiveGrassEdge> grass_edge;
+    std::optional<OutdoorLighting> lighting;
+};
+
+struct FrameStreamInfo {
+    uint32_t width{}, height{};
+    uint64_t first{};
+    uint32_t count{};
+};
+
+namespace frame_stream {
+
+static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
+static_assert(sizeof(NativeSceneLiveInstance) == 68 && sizeof(NativeSceneLiveDrum) == 32 &&
+              sizeof(NativeSceneLiveBone) == 48 && sizeof(NativeSceneLiveGrass) == 68 &&
+              sizeof(NativeSceneLiveSprite) == 52 && sizeof(NativeSceneLiveGrassEdge) == 20 &&
+              sizeof(OutdoorLighting) == 68);
+
+inline constexpr std::array<char, 4> magic{'N', 'X', 'F', '1'};
+inline constexpr uint32_t has_drum = 1, has_grass = 2, has_palette_offsets = 4, has_foliage = 8, has_grass_edge = 16;
+inline constexpr uint32_t has_lighting = 32;
+inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
+
+inline bool valid_info(FrameStreamInfo info) {
+    return info.width && info.height && info.width <= 4096 && info.height <= 4096 && info.first &&
+           info.count && info.count <= max_frames && info.first <= UINT64_MAX - info.count;
+}
+
+inline bool valid_digest(std::string_view digest) {
+    return digest.size() == 64 && std::ranges::all_of(digest, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+template<class T> void put(std::ostream& sink, const T& value) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!sink.write(reinterpret_cast<const char*>(&value), sizeof(T)))
+        throw std::runtime_error("could not write typed scene stream");
+}
+
+template<class T> void put_many(std::ostream& sink, std::span<const T> values) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (!values.empty() && !sink.write(reinterpret_cast<const char*>(values.data()), values.size_bytes()))
+        throw std::runtime_error("could not write typed scene stream array");
+}
+
+template<class T> T take(std::istream& source) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value{};
+    if (!source.read(reinterpret_cast<char*>(&value), sizeof(T)))
+        throw std::runtime_error("truncated typed scene stream");
+    return value;
+}
+
+template<class T> void take_many(std::istream& source, std::vector<T>& values, uint32_t count) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    values.resize(count);
+    if (count && !source.read(reinterpret_cast<char*>(values.data()), size_t(count) * sizeof(T)))
+        throw std::runtime_error("truncated typed scene stream array");
+}
+
+}  // namespace frame_stream
+
+class FrameStreamWriter {
+public:
+    FrameStreamWriter(std::ostream& sink, FrameStreamInfo info, std::string_view digest)
+        : sink_(sink), info_(info) {
+        using namespace frame_stream;
+        if (!valid_info(info) || !valid_digest(digest)) throw std::invalid_argument("invalid typed scene stream header");
+        put(sink_, magic);
+        put(sink_, info.width);
+        put(sink_, info.height);
+        put(sink_, info.first);
+        put(sink_, info.count);
+        put_many(sink_, std::span(digest));
+    }
+
+    void append(const TypedSceneFrame& frame) {
+        using namespace frame_stream;
+        const auto instances = frame.instances.size();
+        const auto bones = frame.bone_palette.size();
+        const auto overlays = frame.sprites.size();
+        if (position_ >= info_.count || frame.id != info_.first + position_ ||
+            frame.width != info_.width || frame.height != info_.height ||
+            instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
+            (bones && frame.palette_offsets.empty()) ||
+            (!frame.palette_offsets.empty() && frame.palette_offsets.size() != instances) ||
+            (!frame.foliage_v.empty() && frame.foliage_v.size() != instances) || (frame.grass_edge && !frame.grass) ||
+            (frame.lighting && !valid_outdoor_lighting(*frame.lighting)))
+            throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
+        const uint32_t flags = (frame.deformation ? has_drum : 0) | (frame.grass ? has_grass : 0) |
+                               (frame.palette_offsets.empty() ? 0 : has_palette_offsets) |
+                               (frame.foliage_v.empty() ? 0 : has_foliage) | (frame.grass_edge ? has_grass_edge : 0) |
+                               (frame.lighting ? has_lighting : 0);
+        put(sink_, frame.id);
+        put(sink_, flags);
+        put(sink_, uint32_t(instances));
+        put(sink_, uint32_t(bones));
+        put(sink_, uint32_t(overlays));
+        put(sink_, frame.camera);
+        if (frame.deformation) put(sink_, *frame.deformation);
+        if (frame.grass) put(sink_, *frame.grass);
+        if (frame.grass_edge) put(sink_, *frame.grass_edge);
+        if (frame.lighting) put(sink_, *frame.lighting);
+        put_many(sink_, std::span(frame.instances));
+        put_many(sink_, std::span(frame.palette_offsets));
+        put_many(sink_, std::span(frame.bone_palette));
+        put_many(sink_, std::span(frame.sprites));
+        put_many(sink_, std::span(frame.foliage_v));
+        ++position_;
+    }
+
+    void finish() {
+        if (position_ != info_.count || !sink_.flush()) throw std::runtime_error("incomplete typed scene stream");
+    }
+
+private:
+    std::ostream& sink_;
+    FrameStreamInfo info_;
+    uint32_t position_{};
+};
+
+class FrameStreamReader {
+public:
+    FrameStreamReader(std::istream& source, std::string_view catalog_digest) : source_(source) {
+        using namespace frame_stream;
+        if (take<std::array<char, 4>>(source_) != magic)
+            throw std::invalid_argument("unknown typed scene stream format");
+        info_.width = take<uint32_t>(source_);
+        info_.height = take<uint32_t>(source_);
+        info_.first = take<uint64_t>(source_);
+        info_.count = take<uint32_t>(source_);
+        const auto digest = take<std::array<char, 64>>(source_);
+        if (!valid_info(info_) || !valid_digest(catalog_digest) ||
+            std::string_view(digest.data(), digest.size()) != catalog_digest)
+            throw std::invalid_argument("invalid stream extent, frame range or asset catalog digest");
+    }
+
+    const FrameStreamInfo& info() const noexcept { return info_; }
+
+    // Reuse the caller's array storage. Only a successful read exposes a new complete frame.
+    bool next(TypedSceneFrame& frame) {
+        using namespace frame_stream;
+        if (position_ == info_.count) return false;
+        frame.width = info_.width;
+        frame.height = info_.height;
+        frame.id = take<uint64_t>(source_);
+        const auto flags = take<uint32_t>(source_);
+        const auto instances = take<uint32_t>(source_);
+        const auto bones = take<uint32_t>(source_);
+        const auto overlays = take<uint32_t>(source_);
+        if (frame.id != info_.first + position_ ||
+            (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting)) ||
+            instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
+            (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
+            (!instances && (flags & (has_palette_offsets | has_foliage))))
+            throw std::invalid_argument("invalid typed frame key or array count");
+        frame.camera = take<decltype(frame.camera)>(source_);
+        frame.published_ns = 0;
+        frame.deformation = flags & has_drum ? std::optional{take<NativeSceneLiveDrum>(source_)} : std::nullopt;
+        frame.grass = flags & has_grass ? std::optional{take<NativeSceneLiveGrass>(source_)} : std::nullopt;
+        frame.grass_edge = flags & has_grass_edge ? std::optional{take<NativeSceneLiveGrassEdge>(source_)} : std::nullopt;
+        frame.lighting = flags & has_lighting ? std::optional{take<OutdoorLighting>(source_)} : std::nullopt;
+        if (frame.lighting && !valid_outdoor_lighting(*frame.lighting))
+            throw std::invalid_argument("invalid outdoor lighting in typed frame");
+        take_many(source_, frame.instances, instances);
+        take_many(source_, frame.palette_offsets, flags & has_palette_offsets ? instances : 0);
+        take_many(source_, frame.bone_palette, bones);
+        take_many(source_, frame.sprites, overlays);
+        take_many(source_, frame.foliage_v, flags & has_foliage ? instances : 0);
+        if (++position_ == info_.count && source_.peek() != std::char_traits<char>::eof())
+            throw std::invalid_argument("trailing data after typed scene stream");
+        return true;
+    }
+
+private:
+    std::istream& source_;
+    FrameStreamInfo info_{};
+    uint32_t position_{};
+};
+
+}  // namespace native_scene

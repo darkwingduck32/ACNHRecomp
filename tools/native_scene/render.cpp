@@ -1,0 +1,2445 @@
+#include "render_vulkan.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <numbers>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "terrain_frag_spv.h"
+#include "terrain_foliage_frag_spv.h"
+#include "terrain_foliage_vert_spv.h"
+#include "terrain_grass_frag_spv.h"
+#include "terrain_grass_detail_frag_spv.h"
+#include "terrain_grass_edge_frag_spv.h"
+#include "terrain_grass_edge_vert_spv.h"
+#include "water_surface_frag_spv.h"
+#include "water_surface_vert_spv.h"
+#include "terrain_grass_vert_spv.h"
+#include "terrain_masked_frag_spv.h"
+#include "terrain_skinned_vert_spv.h"
+#include "terrain_textured_frag_spv.h"
+#include "terrain_textured_vert_spv.h"
+#include "terrain_vert_spv.h"
+#include "sprite_frag_spv.h"
+#include "sprite_vert_spv.h"
+#include "shadow_apply_frag_spv.h"
+#include "shadow_apply_vert_spv.h"
+#include "shadow_mask_frag_spv.h"
+#include "shadow_rigid_vert_spv.h"
+#include "shadow_rigid_mask_vert_spv.h"
+#include "shadow_skin_vert_spv.h"
+#include "shadow_skin_mask_vert_spv.h"
+
+namespace native_scene {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
+constexpr VkImageUsageFlags color_usage(bool transfer_source) {
+    return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (transfer_source ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+}
+constexpr VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+constexpr VkImageUsageFlags shadow_usage = depth_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+constexpr VkExtent2D shadow_extent{2048, 2048};
+constexpr VkPipelineStageFlags depth_tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+constexpr VkImageUsageFlags texture_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+constexpr VkFormat texture_format(const Texture& texture) {
+    if (texture.bc5_signed) return VK_FORMAT_BC5_SNORM_BLOCK;
+    return texture.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+}
+VkDeviceSize texture_offset(VkDeviceSize bytes, const Texture& texture) {
+    return texture.bc5_signed ? (bytes + 15) & ~VkDeviceSize{15} : bytes;
+}
+constexpr VkMemoryPropertyFlags host_memory =
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+void check(VkResult result, const char* operation) {
+    if (result != VK_SUCCESS)
+        throw std::runtime_error(std::string(operation) + " failed (" +
+                                 std::to_string(result) + ")");
+}
+
+struct Buffer {
+    VkBuffer handle{};
+    VkDeviceMemory memory{};
+};
+
+struct Image {
+    VkImage handle{};
+    VkDeviceMemory memory{};
+    VkImageView view{};
+};
+
+struct Bounds {
+    std::array<float, 3> lo, hi;
+};
+
+struct WorldBounds {
+    std::array<double, 3> lo, hi, magnitude;
+    bool bounded;
+};
+
+struct CachedBounds {
+    std::uint32_t mesh = UINT32_MAX;
+    std::array<float, 12> model{};
+    WorldBounds affine{};
+    WorldBounds world{};
+    bool visible{};
+};
+
+struct ClipPlane {
+    std::array<double, 4> coefficient, error_weight;
+};
+
+struct Interval {
+    double lo, hi;
+};
+
+constexpr double bounds_magnitude_limit = 1e8;
+
+struct DeformationBounds {
+    double frequency_x, displacement_x, frequency_z, displacement_z;
+    double angle, offset, intensity, radius, abs_radius;
+    bool valid;
+};
+
+DeformationBounds prepare_deformation_bounds(const DrumParameters& parameters) {
+    const auto& [wave, drum] = parameters;
+    constexpr double radians_per_unit = std::numbers::pi / (180.0 * 160.0);
+    const double radius = drum[2] == 0.0f ? 0.0 : double(drum[3]) / drum[0];
+    const double abs_radius = std::abs(radius);
+    return {std::abs(wave[0]), 0.5 * std::abs(wave[1]), std::abs(wave[2]), 0.5 * std::abs(wave[3]),
+            drum[0] * radians_per_unit, drum[1], drum[2], radius, abs_radius,
+            abs_radius <= bounds_magnitude_limit && std::abs(drum[2]) <= 16.0f};
+}
+
+Interval scaled(Interval range, double scale) {
+    const double first = range.lo * scale, second = range.hi * scale;
+    return {std::min(first, second), std::max(first, second)};
+}
+
+Interval product(Interval a, Interval b) {
+    const auto [lo, hi] = std::minmax({a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi});
+    return {lo, hi};
+}
+
+double magnitude(Interval range) { return std::max(std::abs(range.lo), std::abs(range.hi)); }
+
+Interval sum(Interval a, Interval b) { return {a.lo + b.lo, a.hi + b.hi}; }
+
+Interval fit_shadow_interval(Interval casters, Interval previous, uint32_t texels) {
+    const double padding = std::max(0.01, (casters.hi - casters.lo) * 0.01);
+    const Interval required{casters.lo - padding, casters.hi + padding};
+    const double required_span = required.hi - required.lo;
+    const double previous_span = previous.hi - previous.lo;
+    const bool keep_scale = required_span * 2 >= previous_span;
+    if (keep_scale && required.lo >= previous.lo && required.hi <= previous.hi)
+        return previous;
+
+    // Leave space for moving casters and anchor the new region to shadow texels.
+    // Keep the old scale when a region only needs to move.
+    const double padded_span = required_span * 1.125;
+    const double span = keep_scale ? std::max(previous_span, padded_span) : padded_span;
+    const double step = span / texels;
+    const double center = std::round((required.lo + required.hi) * 0.5 / step) * step;
+    return {center - span * 0.5, center + span * 0.5};
+}
+
+bool bound_deformation(std::array<double, 3>& lo, std::array<double, 3>& hi,
+                       std::array<double, 3>& world_magnitude, const DeformationBounds& parameters) {
+    // Keep extreme transforms and wave arguments on the GPU. The bounded path uses
+    // monotonic trigonometric ranges and leaves room for shader float arithmetic.
+    if (!parameters.valid || std::ranges::max(world_magnitude) > bounds_magnitude_limit ||
+        (parameters.displacement_x && world_magnitude[2] * parameters.frequency_z > bounds_magnitude_limit) ||
+        (parameters.displacement_z && world_magnitude[0] * parameters.frequency_x > bounds_magnitude_limit))
+        return false;
+
+    const auto extend = [&](std::size_t axis, double displacement) -> Interval {
+        const double margin = displacement * 1.00001 + world_magnitude[axis] * 1e-6 + 1e-6;
+        return {lo[axis] - margin, hi[axis] + margin};
+    };
+    const Interval x = extend(0, parameters.displacement_x);
+    Interval y = extend(1, 0.0);
+    Interval z = extend(2, parameters.displacement_z);
+    if (parameters.intensity != 0.0) {
+        auto t = scaled(sum(z, {parameters.offset, parameters.offset}), parameters.angle);
+        constexpr double trig_margin = 2e-6;
+        t = sum(t, {-trig_margin, trig_margin});
+        const double farthest = magnitude(t);
+        if (farthest >= std::numbers::pi / 2)
+            return false;
+
+        const double closest = std::clamp(0.0, t.lo, t.hi);
+        const double far_square = farthest * farthest, near_square = closest * closest;
+        // The alternating Taylor series bound both functions on this monotonic interval.
+        const Interval cos_minus_one{-0.5 * far_square - trig_margin,
+                                      near_square * (-0.5 + near_square / 24.0) + trig_margin};
+        const auto cubic_sine = [](double angle) { return angle * (1.0 - angle * angle / 6.0); };
+        const double sine_margin = far_square * far_square * farthest / 120.0 + trig_margin;
+        const Interval sine{cubic_sine(t.lo) - sine_margin, cubic_sine(t.hi) + sine_margin};
+        const Interval height = sum(y, {parameters.radius, parameters.radius});
+        // These are the interval forms of the vertex shader's interpolation.
+        y = sum(y, scaled(product(height, cos_minus_one), parameters.intensity));
+        z = sum(scaled(z, 1.0 - parameters.intensity), scaled(product(height, sine), parameters.intensity));
+        const double margin = 1e-5 * (parameters.abs_radius + magnitude(y) + magnitude(z) +
+                                      world_magnitude[1] + world_magnitude[2]) + 1e-6;
+        y = sum(y, {-margin, margin});
+        z = sum(z, {-margin, margin});
+    }
+    lo = {x.lo, y.lo, z.lo};
+    hi = {x.hi, y.hi, z.hi};
+    world_magnitude = {magnitude(x), magnitude(y), magnitude(z)};
+    return true;
+}
+
+std::array<ClipPlane, 6> clip_planes(const std::array<float, 16>& camera) {
+    std::array<ClipPlane, 6> planes{};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const bool zero_to_one = axis == 2;
+        for (std::size_t col = 0; col < 4; ++col) {
+            const double coordinate = camera[axis * 4 + col];
+            const double w = camera[12 + col];
+            const double near_origin = zero_to_one ? 0.0 : w;
+            planes[axis * 2].coefficient[col] = near_origin + coordinate;
+            planes[axis * 2].error_weight[col] = std::abs(near_origin) + std::abs(coordinate);
+            planes[axis * 2 + 1].coefficient[col] = w - coordinate;
+            planes[axis * 2 + 1].error_weight[col] = std::abs(w) + std::abs(coordinate);
+        }
+    }
+    return planes;
+}
+
+WorldBounds affine_bounds(const Bounds& bounds, const Instance& instance) {
+    const auto& m = instance.model;
+    WorldBounds world{};
+    if (m[1] == 0 && m[2] == 0 && m[4] == 0 && m[6] == 0 && m[8] == 0 && m[9] == 0) {
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            const double scale = m[axis * 5];
+            const double translation = m[axis * 4 + 3];
+            const auto [lo, hi] = scaled({bounds.lo[axis], bounds.hi[axis]}, scale);
+            world.lo[axis] = translation + lo;
+            world.hi[axis] = translation + hi;
+            world.magnitude[axis] = std::abs(translation) + std::max(std::abs(lo), std::abs(hi));
+        }
+        world.bounded = true;
+        return world;
+    }
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        const double translation = m[axis * 4 + 3];
+        world.lo[axis] = world.hi[axis] = translation;
+        world.magnitude[axis] = std::abs(translation);
+        for (std::size_t col = 0; col < 3; ++col) {
+            const double scale = m[axis * 4 + col];
+            const double lo = scale * bounds.lo[col];
+            const double hi = scale * bounds.hi[col];
+            world.lo[axis] += std::min(lo, hi);
+            world.hi[axis] += std::max(lo, hi);
+            world.magnitude[axis] += std::max(std::abs(lo), std::abs(hi));
+        }
+    }
+    world.bounded = true;
+    return world;
+}
+
+bool intersects_frustum(const WorldBounds& world, std::span<const ClipPlane, 6> planes) {
+    if (!world.bounded) return true;
+    for (const auto& plane : planes) {
+        const auto& p = plane.coefficient;
+        double maximum = p[3];
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            maximum += p[axis] * (p[axis] > 0 ? world.hi[axis] : world.lo[axis]);
+        // Leave uncertain edges to GPU clipping, including cancellation in w - z.
+        const auto& w = plane.error_weight;
+        const double scale = w[3] + w[0] * world.magnitude[0] + w[1] * world.magnitude[1] + w[2] * world.magnitude[2];
+        if (maximum < -(1e-5 * scale + 1e-6))
+            return false;
+    }
+    return true;
+}
+
+struct MeshOffsets {
+    std::int32_t first_vertex;
+    std::uint32_t first_index;
+    std::uint32_t index_count;
+    std::optional<std::uint32_t> texture;
+    std::optional<float> alpha_cutoff;
+    std::uint32_t joint_count;
+    std::optional<GrassTextures> grass;
+    std::optional<FoliageTextures> foliage;
+    WaterSurface water;
+    bool alpha_blend;
+};
+
+enum class MaterialPass {
+    flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
+    water, sprite, shadow_apply
+};
+
+struct Pipeline {
+    VkShaderModule vertex{};
+    VkShaderModule fragment{};
+    VkPipelineLayout layout{};
+    VkPipeline handle{};
+};
+
+struct VertexConstants {
+    std::array<float, 16> camera;
+    DrumParameters deformation;
+};
+
+using Matrix = std::array<float, 16>;
+using Point = std::array<double, 3>;
+using ShadowFootprint = std::array<Interval, 2>;
+
+constexpr double shadow_roundoff = 16.0 * std::numeric_limits<float>::epsilon();
+
+double instance_depth(const WorldBounds& world, const VertexConstants& constants) {
+    Point center{};
+    for (size_t i = 0; i < center.size(); ++i) center[i] = (world.lo[i] + world.hi[i]) * 0.5;
+    const auto& [wave, drum] = constants.deformation;
+    const auto wave_height = [](double t) {
+        const double fundamental = std::cos(t);
+        return fundamental * fundamental * std::cos(3 * t) * std::cos(5 * t);
+    };
+    // Use the same order as deform_world() in drum.glsl.
+    const double x = center[0], z = center[2];
+    if (wave[1] != 0) center[0] += 0.5 * wave[1] * wave_height(z * wave[2]);
+    if (wave[3] != 0) center[2] += 0.5 * wave[3] * wave_height(x * wave[0]);
+    if (drum[2] != 0) {
+        const double angle = (center[2] + drum[1]) * drum[0] * (std::numbers::pi / (180.0 * 160.0));
+        const double radius = double(drum[3]) / drum[0];
+        const double height = center[1] + radius;
+        center[1] += drum[2] * (height * std::cos(angle) - radius - center[1]);
+        center[2] += drum[2] * (height * std::sin(angle) - center[2]);
+    }
+    const auto& m = constants.camera;
+    const double w = m[12] * center[0] + m[13] * center[1] + m[14] * center[2] + m[15];
+    const double depth = (m[8] * center[0] + m[9] * center[1] + m[10] * center[2] + m[11]) / w;
+    return w > 0 && std::isfinite(depth) ? depth : -std::numeric_limits<double>::infinity();
+}
+
+Bounds posed_bounds(const Bounds& rest, std::span<const BoneMatrix> bones, bool include_rest = false) {
+    constexpr auto infinity = std::numeric_limits<float>::infinity();
+    Bounds local = include_rest ? rest : Bounds{{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
+    // A normalized skin blend stays within the envelope of the bone bounds.
+    for (const auto& bone : bones) {
+        Instance pose{};
+        pose.model = bone;
+        const auto joint = affine_bounds(rest, pose);
+        for (size_t i = 0; i < local.lo.size(); ++i) {
+            local.lo[i] = static_cast<float>(std::min<double>(local.lo[i], joint.lo[i]));
+            local.hi[i] = static_cast<float>(std::max<double>(local.hi[i], joint.hi[i]));
+        }
+    }
+    return local;
+}
+
+struct ShadowUniform {
+    Matrix inverse_camera, light_camera;
+    std::array<float, 4> parameters;
+};
+static_assert(sizeof(ShadowUniform) == 144);
+
+std::optional<Matrix> inverse(const Matrix& matrix) {
+    std::array<std::array<double, 8>, 4> rows{};
+    for (size_t row = 0; row < rows.size(); ++row) {
+        for (size_t column = 0; column < rows.size(); ++column)
+            rows[row][column] = matrix[row * 4 + column];
+        rows[row][row + 4] = 1;
+    }
+    for (size_t column = 0; column < rows.size(); ++column) {
+        size_t pivot = column;
+        for (size_t row = column + 1; row < rows.size(); ++row)
+            if (std::abs(rows[row][column]) > std::abs(rows[pivot][column])) pivot = row;
+        if (std::abs(rows[pivot][column]) < 1e-12) return std::nullopt;
+        std::swap(rows[column], rows[pivot]);
+        const double divisor = rows[column][column];
+        for (double& element : rows[column]) element /= divisor;
+        for (size_t row = 0; row < rows.size(); ++row) {
+            if (row == column) continue;
+            const double factor = rows[row][column];
+            for (size_t entry = 0; entry < rows[row].size(); ++entry)
+                rows[row][entry] -= factor * rows[column][entry];
+        }
+    }
+    Matrix result{};
+    for (size_t row = 0; row < rows.size(); ++row)
+        for (size_t column = 0; column < rows.size(); ++column) {
+            const auto value = static_cast<float>(rows[row][column + 4]);
+            if (!std::isfinite(value)) return std::nullopt;
+            result[row * 4 + column] = value;
+        }
+    return result;
+}
+
+std::optional<Point> shadow_receiver_error(const Matrix& camera, const Matrix& inverse_camera,
+                                          const WorldBounds& receivers, VkExtent2D extent) {
+    // The depth pass projects an opaque surface before the receiver shader
+    // reconstructs it. Bound the round trip using the matrices on the GPU.
+    const std::array world_magnitude{receivers.magnitude[0], receivers.magnitude[1], receivers.magnitude[2], 1.0};
+    if (std::ranges::max(world_magnitude) > bounds_magnitude_limit) return std::nullopt;
+    Interval clip_w{camera[15], camera[15]};
+    for (size_t axis = 0; axis < receivers.lo.size(); ++axis)
+        clip_w = sum(clip_w, scaled({receivers.lo[axis], receivers.hi[axis]}, camera[12 + axis]));
+    std::array<double, 4> clip_error{};
+    for (size_t row = 0; row < clip_error.size(); ++row)
+        for (size_t axis = 0; axis < world_magnitude.size(); ++axis)
+            clip_error[row] += std::abs(camera[row * 4 + axis]) * world_magnitude[axis] * shadow_roundoff;
+    const double max_w = magnitude(clip_w) + clip_error[3];
+    // Leave half a pixel for rasterization and more than the float depth ulp.
+    const std::array ndc_error{1.0 / extent.width + shadow_roundoff, 1.0 / extent.height + shadow_roundoff,
+                               shadow_roundoff, 0.0};
+    for (size_t row = 0; row < clip_error.size(); ++row) clip_error[row] += ndc_error[row] * max_w;
+
+    std::array<double, 4> reconstruct_error{};
+    for (size_t row = 0; row < reconstruct_error.size(); ++row) {
+        for (size_t col = 0; col < reconstruct_error.size(); ++col) {
+            double round_trip = 0;
+            for (size_t inner = 0; inner < reconstruct_error.size(); ++inner)
+                round_trip += double(inverse_camera[row * 4 + inner]) * camera[inner * 4 + col];
+            reconstruct_error[row] += std::abs(round_trip - double(row == col)) * world_magnitude[col];
+            reconstruct_error[row] += std::abs(inverse_camera[row * 4 + col]) *
+                                      (clip_error[col] + max_w * shadow_roundoff);
+        }
+    }
+    if (reconstruct_error[3] >= .5) return std::nullopt;
+    Point error{};
+    for (size_t axis = 0; axis < error.size(); ++axis)
+        error[axis] = (reconstruct_error[axis] + world_magnitude[axis] * reconstruct_error[3]) /
+                      (1 - reconstruct_error[3]) + 2 * world_magnitude[axis] * shadow_roundoff;
+    return error;
+}
+
+std::array<Interval, 3> shadow_receiver_region(const WorldBounds& world, const std::array<Point, 3>& axes,
+                                               const Matrix& camera, VkExtent2D extent) {
+    std::array<Interval, 3> enclosing{};
+    for (size_t row = 0; row < axes.size(); ++row)
+        for (size_t axis = 0; axis < axes.size(); ++axis)
+            enclosing[row] = sum(enclosing[row], scaled({world.lo[axis], world.hi[axis]}, axes[row][axis]));
+    const auto view = clip_planes(camera);
+    double screen_guard = std::abs(camera[15]);
+    for (size_t axis = 0; axis < axes.size(); ++axis)
+        screen_guard += std::abs(camera[12 + axis]) * world.magnitude[axis];
+    screen_guard /= std::min(extent.width, extent.height);
+
+    std::array<std::array<double, 4>, 6> light_planes{};
+    for (size_t plane = 0; plane < view.size(); ++plane) {
+        const auto& p = view[plane].coefficient;
+        const auto& e = view[plane].error_weight;
+        double scale = e[3];
+        for (size_t axis = 0; axis < axes.size(); ++axis) scale += e[axis] * world.magnitude[axis];
+        auto& light_plane = light_planes[plane];
+        light_plane[3] = p[3] + 1e-5 * scale + screen_guard + 1e-6;
+        for (size_t row = 0; row < axes.size(); ++row)
+            for (size_t axis = 0; axis < axes.size(); ++axis)
+                light_plane[row] += p[axis] * axes[row][axis];
+    }
+
+    // Clip the enclosing box in light space. For each dimension use the
+    // maximum support of the other two, so no point inside the view is lost.
+    auto region = enclosing;
+    for (int pass = 0; pass < 3; ++pass) {
+        for (const auto& plane : light_planes) {
+            for (size_t row = 0; row < region.size(); ++row) {
+                if (std::abs(plane[row]) < 1e-14) continue;
+                double support = plane[3];
+                for (size_t axis = 0; axis < region.size(); ++axis)
+                    if (axis != row) support += scaled(region[axis], plane[axis]).hi;
+                const double cut = -support / plane[row];
+                auto& interval = region[row];
+                if (plane[row] > 0) interval.lo = std::max(interval.lo, cut);
+                else interval.hi = std::min(interval.hi, cut);
+                if (interval.lo > interval.hi) return enclosing;
+            }
+        }
+    }
+    return region;
+}
+
+Point cross(const Point& a, const Point& b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+Point normalized(Point point) {
+    const double length = std::hypot(point[0], point[1], point[2]);
+    for (double& axis : point) axis /= length;
+    return point;
+}
+
+using LightConstants = std::array<uint32_t, 4>;
+constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104;
+constexpr uint32_t light_offset = 112;
+
+LightConstants light_constants(const std::optional<OutdoorLighting>& lighting) {
+    if (!lighting) return {};
+    if (!valid_outdoor_lighting(*lighting)) throw std::invalid_argument("invalid outdoor lighting");
+    // The game supplies HDR light intensities. Use a fixed exposure so the
+    // player's adaptation does not cancel the day-to-night change.
+    constexpr float exposure = 0.1f;
+    const auto pack = [](const auto& color, float intensity) {
+        uint32_t packed = 0;
+        for (size_t i = 0; i < 3; ++i) {
+            // Square-root encoding preserves precision for low night-time intensities.
+            const float scaled = std::sqrt(std::min(color[i] * intensity * exposure, 4.0f)) * (1023.0f / 2.0f);
+            packed |= uint32_t(std::round(scaled)) << (10 * i);
+        }
+        return packed;
+    };
+    uint32_t direction = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const float component = std::clamp(-lighting->direction[i], -1.0f, 1.0f);
+        direction |= uint32_t(std::round((component + 1.0f) * (1023.0f / 2.0f))) << (10 * i);
+    }
+    return {pack(lighting->direct_color, lighting->direct_intensity),
+            pack(lighting->sky_color, lighting->hemisphere_intensity),
+            pack(lighting->ground_color, lighting->hemisphere_intensity), direction};
+}
+
+struct GrassUniform {
+    GrassParameters parameters;
+    std::array<float, 3> padding{};
+    std::array<float, 4> eye_and_edge{};
+};
+static_assert(sizeof(GrassUniform) == 96 && offsetof(GrassUniform, eye_and_edge) == 80 &&
+              offsetof(GrassParameters, season) == 64);
+
+static_assert(sizeof(VertexConstants) == 96 && offsetof(VertexConstants, deformation) == 64 &&
+              offsetof(DrumParameters, drum) == 16);
+static_assert(light_offset + sizeof(LightConstants) == 128);
+static_assert(sizeof(std::array<float, 3>) == 3 * sizeof(float));
+static_assert(sizeof(std::array<float, 2>) == 2 * sizeof(float));
+
+template<std::size_t N>
+bool finite(const std::array<float, N>& values) {
+    return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+}
+
+}  // namespace
+
+struct OffscreenRenderer::Impl {
+public:
+    Impl(std::uint32_t width, std::uint32_t height, RenderOptions options,
+         std::optional<VulkanDeviceContext> borrowed = std::nullopt)
+        : extent_{width, height}, options_(options), borrowed_(borrowed) {}
+    ~Impl();
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
+    std::string_view device_name() const noexcept { return properties_.deviceName; }
+    VulkanSceneImage gpu_image() const;
+    std::optional<GpuRenderTiming> completed_gpu_timing() const;
+    RenderedFrame render(const std::array<float, 16>& camera, std::span<const Instance> instances,
+                         const std::optional<DrumParameters>& drum, std::span<const BoneMatrix> palette,
+                         const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
+                         const std::optional<GrassEdgeParameters>& grass_edge,
+                         const std::optional<OutdoorLighting>& lighting, uint64_t source_frame);
+
+private:
+    void create_device(std::span<const Texture> textures);
+    void use_existing_device(std::span<const Texture> textures);
+    bool supports_scene(VkPhysicalDevice device, const VkPhysicalDeviceProperties& properties,
+                        std::span<const Texture> textures) const;
+    bool supports_image(VkPhysicalDevice device, VkFormat format, VkImageUsageFlags usage,
+                        VkExtent2D extent) const;
+    bool supports_textures(VkPhysicalDevice device, std::span<const Texture> textures) const;
+    VkDeviceMemory allocate(VkMemoryRequirements requirements, VkMemoryPropertyFlags properties) const;
+    void create_buffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage);
+    void create_image(Image& image, VkFormat format, VkImageUsageFlags usage,
+                      VkImageAspectFlags aspect, VkExtent2D extent);
+    VkDeviceSize prepare_geometry(std::span<const Mesh> meshes, std::span<const Texture> textures);
+    void upload_geometry(std::span<const Mesh> meshes, VkDeviceSize bytes);
+    bool grow_upload(Buffer& buffer, void*& mapping, std::uint32_t& used_capacity, std::uint32_t count,
+                     std::uint32_t limit, VkDeviceSize element_size, VkBufferUsageFlags usage);
+    void upload_instances(std::span<const Instance> instances);
+    void upload_palette(std::span<const BoneMatrix> palette);
+    void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes);
+    void create_texture_descriptors(std::span<const Texture> textures);
+    void create_descriptor(std::span<const VkDescriptorSetLayoutBinding> bindings, VkDescriptorSetLayout& layout,
+                           VkDescriptorPool& pool, VkDescriptorSet& set);
+    void write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer, VkDeviceSize size);
+    void write_texture_descriptor(VkDescriptorSet set, std::uint32_t binding, std::uint32_t texture, VkSampler sampler);
+    void create_targets();
+    void create_shadow_targets();
+    void create_shadow_pipelines();
+    void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
+    void ensure_pipeline(Pipeline& program, MaterialPass material);
+    VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
+    void create_commands();
+    Clock::time_point submit_commands(bool wait = true);
+    void wait_for_submission();
+    double submit(const VertexConstants& constants, std::span<const Instance> instances,
+                  std::span<const Sprite> sprites, std::optional<uint32_t> edge_texture,
+                  const LightConstants& lighting, float water_phase, uint32_t opaque_count,
+                  const std::optional<VertexConstants>& shadow, RenderReport& report);
+    void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
+                        std::optional<uint32_t> edge_texture, RenderReport& report);
+    void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
+    std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
+        std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
+        RenderReport& report);
+    void draw_shadows(const VertexConstants& constants, RenderReport& report);
+    std::optional<GpuRenderTiming> gpu_timing() const;
+    void destroy_buffer(const Buffer& buffer) const;
+    void destroy_image(const Image& image) const;
+    void destroy_pipeline(const Pipeline& pipeline) const;
+
+    const VkExtent2D extent_;
+    const RenderOptions options_;
+    const std::optional<VulkanDeviceContext> borrowed_;
+    VkInstance instance_{};
+    VkPhysicalDevice physical_{};
+    VkPhysicalDeviceProperties properties_{};
+    VkPhysicalDeviceMemoryProperties memory_{};
+    VkDevice device_{};
+    VkQueue queue_{};
+    std::uint32_t queue_family_{};
+    std::uint32_t timestamp_bits_{};
+    VkQueryPool timestamps_{};
+    VkCommandPool command_pool_{};
+    VkCommandBuffer commands_{};
+    VkFence finished_{};
+    VkRenderPass render_pass_{};
+    VkFramebuffer framebuffer_{};
+    Pipeline flat_;
+    Pipeline water_;
+    Pipeline textured_;
+    Pipeline masked_;
+    Pipeline alpha_blend_;
+    Pipeline skinned_textured_;
+    Pipeline skinned_masked_;
+    Pipeline skinned_alpha_blend_;
+    Pipeline grass_;
+    Pipeline grass_detail_;
+    Pipeline grass_edge_;
+    Pipeline foliage_;
+    Pipeline masked_foliage_;
+    Pipeline sprite_;
+    Pipeline shadow_flat_;
+    Pipeline shadow_masked_;
+    Pipeline shadow_skinned_;
+    Pipeline shadow_skinned_masked_;
+    Pipeline shadow_apply_;
+    Image shadow_depth_;
+    VkRenderPass shadow_pass_{};
+    VkFramebuffer shadow_framebuffer_{};
+    VkSampler shadow_sampler_{};
+    VkDescriptorSetLayout shadow_layout_{};
+    VkDescriptorPool shadow_pool_{};
+    VkDescriptorSet shadow_set_{};
+    Buffer shadow_uniform_;
+    void* shadow_mapping_{};
+    Buffer shadow_instances_;
+    void* shadow_instance_mapping_{};
+    std::uint32_t shadow_instance_capacity_{};
+    std::vector<Instance> shadow_casters_;
+    std::vector<ShadowFootprint> shadow_footprints_;
+    std::array<Interval, 3> shadow_light_region_{};
+    std::vector<Instance> ordered_instances_;
+    struct BlendedPlacement { const Instance* instance; double depth; };
+    std::vector<BlendedPlacement> blended_placements_;
+    bool has_alpha_blend_{};
+    VkDescriptorSetLayout texture_layout_{};
+    VkDescriptorPool texture_pool_{};
+    VkSampler texture_sampler_{};
+    VkSampler clamp_sampler_{};
+    VkSampler clamp_u_sampler_{};
+    std::vector<Image> texture_images_;
+    std::vector<VkDescriptorSet> texture_sets_;
+    std::vector<bool> edge_atlases_;
+    Buffer texture_upload_;
+    Image color_;
+    Image depth_;
+    Buffer geometry_;
+    VkDeviceSize texcoords_offset_{};
+    VkDeviceSize skin_offset_{};
+    VkDeviceSize index_offset_{};
+    bool has_texcoords_{};
+    bool has_skin_{};
+    bool has_water_{};
+    bool has_grass_{};
+    bool has_grass_normal_{};
+    bool has_foliage_{};
+    bool has_masked_foliage_{};
+    Buffer instances_;
+    void* instance_mapping_{};
+    std::uint32_t instance_capacity_{};
+    Buffer sprites_;
+    void* sprite_mapping_{};
+    std::uint32_t sprite_capacity_{};
+    VkDescriptorSetLayout palette_layout_{};
+    VkDescriptorPool palette_pool_{};
+    VkDescriptorSet palette_set_{};
+    Buffer palette_buffer_;
+    void* palette_mapping_{};
+    std::uint32_t palette_capacity_{};
+    VkDescriptorSetLayout grass_layout_{};
+    VkDescriptorPool grass_pool_{};
+    VkDescriptorSet grass_set_{};
+    std::optional<std::uint32_t> bound_grass_edge_;
+    Buffer grass_buffer_;
+    void* grass_mapping_{};
+    Buffer readback_;
+    void* readback_mapping_{};
+    std::vector<MeshOffsets> offsets_;
+    std::vector<Bounds> bounds_;
+    std::vector<CachedBounds> world_bounds_;
+    std::array<float, 16> bounded_camera_{};
+    DrumParameters bounded_drum_{};
+    std::vector<Instance> visible_;
+    bool submission_unfinished_{};
+    bool image_ready_{};
+    bool timed_shadows_{};
+};
+
+OffscreenRenderer::Impl::~Impl() {
+    if (device_) {
+        if (!borrowed_)
+            vkDeviceWaitIdle(device_);
+        else if (submission_unfinished_)
+            vkWaitForFences(device_, 1, &finished_, VK_TRUE, UINT64_MAX);
+        vkDestroyCommandPool(device_, command_pool_, nullptr);
+        vkDestroyFence(device_, finished_, nullptr);
+        vkDestroyQueryPool(device_, timestamps_, nullptr);
+        destroy_pipeline(grass_);
+        destroy_pipeline(grass_detail_);
+        destroy_pipeline(grass_edge_);
+        destroy_pipeline(foliage_);
+        destroy_pipeline(masked_foliage_);
+        destroy_pipeline(sprite_);
+        destroy_pipeline(skinned_alpha_blend_);
+        destroy_pipeline(skinned_masked_);
+        destroy_pipeline(skinned_textured_);
+        destroy_pipeline(masked_);
+        destroy_pipeline(alpha_blend_);
+        destroy_pipeline(textured_);
+        destroy_pipeline(flat_);
+        destroy_pipeline(water_);
+        destroy_pipeline(shadow_apply_);
+        destroy_pipeline(shadow_skinned_masked_);
+        destroy_pipeline(shadow_skinned_);
+        destroy_pipeline(shadow_masked_);
+        destroy_pipeline(shadow_flat_);
+        vkDestroyDescriptorPool(device_, shadow_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, shadow_layout_, nullptr);
+        vkDestroySampler(device_, shadow_sampler_, nullptr);
+        vkDestroyFramebuffer(device_, shadow_framebuffer_, nullptr);
+        vkDestroyRenderPass(device_, shadow_pass_, nullptr);
+        destroy_image(shadow_depth_);
+        vkDestroyDescriptorPool(device_, texture_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, texture_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, palette_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, palette_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, grass_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, grass_layout_, nullptr);
+        vkDestroySampler(device_, texture_sampler_, nullptr);
+        vkDestroySampler(device_, clamp_sampler_, nullptr);
+        vkDestroySampler(device_, clamp_u_sampler_, nullptr);
+        for (const Image& image : texture_images_)
+            destroy_image(image);
+        destroy_buffer(texture_upload_);
+        vkDestroyFramebuffer(device_, framebuffer_, nullptr);
+        vkDestroyRenderPass(device_, render_pass_, nullptr);
+        destroy_image(depth_);
+        destroy_image(color_);
+        if (readback_mapping_)
+            vkUnmapMemory(device_, readback_.memory);
+        if (instance_mapping_)
+            vkUnmapMemory(device_, instances_.memory);
+        if (sprite_mapping_)
+            vkUnmapMemory(device_, sprites_.memory);
+        if (palette_mapping_)
+            vkUnmapMemory(device_, palette_buffer_.memory);
+        if (grass_mapping_)
+            vkUnmapMemory(device_, grass_buffer_.memory);
+        if (shadow_mapping_)
+            vkUnmapMemory(device_, shadow_uniform_.memory);
+        if (shadow_instance_mapping_)
+            vkUnmapMemory(device_, shadow_instances_.memory);
+        destroy_buffer(readback_);
+        destroy_buffer(instances_);
+        destroy_buffer(sprites_);
+        destroy_buffer(palette_buffer_);
+        destroy_buffer(grass_buffer_);
+        destroy_buffer(shadow_uniform_);
+        destroy_buffer(shadow_instances_);
+        destroy_buffer(geometry_);
+        if (!borrowed_)
+            vkDestroyDevice(device_, nullptr);
+    }
+    if (instance_)
+        vkDestroyInstance(instance_, nullptr);
+}
+
+bool OffscreenRenderer::Impl::supports_image(VkPhysicalDevice device, VkFormat format,
+                                             VkImageUsageFlags usage, VkExtent2D extent) const {
+    VkImageFormatProperties format_properties{};
+    const VkResult result = vkGetPhysicalDeviceImageFormatProperties(
+        device, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &format_properties);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
+        return false;
+    check(result, "vkGetPhysicalDeviceImageFormatProperties");
+    return extent.width <= format_properties.maxExtent.width && extent.height <= format_properties.maxExtent.height;
+}
+
+bool OffscreenRenderer::Impl::supports_textures(VkPhysicalDevice device, std::span<const Texture> textures) const {
+    constexpr std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC5_SNORM_BLOCK};
+    std::array<VkExtent2D, formats.size()> extents{};
+    for (const auto& texture : textures) {
+        auto& extent = extents[texture.bc5_signed ? 2 : std::size_t(texture.srgb)];
+        extent.width = std::max(extent.width, texture.width);
+        extent.height = std::max(extent.height, texture.height);
+    }
+    if (extents[2].width) {
+        VkPhysicalDeviceFeatures features{};
+        vkGetPhysicalDeviceFeatures(device, &features);
+        if (!features.textureCompressionBC) return false;
+    }
+    for (size_t slot = 0; slot < extents.size(); ++slot) {
+        if (!extents[slot].width) continue;
+        const auto format = formats[slot];
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(device, format, &properties);
+        if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
+            !supports_image(device, format, texture_usage, extents[slot])) return false;
+    }
+    return true;
+}
+
+bool OffscreenRenderer::Impl::supports_scene(VkPhysicalDevice device,
+                                             const VkPhysicalDeviceProperties& properties,
+                                             std::span<const Texture> textures) const {
+    const auto& limits = properties.limits;
+    return extent_.width <= limits.maxFramebufferWidth && extent_.height <= limits.maxFramebufferHeight &&
+           supports_image(device, color_format, color_usage(options_.read_pixels || borrowed_), extent_) &&
+           supports_image(device, depth_format, depth_usage | (options_.shadows ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
+                          extent_) &&
+           (!options_.shadows || supports_image(device, depth_format, shadow_usage, shadow_extent)) &&
+           supports_textures(device, textures);
+}
+
+void OffscreenRenderer::Impl::use_existing_device(std::span<const Texture> textures) {
+    const auto& context = *borrowed_;
+    if (!context.device || !context.physical || !context.queue)
+        throw std::invalid_argument("incomplete caller Vulkan device context");
+    if (!context.bc_compression && std::ranges::any_of(textures, &Texture::bc5_signed))
+        throw std::invalid_argument("caller Vulkan device must enable BC texture compression for this catalog");
+    vkGetPhysicalDeviceProperties(context.physical, &properties_);
+    if (!supports_scene(context.physical, properties_, textures))
+        throw std::invalid_argument("caller Vulkan device does not support the native scene formats and extent");
+    std::uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(context.physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> queues(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(context.physical, &count, queues.data());
+    if (context.queue_family >= count || !queues[context.queue_family].queueCount ||
+        !(queues[context.queue_family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        throw std::invalid_argument("caller Vulkan queue family does not support graphics");
+    physical_ = context.physical;
+    device_ = context.device;
+    queue_ = context.queue;
+    queue_family_ = context.queue_family;
+    timestamp_bits_ = queues[queue_family_].timestampValidBits;
+    vkGetPhysicalDeviceMemoryProperties(physical_, &memory_);
+}
+
+void OffscreenRenderer::Impl::create_device(std::span<const Texture> textures) {
+    if (borrowed_) {
+        use_existing_device(textures);
+        return;
+    }
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "native_scene_renderer";
+    app.apiVersion = VK_API_VERSION_1_0;
+    VkInstanceCreateInfo instance_info{};
+    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    instance_info.pApplicationInfo = &app;
+    check(vkCreateInstance(&instance_info, nullptr, &instance_), "vkCreateInstance");
+
+    std::vector<VkPhysicalDevice> devices;
+    VkResult enumeration = VK_SUCCESS;
+    do {
+        std::uint32_t count = 0;
+        check(vkEnumeratePhysicalDevices(instance_, &count, nullptr), "vkEnumeratePhysicalDevices");
+        devices.resize(count);
+        if (devices.empty())
+            break;
+        enumeration = vkEnumeratePhysicalDevices(instance_, &count, devices.data());
+        if (enumeration != VK_INCOMPLETE)
+            check(enumeration, "vkEnumeratePhysicalDevices");
+        devices.resize(count);
+    } while (enumeration == VK_INCOMPLETE);
+
+    for (const VkPhysicalDevice candidate : devices) {
+        VkPhysicalDeviceProperties candidate_properties{};
+        vkGetPhysicalDeviceProperties(candidate, &candidate_properties);
+        if (!supports_scene(candidate, candidate_properties, textures))
+            continue;
+
+        std::uint32_t queue_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &queue_count, nullptr);
+        std::vector<VkQueueFamilyProperties> queues(queue_count);
+        vkGetPhysicalDeviceQueueFamilyProperties(candidate, &queue_count, queues.data());
+        for (std::uint32_t i = 0; i < queue_count; ++i) {
+            if (queues[i].queueCount && (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+                physical_ = candidate;
+                properties_ = candidate_properties;
+                queue_family_ = i;
+                timestamp_bits_ = queues[i].timestampValidBits;
+                break;
+            }
+        }
+        if (physical_)
+            break;
+    }
+    if (!physical_)
+        throw std::runtime_error("no Vulkan graphics device supports the requested target and texture formats");
+
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info{};
+    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_info.queueFamilyIndex = queue_family_;
+    queue_info.queueCount = 1;
+    queue_info.pQueuePriorities = &priority;
+    VkDeviceCreateInfo device_info{};
+    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_info.queueCreateInfoCount = 1;
+    device_info.pQueueCreateInfos = &queue_info;
+    VkPhysicalDeviceFeatures features{};
+    features.textureCompressionBC = std::ranges::any_of(textures, &Texture::bc5_signed);
+    device_info.pEnabledFeatures = &features;
+    check(vkCreateDevice(physical_, &device_info, nullptr, &device_), "vkCreateDevice");
+    vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    vkGetPhysicalDeviceMemoryProperties(physical_, &memory_);
+}
+
+VkDeviceMemory OffscreenRenderer::Impl::allocate(VkMemoryRequirements requirements,
+                                   VkMemoryPropertyFlags properties) const {
+    for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i) {
+        if (!(requirements.memoryTypeBits & (1u << i)) ||
+            (memory_.memoryTypes[i].propertyFlags & properties) != properties)
+            continue;
+        VkMemoryAllocateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        info.allocationSize = requirements.size;
+        info.memoryTypeIndex = i;
+        VkDeviceMemory allocation{};
+        check(vkAllocateMemory(device_, &info, nullptr, &allocation), "vkAllocateMemory");
+        return allocation;
+    }
+    throw std::runtime_error("no suitable Vulkan memory type");
+}
+
+void OffscreenRenderer::Impl::create_buffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage) {
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = size;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    check(vkCreateBuffer(device_, &info, nullptr, &buffer.handle), "vkCreateBuffer");
+    VkMemoryRequirements requirements{};
+    vkGetBufferMemoryRequirements(device_, buffer.handle, &requirements);
+    buffer.memory = allocate(requirements, host_memory);
+    check(vkBindBufferMemory(device_, buffer.handle, buffer.memory, 0), "vkBindBufferMemory");
+}
+
+void OffscreenRenderer::Impl::create_image(Image& image, VkFormat format, VkImageUsageFlags usage,
+                                            VkImageAspectFlags aspect, VkExtent2D extent) {
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {extent.width, extent.height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    check(vkCreateImage(device_, &info, nullptr, &image.handle), "vkCreateImage");
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device_, image.handle, &requirements);
+    image.memory = allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkBindImageMemory(device_, image.handle, image.memory, 0), "vkBindImageMemory");
+
+    VkImageViewCreateInfo view{};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = image.handle;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange = {aspect, 0, 1, 0, 1};
+    check(vkCreateImageView(device_, &view, nullptr, &image.view), "vkCreateImageView");
+}
+
+void OffscreenRenderer::Impl::destroy_buffer(const Buffer& buffer) const {
+    vkDestroyBuffer(device_, buffer.handle, nullptr);
+    vkFreeMemory(device_, buffer.memory, nullptr);
+}
+
+void OffscreenRenderer::Impl::destroy_image(const Image& image) const {
+    vkDestroyImageView(device_, image.view, nullptr);
+    vkDestroyImage(device_, image.handle, nullptr);
+    vkFreeMemory(device_, image.memory, nullptr);
+}
+
+void OffscreenRenderer::Impl::destroy_pipeline(const Pipeline& pipeline) const {
+    vkDestroyPipeline(device_, pipeline.handle, nullptr);
+    vkDestroyPipelineLayout(device_, pipeline.layout, nullptr);
+    vkDestroyShaderModule(device_, pipeline.fragment, nullptr);
+    vkDestroyShaderModule(device_, pipeline.vertex, nullptr);
+}
+
+VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> meshes, std::span<const Texture> textures) {
+    if (meshes.size() > UINT32_MAX)
+        throw std::invalid_argument("too many native scene meshes");
+    std::uint64_t vertex_count = 0, index_count = 0;
+    offsets_.reserve(meshes.size());
+    has_alpha_blend_ = std::ranges::any_of(meshes, &Mesh::alpha_blend);
+    const bool needs_bounds = options_.frustum_culling || options_.shadows || has_alpha_blend_;
+    if (needs_bounds)
+        bounds_.reserve(meshes.size());
+    for (const Mesh& mesh : meshes) {
+        if (mesh.positions.empty() || mesh.positions.size() > UINT32_MAX ||
+            mesh.indices.empty() || mesh.indices.size() > UINT32_MAX || mesh.indices.size() % 3)
+            throw std::invalid_argument("invalid native scene geometry counts");
+        if (!std::ranges::all_of(mesh.positions, finite<3>) ||
+            std::ranges::any_of(mesh.indices, [&](std::uint32_t index) { return index >= mesh.positions.size(); }))
+            throw std::invalid_argument("invalid native scene position or triangle index");
+        if (mesh.texture || mesh.foliage) {
+            if ((mesh.texture && (*mesh.texture >= textures.size() || textures[*mesh.texture].bc5_signed)) ||
+                mesh.texcoords.size() != mesh.positions.size() ||
+                !std::ranges::all_of(mesh.texcoords, finite<2>))
+                throw std::invalid_argument("invalid native scene texture slot or UV coordinates");
+            has_texcoords_ = true;
+        } else if (!mesh.texcoords.empty()) {
+            throw std::invalid_argument("native scene UV coordinates require a texture slot");
+        }
+        if (mesh.alpha_cutoff && (!(mesh.texture || mesh.foliage) || !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)))
+            throw std::invalid_argument("invalid native scene alpha cutoff");
+        if (mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
+            (mesh.joint_count && !mesh.texture) || !std::ranges::all_of(mesh.skin, [&](const SkinInfluence& vertex) {
+                return valid_influence(vertex, mesh.joint_count);
+            }))
+            throw std::invalid_argument("invalid native scene skin influences");
+        has_skin_ = has_skin_ || mesh.joint_count != 0;
+        if (mesh.grass) {
+            if (mesh.texture || mesh.joint_count || !valid_grass_textures(*mesh.grass, textures))
+                throw std::invalid_argument("invalid native grass texture slots or mesh layout");
+            has_grass_ = true;
+            has_grass_normal_ |= mesh.grass->normal.has_value();
+        }
+        if (mesh.foliage) {
+            if (mesh.texture || mesh.grass || mesh.joint_count || bool(mesh.alpha_cutoff) != bool(mesh.foliage->opacity) ||
+                !valid_foliage_textures(*mesh.foliage, textures))
+                throw std::invalid_argument("invalid native foliage texture slots or mesh layout");
+            has_foliage_ |= !mesh.alpha_cutoff;
+            has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
+        }
+        if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
+        if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
+        has_water_ |= mesh.water != WaterSurface::none;
+
+        if (mesh.positions.size() > INT32_MAX - vertex_count || mesh.indices.size() > UINT32_MAX - index_count)
+            throw std::invalid_argument("native scene geometry exceeds indexed draw limits");
+        offsets_.push_back({static_cast<std::int32_t>(vertex_count), static_cast<std::uint32_t>(index_count),
+                            static_cast<std::uint32_t>(mesh.indices.size()), mesh.texture, mesh.alpha_cutoff,
+                            mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend});
+        vertex_count += mesh.positions.size();
+        index_count += mesh.indices.size();
+        if (needs_bounds) {
+            Bounds bounds{mesh.positions.front(), mesh.positions.front()};
+            for (const auto& position : mesh.positions) {
+                for (std::size_t axis = 0; axis < 3; ++axis) {
+                    bounds.lo[axis] = std::min(bounds.lo[axis], position[axis]);
+                    bounds.hi[axis] = std::max(bounds.hi[axis], position[axis]);
+                }
+            }
+            bounds_.push_back(bounds);
+        }
+    }
+    texcoords_offset_ = vertex_count * sizeof(std::array<float, 3>);
+    skin_offset_ = texcoords_offset_ + (has_texcoords_ ? vertex_count * sizeof(std::array<float, 2>) : 0);
+    index_offset_ = skin_offset_ + (has_skin_ ? vertex_count * sizeof(SkinInfluence) : 0);
+    const auto total = index_offset_ + index_count * sizeof(std::uint32_t);
+    if (total > std::numeric_limits<std::size_t>::max())
+        throw std::invalid_argument("native scene geometry exceeds addressable size");
+    return total;
+}
+
+void OffscreenRenderer::Impl::upload_geometry(std::span<const Mesh> meshes, VkDeviceSize total) {
+    if (total == 0)
+        return;
+    create_buffer(geometry_, total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, geometry_.memory, 0, total, 0, &mapped), "vkMapMemory (geometry)");
+    auto* bytes = static_cast<std::byte*>(mapped);
+    for (std::size_t i = 0; i < meshes.size(); ++i) {
+        const Mesh& mesh = meshes[i];
+        const auto first_vertex = static_cast<VkDeviceSize>(offsets_[i].first_vertex);
+        const auto first_index = static_cast<VkDeviceSize>(offsets_[i].first_index);
+        std::memcpy(bytes + first_vertex * sizeof(std::array<float, 3>), mesh.positions.data(),
+                    mesh.positions.size() * sizeof(std::array<float, 3>));
+        std::memcpy(bytes + index_offset_ + first_index * sizeof(std::uint32_t), mesh.indices.data(),
+                    mesh.indices.size() * sizeof(std::uint32_t));
+        if (mesh.texture || mesh.foliage)
+            std::memcpy(bytes + texcoords_offset_ + first_vertex * sizeof(std::array<float, 2>), mesh.texcoords.data(),
+                        mesh.texcoords.size() * sizeof(std::array<float, 2>));
+        if (mesh.joint_count)
+            std::memcpy(bytes + skin_offset_ + first_vertex * sizeof(SkinInfluence), mesh.skin.data(),
+                        mesh.skin.size() * sizeof(SkinInfluence));
+    }
+    vkUnmapMemory(device_, geometry_.memory);
+}
+
+bool OffscreenRenderer::Impl::grow_upload(Buffer& buffer, void*& mapping, std::uint32_t& used_capacity,
+                                          std::uint32_t count, std::uint32_t limit, VkDeviceSize element_size,
+                                          VkBufferUsageFlags usage) {
+    if (count <= used_capacity) return false;
+    const auto capacity = std::min<std::uint64_t>(limit, std::max<std::uint64_t>(count, 2ull * used_capacity));
+    Buffer replacement;
+    void* replacement_mapping = nullptr;
+    try {
+        create_buffer(replacement, capacity * element_size, usage);
+        check(vkMapMemory(device_, replacement.memory, 0, VK_WHOLE_SIZE, 0, &replacement_mapping),
+              "vkMapMemory (frame upload)");
+    } catch (...) {
+        destroy_buffer(replacement);
+        throw;
+    }
+    if (mapping) vkUnmapMemory(device_, buffer.memory);
+    destroy_buffer(buffer);
+    buffer = replacement;
+    mapping = replacement_mapping;
+    used_capacity = static_cast<std::uint32_t>(capacity);
+    return true;
+}
+
+void OffscreenRenderer::Impl::upload_instances(std::span<const Instance> instances) {
+    if (instances.empty()) return;
+    constexpr auto limit = std::min<std::uint64_t>(UINT32_MAX, std::numeric_limits<std::size_t>::max() / sizeof(Instance));
+    grow_upload(instances_, instance_mapping_, instance_capacity_, static_cast<std::uint32_t>(instances.size()),
+                static_cast<std::uint32_t>(limit), sizeof(Instance), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(instance_mapping_, instances.data(), instances.size_bytes());
+}
+
+void OffscreenRenderer::Impl::upload_palette(std::span<const BoneMatrix> palette) {
+    if (palette.empty()) return;
+    const auto limit = std::min<VkDeviceSize>(max_bone_matrices, properties_.limits.maxStorageBufferRange / sizeof(BoneMatrix));
+    if (grow_upload(palette_buffer_, palette_mapping_, palette_capacity_, static_cast<std::uint32_t>(palette.size()),
+                    static_cast<std::uint32_t>(limit), sizeof(BoneMatrix), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        write_buffer_descriptor(palette_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, palette_buffer_,
+                                VkDeviceSize{palette_capacity_} * sizeof(BoneMatrix));
+    std::memcpy(palette_mapping_, palette.data(), palette.size_bytes());
+}
+
+void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
+    texture_images_.resize(textures.size());
+    std::vector<VkImageMemoryBarrier> barriers(textures.size());
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto& texture = textures[i];
+        auto& image = texture_images_[i];
+        create_image(image, texture_format(texture), texture_usage, VK_IMAGE_ASPECT_COLOR_BIT, {texture.width, texture.height});
+        auto& barrier = barriers[i];
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = image.handle;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+
+    create_buffer(texture_upload_, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, texture_upload_.memory, 0, total, 0, &mapped), "vkMapMemory (textures)");
+    auto* bytes = static_cast<std::byte*>(mapped);
+    VkDeviceSize offset = 0;
+    for (const Texture& texture : textures) {
+        offset = texture_offset(offset, texture);
+        std::memcpy(bytes + offset, texture.rgba.data(), texture.rgba.size());
+        offset += texture.rgba.size();
+    }
+    vkUnmapMemory(device_, texture_upload_.memory);
+
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(commands_, &begin), "vkBeginCommandBuffer (textures)");
+    const auto count = static_cast<std::uint32_t>(barriers.size());
+    vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, count, barriers.data());
+    offset = 0;
+    for (std::size_t i = 0; i < textures.size(); ++i) {
+        const auto& texture = textures[i];
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = offset = texture_offset(offset, texture);
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {texture.width, texture.height, 1};
+        vkCmdCopyBufferToImage(commands_, texture_upload_.handle, texture_images_[i].handle,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        offset += texture.rgba.size();
+        barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, count, barriers.data());
+    submit_commands();
+    destroy_buffer(texture_upload_);
+    texture_upload_ = {};
+}
+
+void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture> textures) {
+    edge_atlases_.reserve(textures.size());
+    for (const auto& texture : textures)
+        edge_atlases_.push_back(texture.srgb && texture.clamp && !texture.repeat_v && !texture.bc5_signed);
+    VkSamplerCreateInfo sampler{};
+    sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    check(vkCreateSampler(device_, &sampler, nullptr, &texture_sampler_), "vkCreateSampler");
+    if (std::ranges::any_of(textures, [](const Texture& texture) { return texture.clamp; })) {
+        sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
+    }
+    if (std::ranges::any_of(textures, [](const Texture& texture) { return texture.repeat_v; })) {
+        sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
+    }
+
+    const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout.bindingCount = 1;
+    layout.pBindings = &binding;
+    check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &texture_layout_), "vkCreateDescriptorSetLayout");
+
+    const auto count = static_cast<std::uint32_t>(texture_images_.size());
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count};
+    VkDescriptorPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool.maxSets = count;
+    pool.poolSizeCount = 1;
+    pool.pPoolSizes = &size;
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &texture_pool_), "vkCreateDescriptorPool");
+
+    const std::vector layouts(count, texture_layout_);
+    texture_sets_.resize(count);
+    VkDescriptorSetAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocation.descriptorPool = texture_pool_;
+    allocation.descriptorSetCount = count;
+    allocation.pSetLayouts = layouts.data();
+    check(vkAllocateDescriptorSets(device_, &allocation, texture_sets_.data()), "vkAllocateDescriptorSets");
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto sampling = textures[i].repeat_v ? clamp_u_sampler_ : textures[i].clamp ? clamp_sampler_ : texture_sampler_;
+        write_texture_descriptor(texture_sets_[i], 0, i, sampling);
+    }
+}
+
+void OffscreenRenderer::Impl::create_descriptor(std::span<const VkDescriptorSetLayoutBinding> bindings,
+                                                VkDescriptorSetLayout& layout_handle, VkDescriptorPool& pool_handle,
+                                                VkDescriptorSet& set) {
+    VkDescriptorSetLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout.bindingCount = static_cast<std::uint32_t>(bindings.size());
+    layout.pBindings = bindings.data();
+    check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &layout_handle), "vkCreateDescriptorSetLayout");
+
+    // The frame and palette layouts use distinct descriptor types within each set.
+    std::vector<VkDescriptorPoolSize> sizes;
+    sizes.reserve(bindings.size());
+    for (const auto& binding : bindings)
+        sizes.push_back({binding.descriptorType, binding.descriptorCount});
+    VkDescriptorPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool.maxSets = 1;
+    pool.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+    pool.pPoolSizes = sizes.data();
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &pool_handle), "vkCreateDescriptorPool");
+
+    VkDescriptorSetAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocation.descriptorPool = pool_handle;
+    allocation.descriptorSetCount = 1;
+    allocation.pSetLayouts = &layout_handle;
+    check(vkAllocateDescriptorSets(device_, &allocation, &set), "vkAllocateDescriptorSets");
+}
+
+void OffscreenRenderer::Impl::write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer,
+                                                       VkDeviceSize size) {
+    const VkDescriptorBufferInfo info{buffer.handle, 0, size};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = set;
+    write.descriptorCount = 1;
+    write.descriptorType = type;
+    write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+}
+
+void OffscreenRenderer::Impl::write_texture_descriptor(VkDescriptorSet set, std::uint32_t binding,
+                                                       std::uint32_t texture, VkSampler sampler) {
+    const VkDescriptorImageInfo image{sampler, texture_images_[texture].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = set;
+    write.dstBinding = binding;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &image;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+}
+
+void OffscreenRenderer::Impl::create_targets() {
+    const bool transfer_output = options_.read_pixels || borrowed_;
+    create_image(color_, color_format, color_usage(transfer_output), VK_IMAGE_ASPECT_COLOR_BIT, extent_);
+    create_image(depth_, depth_format, depth_usage | (options_.shadows ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
+                 VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
+    if (options_.read_pixels) {
+        const auto rgba_bytes = static_cast<VkDeviceSize>(extent_.width) * extent_.height * 4;
+        create_buffer(readback_, rgba_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        check(vkMapMemory(device_, readback_.memory, 0, VK_WHOLE_SIZE, 0, &readback_mapping_),
+              "vkMapMemory (readback)");
+    }
+
+    std::array<VkAttachmentDescription, 2> attachments{};
+    auto& color = attachments[0];
+    color.format = color_format;
+    color.samples = VK_SAMPLE_COUNT_1_BIT;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color.finalLayout = transfer_output ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL :
+                                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    auto& depth = attachments[1];
+    depth.format = depth_format;
+    depth.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth.finalLayout = options_.shadows ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    const VkAttachmentReference color_reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_reference{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_input{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    std::array<VkSubpassDescription, 2> subpasses{};
+    subpasses[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpasses[0].colorAttachmentCount = 1;
+    subpasses[0].pColorAttachments = &color_reference;
+    subpasses[0].pDepthStencilAttachment = &depth_reference;
+    subpasses[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpasses[1].colorAttachmentCount = 1;
+    subpasses[1].pColorAttachments = &color_reference;
+    subpasses[1].inputAttachmentCount = 1;
+    subpasses[1].pInputAttachments = &depth_input;
+    if (has_alpha_blend_) subpasses[1].pDepthStencilAttachment = &depth_input;
+    std::array<VkSubpassDependency, 2> dependencies{};
+    uint32_t dependency_count = 0;
+    if (options_.shadows) {
+        // The read-only depth layout still has a discard store at pass end.
+        dependencies[dependency_count++] = {
+            0, 1,
+            depth_tests | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_DEPENDENCY_BY_REGION_BIT,
+        };
+        if (has_alpha_blend_) {
+            dependencies[0].dstStageMask |= depth_tests;
+            dependencies[0].dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        }
+    }
+    VkSubpassDependency to_transfer{};
+    to_transfer.srcSubpass = options_.shadows ? 1 : 0;
+    to_transfer.dstSubpass = VK_SUBPASS_EXTERNAL;
+    to_transfer.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    to_transfer.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    to_transfer.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    VkRenderPassCreateInfo pass{};
+    pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    pass.attachmentCount = static_cast<std::uint32_t>(attachments.size());
+    pass.pAttachments = attachments.data();
+    if (transfer_output) dependencies[dependency_count++] = to_transfer;
+    pass.subpassCount = options_.shadows ? 2 : 1;
+    pass.pSubpasses = subpasses.data();
+    pass.dependencyCount = dependency_count;
+    pass.pDependencies = dependencies.data();
+    check(vkCreateRenderPass(device_, &pass, nullptr, &render_pass_), "vkCreateRenderPass");
+
+    const std::array views{color_.view, depth_.view};
+    VkFramebufferCreateInfo framebuffer{};
+    framebuffer.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    framebuffer.renderPass = render_pass_;
+    framebuffer.attachmentCount = static_cast<std::uint32_t>(views.size());
+    framebuffer.pAttachments = views.data();
+    framebuffer.width = extent_.width;
+    framebuffer.height = extent_.height;
+    framebuffer.layers = 1;
+    check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &framebuffer_), "vkCreateFramebuffer");
+}
+
+void OffscreenRenderer::Impl::create_shadow_targets() {
+    create_image(shadow_depth_, depth_format, shadow_usage, VK_IMAGE_ASPECT_DEPTH_BIT, shadow_extent);
+    VkAttachmentDescription depth{};
+    depth.format = depth_format;
+    depth.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    const VkAttachmentReference depth_reference{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.pDepthStencilAttachment = &depth_reference;
+    const VkSubpassDependency to_sample{
+        0, VK_SUBPASS_EXTERNAL, depth_tests, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, 0,
+    };
+    VkRenderPassCreateInfo pass{};
+    pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    pass.attachmentCount = 1;
+    pass.pAttachments = &depth;
+    pass.subpassCount = 1;
+    pass.pSubpasses = &subpass;
+    pass.dependencyCount = 1;
+    pass.pDependencies = &to_sample;
+    check(vkCreateRenderPass(device_, &pass, nullptr, &shadow_pass_), "vkCreateRenderPass (shadow)");
+
+    VkFramebufferCreateInfo framebuffer{};
+    framebuffer.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    framebuffer.renderPass = shadow_pass_;
+    framebuffer.attachmentCount = 1;
+    framebuffer.pAttachments = &shadow_depth_.view;
+    framebuffer.width = shadow_extent.width;
+    framebuffer.height = shadow_extent.height;
+    framebuffer.layers = 1;
+    check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &shadow_framebuffer_), "vkCreateFramebuffer (shadow)");
+
+    VkSamplerCreateInfo sampler{};
+    sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler.magFilter = VK_FILTER_NEAREST;
+    sampler.minFilter = VK_FILTER_NEAREST;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device_, &sampler, nullptr, &shadow_sampler_), "vkCreateSampler (shadow)");
+    const std::array bindings{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    create_descriptor(bindings, shadow_layout_, shadow_pool_, shadow_set_);
+    create_buffer(shadow_uniform_, sizeof(ShadowUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    check(vkMapMemory(device_, shadow_uniform_.memory, 0, VK_WHOLE_SIZE, 0, &shadow_mapping_), "vkMapMemory (shadow)");
+    const std::array images{
+        VkDescriptorImageInfo{VK_NULL_HANDLE, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        VkDescriptorImageInfo{shadow_sampler_, shadow_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+    };
+    const VkDescriptorBufferInfo uniform{shadow_uniform_.handle, 0, sizeof(ShadowUniform)};
+    std::array<VkWriteDescriptorSet, bindings.size()> writes{};
+    for (size_t i = 0; i < writes.size(); ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = shadow_set_;
+        writes[i].dstBinding = bindings[i].binding;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = bindings[i].descriptorType;
+        if (i < images.size()) writes[i].pImageInfo = &images[i];
+        else writes[i].pBufferInfo = &uniform;
+    }
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
+VkShaderModule OffscreenRenderer::Impl::create_shader(std::span<const std::uint32_t> bytecode) const {
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = bytecode.size_bytes();
+    info.pCode = bytecode.data();
+    VkShaderModule shader{};
+    check(vkCreateShaderModule(device_, &info, nullptr, &shader), "vkCreateShaderModule");
+    return shader;
+}
+
+void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster) {
+    using Bytecode = std::span<const std::uint32_t>;
+    const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage;
+    const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
+    const bool alpha_blend = material == MaterialPass::alpha_blend;
+    const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend;
+    const bool grass_detail = material == MaterialPass::grass_detail;
+    const bool grass_edge = material == MaterialPass::grass_edge;
+    const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
+    const bool sprite = material == MaterialPass::sprite;
+    const bool water = material == MaterialPass::water;
+    const bool shadow_apply = material == MaterialPass::shadow_apply;
+    auto vertex_code = sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
+                             water ? Bytecode(water_surface_vert_spv) :
+                             grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
+                             ground ? Bytecode(terrain_grass_vert_spv) :
+                             skinned ? Bytecode(terrain_skinned_vert_spv) :
+                             textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
+    auto fragment_code = sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
+                                     water ? Bytecode(water_surface_frag_spv) :
+                                     grass_edge ? Bytecode(terrain_grass_edge_frag_spv) :
+                                     grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
+                                     ground ? Bytecode(terrain_grass_frag_spv) :
+                                     masked ? Bytecode(terrain_masked_frag_spv) :
+                                     textured ? Bytecode(terrain_textured_frag_spv) : Bytecode(terrain_frag_spv);
+    if (caster) {
+        vertex_code = skinned ? (masked ? Bytecode(shadow_skin_mask_vert_spv) : Bytecode(shadow_skin_vert_spv))
+                             : (masked ? Bytecode(shadow_rigid_mask_vert_spv) : Bytecode(shadow_rigid_vert_spv));
+        fragment_code = masked ? Bytecode(shadow_mask_frag_spv) : Bytecode{};
+    }
+    if (shadow_apply) {
+        vertex_code = Bytecode(shadow_apply_vert_spv);
+        fragment_code = Bytecode(shadow_apply_frag_spv);
+    }
+    program.vertex = create_shader(vertex_code);
+    if (!fragment_code.empty()) program.fragment = create_shader(fragment_code);
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = program.vertex;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = program.fragment;
+    stages[1].pName = "main";
+
+    constexpr std::uint32_t model = offsetof(Instance, model);
+    constexpr std::uint32_t row = 4 * sizeof(float);
+    const std::array<VkVertexInputBindingDescription, 4> bindings{{
+        {0, sizeof(std::array<float, 3>), VK_VERTEX_INPUT_RATE_VERTEX},
+        {1, sizeof(Instance), VK_VERTEX_INPUT_RATE_INSTANCE},
+        {2, sizeof(std::array<float, 2>), VK_VERTEX_INPUT_RATE_VERTEX},
+        {3, sizeof(SkinInfluence), VK_VERTEX_INPUT_RATE_VERTEX},
+    }};
+    const std::array<VkVertexInputAttributeDescription, 9> attributes{{
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, model},
+        {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, model + row},
+        {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, model + 2 * row},
+        {4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Instance, rgba)},
+        {5, 2, VK_FORMAT_R32G32_SFLOAT, 0},
+        {6, 3, VK_FORMAT_R8G8B8A8_UINT, offsetof(SkinInfluence, joints)},
+        {7, 3, VK_FORMAT_R8G8B8A8_UINT, offsetof(SkinInfluence, weights)},
+        {8, 1, VK_FORMAT_R32_UINT, offsetof(Instance, palette_offset)},
+    }};
+    const std::array foliage_attributes{attributes[0], attributes[1], attributes[2], attributes[3], attributes[4], attributes[5],
+        VkVertexInputAttributeDescription{6, 1, VK_FORMAT_R32_SFLOAT, offsetof(Instance, foliage_v)}};
+    auto shadow_attributes = attributes;
+    auto shadow_end = std::remove_if(shadow_attributes.begin(), shadow_attributes.end(),
+        [=](const auto& attribute) {
+            return attribute.location == 4 || (attribute.location == 5 && !masked) ||
+                   (attribute.location >= 6 && !skinned);
+        });
+    const VkVertexInputBindingDescription sprite_binding{0, sizeof(Sprite), VK_VERTEX_INPUT_RATE_INSTANCE};
+    const std::array<VkVertexInputAttributeDescription, 3> sprite_attributes{{
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Sprite, rect)},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Sprite, uv)},
+        {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Sprite, rgba)},
+    }};
+    VkPipelineVertexInputStateCreateInfo vertex_input{};
+    vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vertex_input.vertexBindingDescriptionCount = skinned ? 4 : (textured ? 3 : 2);
+    vertex_input.pVertexBindingDescriptions = bindings.data();
+    vertex_input.vertexAttributeDescriptionCount = ground ? 4 : skinned ? 9 : (textured ? 6 : 5);
+    vertex_input.pVertexAttributeDescriptions = attributes.data();
+    if (foliage) {
+        vertex_input.vertexBindingDescriptionCount = 3;
+        vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(foliage_attributes.size());
+        vertex_input.pVertexAttributeDescriptions = foliage_attributes.data();
+    }
+    if (sprite) {
+        vertex_input.vertexBindingDescriptionCount = 1;
+        vertex_input.pVertexBindingDescriptions = &sprite_binding;
+        vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(sprite_attributes.size());
+        vertex_input.pVertexAttributeDescriptions = sprite_attributes.data();
+    }
+    if (caster) {
+        vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(shadow_end - shadow_attributes.begin());
+        vertex_input.pVertexAttributeDescriptions = shadow_attributes.data();
+    }
+    if (shadow_apply) {
+        vertex_input.vertexBindingDescriptionCount = 0;
+        vertex_input.vertexAttributeDescriptionCount = 0;
+    }
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = sprite ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    const auto size = caster ? shadow_extent : extent_;
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height), 0.0f, 1.0f};
+    const VkRect2D area{{0, 0}, size};
+    VkPipelineViewportStateCreateInfo viewport_state{};
+    viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport_state.viewportCount = 1;
+    viewport_state.pViewports = &viewport;
+    viewport_state.scissorCount = 1;
+    viewport_state.pScissors = &area;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = alpha_blend ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    raster.depthBiasEnable = caster;
+    raster.depthBiasConstantFactor = 1.0f;
+    raster.depthBiasSlopeFactor = 1.0f;
+    VkPipelineMultisampleStateCreateInfo samples{};
+    samples.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth{};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth.depthTestEnable = !sprite && !shadow_apply;
+    depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
+    depth.depthCompareOp = (masked || alpha_blend) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendAttachmentState rgba{};
+    rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    if (sprite || alpha_blend) {
+        rgba.blendEnable = VK_TRUE;
+        rgba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        rgba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        rgba.colorBlendOp = VK_BLEND_OP_ADD;
+        rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        rgba.dstAlphaBlendFactor = sprite ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ZERO;
+        rgba.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    if (shadow_apply) {
+        rgba.blendEnable = VK_TRUE;
+        rgba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        rgba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        rgba.colorBlendOp = VK_BLEND_OP_ADD;
+        rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        rgba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        rgba.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = caster ? 0 : 1;
+    blend.pAttachments = &rgba;
+
+    const std::array<VkPushConstantRange, 2> constants{{
+        {VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VertexConstants)},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants), light_offset + sizeof(LightConstants) - sizeof(VertexConstants)},
+    }};
+    VkPipelineLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    const std::array set_layouts{texture_layout_, palette_layout_};
+    const std::array grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_};
+    const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
+    if (shadow_apply) {
+        layout.setLayoutCount = 1;
+        layout.pSetLayouts = &shadow_layout_;
+    } else if (ground) {
+        layout.setLayoutCount = grass_edge || grass_detail ? 4 : 3;
+        layout.pSetLayouts = grass_layouts.data();
+    } else if (foliage) {
+        layout.setLayoutCount = static_cast<std::uint32_t>(foliage_layouts.size());
+        layout.pSetLayouts = foliage_layouts.data();
+    } else if (textured || sprite) {
+        layout.setLayoutCount = skinned ? 2 : 1;
+        layout.pSetLayouts = set_layouts.data();
+    }
+    layout.pushConstantRangeCount = sprite || shadow_apply ? 0 : uint32_t(constants.size());
+    layout.pPushConstantRanges = constants.data();
+    check(vkCreatePipelineLayout(device_, &layout, nullptr, &program.layout), "vkCreatePipelineLayout");
+
+    VkGraphicsPipelineCreateInfo pipeline{};
+    pipeline.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    pipeline.stageCount = program.fragment ? 2 : 1;
+    pipeline.pStages = stages.data();
+    pipeline.pVertexInputState = &vertex_input;
+    pipeline.pInputAssemblyState = &assembly;
+    pipeline.pViewportState = &viewport_state;
+    pipeline.pRasterizationState = &raster;
+    pipeline.pMultisampleState = &samples;
+    pipeline.pDepthStencilState = &depth;
+    pipeline.pColorBlendState = &blend;
+    pipeline.layout = program.layout;
+    pipeline.renderPass = caster ? shadow_pass_ : render_pass_;
+    pipeline.subpass = (options_.shadows && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
+    check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &program.handle),
+          "vkCreateGraphicsPipelines");
+}
+
+void OffscreenRenderer::Impl::create_commands() {
+    VkCommandPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool.queueFamilyIndex = queue_family_;
+    check(vkCreateCommandPool(device_, &pool, nullptr, &command_pool_), "vkCreateCommandPool");
+    VkCommandBufferAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocation.commandPool = command_pool_;
+    allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocation.commandBufferCount = 1;
+    check(vkAllocateCommandBuffers(device_, &allocation, &commands_), "vkAllocateCommandBuffers");
+
+    VkFenceCreateInfo fence{};
+    fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    check(vkCreateFence(device_, &fence, nullptr, &finished_), "vkCreateFence");
+    if (timestamp_bits_) {
+        VkQueryPoolCreateInfo query{};
+        query.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        query.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query.queryCount = 3;
+        check(vkCreateQueryPool(device_, &query, nullptr, &timestamps_), "vkCreateQueryPool");
+    }
+}
+
+void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass material) {
+    if (program.handle) return;
+    try {
+        create_pipeline(program, material);
+    } catch (...) {
+        destroy_pipeline(program);
+        program = {};
+        throw;
+    }
+}
+
+void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
+                                             std::span<const Instance> instances, uint32_t first_instance,
+                                             std::optional<uint32_t> edge_texture,
+                                             RenderReport& report) {
+    const std::array buffers{geometry_.handle, instances_.handle, geometry_.handle, geometry_.handle};
+    const std::array<VkDeviceSize, 4> starts{0, 0, texcoords_offset_, skin_offset_};
+    vkCmdBindVertexBuffers(commands_, 0, has_skin_ ? 4 : (has_texcoords_ ? 3 : 2), buffers.data(), starts.data());
+    vkCmdBindIndexBuffer(commands_, geometry_.handle, index_offset_, VK_INDEX_TYPE_UINT32);
+    const Pipeline* active = nullptr;
+    std::optional<std::uint32_t> active_texture;
+    std::optional<float> active_cutoff;
+    std::optional<GrassTextures> active_grass;
+    std::optional<FoliageTextures> active_foliage;
+    WaterSurface active_water{};
+    for (std::uint32_t first = 0; first < instances.size();) {
+        const std::uint32_t mesh_index = instances[first].mesh;
+        // Preserve submission order for sections that overlap at the same depth.
+        std::uint32_t end = first + 1;
+        while (end < instances.size() && instances[end].mesh == mesh_index)
+            ++end;
+        const MeshOffsets& offsets = offsets_[mesh_index];
+        const Pipeline* selected = &flat_;
+        if (offsets.grass) {
+            selected = &grass_;
+            if (offsets.grass->normal) selected = edge_texture ? &grass_edge_ : &grass_detail_;
+        }
+        else if (offsets.foliage)
+            selected = offsets.alpha_cutoff ? &masked_foliage_ : &foliage_;
+        else if (offsets.alpha_blend)
+            selected = offsets.joint_count ? &skinned_alpha_blend_ : &alpha_blend_;
+        else if (offsets.alpha_cutoff)
+            selected = offsets.joint_count ? &skinned_masked_ : &masked_;
+        else if (offsets.texture)
+            selected = offsets.joint_count ? &skinned_textured_ : &textured_;
+        else if (offsets.water != WaterSurface::none)
+            selected = &water_;
+        const Pipeline& program = *selected;
+        if (active != &program) {
+            vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants),
+                               &constants);
+            if (offsets.joint_count)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                                        &palette_set_, 0, nullptr);
+            active = &program;
+            active_texture.reset();
+            active_cutoff.reset();
+            active_grass.reset();
+            active_foliage.reset();
+        }
+        if (offsets.grass && offsets.grass != active_grass) {
+            const auto normal = offsets.grass->normal;
+            const std::array sets{texture_sets_[offsets.grass->mix], texture_sets_[offsets.grass->gradient], grass_set_,
+                                  normal ? texture_sets_[*normal] : VK_NULL_HANDLE};
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
+                                    normal ? 4 : 3, sets.data(), 0, nullptr);
+            active_grass = offsets.grass;
+        }
+        if (offsets.foliage && offsets.foliage != active_foliage) {
+            const auto& material = *offsets.foliage;
+            const std::array sets{texture_sets_[material.gray], texture_sets_[material.gradient],
+                                  texture_sets_[material.opacity.value_or(material.gray)]};
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
+                                    static_cast<std::uint32_t>(sets.size()), sets.data(), 0, nullptr);
+            active_foliage = offsets.foliage;
+        }
+        if (offsets.texture && offsets.texture != active_texture) {
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
+                                    &texture_sets_[*offsets.texture], 0, nullptr);
+            active_texture = offsets.texture;
+        }
+        const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
+        if (cutoff && cutoff != active_cutoff) {
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(float), &*cutoff);
+            active_cutoff = cutoff;
+        }
+        if (offsets.water != WaterSurface::none && offsets.water != active_water) {
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_kind_offset,
+                               sizeof(offsets.water), &offsets.water);
+            active_water = offsets.water;
+        }
+        vkCmdDrawIndexed(commands_, offsets.index_count, end - first, offsets.first_index, offsets.first_vertex,
+                         first_instance + first);
+        ++report.draws;
+        report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
+        first = end;
+    }
+}
+
+void OffscreenRenderer::Impl::draw_sprites(std::span<const Sprite> sprites, RenderReport& report) {
+    vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, sprite_.handle);
+    constexpr VkDeviceSize start = 0;
+    vkCmdBindVertexBuffers(commands_, 0, 1, &sprites_.handle, &start);
+    for (std::uint32_t first = 0; first < sprites.size();) {
+        const auto texture = sprites[first].texture;
+        std::uint32_t end = first + 1;
+        while (end < sprites.size() && sprites[end].texture == texture) ++end;
+        vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, sprite_.layout, 0, 1,
+                                &texture_sets_[texture], 0, nullptr);
+        vkCmdDraw(commands_, 4, end - first, 0, first);
+        ++report.sprite_draws;
+        first = end;
+    }
+}
+
+void OffscreenRenderer::Impl::create_shadow_pipelines() {
+    create_pipeline(shadow_flat_, MaterialPass::flat, false, true);
+    if (masked_.handle || has_masked_foliage_)
+        create_pipeline(shadow_masked_, MaterialPass::masked, false, true);
+    if (skinned_textured_.handle) create_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
+    if (skinned_masked_.handle) create_pipeline(shadow_skinned_masked_, MaterialPass::masked, true, true);
+    create_pipeline(shadow_apply_, MaterialPass::shadow_apply);
+}
+
+std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const VertexConstants& constants,
+    std::span<const Instance> instances, std::span<const BoneMatrix> palette, const OutdoorLighting& light,
+    const WorldBounds& receivers, RenderReport& report) {
+    const auto brightness = [](const auto& color) {
+        return color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f;
+    };
+    const float direct = brightness(light.direct_color) * light.direct_intensity;
+    if (instances.empty() || direct < 0.01f || light.direction[1] >= -0.01f) return std::nullopt;
+    const auto inverse_camera = inverse(constants.camera);
+    if (!inverse_camera) return std::nullopt;
+    const auto receiver_error = receivers.bounded && receivers.lo[0] <= receivers.hi[0] ?
+        shadow_receiver_error(constants.camera, *inverse_camera, receivers, extent_) : std::nullopt;
+
+    const auto& direction = light.direction;
+    const Point forward = normalized({direction[0], direction[1], direction[2]});
+    const Point up = std::abs(forward[1]) > 0.95 ? Point{1, 0, 0} : Point{0, 1, 0};
+    const Point right = normalized(cross(up, forward));
+    const std::array axes{right, cross(forward, right), forward};
+    const auto deformation = prepare_deformation_bounds(constants.deformation);
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    Point lo{infinity, infinity, infinity};
+    Point hi{-infinity, -infinity, -infinity};
+    Point caster_magnitude{};
+    shadow_casters_.clear();
+    shadow_casters_.reserve(instances.size());
+    if (receiver_error) {
+        shadow_footprints_.clear();
+        shadow_footprints_.reserve(instances.size());
+    }
+    // Fit the light to all casters. An offscreen object can still cast a visible shadow.
+    // Water receives shadows as part of the scene.
+    for (const Instance& instance : instances) {
+        const MeshOffsets& mesh = offsets_[instance.mesh];
+        if (mesh.water != WaterSurface::none || mesh.alpha_blend) continue;
+        Bounds local = bounds_[instance.mesh];
+        if (mesh.joint_count) local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
+        WorldBounds world = affine_bounds(local, instance);
+        if (!bound_deformation(world.lo, world.hi, world.magnitude, deformation)) continue;
+        ShadowFootprint footprint{};
+        for (size_t row = 0; row < axes.size(); ++row) {
+            Interval range{};
+            for (size_t axis = 0; axis < lo.size(); ++axis)
+                range = sum(range, scaled({world.lo[axis], world.hi[axis]}, axes[row][axis]));
+            lo[row] = std::min(lo[row], range.lo);
+            hi[row] = std::max(hi[row], range.hi);
+            if (row < footprint.size()) footprint[row] = range;
+        }
+        if (receiver_error) {
+            for (size_t axis = 0; axis < caster_magnitude.size(); ++axis)
+                caster_magnitude[axis] = std::max(caster_magnitude[axis], world.magnitude[axis]);
+            shadow_footprints_.push_back(footprint);
+        }
+        shadow_casters_.push_back(instance);
+    }
+    if (shadow_casters_.empty()) return std::nullopt;
+
+    Matrix projection{};
+    for (size_t row = 0; row < axes.size(); ++row) {
+        auto& previous = shadow_light_region_[row];
+        const auto fitted = fit_shadow_interval({lo[row], hi[row]}, previous,
+                                                row == 1 ? shadow_extent.height : shadow_extent.width);
+        report.shadow_projection_refitted |= fitted.lo != previous.lo || fitted.hi != previous.hi;
+        previous = fitted;
+        lo[row] = fitted.lo;
+        hi[row] = fitted.hi;
+        const double clip_span = row == 2 ? 1.0 : 2.0;
+        const double scale = clip_span / (hi[row] - lo[row]);
+        for (size_t col = 0; col < axes.size(); ++col)
+            projection[row * 4 + col] = static_cast<float>(axes[row][col] * scale);
+        projection[row * 4 + 3] = static_cast<float>(-lo[row] * scale - (row == 2 ? 0.0 : 1.0));
+    }
+    projection[15] = 1.0f;
+    const float ambient = light.hemisphere_intensity * (brightness(light.sky_color) + brightness(light.ground_color)) * 0.5f;
+    const float opacity = 0.6f * direct / (direct + ambient + 0.05f);
+    const double texel = std::max(hi[0] - lo[0], hi[1] - lo[1]) / shadow_extent.width;
+    const float bias = static_cast<float>(1.5 * texel / (hi[2] - lo[2]));
+    const ShadowUniform uniform{*inverse_camera, projection, {1.0f / extent_.width, 1.0f / extent_.height, opacity, bias}};
+    std::memcpy(shadow_mapping_, &uniform, sizeof(uniform));
+
+    if (receiver_error) {
+        const auto region = shadow_receiver_region(receivers, axes, constants.camera, extent_);
+        ShadowFootprint footprint{};
+        for (size_t row = 0; row < footprint.size(); ++row) {
+            const double scale = 2.0 / (hi[row] - lo[row]);
+            const double translate = -lo[row] * scale - 1;
+            const double offset = projection[row * 4 + 3];
+            const double texels = row == 0 ? shadow_extent.width : shadow_extent.height;
+            // Leave two texels for the receiver filter and roundoff in both projections.
+            double margin = (4 / texels + 2 * (std::abs(offset - translate) + std::abs(offset) * shadow_roundoff)) /
+                            scale;
+            for (size_t axis = 0; axis < axes.size(); ++axis) {
+                const double coefficient = projection[row * 4 + axis];
+                const double coefficient_error = std::abs(coefficient - axes[row][axis] * scale) +
+                                                 shadow_roundoff * std::abs(coefficient);
+                margin += ((caster_magnitude[axis] + receivers.magnitude[axis]) * coefficient_error +
+                           (*receiver_error)[axis] * std::abs(coefficient) * (1 + shadow_roundoff)) / scale;
+            }
+            footprint[row] = sum(region[row], {-margin, margin});
+        }
+        size_t visible_count = 0;
+        for (size_t i = 0; i < shadow_casters_.size(); ++i) {
+            const auto& a = shadow_footprints_[i];
+            if (a[0].hi < footprint[0].lo || a[0].lo > footprint[0].hi ||
+                a[1].hi < footprint[1].lo || a[1].lo > footprint[1].hi)
+                continue;
+            shadow_casters_[visible_count++] = shadow_casters_[i];
+        }
+        report.culled_shadow_casters = static_cast<uint32_t>(shadow_casters_.size() - visible_count);
+        shadow_casters_.resize(visible_count);
+    }
+    if (shadow_casters_.empty()) return VertexConstants{projection, constants.deformation};
+    std::ranges::sort(shadow_casters_, {}, &Instance::mesh);
+    constexpr auto limit = std::min<std::uint64_t>(UINT32_MAX, std::numeric_limits<std::size_t>::max() / sizeof(Instance));
+    grow_upload(shadow_instances_, shadow_instance_mapping_, shadow_instance_capacity_,
+                static_cast<uint32_t>(shadow_casters_.size()), static_cast<uint32_t>(limit),
+                sizeof(Instance), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(shadow_instance_mapping_, shadow_casters_.data(), shadow_casters_.size() * sizeof(Instance));
+    return VertexConstants{projection, constants.deformation};
+}
+
+void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, RenderReport& report) {
+    VkClearValue clear{};
+    clear.depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo pass{};
+    pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    pass.renderPass = shadow_pass_;
+    pass.framebuffer = shadow_framebuffer_;
+    pass.renderArea = {{0, 0}, shadow_extent};
+    pass.clearValueCount = 1;
+    pass.pClearValues = &clear;
+    vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (shadow_casters_.empty()) {
+        vkCmdEndRenderPass(commands_);
+        return;
+    }
+    const std::array buffers{geometry_.handle, shadow_instances_.handle, geometry_.handle, geometry_.handle};
+    const std::array<VkDeviceSize, 4> starts{0, 0, texcoords_offset_, skin_offset_};
+    vkCmdBindVertexBuffers(commands_, 0, has_skin_ ? 4 : (has_texcoords_ ? 3 : 2), buffers.data(), starts.data());
+    vkCmdBindIndexBuffer(commands_, geometry_.handle, index_offset_, VK_INDEX_TYPE_UINT32);
+    const Pipeline* active = nullptr;
+    for (uint32_t first = 0; first < shadow_casters_.size();) {
+        const auto mesh_index = shadow_casters_[first].mesh;
+        uint32_t end = first + 1;
+        while (end < shadow_casters_.size() && shadow_casters_[end].mesh == mesh_index) ++end;
+        const MeshOffsets& mesh = offsets_[mesh_index];
+        const Pipeline& program = mesh.joint_count ? (mesh.alpha_cutoff ? shadow_skinned_masked_ : shadow_skinned_)
+                                                   : (mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_);
+        if (active != &program) {
+            vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
+            if (mesh.joint_count)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                                        &palette_set_, 0, nullptr);
+            active = &program;
+        }
+        if (mesh.alpha_cutoff) {
+            const uint32_t texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
+            struct { float cutoff; uint32_t use_red; } mask{*mesh.alpha_cutoff, mesh.foliage ? 1u : 0u};
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
+                                    &texture_sets_[texture], 0, nullptr);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(mask), &mask);
+        }
+        vkCmdDrawIndexed(commands_, mesh.index_count, end - first, mesh.first_index, mesh.first_vertex, first);
+        ++report.shadow_draws;
+        first = end;
+    }
+    vkCmdEndRenderPass(commands_);
+}
+
+double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
+                                       std::span<const Instance> instances, std::span<const Sprite> sprites,
+                                       std::optional<uint32_t> edge_texture, const LightConstants& lighting,
+                                       float water_phase, uint32_t opaque_count,
+                                       const std::optional<VertexConstants>& shadow, RenderReport& report) {
+    const auto begin = Clock::now();
+    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
+    VkCommandBufferBeginInfo recording{};
+    recording.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    recording.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(commands_, &recording), "vkBeginCommandBuffer");
+    if (timestamps_) {
+        vkCmdResetQueryPool(commands_, timestamps_, 0, 3);
+        vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 0);
+    }
+    if (shadow) draw_shadows(*shadow, report);
+    if (timestamps_)
+        vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
+
+    std::array<VkClearValue, 2> clear{};
+    clear[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    clear[1].depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo pass{};
+    pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    pass.renderPass = render_pass_;
+    pass.framebuffer = framebuffer_;
+    pass.renderArea = {{0, 0}, extent_};
+    pass.clearValueCount = static_cast<std::uint32_t>(clear.size());
+    pass.pClearValues = clear.data();
+    vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (!instances.empty()) {
+        // World pipelines share the fragment push-constant range.
+        vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting),
+                           lighting.data());
+        if (has_water_)
+            vkCmdPushConstants(commands_, water_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
+                               sizeof(water_phase), &water_phase);
+        draw_instances(constants, instances.first(opaque_count), 0, edge_texture, report);
+    }
+    if (options_.shadows) {
+        vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
+        if (shadow) {
+            vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_apply_.handle);
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_apply_.layout, 0, 1,
+                                    &shadow_set_, 0, nullptr);
+            vkCmdDraw(commands_, 3, 1, 0, 0);
+        }
+    }
+    if (opaque_count != instances.size())
+        draw_instances(constants, instances.subspan(opaque_count), opaque_count, std::nullopt, report);
+    if (!sprites.empty())
+        draw_sprites(sprites, report);
+    vkCmdEndRenderPass(commands_);
+    if (timestamps_)
+        vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2);
+
+    if (options_.read_pixels) {
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {extent_.width, extent_.height, 1};
+        vkCmdCopyImageToBuffer(commands_, color_.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               readback_.handle, 1, &copy);
+        VkBufferMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_host.buffer = readback_.handle;
+        to_host.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
+    return std::chrono::duration<double, std::milli>(submit_commands(!options_.queue_ordered) - begin).count();
+}
+
+Clock::time_point OffscreenRenderer::Impl::submit_commands(bool wait) {
+    check(vkEndCommandBuffer(commands_), "vkEndCommandBuffer");
+
+    VkSubmitInfo submission{};
+    submission.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submission.commandBufferCount = 1;
+    submission.pCommandBuffers = &commands_;
+    check(vkResetFences(device_, 1, &finished_), "vkResetFences");
+    check(vkQueueSubmit(queue_, 1, &submission, finished_), "vkQueueSubmit");
+    submission_unfinished_ = true;
+    const auto submitted = Clock::now();
+    if (wait) wait_for_submission();
+    return submitted;
+}
+
+void OffscreenRenderer::Impl::wait_for_submission() {
+    check(vkWaitForFences(device_, 1, &finished_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    submission_unfinished_ = false;
+}
+
+std::optional<GpuRenderTiming> OffscreenRenderer::Impl::gpu_timing() const {
+    if (!timestamps_)
+        return std::nullopt;
+    std::array<std::uint64_t, 3> ticks{};
+    check(vkGetQueryPoolResults(device_, timestamps_, 0, static_cast<uint32_t>(ticks.size()), sizeof(ticks), ticks.data(),
+                                sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT),
+          "vkGetQueryPoolResults");
+    const auto mask = timestamp_bits_ == 64 ? UINT64_MAX : (std::uint64_t{1} << timestamp_bits_) - 1;
+    const auto elapsed_ms = [&](uint64_t end) {
+        return static_cast<double>((end - ticks[0]) & mask) * properties_.limits.timestampPeriod / 1e6;
+    };
+    GpuRenderTiming timing{.frame_ms = elapsed_ms(ticks[2])};
+    if (timed_shadows_) timing.shadow_casters_ms = elapsed_ms(ticks[1]);
+    return timing;
+}
+
+void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span<const Texture> textures) {
+    if (options_.queue_ordered && (!borrowed_ || options_.read_pixels))
+        throw std::invalid_argument("queue-ordered native rendering needs a supplied device and no readback");
+    if (!extent_.width || !extent_.height ||
+        std::uint64_t{extent_.width} * extent_.height > std::numeric_limits<std::size_t>::max() / 4)
+        throw std::invalid_argument("invalid native scene render dimensions");
+    // The standalone viewer can append a local status atlas to a full catalog.
+    if (textures.size() > max_snapshot_textures + 1)
+        throw std::invalid_argument("too many native scene textures");
+    VkDeviceSize texture_bytes = 0;
+    for (const Texture& texture : textures) {
+        const auto pixels = VkDeviceSize{texture.width} * texture.height;
+        if (!texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
+            pixels > (16ull << 20) || texture_payload_bytes(texture) != texture.rgba.size() ||
+            (texture.bc5_signed && texture.srgb))
+            throw std::invalid_argument("invalid native scene texture dimensions or encoded bytes");
+        if (texture.repeat_v && !texture.clamp)
+            throw std::invalid_argument("asymmetric native scene sampler requires U clamp");
+        texture_bytes = texture_offset(texture_bytes, texture) + texture.rgba.size();
+    }
+    if (texture_bytes > (512ull << 20))
+        throw std::invalid_argument("native scene texture bytes exceed the upload limit");
+    const auto geometry_bytes = prepare_geometry(meshes, textures);
+    create_device(textures);
+    upload_geometry(meshes, geometry_bytes);
+    create_targets();
+    if (options_.shadows) create_shadow_targets();
+    create_commands();
+    create_pipeline(flat_, MaterialPass::flat);
+    if (has_water_) create_pipeline(water_, MaterialPass::water);
+    if (!textures.empty()) {
+        upload_textures(textures, texture_bytes);
+        create_texture_descriptors(textures);
+        create_pipeline(textured_, MaterialPass::textured);
+        if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.alpha_blend && !mesh.joint_count; }))
+            create_pipeline(alpha_blend_, MaterialPass::alpha_blend);
+        if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.texture && mesh.alpha_cutoff && !mesh.joint_count; }))
+            create_pipeline(masked_, MaterialPass::masked);
+        if (has_foliage_) create_pipeline(foliage_, MaterialPass::foliage);
+        if (has_masked_foliage_) create_pipeline(masked_foliage_, MaterialPass::masked_foliage);
+        if (has_skin_) {
+            const std::array bindings{VkDescriptorSetLayoutBinding{
+                0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+            create_descriptor(bindings, palette_layout_, palette_pool_, palette_set_);
+            if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) {
+                    return mesh.joint_count && !mesh.alpha_cutoff && !mesh.alpha_blend;
+                }))
+                create_pipeline(skinned_textured_, MaterialPass::textured, true);
+            if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.joint_count && mesh.alpha_cutoff; }))
+                create_pipeline(skinned_masked_, MaterialPass::masked, true);
+            if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.joint_count && mesh.alpha_blend; }))
+                create_pipeline(skinned_alpha_blend_, MaterialPass::alpha_blend, true);
+        }
+        if (has_grass_) {
+            const std::array bindings{
+                VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            };
+            create_descriptor(std::span(bindings).first(has_grass_normal_ ? 2 : 1), grass_layout_, grass_pool_, grass_set_);
+            create_buffer(grass_buffer_, sizeof(GrassUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            check(vkMapMemory(device_, grass_buffer_.memory, 0, VK_WHOLE_SIZE, 0, &grass_mapping_), "vkMapMemory (grass parameters)");
+            write_buffer_descriptor(grass_set_, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, grass_buffer_, sizeof(GrassUniform));
+            create_pipeline(grass_, MaterialPass::grass);
+            if (has_grass_normal_) create_pipeline(grass_detail_, MaterialPass::grass_detail);
+        }
+    }
+    if (options_.shadows) create_shadow_pipelines();
+}
+
+RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camera,
+                                              std::span<const Instance> instances,
+                                              const std::optional<DrumParameters>& drum,
+                                              std::span<const BoneMatrix> palette,
+                                              const std::optional<GrassParameters>& grass,
+                                              std::span<const Sprite> sprites,
+                                              const std::optional<GrassEdgeParameters>& grass_edge,
+                                              const std::optional<OutdoorLighting>& lighting, uint64_t source_frame) {
+    const auto light = light_constants(lighting);
+    if (submission_unfinished_) {
+        if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
+        wait_for_submission();
+    }
+    if (!finite(camera))
+        throw std::invalid_argument("invalid native scene view projection");
+    const VertexConstants constants{camera, drum.value_or(DrumParameters{})};
+    const auto& [wave, bend] = constants.deformation;
+    if (!finite(wave) || !finite(bend) || (bend[2] != 0.0f && bend[0] == 0.0f))
+        throw std::invalid_argument("invalid native scene Drum parameters");
+    const bool deformed = wave[1] != 0.0f || wave[3] != 0.0f || bend[2] != 0.0f;
+    if (instances.size() > UINT32_MAX ||
+        instances.size() > std::numeric_limits<std::size_t>::max() / sizeof(Instance))
+        throw std::invalid_argument("too many native scene instances");
+    if ((!palette.empty() && !has_skin_) || palette.size() > max_bone_matrices ||
+        palette.size_bytes() > properties_.limits.maxStorageBufferRange || !std::ranges::all_of(palette, finite<12>))
+        throw std::invalid_argument("invalid native scene bone palette");
+    if (grass && (!has_grass_ || !finite(grass->project_u) || !finite(grass->project_v) || !finite(grass->uv0) ||
+                  !finite(grass->uv1) || !(grass->season >= 0 && grass->season <= 1)))
+        throw std::invalid_argument("invalid native scene grass parameters");
+    if (grass_edge && (!grass || !has_grass_normal_ || !finite(grass_edge->eye) ||
+                       !(grass_edge->ratio >= 0 && grass_edge->ratio <= 1) ||
+                       grass_edge->texture >= edge_atlases_.size() || !edge_atlases_[grass_edge->texture]))
+        throw std::invalid_argument("invalid native scene grass edge parameters or atlas");
+    if (sprites.size() > max_sprites || !std::ranges::all_of(sprites, [&](const Sprite& sprite) {
+            return valid_sprite(sprite, texture_sets_.size());
+        })) throw std::invalid_argument("invalid native scene sprites");
+    for (const Instance& instance : instances) {
+        if (instance.mesh >= offsets_.size() || !finite(instance.rgba) || !finite(instance.model))
+            throw std::invalid_argument("invalid native scene instance");
+        if (!valid_palette_offset(instance.palette_offset, offsets_[instance.mesh].joint_count, palette.size()))
+            throw std::invalid_argument("invalid native scene instance palette offset");
+        if (offsets_[instance.mesh].grass && !grass)
+            throw std::invalid_argument("native scene grass instance lacks frame parameters");
+        if (!valid_foliage_ordinate(instance.foliage_v, offsets_[instance.mesh].foliage.has_value()))
+            throw std::invalid_argument("invalid native foliage ordinate for instance");
+    }
+    if (grass) {
+        GrassUniform uniform{*grass};
+        if (grass_edge) {
+            uniform.eye_and_edge = {grass_edge->eye[0], grass_edge->eye[1], grass_edge->eye[2], grass_edge->ratio};
+            ensure_pipeline(grass_edge_, MaterialPass::grass_edge);
+            // The previous submission is complete before modifying the frame set.
+            if (bound_grass_edge_ != grass_edge->texture) {
+                write_texture_descriptor(grass_set_, 1, grass_edge->texture, clamp_sampler_);
+                bound_grass_edge_ = grass_edge->texture;
+            }
+        }
+        std::memcpy(grass_mapping_, &uniform, sizeof(uniform));
+    }
+    if (!sprites.empty()) {
+        ensure_pipeline(sprite_, MaterialPass::sprite);
+        grow_upload(sprites_, sprite_mapping_, sprite_capacity_, static_cast<std::uint32_t>(sprites.size()),
+                    max_sprites, sizeof(Sprite), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        std::memcpy(sprite_mapping_, sprites.data(), sprites.size_bytes());
+    }
+
+    RenderedFrame frame;
+    frame.width = extent_.width;
+    frame.height = extent_.height;
+    const auto source_instances = instances;
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    WorldBounds receivers{{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}, {},
+                          options_.frustum_culling && options_.shadows && lighting.has_value()};
+    if (options_.frustum_culling) {
+        const auto start = Clock::now();
+        const auto planes = clip_planes(camera);
+        const auto deformation_bounds = prepare_deformation_bounds(constants.deformation);
+        visible_.clear();
+        visible_.reserve(instances.size());
+        world_bounds_.resize(instances.size());
+        const bool camera_changed = bounded_camera_ != camera;
+        bounded_camera_ = camera;
+        const bool deformation_changed = std::memcmp(&bounded_drum_, &constants.deformation, sizeof(DrumParameters)) != 0;
+        bounded_drum_ = constants.deformation;
+        const auto include_receiver = [&](const WorldBounds& world) {
+            if (!world.bounded) {
+                receivers.bounded = false;
+                return;
+            }
+            for (size_t axis = 0; axis < world.lo.size(); ++axis) {
+                const double padding = world.magnitude[axis] * shadow_roundoff + 1e-6;
+                receivers.lo[axis] = std::min(receivers.lo[axis], world.lo[axis] - padding);
+                receivers.hi[axis] = std::max(receivers.hi[axis], world.hi[axis] + padding);
+                receivers.magnitude[axis] = std::max(receivers.magnitude[axis], world.magnitude[axis] + padding);
+            }
+        };
+        for (std::size_t index = 0; index < instances.size(); ++index) {
+            const Instance& instance = instances[index];
+            auto& cached = world_bounds_[index];
+            const auto& mesh = offsets_[instance.mesh];
+            if (mesh.joint_count) {
+                cached.mesh = UINT32_MAX;
+                visible_.push_back(instance);
+                if (receivers.bounded && !mesh.alpha_blend) {
+                    const auto local = posed_bounds(bounds_[instance.mesh],
+                                                   palette.subspan(instance.palette_offset, mesh.joint_count), true);
+                    auto world = affine_bounds(local, instance);
+                    if (deformed)
+                        world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation_bounds);
+                    include_receiver(world);
+                }
+                continue;
+            }
+            const bool moved = cached.mesh != instance.mesh ||
+                               std::memcmp(cached.model.data(), instance.model.data(), sizeof(instance.model)) != 0;
+            if (moved) {
+                cached.mesh = instance.mesh;
+                cached.model = instance.model;
+                cached.affine = affine_bounds(bounds_[instance.mesh], instance);
+            }
+            if (deformed && (moved || deformation_changed)) {
+                cached.world = cached.affine;
+                cached.world.bounded = bound_deformation(cached.world.lo, cached.world.hi, cached.world.magnitude,
+                                                         deformation_bounds);
+            }
+            if (moved || deformation_changed || camera_changed)
+                cached.visible = intersects_frustum(deformed ? cached.world : cached.affine, planes);
+            // A stationary camera can reuse the visibility decision while the instance color changes.
+            if (cached.visible) {
+                visible_.push_back(instance);
+                if (receivers.bounded && !mesh.alpha_blend) include_receiver(deformed ? cached.world : cached.affine);
+            }
+        }
+        frame.report.culled_instances = static_cast<std::uint32_t>(instances.size() - visible_.size());
+        frame.report.culling_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        instances = visible_;
+    }
+    std::optional<VertexConstants> shadow;
+    if (options_.shadows && lighting) {
+        const auto start = Clock::now();
+        shadow = prepare_shadows(constants, source_instances, palette, *lighting, receivers, frame.report);
+        frame.report.shadow_prepare_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    }
+    if (!shadow) shadow_light_region_ = {};
+    auto opaque_count = static_cast<uint32_t>(instances.size());
+    if (has_alpha_blend_) {
+        ordered_instances_.clear();
+        ordered_instances_.reserve(instances.size());
+        blended_placements_.clear();
+        for (const Instance& instance : instances) {
+            const auto& mesh = offsets_[instance.mesh];
+            if (!mesh.alpha_blend) {
+                ordered_instances_.push_back(instance);
+                continue;
+            }
+            Bounds local = bounds_[instance.mesh];
+            if (mesh.joint_count)
+                local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count));
+            blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance), constants)});
+        }
+        opaque_count = static_cast<uint32_t>(ordered_instances_.size());
+        std::ranges::stable_sort(blended_placements_, std::greater{}, &BlendedPlacement::depth);
+        for (const auto& placement : blended_placements_) ordered_instances_.push_back(*placement.instance);
+        instances = ordered_instances_;
+    }
+    const auto upload_start = Clock::now();
+    upload_instances(instances);
+    frame.report.instance_upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - upload_start).count();
+    if (!palette.empty()) {
+        const auto palette_start = Clock::now();
+        upload_palette(palette);
+        frame.report.palette_matrices = static_cast<std::uint32_t>(palette.size());
+        frame.report.palette_upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - palette_start).count();
+    }
+    frame.report.meshes = static_cast<std::uint32_t>(offsets_.size());
+    frame.report.instances = static_cast<std::uint32_t>(instances.size());
+    frame.report.instance_capacity = instance_capacity_;
+    image_ready_ = false;
+    const auto edge_texture = grass_edge ? std::optional{grass_edge->texture} : std::nullopt;
+    // Integer harmonics in the shader wrap at one full turn.
+    const float water_phase = float(source_frame % 3600) * (2.0f * std::numbers::pi_v<float> / 3600.0f);
+    timed_shadows_ = shadow.has_value();
+    frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
+                                            opaque_count, shadow, frame.report);
+    if (!options_.queue_ordered)
+        if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
+    if (options_.read_pixels) {
+        const auto* pixels = static_cast<const std::uint8_t*>(readback_mapping_);
+        frame.rgba.assign(pixels, pixels + static_cast<std::size_t>(extent_.width) * extent_.height * 4);
+    }
+    image_ready_ = true;
+    return frame;
+}
+
+VulkanSceneImage OffscreenRenderer::Impl::gpu_image() const {
+    if (!borrowed_ || !image_ready_)
+        throw std::logic_error("native scene image is not available on a supplied device");
+    return {color_.handle, extent_, color_format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+}
+
+std::optional<GpuRenderTiming> OffscreenRenderer::Impl::completed_gpu_timing() const {
+    if (!image_ready_ || !timestamps_) return std::nullopt;
+    if (submission_unfinished_) {
+        const auto status = vkWaitForFences(device_, 1, &finished_, VK_TRUE, 0);
+        if (status == VK_TIMEOUT) return std::nullopt;
+        check(status, "vkWaitForFences (GPU timestamp readiness)");
+    }
+    return gpu_timing();
+}
+
+OffscreenRenderer::OffscreenRenderer(std::uint32_t width, std::uint32_t height, std::span<const Mesh> meshes,
+                                     std::span<const Texture> textures, RenderOptions options)
+    : impl_(std::make_unique<Impl>(width, height, options)) {
+    impl_->initialize(meshes, textures);
+}
+
+OffscreenRenderer::OffscreenRenderer(const VulkanDeviceContext& context, std::uint32_t width, std::uint32_t height,
+                                     std::span<const Mesh> meshes, std::span<const Texture> textures,
+                                     RenderOptions options)
+    : impl_(std::make_unique<Impl>(width, height, options, context)) {
+    impl_->initialize(meshes, textures);
+}
+
+OffscreenRenderer::~OffscreenRenderer() = default;
+
+std::string_view OffscreenRenderer::device_name() const noexcept {
+    return impl_->device_name();
+}
+
+VulkanSceneImage OffscreenRenderer::gpu_image() const { return impl_->gpu_image(); }
+std::optional<GpuRenderTiming> OffscreenRenderer::completed_gpu_timing() const { return impl_->completed_gpu_timing(); }
+std::optional<double> OffscreenRenderer::completed_gpu_render_ms() const {
+    if (const auto timing = completed_gpu_timing()) return timing->frame_ms;
+    return std::nullopt;
+}
+
+RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projection,
+                                        std::span<const Instance> instances,
+                                        const std::optional<DrumParameters>& drum, std::span<const BoneMatrix> palette,
+                                        const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
+                                        const std::optional<GrassEdgeParameters>& grass_edge,
+                                        const std::optional<OutdoorLighting>& lighting, uint64_t source_frame) {
+    return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame);
+}
+
+}  // namespace native_scene

@@ -1,0 +1,231 @@
+cmake_minimum_required(VERSION 3.20)
+project(native_scene_renderer LANGUAGES CXX)
+
+find_path(NATIVE_SCENE_VULKAN_INCLUDE vulkan/vulkan.h REQUIRED
+    HINTS "$ENV{VULKAN_SDK}/Include"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../private/third_party/Vulkan-Headers-1.4.357/include")
+find_library(NATIVE_SCENE_VULKAN_LOADER NAMES vulkan-1 vulkan
+    HINTS "$ENV{VULKAN_SDK}/Lib")
+find_program(NATIVE_SCENE_GLSLANG NAMES glslang glslangValidator REQUIRED
+    HINTS "$ENV{VULKAN_SDK}/Bin"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../private/third_party/glslang-16.6.0/bin")
+
+set(shader_headers)
+set(lighting_deps "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl")
+foreach(shader IN ITEMS terrain terrain_textured terrain_grass sprite)
+    foreach(stage IN ITEMS vert frag)
+        set(source "${CMAKE_CURRENT_SOURCE_DIR}/${shader}.${stage}")
+        set(header "${CMAKE_CURRENT_BINARY_DIR}/${shader}_${stage}_spv.h")
+        set(shader_defines)
+        set(shader_deps "${source}")
+        if(stage STREQUAL "vert" AND NOT shader STREQUAL "sprite")
+            set(shader_defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
+            list(APPEND shader_deps "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl")
+        endif()
+        if(stage STREQUAL "frag" AND NOT shader STREQUAL "sprite")
+            list(APPEND shader_deps ${lighting_deps})
+        endif()
+        if(shader STREQUAL "terrain_grass")
+            list(APPEND shader_deps "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
+                                   "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl")
+        endif()
+        add_custom_command(OUTPUT "${header}"
+            COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0
+                    ${shader_defines} --vn "${shader}_${stage}_spv" -o "${header}" "${source}"
+            DEPENDS ${shader_deps}
+            VERBATIM)
+        list(APPEND shader_headers "${header}")
+    endforeach()
+endforeach()
+
+set(water_vert "${CMAKE_CURRENT_BINARY_DIR}/water_surface_vert_spv.h")
+set(water_frag "${CMAKE_CURRENT_BINARY_DIR}/water_surface_frag_spv.h")
+add_custom_command(OUTPUT "${water_vert}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_WATER=1
+            --vn water_surface_vert_spv -o "${water_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+    VERBATIM)
+add_custom_command(OUTPUT "${water_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn water_surface_frag_spv
+            -o "${water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${water_vert}" "${water_frag}")
+
+set(masked_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.frag")
+set(masked_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_masked_frag_spv.h")
+add_custom_command(OUTPUT "${masked_header}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_MASK_ALPHA=1
+            --vn terrain_masked_frag_spv -o "${masked_header}" "${masked_source}"
+    DEPENDS "${masked_source}" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${masked_header}")
+
+set(skinned_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.vert")
+set(skinned_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_skinned_vert_spv.h")
+add_custom_command(OUTPUT "${skinned_header}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_SKINNING=1
+            --vn terrain_skinned_vert_spv -o "${skinned_header}" "${skinned_source}"
+    DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+    VERBATIM)
+list(APPEND shader_headers "${skinned_header}")
+
+foreach(shader IN ITEMS shadow_apply.vert shadow_apply.frag shadow_mask.frag
+                        shadow_rigid.vert shadow_rigid_mask.vert shadow_skin.vert shadow_skin_mask.vert)
+    string(REPLACE "." "_" name "${shader}")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/${shader}")
+    set(defines)
+    set(deps)
+    if(shader MATCHES "^shadow_(rigid|skin)")
+        set(source "${skinned_source}")
+        set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_SHADOW=1)
+        set(deps "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl")
+        if(shader MATCHES "^shadow_skin")
+            list(APPEND defines -DNATIVE_SCENE_SKINNING=1)
+        endif()
+        if(shader MATCHES "_mask")
+            list(APPEND defines -DNATIVE_SCENE_MASK_ALPHA=1)
+        endif()
+    endif()
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
+                --vn "${name}_spv" -o "${header}" "${source}"
+        DEPENDS "${source}" ${deps}
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
+set(foliage_vert "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_vert_spv.h")
+set(foliage_frag "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_frag_spv.h")
+add_custom_command(OUTPUT "${foliage_vert}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_FOLIAGE=1
+            --vn terrain_foliage_vert_spv -o "${foliage_vert}" "${skinned_source}"
+    DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+    VERBATIM)
+add_custom_command(OUTPUT "${foliage_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn terrain_foliage_frag_spv
+            -o "${foliage_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${foliage_vert}" "${foliage_frag}")
+
+set(grass_detail "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_detail_frag_spv.h")
+add_custom_command(OUTPUT "${grass_detail}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_GRASS_NORMAL=1
+            --vn terrain_grass_detail_frag_spv -o "${grass_detail}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl"
+            ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${grass_detail}")
+
+foreach(stage IN ITEMS vert frag)
+    set(grass_edge "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_edge_${stage}_spv.h")
+    add_custom_command(OUTPUT "${grass_edge}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_GRASS_NORMAL=1 -DNATIVE_GRASS_EDGE=1
+                -DNATIVE_SCENE_STANDALONE_DRUM=1 --vn "terrain_grass_edge_${stage}_spv" -o "${grass_edge}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.${stage}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.${stage}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl"
+                ${lighting_deps}
+        VERBATIM)
+    list(APPEND shader_headers "${grass_edge}")
+endforeach()
+
+add_library(native_scene_vulkan STATIC render.cpp ${shader_headers})
+target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)
+target_include_directories(native_scene_vulkan
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+    PRIVATE "${NATIVE_SCENE_VULKAN_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
+add_executable(native_scene_renderer main.cpp snapshot.cpp)
+target_link_libraries(native_scene_renderer PRIVATE native_scene_vulkan)
+if(WIN32)
+    target_include_directories(native_scene_renderer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/live_probe")
+    target_link_libraries(native_scene_renderer PRIVATE bcrypt)
+endif()
+
+option(NATIVE_SCENE_BUILD_VIEWER "Build the optional standalone Win32 Vulkan viewer" OFF)
+if(NATIVE_SCENE_BUILD_VIEWER)
+    if(NOT WIN32)
+        message(FATAL_ERROR "The standalone viewer requires Windows.")
+    endif()
+    add_executable(native_scene_viewer window_main.cpp snapshot.cpp)
+    target_include_directories(native_scene_viewer PRIVATE "${NATIVE_SCENE_VULKAN_INCLUDE}" "${CMAKE_CURRENT_SOURCE_DIR}/live_probe")
+    target_link_libraries(native_scene_viewer PRIVATE native_scene_vulkan user32 gdi32 bcrypt)
+    if(MINGW)
+        target_link_options(native_scene_viewer PRIVATE -municode)
+    endif()
+endif()
+
+if(NATIVE_SCENE_VULKAN_LOADER)
+    target_link_libraries(native_scene_vulkan PRIVATE "${NATIVE_SCENE_VULKAN_LOADER}")
+elseif(MSVC)
+    # A Windows graphics driver provides vulkan-1.dll even without the SDK import library.
+    set(import_library "${CMAKE_CURRENT_BINARY_DIR}/native_vulkan.lib")
+    set(exports "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-1.def")
+    add_custom_command(OUTPUT "${import_library}"
+        COMMAND "${CMAKE_AR}" /NOLOGO "/DEF:${exports}"
+                "/MACHINE:${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" "/OUT:${import_library}"
+        DEPENDS "${exports}"
+        VERBATIM)
+    add_custom_target(native_vulkan_import DEPENDS "${import_library}")
+    add_dependencies(native_scene_vulkan native_vulkan_import)
+    target_link_libraries(native_scene_vulkan PRIVATE "${import_library}")
+else()
+    message(FATAL_ERROR "Vulkan loader library not found. Set NATIVE_SCENE_VULKAN_LOADER.")
+endif()
+
+option(NATIVE_SCENE_BUILD_TESTS "Build the native renderer API regression" OFF)
+if(NATIVE_SCENE_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(native_scene_clock_test feedback/frame_clock_test.cpp)
+    target_compile_features(native_scene_clock_test PRIVATE cxx_std_20)
+    target_link_libraries(native_scene_clock_test PRIVATE Threads::Threads)
+    add_test(NAME native_scene_clock COMMAND native_scene_clock_test)
+    add_executable(native_scene_stream_test test_frame_stream.cpp)
+    target_compile_features(native_scene_stream_test PRIVATE cxx_std_20)
+    target_include_directories(native_scene_stream_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/live_probe")
+    add_test(NAME native_scene_stream COMMAND native_scene_stream_test)
+    add_executable(native_scene_playback_test test_viewer_playback.cpp)
+    target_compile_features(native_scene_playback_test PRIVATE cxx_std_20)
+    target_include_directories(native_scene_playback_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/live_probe")
+    add_test(NAME native_scene_playback COMMAND native_scene_playback_test)
+    if(WIN32)
+        add_executable(native_scene_channel_test test_live_channel.cpp)
+        target_compile_features(native_scene_channel_test PRIVATE cxx_std_20)
+        target_include_directories(native_scene_channel_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/live_probe")
+        add_test(NAME native_scene_channel COMMAND native_scene_channel_test)
+    endif()
+    add_executable(native_scene_backend_test test_render_backend.cpp)
+    target_link_libraries(native_scene_backend_test PRIVATE native_scene_vulkan)
+    if(WIN32)
+        target_link_libraries(native_scene_backend_test PRIVATE user32 gdi32)
+    endif()
+    add_test(NAME native_scene_backend COMMAND native_scene_backend_test)
+    add_executable(native_scene_handoff_test test_vulkan_handoff.cpp)
+    target_include_directories(native_scene_handoff_test PRIVATE "${NATIVE_SCENE_VULKAN_INCLUDE}")
+    target_link_libraries(native_scene_handoff_test PRIVATE native_scene_vulkan)
+    add_test(NAME native_scene_handoff COMMAND native_scene_handoff_test)
+endif()
+
+option(NATIVE_SCENE_BUILD_LIVE_PROBE "Build the optional Windows live renderer diagnostic DLL" OFF)
+if(NATIVE_SCENE_BUILD_LIVE_PROBE)
+    if(NOT WIN32)
+        message(FATAL_ERROR "The live native scene diagnostic DLL requires Windows.")
+    endif()
+    add_library(native_scene_live SHARED live_probe/live_render.cpp snapshot.cpp)
+    target_compile_definitions(native_scene_live PRIVATE NATIVE_SCENE_LIVE_BUILD)
+    target_include_directories(native_scene_live PRIVATE "${NATIVE_SCENE_VULKAN_INCLUDE}")
+    target_link_libraries(native_scene_live PRIVATE native_scene_vulkan)
+    if(NATIVE_SCENE_BUILD_TESTS)
+        add_executable(native_scene_live_test live_probe/test_live_render.cpp)
+        target_compile_features(native_scene_live_test PRIVATE cxx_std_20)
+        add_dependencies(native_scene_live_test native_scene_live)
+        add_test(NAME native_scene_live COMMAND native_scene_live_test "$<TARGET_FILE:native_scene_live>")
+    endif()
+endif()

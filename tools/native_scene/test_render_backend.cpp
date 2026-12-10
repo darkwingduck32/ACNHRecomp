@@ -1,0 +1,558 @@
+#include "render.h"
+#ifdef _WIN32
+#include "viewer_status_card.h"
+#endif
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+using native_scene::Instance;
+using native_scene::DrumParameters;
+using native_scene::Mesh;
+using native_scene::OffscreenRenderer;
+using native_scene::RenderedFrame;
+using native_scene::Texture;
+using Rgba = std::array<std::uint8_t, 4>;
+
+constexpr std::array<float, 16> identity{
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+};
+constexpr Rgba black{0, 0, 0, 255};
+constexpr Rgba red{255, 0, 0, 255};
+constexpr Rgba green{0, 255, 0, 255};
+constexpr Rgba blue{0, 0, 255, 255};
+constexpr Rgba yellow{255, 255, 0, 255};
+
+void require(bool condition, const char* message) {
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+Instance place(std::uint32_t mesh, Rgba color, float x, float depth) {
+    return {mesh, {color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, color[3] / 255.0f},
+            {1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, depth}};
+}
+
+Rgba pixel(const RenderedFrame& frame, std::size_t x, std::size_t y) {
+    const auto offset = (y * frame.width + x) * 4;
+    return {frame.rgba.at(offset), frame.rgba.at(offset + 1),
+            frame.rgba.at(offset + 2), frame.rgba.at(offset + 3)};
+}
+
+void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,
+                            std::span<const Instance> instances) {
+    try {
+        renderer.render(camera, instances);
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("invalid frame accepted");
+}
+
+void run() {
+    constexpr std::uint32_t width = 128;
+    constexpr std::uint32_t height = 96;
+    const std::vector<std::array<float, 3>> positions{{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}};
+    std::vector<Mesh> meshes{{positions, {0, 1, 2}}, {positions, {1, 2, 0}}};
+    OffscreenRenderer renderer(width, height, meshes);
+    meshes.clear();
+    require(!renderer.device_name().empty(), "missing Vulkan device name");
+
+    const std::array first_instances{
+        place(0, red, -.5f, .2f),
+        place(0, green, -.5f, .8f),
+        place(1, blue, .5f, .4f),
+        place(0, yellow, .5f, .4f),
+    };
+    const auto first = renderer.render(identity, first_instances);
+    require(first.width == width && first.height == height &&
+                first.rgba.size() == width * height * 4,
+            "unexpected RGBA image dimensions");
+    require(first.report.meshes == 2 && first.report.instances == 4 &&
+                first.report.draws == 3 && first.report.triangles == 4,
+            "unexpected first frame draw counts");
+    require(pixel(first, 32, 48) == red, "near instance did not occlude far instance");
+    require(pixel(first, 96, 48) == blue, "first equal-depth instance did not win");
+
+    auto moved_camera = identity;
+    moved_camera[3] = .25f;
+    std::vector second_instances{
+        place(0, green, -.25f, .2f),
+        place(0, red, -.25f, .8f),
+        place(0, yellow, .25f, .4f),
+        place(1, blue, .25f, .4f),
+    };
+    second_instances.resize(260, place(1, red, 4, .2f));
+    const auto second = renderer.render(moved_camera, second_instances);
+    require(second.report.instances == 260 && second.report.draws == 2 &&
+                second.report.triangles == 260,
+            "unexpected grown frame draw counts");
+    require(second.report.instance_capacity >= second_instances.size() &&
+                second.report.instance_capacity > first.report.instance_capacity,
+            "instance buffer did not grow");
+    require(pixel(second, 32, 48) == black && pixel(second, 64, 48) == green,
+            "frame did not apply updated camera and models");
+    require(pixel(second, 96, 48) == yellow, "updated equal-depth order was lost");
+    require(pixel(first, 32, 48) == red, "first image was overwritten by second readback");
+
+    const auto cleared = renderer.render(identity, {});
+    require(cleared.report.instances == 0 && cleared.report.draws == 0 && cleared.report.triangles == 0 &&
+                cleared.report.instance_capacity == second.report.instance_capacity,
+            "empty frame did not reuse its resources");
+    for (std::size_t y = 0; y < height; ++y) {
+        for (std::size_t x = 0; x < width; ++x)
+            require(pixel(cleared, x, y) == black, "empty frame did not clear a previous pixel");
+    }
+
+    const std::array invalid_instance{place(2, red, 0, .5f)};
+    require_rejected_frame(renderer, identity, invalid_instance);
+    auto invalid_camera = identity;
+    invalid_camera[0] = std::numeric_limits<float>::quiet_NaN();
+    require_rejected_frame(renderer, invalid_camera, first_instances);
+
+    const auto repeated = renderer.render(identity, first_instances);
+    require(repeated.report.instance_capacity == second.report.instance_capacity,
+            "instance buffer shrank after a smaller frame");
+    require(repeated.rgba == first.rgba, "original frame changed after reuse");
+}
+
+void test_textures() {
+    constexpr std::uint32_t width = 128, height = 96;
+    constexpr float left = 16.5f / width * 2 - 1;
+    constexpr float right = 112.5f / width * 2 - 1;
+    constexpr float top = 16.5f / height * 2 - 1;
+    constexpr float bottom = 80.5f / height * 2 - 1;
+    const Mesh textured{
+        {{left, top, 0}, {right, top, 0}, {left, bottom, 0}, {right, bottom, 0}},
+        {0, 1, 2, 1, 3, 2},
+        {{0, 0}, {1, 0}, {0, 1}, {1, 1}},
+        0,
+    };
+    const Mesh flat{{{-.12f, -.12f, 0}, {.12f, -.12f, 0}, {0, .12f, 0}}, {0, 1, 2}};
+    const Mesh corner{
+        {{0, 0, 0}, {-.95f, -.95f, 0}, {-.5f, -.95f, 0}, {-.95f, -.5f, 0}},
+        {1, 2, 3},
+        {{.25f, .25f}, {.75f, .25f}, {.75f, .25f}, {.75f, .25f}},
+        0,
+    };
+    std::array meshes{flat, textured, corner};
+    const Texture red_green{
+        2, 2,
+        {255, 0, 0, 255, 0, 255, 0, 255,
+         0, 255, 0, 255, 255, 0, 0, 255},
+    };
+    std::array textures{red_green};
+
+    auto require_invalid = [](const Mesh& mesh, const Texture& texture) {
+        try {
+            OffscreenRenderer renderer(width, height, std::span(&mesh, 1), std::span(&texture, 1));
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("invalid textured scene accepted");
+    };
+    auto bad_mesh = textured;
+    bad_mesh.texture = 1;
+    require_invalid(bad_mesh, red_green);
+    bad_mesh = textured;
+    bad_mesh.texcoords.pop_back();
+    require_invalid(bad_mesh, red_green);
+    bad_mesh = textured;
+    bad_mesh.texcoords[0][1] = std::numeric_limits<float>::quiet_NaN();
+    require_invalid(bad_mesh, red_green);
+    auto bad_texture = red_green;
+    bad_texture.rgba.pop_back();
+    require_invalid(textured, bad_texture);
+    bad_texture = red_green;
+    bad_texture.width = 8193;
+    require_invalid(textured, bad_texture);
+
+    OffscreenRenderer renderer(width, height, meshes, textures);
+    textures[0].rgba.clear();
+    meshes[1].texcoords.clear();
+    const auto paint = place(1, {255, 128, 255, 128}, 0, .4f);
+    const auto foreground = place(0, blue, 0, .2f);
+    const auto accent = place(2, {255, 255, 255, 255}, 0, .25f);
+    const auto first = renderer.render(identity, std::array{paint, accent, foreground});
+    constexpr Rgba tinted_red{255, 0, 0, 128};
+    constexpr Rgba tinted_green{0, 128, 0, 128};
+    require(first.report.draws == 3 && first.report.triangles == 4, "textured draw counts");
+    require(pixel(first, 40, 32) == tinted_red && pixel(first, 88, 32) == tinted_green &&
+                pixel(first, 40, 64) == tinted_green && pixel(first, 88, 64) == tinted_red,
+            "texture UV, row ordering, or instance modulation is incorrect");
+    require(pixel(first, 64, 48) == blue, "flat foreground did not occlude texture");
+    require(pixel(first, 8, 8) == green && pixel(first, 27, 12) == black,
+            "packed mesh did not use its own vertex, index, and UV streams");
+    const auto second = renderer.render(identity, std::array{foreground, accent, paint});
+    require(first.rgba == second.rgba, "mixed textured and flat output changed after fenced reuse");
+}
+
+void test_frustum_culling() {
+    constexpr std::uint32_t width = 128, height = 96;
+    const std::vector<std::array<float, 3>> positions{{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}};
+    const std::array<Mesh, 2> meshes{{{positions, {0, 1, 2}}, {positions, {1, 2, 0}}}};
+    auto rotated = place(1, blue, -1.12f, .15f);
+    constexpr float diagonal = .70710678f;
+    rotated.model[0] = diagonal;
+    rotated.model[1] = -diagonal;
+    rotated.model[4] = diagonal;
+    rotated.model[5] = diagonal;
+    const std::array instances{
+        place(0, red, -.5f, .25f),
+        place(0, green, 4, .2f),
+        place(1, blue, .5f, .45f),
+        place(0, yellow, .5f, .45f),
+        place(0, red, 1.15f, .2f),
+        place(0, green, -.5f, -.1f),
+        place(0, green, -.5f, 1.4f),
+        rotated,
+    };
+    OffscreenRenderer baseline(width, height, meshes);
+    OffscreenRenderer culled(width, height, meshes, {}, {.frustum_culling = true});
+    const auto expected = baseline.render(identity, instances);
+    const auto actual = culled.render(identity, instances);
+    require(actual.report.instances == 5 && actual.report.culled_instances == 3,
+            "expected culling outside x and both depth planes");
+    require(actual.rgba == expected.rgba, "culling altered clipped pixels or equal-depth order");
+
+    auto shifted = identity;
+    shifted[3] = -4.0f;
+    auto moved_view = culled.render(shifted, instances);
+    require(moved_view.report.instances == 1 && pixel(moved_view, 64, 48) == green,
+            "camera shift did not invalidate cached visibility");
+    auto recolored = instances;
+    recolored[1].rgba = place(0, blue, 4, .2f).rgba;
+    require(pixel(culled.render(shifted, recolored), 64, 48) == blue,
+            "reusing visibility kept an old visible instance color");
+    require(culled.render(identity, instances).rgba == expected.rgba,
+            "camera return did not restore the original visibility decisions");
+}
+
+void test_texture_alpha_mask() {
+    constexpr std::uint32_t width = 128, height = 96;
+    const std::vector<std::array<float, 3>> positions{{-.8f, -.7f, 0}, {.8f, -.7f, 0},
+                                                    {-.8f, .7f, 0}, {.8f, .7f, 0}};
+    const std::array<Mesh, 2> meshes{{
+        {positions, {0, 1, 2, 1, 3, 2}},
+        {positions, {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0, .5f},
+    }};
+    const std::array textures{Texture{2, 1, {0, 255, 0, 127, 0, 255, 0, 128}}};
+    OffscreenRenderer renderer(width, height, meshes, textures);
+    const auto front_leaf = place(1, {255, 255, 255, 255}, 0, .2f);
+    const auto background = place(0, blue, 0, .6f);
+    const auto frame = renderer.render(identity, std::array{front_leaf, background});
+    constexpr Rgba leaf{0, 255, 0, 128};
+    require(pixel(frame, 38, 48) == blue && pixel(frame, 90, 48) == leaf,
+            "masked texels hid later geometry or failed to occlude it");
+    const auto equal = place(0, blue, 0, .2f);
+    require(renderer.render(identity, std::array{equal, front_leaf}).rgba == frame.rgba,
+            "mask pass did not accept equal depth");
+    require(renderer.render(identity, std::array{front_leaf, background}).rgba == frame.rgba,
+            "mask leaked between frames");
+}
+
+void test_drum_bending() {
+    constexpr std::uint32_t width = 128, height = 96;
+    const std::vector<std::array<float, 3>> triangle{{-.16f, -.2f, 0}, {.16f, -.2f, 0}, {0, .2f, 0}};
+    const native_scene::SkinInfluence skin{{0, 0, 0, 0}, {255, 0, 0, 0}};
+    const std::array<Mesh, 3> meshes{{
+        {triangle, {0, 1, 2}},
+        {triangle, {0, 1, 2}, {{0, 0}, {1, 0}, {.5f, 1}}, 0},
+        {triangle, {0, 1, 2}, {{0, 0}, {1, 0}, {.5f, 1}}, 0, {}, {skin, skin, skin}, 1},
+    }};
+    const std::array textures{Texture{1, 1, {0, 255, 0, 255}}};
+    OffscreenRenderer renderer(width, height, meshes, textures, {.frustum_culling = true});
+    auto camera = identity;
+    camera[10] = .25f;
+    auto left = place(0, red, -.4f, .4f);
+    auto right = place(1, {255, 255, 255, 255}, .4f, .4f);
+    left.model[7] = right.model[7] = 1.45f;
+    const std::array instances{left, right};
+
+    const auto flat = renderer.render(camera, instances);
+    require(flat.report.culled_instances == 2 && flat.report.draws == 0, "affine fixture should be clipped");
+    const DrumParameters curved{{}, {90, 106.26667f, 1, 90}};
+    const auto bent = renderer.render(camera, instances, curved);
+    require(bent.report.culled_instances == 0 && bent.report.draws == 2,
+            "affine culling removed deformed geometry");
+    require(pixel(bent, 38, 58) == red && pixel(bent, 89, 58) == green &&
+                pixel(bent, 38, 70) == black,
+            "Drum did not bend the flat and textured instances into the projected position");
+
+    const std::array wave_instances{place(0, blue, 1.4f, .4f)};
+    const DrumParameters wave_only{{0, -1.4f, 0, 0}, {}};
+    const auto waved = renderer.render(camera, wave_instances, wave_only);
+    require(waved.report.draws == 1 && pixel(waved, 108, 48) == blue,
+            "horizontal wave did not displace the instance");
+    const std::array expanded_instances{left, right, place(0, blue, 4.0f, .4f)};
+    const auto expanded = renderer.render(camera, expanded_instances, curved);
+    require(expanded.report.culling_ms && expanded.report.culled_instances == 1 &&
+                expanded.report.draws == 2 && expanded.rgba == bent.rgba,
+            "curved culling must keep visible deformed geometry and omit the out-of-view instance");
+    require(renderer.render(camera, instances).rgba == flat.rgba &&
+                renderer.render(camera, instances, DrumParameters{}).rgba == flat.rgba &&
+                renderer.render(camera, instances, curved).rgba == bent.rgba,
+            "changing Drum parameters leaked between fenced frames");
+
+    auto animated = place(2, blue, -.4f, .4f);
+    animated.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> palette{{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}}};
+    const DrumParameters other_curve{{}, {90, 0, 1, 90}};
+    require(renderer.render(camera, instances, other_curve).report.culled_instances == 2,
+            "alternate Drum fixture should remain clipped");
+    renderer.render(camera, std::array{animated, right}, curved, palette);
+    require(renderer.render(camera, instances, curved).rgba == bent.rgba,
+            "a skinned replacement left stale culling bounds at its rigid instance slot");
+
+    auto require_invalid = [&](const DrumParameters& invalid) {
+        try {
+            renderer.render(camera, instances, invalid);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("invalid Drum parameters accepted");
+    };
+    require_invalid(DrumParameters{{}, {0, 0, 1, 1}});
+    require_invalid(DrumParameters{{std::numeric_limits<float>::infinity(), 0, 0, 0}, {}});
+}
+
+void test_resident_skinning() {
+    constexpr std::uint32_t width = 128, height = 96;
+    constexpr Rgba white{255, 255, 255, 255};
+    const native_scene::SkinInfluence influence{{0, 1, 255, 255}, {128, 127, 0, 0}};
+    const std::array<Mesh, 1> meshes{{
+        {{{2.3f, -.37f, 0}, {2.7f, -.37f, 0}, {2.5f, .37f, 0}}, {0, 1, 2},
+         {{0, 0}, {1, 0}, {.5f, 1}}, 0, .5f, {influence, influence, influence}, 2},
+    }};
+    const std::array textures{Texture{1, 1, {0, 255, 0, 255}}};
+    OffscreenRenderer renderer(width, height, meshes, textures, {.frustum_culling = true});
+    auto instance = place(0, white, 0, .4f);
+    instance.palette_offset = 0;
+    const auto bone = [](float x) { return place(0, white, x, 0).model; };
+    const std::array first{bone(-2.95f), bone(-2.25f)};
+    const std::array second{bone(5.0f), bone(-2.35f), bone(-1.65f)};
+    const auto render = [&](const auto& palette) { return renderer.render(identity, std::span(&instance, 1), {}, palette); };
+    const auto left = render(first);
+    require(left.report.culled_instances == 0 && left.report.palette_matrices == 2 &&
+            left.report.palette_upload_ms && pixel(left, 58, 48) == green && pixel(left, 96, 48) == black,
+            "joint weights did not bring a masked mesh into view");
+    instance.palette_offset = 1;
+    const auto right = render(second);
+    require(right.report.palette_matrices == 3 && pixel(right, 96, 48) == green && pixel(right, 58, 48) == black,
+            "resized palette did not use the current instance range");
+    bool rejected = false;
+    try {
+        render(first);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "invalid skinned instance palette range was accepted");
+    instance.palette_offset = 0;
+    require(render(first).rgba == left.rgba, "palette leaked between fenced frames");
+}
+
+void test_grass_material() {
+    constexpr std::uint32_t width = 128, height = 96;
+    Mesh ground{{{-.8f, -.7f, 0}, {.8f, -.7f, 0}, {0, .7f, 0}}, {0, 1, 2}};
+    ground.grass = native_scene::GrassTextures{0, 1};
+    const std::array textures{Texture{1, 1, {128, 0, 0, 128}},
+                              Texture{1, 2, {64, 0, 0, 255, 192, 0, 0, 255}, true, true}};
+    OffscreenRenderer renderer(width, height, std::span(&ground, 1), textures);
+    const std::array instances{place(0, {255, 255, 255, 255}, 0, .4f)};
+    native_scene::GrassParameters grass{{1, 0, 0, .5f}, {0, 0, 0, .5f}, {1, 1, 0, 0}, {.2f, .2f, 0, .8f}, 0};
+    const auto first = renderer.render(identity, instances, {}, {}, grass);
+    require(pixel(first, 64, 48) == Rgba{64, 0, 0, 255}, "grass gradation did not clamp to the first row");
+    grass.season = 1;
+    require(pixel(renderer.render(identity, instances, {}, {}, grass), 64, 48) == Rgba{192, 0, 0, 255},
+            "grass gradation did not clamp to the last row");
+    grass.season = .5f;
+    const auto filtered = pixel(renderer.render(identity, instances, {}, {}, grass), 64, 48);
+    require(filtered[0] >= 145 && filtered[0] <= 147 && filtered[1] == 0 && filtered[2] == 0,
+            "grass gradation was not filtered in linear color");
+    grass.season = 0;
+    require(renderer.render(identity, instances, {}, {}, grass).rgba == first.rgba,
+            "grass parameters leaked between fenced frames");
+}
+
+void test_water_material() {
+    constexpr std::array<float, 16> top_down{
+        .1f, 0, 0, 0,
+        0, 0, .1f, 0,
+        0, 0, 0, .5f,
+        0, 0, 0, 1,
+    };
+    Mesh tile{{{-8, 0, -8}, {8, 0, -8}, {-8, 0, 8}, {8, 0, 8}}, {0, 2, 1, 1, 2, 3}};
+    tile.water = native_scene::WaterSurface::river;
+    auto ocean = tile;
+    ocean.water = native_scene::WaterSurface::ocean;
+    Mesh waterfall{{{-8, -8, 0}, {8, -8, 0}, {-8, 8, 0}, {8, 8, 0}}, {0, 1, 2, 1, 3, 2}};
+    waterfall.water = native_scene::WaterSurface::waterfall;
+    const std::array meshes{tile, ocean, waterfall};
+    OffscreenRenderer renderer(128, 96, meshes);
+    auto instance = place(0, {54, 128, 204, 255}, 0, 0);
+    const auto render = [&](uint64_t source_frame) {
+        return renderer.render(top_down, std::span(&instance, 1), {}, {}, {}, {}, {}, {}, source_frame);
+    };
+    const auto river = render(17);
+    require(pixel(river, 64, 48) != black && river.report.triangles == 2, "river surface was not rendered");
+    require(render(35).rgba != river.rgba, "river material did not animate with the source frame");
+    require(render(3617).rgba == river.rgba, "river phase did not wrap at the full period");
+    instance.mesh = 1;
+    require(render(17).rgba != river.rgba, "ocean used the river material parameters");
+    instance.mesh = 2;
+    auto face_view = top_down;
+    face_view[5] = .1f;
+    face_view[6] = 0;
+    const auto render_fall = [&](uint64_t source_frame) {
+        return renderer.render(face_view, std::span(&instance, 1), {}, {}, {}, {}, {}, {}, source_frame);
+    };
+    const auto fall = render_fall(17);
+    require(pixel(fall, 64, 48) != black && fall.report.triangles == 2, "waterfall face was not rendered");
+    require(render_fall(35).rgba != fall.rgba, "waterfall flow did not animate with the source frame");
+    require(render_fall(3617).rgba == fall.rgba, "waterfall phase did not wrap at the full period");
+    instance.mesh = 0;
+    require(render(17).rgba == river.rgba, "water surface parameters leaked between frames");
+}
+
+void test_directional_shadows() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -1, 0, .8f,
+        0, 0, 0, 1,
+    };
+    const std::array<Mesh, 2> meshes{{
+        {{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}},
+            {0, 1, 2, 1, 3, 2}},
+        {{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
+            {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0, .5f},
+    }};
+    const std::array textures{Texture{2, 1, {255, 255, 255, 0, 255, 255, 255, 255}}};
+    const std::array instances{place(0, {180, 180, 180, 255}, 0, 0), place(1, red, 0, 0)};
+    const native_scene::OutdoorLighting light{
+        {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, 3, 1,
+    };
+    OffscreenRenderer reference(128, 96, meshes, textures);
+    OffscreenRenderer shadowed(128, 96, meshes, textures, {.shadows = true});
+    const auto flat = reference.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    const auto frame = shadowed.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    require(frame.report.shadow_projection_refitted && frame.report.shadow_draws == 2 &&
+                pixel(frame, 77, 48)[0] < pixel(flat, 77, 48)[0],
+            "directional caster did not shade the ground in the direction of light travel");
+    require(pixel(frame, 63, 48) == pixel(flat, 63, 48), "transparent texels cast an opaque shadow");
+    if (const auto timing = shadowed.completed_gpu_timing())
+        require(timing->shadow_casters_ms && *timing->shadow_casters_ms <= timing->frame_ms,
+                "shadow caster GPU timing is outside the frame");
+
+    auto panned_camera = top_down;
+    panned_camera[3] = -.1f;
+    require(!shadowed.render(panned_camera, instances, {}, {}, {}, {}, {}, light).report.shadow_projection_refitted,
+            "camera movement changed the light-space region");
+    auto moving = instances;
+    moving[1].model[3] = -.06f;
+    const auto moved = shadowed.render(top_down, moving, {}, {}, {}, {}, {}, light);
+    require(!moved.report.shadow_projection_refitted && pixel(moved, 84, 48)[0] > pixel(frame, 84, 48)[0],
+            "a small caster movement refitted the map or left a stale shadow");
+
+    auto translated = instances;
+    translated[0].model[3] = 4;
+    translated[1].model[3] = 4;
+    auto translated_camera = top_down;
+    translated_camera[3] = -4;
+    const auto shifted = shadowed.render(translated_camera, translated, {}, {}, {}, {}, {}, light);
+    require(shifted.report.shadow_projection_refitted && pixel(shifted, 77, 48)[0] < pixel(flat, 77, 48)[0],
+            "shadow map did not follow casters outside the previous region");
+    require(!shadowed.render(translated_camera, translated, {}, {}, {}, {}, {}, light).report.shadow_projection_refitted,
+            "new light-space region did not persist on a stationary scene");
+
+    const auto indoors = shadowed.render(top_down, instances);
+    require(indoors.report.shadow_draws == 0 && indoors.rgba == reference.render(top_down, instances).rgba,
+            "shadow data leaked into a scene without outdoor lighting");
+    if (const auto timing = shadowed.completed_gpu_timing())
+        require(!timing->shadow_casters_ms, "indoor frame reused the outdoor caster timing");
+    require(shadowed.render(top_down, instances, {}, {}, {}, {}, {}, light).report.shadow_projection_refitted,
+            "outdoor shadow region survived a scene without outdoor lighting");
+
+    auto reaching_caster = place(1, red, -1, 0);
+    reaching_caster.model[7] = .6f;
+    const std::array offscreen{instances[0], reaching_caster, place(1, red, 3, 0)};
+    const auto uncropped = shadowed.render(top_down, offscreen, {}, {}, {}, {}, {}, light);
+    OffscreenRenderer cropped(128, 96, meshes, textures, {.frustum_culling = true, .shadows = true});
+    // Both renderers keep the same light fit history during the comparison.
+    cropped.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    const auto visible = cropped.render(top_down, offscreen, {}, {}, {}, {}, {}, light);
+    require(visible.report.culled_instances == 2 && visible.report.culled_shadow_casters == 1,
+            "shadow footprint did not distinguish the two offscreen casters");
+    require(visible.rgba == uncropped.rgba && pixel(visible, 54, 48)[0] < pixel(flat, 54, 48)[0],
+            "caster culling removed a shadow entering the viewport");
+}
+
+#ifdef _WIN32
+void test_viewer_status_cards() {
+    constexpr std::uint32_t width = 640, height = 360;
+    constexpr uint32_t atlas_slot = 129;
+    std::vector<Texture> textures(atlas_slot, Texture{1, 1, {0, 0, 0, 255}});
+    textures.push_back(native_scene::make_viewer_status_atlas(true));
+    OffscreenRenderer renderer(width, height, {}, textures);
+    const auto render_card = [&](native_scene::scene_status::Phase phase) {
+        const auto sprite = native_scene::viewer_status_sprite(atlas_slot, phase);
+        auto card = renderer.render({}, {}, {}, {}, {}, std::span(&sprite, 1));
+        const bool title = phase == native_scene::scene_status::Phase::title;
+        if (title) {
+            const auto plain = renderer.render({}, {});
+            require(pixel(card, 0, 0) == pixel(plain, 0, 0) && pixel(card, width / 2, 264) != pixel(plain, width / 2, 264),
+                    "title prompt did not leave the backdrop visible");
+        } else {
+            require(pixel(card, 0, 0) == Rgba{24, 36, 32, 255}, "status card did not cover the render target");
+        }
+        require(card.report.sprite_draws == 1, "status card was not submitted");
+        std::size_t bright = 0;
+        for (std::size_t y = title ? 258 : height / 3; y < (title ? 330 : height * 2 / 3); ++y)
+            for (std::size_t x = width / 4; x < width * 3 / 4; ++x)
+                bright += pixel(card, x, y)[0] > 180;
+        require(bright > 100, "status card is missing its centered text");
+        return card.rgba;
+    };
+    std::vector<std::vector<uint8_t>> rendered;
+    for (const auto phase : native_scene::status_cards) {
+        auto pixels = render_card(phase);
+        require(std::ranges::find(rendered, pixels) == rendered.end(), "status cards displayed the same text");
+        rendered.push_back(std::move(pixels));
+    }
+}
+#endif
+
+}  // namespace
+
+int main() {
+    try {
+        run();
+        test_textures();
+        test_frustum_culling();
+        test_texture_alpha_mask();
+        test_drum_bending();
+        test_resident_skinning();
+        test_grass_material();
+        test_water_material();
+        test_directional_shadows();
+#ifdef _WIN32
+        test_viewer_status_cards();
+#endif
+        std::cout << "Native Vulkan backend rendered flat, textured, curved, and skinned frames with fenced reuse\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

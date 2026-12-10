@@ -1,0 +1,44 @@
+#ifndef NATIVE_SCENE_OUTDOOR_LIGHTING_GLSL
+#define NATIVE_SCENE_OUTDOOR_LIGHTING_GLSL
+
+#include "display_color.glsl"
+
+layout(push_constant) uniform Material {
+    layout(offset = 96) float alpha_cutoff;
+    layout(offset = 100) uint water_kind;
+    layout(offset = 104) float water_phase;
+    layout(offset = 112) uvec4 lights;
+} material;
+
+vec3 unpack_light_vector(uint packed) {
+    return vec3(packed & 1023u, (packed >> 10) & 1023u, packed >> 20) * (2.0 / 1023.0);
+}
+
+vec3 unpack_light_color(uint packed) {
+    vec3 root = unpack_light_vector(packed);
+    return root * root;
+}
+
+vec3 world_irradiance(vec3 normal) {
+    vec3 direction = unpack_light_vector(material.lights.w) - 1.0;
+    vec3 sun = unpack_light_color(material.lights.x);
+    vec3 sky = unpack_light_color(material.lights.y);
+    vec3 ground = unpack_light_color(material.lights.z);
+    // Approximate indirect bounce in the native scene's diffuse-only pass.
+    return mix(ground, sky, clamp(0.5 + 0.5 * normal.y, 0.0, 1.0)) +
+           sun * (0.2 + max(dot(normal, direction), 0.0));
+}
+
+vec3 light_surface(vec3 display, vec3 world) {
+    if (material.lights.w == 0u) return display;
+    vec3 normal = cross(dFdy(world), dFdx(world));
+    normal *= inversesqrt(max(dot(normal, normal), 1e-20));
+    return linear_to_display(display_to_linear(display) * world_irradiance(normal));
+}
+
+vec3 light_ground(vec3 linear) {
+    if (material.lights.w == 0u) return linear;
+    return linear * world_irradiance(vec3(0.0, 1.0, 0.0));
+}
+
+#endif

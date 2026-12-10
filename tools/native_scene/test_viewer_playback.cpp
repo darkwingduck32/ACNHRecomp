@@ -1,0 +1,126 @@
+#include "viewer_playback.h"
+
+#include <iostream>
+#include <limits>
+#include <sstream>
+
+namespace {
+using namespace native_scene;
+
+constexpr std::string_view digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+void require(bool condition, const char* reason) {
+    if (!condition) throw std::runtime_error(reason);
+}
+
+template<class Check> void require_invalid(Check&& check, const char* reason) {
+    try {
+        check();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error(reason);
+}
+
+Scene catalog() {
+    Scene assets{};
+    assets.width = 1280;
+    assets.height = 720;
+    assets.meshes.resize(3);
+    assets.meshes[0].grass.emplace();
+    assets.meshes[1].joint_count = 1;
+    assets.meshes[2].foliage.emplace();
+    assets.textures.resize(1);
+    return assets;
+}
+
+TypedSceneFrame rich_frame() {
+    TypedSceneFrame frame{};
+    frame.id = 1380;
+    frame.width = 1280;
+    frame.height = 720;
+    frame.camera[12] = 42;
+    const NativeSceneLiveInstance instance{0, {1, .5f, .25f, 1}, {1, 0, 0, 2, 0, 1, 0, 3, 0, 0, 1, 4}};
+    frame.instances.assign(3, instance);
+    frame.instances[1].mesh = 1;
+    frame.instances[2].mesh = 2;
+    frame.deformation = NativeSceneLiveDrum{{}, {1, 0, .5f, 200}};
+    frame.palette_offsets = {UINT32_MAX, 0, UINT32_MAX};
+    frame.bone_palette = {{{1, 0, 0, 7, 0, 1, 0, 8, 0, 0, 1, 9}}};
+    frame.grass = NativeSceneLiveGrass{{1, 0, 0, 0}, {0, 0, 1, 0}, {2, 2, 0, 0}, {1, 1, .5f, .5f}, .75f};
+    frame.sprites = {{{0}, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, .5f}}};
+    frame.foliage_v = {-2, -2, 1.2f};
+    return frame;
+}
+
+std::stringstream frame_stream_data(const TypedSceneFrame& first) {
+    std::stringstream wire;
+    FrameStreamWriter writer(wire, {first.width, first.height, first.id, 2}, digest);
+    writer.append(first);
+    TypedSceneFrame clear{};
+    clear.id = first.id + 1;
+    clear.width = first.width;
+    clear.height = first.height;
+    clear.camera[5] = 11;
+    writer.append(clear);
+    writer.finish();
+    return wire;
+}
+
+void check_playback() {
+    auto wire = frame_stream_data(rich_frame());
+    const auto assets = catalog();
+    ViewerPlayback playback(wire, digest, assets);
+    require(playback.count() == 2, "unexpected stream count");
+    const auto& first = playback.current();
+    require(first.camera[12] == 42 && first.instances.size() == 3 && first.instances[0].model[3] == 2 &&
+            first.instances[1].palette_offset == 0 && first.instances[2].foliage_v == 1.2f &&
+            first.deformation && first.deformation->drum[3] == 200 && first.bone_palette[0][3] == 7 &&
+            first.grass && first.grass->season == .75f && first.sprites[0].rgba[3] == .5f,
+            "renderer input omitted some of the typed frame");
+    const auto position = wire.tellg();
+    require(playback.current().camera[12] == 42 && wire.tellg() == position,
+            "retry advanced before a successful present");
+    require(playback.presented() == 1380, "first present published an incorrect ID");
+    const auto& clear = playback.current();
+    require(clear.camera[5] == 11 && clear.instances.empty() && !clear.deformation &&
+            clear.bone_palette.empty() && !clear.grass && clear.sprites.empty(),
+            "empty successor retained input from the previous frame");
+    require(playback.presented() == 1381, "second present published an incorrect ID");
+
+    auto wrong_extent = assets;
+    ++wrong_extent.width;
+    auto mismatch = frame_stream_data(rich_frame());
+    require_invalid([&] { ViewerPlayback other(mismatch, digest, wrong_extent); }, "catalog extent mismatch passed");
+    const auto check_bad_frame = [&](const TypedSceneFrame& bad, const char* reason) {
+        auto stream = frame_stream_data(bad);
+        ViewerPlayback read(stream, digest, assets);
+        require_invalid([&] { read.current(); }, reason);
+    };
+    auto bad = rich_frame();
+    bad.camera[0] = std::numeric_limits<float>::infinity();
+    check_bad_frame(bad, "nonfinite camera passed");
+    bad = rich_frame();
+    bad.palette_offsets[1] = 1;
+    check_bad_frame(bad, "out of range skin palette offset passed");
+    bad = rich_frame();
+    bad.grass.reset();
+    check_bad_frame(bad, "missing grass inputs passed");
+    bad = rich_frame();
+    bad.foliage_v.clear();
+    check_bad_frame(bad, "missing foliage ordinate passed");
+    bad = rich_frame();
+    bad.sprites[0].texture = 1;
+    check_bad_frame(bad, "missing sprite texture passed");
+}
+}
+
+int main() {
+    try {
+        check_playback();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

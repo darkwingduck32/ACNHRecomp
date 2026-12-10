@@ -1,0 +1,97 @@
+#pragma once
+
+#include "snapshot.h"
+#include "outdoor_lighting.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace native_scene {
+
+struct VulkanDeviceContext;
+struct VulkanSceneImage;
+
+struct RenderOptions {
+    bool frustum_culling{};
+    bool read_pixels{true};
+    bool queue_ordered{};  // Borrowed device only. Return after enqueueing the image on the caller's queue.
+    bool shadows{};
+};
+
+struct RenderReport {
+    std::uint32_t meshes{};
+    std::uint32_t instances{};
+    std::uint32_t draws{};
+    std::uint64_t triangles{};
+    std::uint32_t instance_capacity{};
+    std::uint32_t culled_instances{};
+    std::optional<double> culling_ms;
+    double instance_upload_ms{};
+    std::uint32_t palette_matrices{};
+    std::optional<double> palette_upload_ms;
+    double cpu_submission_ms{};
+    std::optional<double> gpu_render_ms;
+    std::uint32_t sprite_draws{};
+    std::uint32_t shadow_draws{};
+    std::uint32_t culled_shadow_casters{};
+    bool shadow_projection_refitted{};
+    double shadow_prepare_ms{};
+};
+
+struct RenderedFrame {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    // Tightly packed RGBA8 from the top row down. Empty when read_pixels is disabled.
+    std::vector<std::uint8_t> rgba;
+    RenderReport report;
+};
+
+struct GpuRenderTiming {
+    double frame_ms;
+    std::optional<double> shadow_casters_ms;
+};
+
+// Owns the render targets and immutable uploaded assets at a fixed extent.
+// Call render serially. The default waits for completion and can return independently owned pixels.
+class OffscreenRenderer {
+public:
+    OffscreenRenderer(std::uint32_t width, std::uint32_t height, std::span<const Mesh> meshes,
+                      std::span<const Texture> textures = {}, RenderOptions options = {});
+    // The supplied device and graphics queue must outlive this renderer. The caller
+    // serializes other uses of the queue with construction and render.
+    OffscreenRenderer(const VulkanDeviceContext& context, std::uint32_t width, std::uint32_t height,
+                      std::span<const Mesh> meshes, std::span<const Texture> textures = {},
+                      RenderOptions options = {.read_pixels = false});
+    ~OffscreenRenderer();
+    OffscreenRenderer(const OffscreenRenderer&) = delete;
+    OffscreenRenderer& operator=(const OffscreenRenderer&) = delete;
+
+    std::string_view device_name() const noexcept;
+    // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
+    // Meshes with joints take a slice of the supplied palette before the model transform.
+    // Empty instances clear the frame.
+    RenderedFrame render(const std::array<float, 16>& view_projection, std::span<const Instance> instances,
+                         const std::optional<DrumParameters>& drum = std::nullopt,
+                         std::span<const BoneMatrix> palette = {}, const std::optional<GrassParameters>& grass = std::nullopt,
+                         std::span<const Sprite> sprites = {},
+                         const std::optional<GrassEdgeParameters>& grass_edge = std::nullopt,
+                         const std::optional<OutdoorLighting>& lighting = std::nullopt, uint64_t source_frame = 0);
+    // After a successful frame on a supplied device, provides the renderer-owned
+    // transfer source. In queue-ordered mode enqueue the copy on that same queue.
+    // Finish reading the image before rendering another frame or destroying the renderer.
+    VulkanSceneImage gpu_image() const;
+    // Available once the most recent render submission has finished on a timestamp-capable queue.
+    std::optional<double> completed_gpu_render_ms() const;
+    std::optional<GpuRenderTiming> completed_gpu_timing() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace native_scene

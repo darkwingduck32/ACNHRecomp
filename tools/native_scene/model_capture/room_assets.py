@@ -1,0 +1,293 @@
+"""Build room shell and furniture meshes from authored resources."""
+from argparse import ArgumentParser
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+from tools.maxwell.bntx import find_textures
+
+from ..albedo import load_albedo
+from ..bfres_geometry import GeometryError, _Bfres, _resource_member
+from ..camera import vulkan_view_projection
+from ..capture import read_capture
+from ..house_capture.door import world_matrix
+from ..snapshot import Instance, Mesh, Scene, Texture, write_snapshot
+from ..tree_capture.canopy import _untile_base, render_info
+from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
+from .materials import is_alpha_blend
+from .skin import matrix_bindings, vertex_influences
+
+
+MODEL_NAME = re.compile(r'[a-zA-Z0-9_]{1,63}')
+ROOM_WALL = ('RoomMdlWall', 'RoomMdlWindow', 'RoomMdlCurtain')
+ROOM_ROOT = ('RoomMdlFloor', 'RoomMdlStairs', *ROOM_WALL, 'Ftr', 'Furniture')
+STANDARD_SHELL = re.compile(
+    r'RoomMdl(?:Floor(?:4|6|8|10)x(?:4|6|8|10)|Arch|Stairs(?:Both|Down|Nml(?:Up)?|Up)'
+    r'|Entrance(?:Both|Down|Nml(?:Up)?|Up)(?:2m|4m)|Window(?:Wall)?(?:Arch|Circle|Square)[A-Za-z0-9]+)')
+DUMMY_ALBEDO = {'mDummyWall_Alb': 'RoomTexWall', 'mDummyFloor_Alb': 'RoomTexFloor',
+                'mDummyStairs_Alb': 'RoomTexStairs', 'mDummyCurtain_Alb': 'RoomTexCurtain',
+                'mDummyArch_Alb': 'RoomTexArch', 'mDummyLanding_Alb': 'RoomTexLanding'}
+VIEW_SITE, PROJECTION_SITES = 0x374B944, (0x37E567C, 0x3883AB0)
+
+
+@dataclass(frozen=True)
+class ModelPose:
+    wrapper: int
+    name: str
+    model: tuple[float, ...]
+    bone_count: int
+
+
+def placements(capture):
+    poses = {}
+    conflicts = set()
+    for row in capture.rows:
+        if row.kind != 91 or row.frame != capture.frame:
+            continue
+        wrapper, resource, skeleton, site, bone_count, reserved = row.fields
+        name = row.words[64:].split(b'\0', 1)[0].decode('ascii')
+        if (not all((wrapper, resource, skeleton, bone_count)) or site != 0x38D6DAC or
+                row.subtype or reserved or not MODEL_NAME.fullmatch(name)):
+            raise ValueError('malformed observed model pose')
+        pose = ModelPose(wrapper, name, world_matrix(row.floats(0, 16)), bone_count)
+        if poses.setdefault(wrapper, pose) != pose:
+            conflicts.add(wrapper)
+    return tuple(pose for wrapper, pose in sorted(poses.items()) if wrapper not in conflicts)
+
+
+def room_camera(capture):
+    rows = [row for row in capture.rows if row.frame == capture.frame]
+    views = {row.floats(0, 12) for row in rows if row.kind == 3 and row.fields[2] == VIEW_SITE}
+    projections = {row.floats(0, 16) for row in rows if row.kind == 4 and row.fields[2] in PROJECTION_SITES
+                   and row.floats(17, 1) == (100000,) and abs(row.floats(22, 1)[0] - 16 / 9) < 1e-5}
+    if len(views) != 1 or len(projections) != 1:
+        raise ValueError('expected a unique primary room camera and widescreen projection')
+    view, = views
+    projection, = projections
+    eye = tuple(-sum(view[row * 4 + col] * view[row * 4 + 3] for row in range(3)) for col in range(3))
+    return vulkan_view_projection(view, projection), eye
+
+
+def front_wall(model, eye):
+    return sum(model[i + 2] * (eye[i // 4] - model[i + 3]) for i in (0, 4, 8)) < 0
+
+
+def visible_room_meshes(entry, near_side):
+    first = entry['first_mesh']
+    count = entry['mesh_count']
+    if near_side:
+        count = 0 if entry['wall'] else entry.get('wall_start', count)
+    return range(first, first + count)
+
+
+def opened_archives(log):
+    # Loading the floor starts a color/material group. Keep later room-specific variant opens.
+    text = log.read_text(encoding='utf-8', errors='replace')
+    start = text.rfind('OpenFile(content:/Model/RoomTexShareTexture')
+    if start < 0:
+        raise ValueError('the stock route did not report a room archive load')
+    return set(re.findall(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN\.zs,', text[start:]))
+
+
+def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False):
+    from PIL import Image
+
+    observed = {pose.name: pose.bone_count for pose in placements(capture)
+                if (pose.name.startswith(ROOM_ROOT) or (shell_family and STANDARD_SHELL.fullmatch(pose.name)))
+                and not pose.name.startswith('RoomMdlFloorCover')}
+    if not any(name.startswith('RoomMdlFloor') for name in observed) or 'RoomMdlWall' not in observed:
+        raise ValueError('the selected frame has no evaluated room shell')
+    opened = opened_archives(log)
+    directory = romfs / 'Model'
+    additional = []
+    if shell_family:
+        names = (path.name.removesuffix(SUFFIX) for path in directory.glob('RoomMdl*' + SUFFIX))
+        additional = sorted(name for name in names if STANDARD_SHELL.fullmatch(name) and name not in observed)
+    textures = list(scene.textures)
+    meshes = list(scene.meshes)
+    slots, sources = {}, {}
+
+    def asset_textures(archive):
+        if archive not in sources:
+            sources[archive] = {item.name: item for item in find_textures(str(directory / (archive + SUFFIX)))}
+        return sources[archive]
+
+    def resolve(model, texture):
+        if texture in asset_textures(model):
+            return model, texture
+        if texture in DUMMY_ALBEDO:
+            matches = [name for name in opened if name.startswith(DUMMY_ALBEDO[texture])]
+            if len(matches) == 1 and matches[0] + '_Alb' in asset_textures(matches[0]):
+                return matches[0], matches[0] + '_Alb'
+        remake = re.match(r'm(ReBody|ReFabric)_', texture)
+        if remake:
+            matches = [name for name in opened if name.startswith(model + remake[1])]
+            if len(matches) == 1 and texture in asset_textures(matches[0]):
+                return matches[0], texture
+
+    def add(color, opacity):
+        if (color, opacity) not in slots:
+            archive, name = color
+            decoded = load_albedo(directory / (archive + SUFFIX), name, untiler)
+            if opacity:
+                mask_archive, mask_name = opacity
+                mask = _untile_base(asset_textures(mask_archive)[mask_name], untiler).convert('L')
+                rgb = Image.frombytes('RGBA', (decoded.width, decoded.height), decoded.rgba)
+                rgb = rgb.resize(mask.size, Image.Resampling.BILINEAR)
+                rgb.putalpha(mask)
+                decoded = Texture(rgb.width, rgb.height, rgb.tobytes())
+            slots[color, opacity] = len(textures)
+            textures.append(decoded)
+        return slots[color, opacity]
+
+    entries, skipped = {}, {}
+    for name in [*sorted(observed), *additional]:
+        archive = directory / (name + SUFFIX)
+        if not archive.is_file():
+            skipped[name] = 'no matching local model archive'
+            continue
+        try:
+            asset = _Bfres(_resource_member(archive, 'output.bfres'))
+            model = asset.model(name)
+            skeleton = asset.u64(model + 24)
+            asset.extent(skeleton, 64, 'room skeleton')
+            bones = asset.u16(skeleton + 56)
+            if name in observed and observed[name] != bones:
+                raise GeometryError('authored room skeleton differs from the observed skeleton')
+            model_sections = tuple(sections(asset, name, include_skin=skin))
+        except GeometryError as error:
+            skipped[name] = str(error)
+            continue
+        first = len(meshes)
+        report = []
+        parts = []
+        bindings = ()
+        wall_model = name.startswith(ROOM_WALL)
+        for section, shape, material, _ in model_sections:
+            state = render_info(asset, material, RENDER_FIELDS)
+            mode = state.get('gsys_render_state_mode')
+            if section.material in ('mShadow', 'mOutside', 'mDummyCeling'):
+                continue
+            try:
+                blend = mode == 'translucent' and is_alpha_blend(asset, material)
+                if mode not in ('opaque', 'mask') and not blend:
+                    continue
+                refs = asset.material_textures(model, shape, section.material)
+                color_ref = next((ref for ref in refs if ref.endswith('_Alb')), None)
+                mask_ref = next((ref for ref in refs if ref.endswith('_OP')), None)
+                color = resolve(name, color_ref) if color_ref else None
+                opacity = resolve(name, mask_ref) if mask_ref else None
+                if mask_ref and opacity is None:
+                    continue
+                if blend and not (color and opacity):
+                    continue
+                influences = ()
+                if asset.data[shape + 90]:
+                    if color is None:
+                        raise GeometryError('skinned room section requires a resolved color map')
+                    if not bindings:
+                        bindings = matrix_bindings(asset, skeleton)
+                    influences = vertex_influences(asset, shape, len(bindings))
+                geom = asset.decode(name, section.name, 0, with_texcoords=color is not None)
+                texture = add(color, opacity) if color else None
+            except (GeometryError, ValueError) as error:
+                report.append(dict(shape=section.name, omitted=str(error)))
+                continue
+            wall = wall_model or (name.startswith('RoomMdlEntrance') and section.material == 'mDummyWall')
+            cutoff = 0.5 if opacity and color and not blend else None
+            mesh = Mesh(geom.positions, geom.indices, geom.texcoords, texture, cutoff,
+                        skin=influences, joint_count=len(bindings) if influences else 0, alpha_blend=blend)
+            section_report = dict(shape=section.name, color=color, opacity=opacity,
+                                  triangles=len(geom.indices) // 3, alpha_blend=blend)
+            if color_ref and not color:
+                section_report['missing_albedo'] = color_ref
+            parts.append((wall, mesh, section_report))
+        if parts:
+            parts.sort(key=lambda part: part[0])
+            meshes.extend(mesh for _, mesh, _ in parts)
+            walls = sum(wall for wall, _, _ in parts)
+            entry = dict(first_mesh=first, mesh_count=len(parts), bones=bones, wall=walls == len(parts),
+                         sections=[*report, *(section for _, _, section in parts)])
+            if 0 < walls < len(parts):
+                entry['wall_start'] = len(parts) - walls
+            skin_meshes = [int(mesh.joint_count > 0) for _, mesh, _ in parts]
+            if any(skin_meshes):
+                entry.update(skin_meshes=skin_meshes, bindings=bindings)
+            entries[name] = entry
+        else:
+            skipped[name] = report or 'no supported opaque or masked sections'
+    if not any(name.startswith('RoomMdlFloor') for name in entries) or 'RoomMdlWall' not in entries:
+        raise ValueError('could not decode an authored room shell')
+    report = dict(first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
+    if shell_family:
+        report['additional_shell_models'] = [name for name in additional if name in entries]
+    return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
+
+
+def cpp_catalog(room=None, field=None, facilities=()):
+    if isinstance(facilities, dict):
+        facilities = (facilities,)
+    interiors = [(f'facility_{catalog["shell"]}', catalog) for catalog in facilities or ()]
+    definitions, tables = [], []
+    for category, catalog in (('room', room), ('field', field), *interiors):
+        if not catalog:
+            if category == 'room':
+                tables.append('inline constexpr std::array<RoomModel, 0> room_models{};')
+            continue
+        if category == 'field':
+            tables.append('#define NX_LIVE_FIELD_MODEL_CATALOG 1')
+        tables.append(f'inline constexpr RoomModel {category}_models[] = {{')
+        for name, entry in sorted(catalog['entries'].items()):
+            suffix = ''
+            if 'skin_meshes' in entry:
+                bind_name, meshes_name = f'{category}_{name}_bind', f'{category}_{name}_skin_meshes'
+                definitions.append(f'inline constexpr SkinBind {bind_name}[] = {{')
+                for bone, matrix in entry['bindings']:
+                    floats = ', '.join(f'{float(value).hex()}f' for value in matrix)
+                    definitions.append(f'    {{{bone}, {{{floats}}}}},')
+                definitions.append('};')
+                flags = ', '.join(map(str, entry['skin_meshes']))
+                definitions.append(f'inline constexpr uint8_t {meshes_name}[] = {{{flags}}};')
+                suffix = f', {entry.get("wall_start", "UINT32_MAX")}, {bind_name}, {meshes_name}'
+            elif 'wall_start' in entry:
+                suffix = f', {entry["wall_start"]}'
+            tables.append(f'    {{"{name}", {entry["first_mesh"]}, {entry["mesh_count"]}, '
+                          f'{entry["bones"]}, {str(entry["wall"]).lower()}{suffix}}},')
+        tables.append('};')
+    if interiors:
+        tables.append('#define NX_LIVE_FACILITY_CATALOGS 1')
+        tables.append('inline constexpr FacilityCatalog facility_catalogs[] = {')
+        tables.extend(f'    {{"{catalog["shell"]}", {category}_models}},' for category, catalog in interiors)
+        tables.append('};')
+    return '\n'.join((*definitions, *tables, ''))
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('capture', type=Path)
+    parser.add_argument('opened_log', type=Path)
+    parser.add_argument('romfs', type=Path)
+    parser.add_argument('untiler', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--shell-family', action='store_true', help='Enroll other standard authored room shells')
+    args = parser.parse_args()
+    capture = read_capture(args.capture)
+    camera, eye = room_camera(capture)
+    scene, room = append_room_assets(Scene(1280, 720, camera, (), ()), capture, args.romfs, args.untiler, args.opened_log,
+                                     shell_family=args.shell_family)
+    output = []
+    for pose in placements(capture):
+        entry = room['entries'].get(pose.name)
+        if entry is None:
+            continue
+        output.extend(Instance(mesh, (1, 1, 1, 1), pose.model)
+                      for mesh in visible_room_meshes(entry, front_wall(pose.model, eye)))
+    write_snapshot(args.output, replace(scene, instances=tuple(output)))
+    room.update(frame=capture.frame, instances=len(output), asset_sha256=sha256(args.output.read_bytes()).hexdigest())
+    args.output.with_suffix('.json').write_text(json.dumps(room, indent=2) + '\n', encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()

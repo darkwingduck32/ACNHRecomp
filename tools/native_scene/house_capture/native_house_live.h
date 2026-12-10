@@ -1,0 +1,301 @@
+#pragma once
+#include "live_render.h"
+#include "live_window.h"
+#include "native_capture.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string_view>
+
+namespace native_house_live {
+using native_capture::U;
+using native_capture::read_metadata;
+using Affine = std::array<float, 12>;
+#include "live_house_catalog.h"
+inline constexpr uint32_t door_bone_count = house_mesh_count > 2 ? house_mesh_count - 1 : 0;
+static_assert(door_bone_count == 0 || door_bone_count == 2 || door_bone_count == 3);
+
+inline constexpr U wall_type = 0x49a0bb8, roof_type = 0x49a0838, door_type = 0x499e4d0;
+
+inline bool enabled() {
+    static const bool value = [] {
+        const auto* request = std::getenv("NX_NATIVE_SCENE_LIVE_HOUSE");
+        return request && std::string_view(request) == "1";
+    }();
+    return value;
+}
+
+inline bool observing(U frame) {
+    return enabled() && native_capture::live::frame_window().contains(frame);
+}
+
+template<class T>
+inline T load(U source, U offset = 0) {
+    T value{};
+    return source && read_metadata(&value, source + offset, sizeof(value)) ? value : T{};
+}
+
+struct Owner {
+    U actor = 0, component = 0, body = 0, assembly = 0;
+    uint32_t handle = 0;
+    bool operator==(const Owner&) const = default;
+};
+
+inline Owner current(U actor, U type, U base) {
+    const auto handle = load<uint32_t>(actor, 0x230);
+    const U registry = load<U>(load<U>(base, 0x4ab27c0));
+    const U records = load<U>(registry, 0x1c0);
+    const U table = load<U>(records, 8);
+    if (!actor || !handle || !table || load<U>(table, 8 * (handle >> 20)) != actor ||
+        load<U>(actor) != base + type) return {};
+    uint32_t state = 0;
+    if (!read_metadata(&state, actor + 0x248, sizeof(state)) || (state & 2)) return {};
+    const U component = load<U>(actor, 0x60);
+    const U body = load<U>(actor, 0x68);
+    const U assembly = load<U>(component, 0x1150);
+    if (!component || !body || !assembly || load<U>(component, 0x48) != actor ||
+        load<U>(body, 0x48) != actor) return {};
+    return {actor, component, body, assembly, handle};
+}
+
+inline bool primary(const Owner& owner, U base) {
+    uint32_t key = 0, first = 0;
+    return owner.actor && read_metadata(&key, owner.actor + 0x280, sizeof(key)) &&
+           read_metadata(&first, base + 0x5536e10, sizeof(first)) && key != UINT32_MAX && key == first;
+}
+
+inline U named_leaf(U assembly, std::string_view name) {
+    const int32_t count = load<int32_t>(assembly, 0x30);
+    const U entries = load<U>(assembly, 0x38);
+    if (!entries || name.empty() || name.size() >= 63 || count < 1 || count > 32) return 0;
+    U found = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const U model = load<U>(load<U>(entries, 8*i));
+        const U resource = load<U>(model, 0xd8);
+        if (load<uint32_t>(resource) != 0x4c444d46u) continue;
+        const U text = load<U>(resource, 8);
+        if (load<uint16_t>(text) != name.size()) continue;
+        std::array<char, 64> bytes{};
+        if (!read_metadata(bytes.data(), text + 2, name.size() + 1) || bytes[name.size()] ||
+            std::string_view(bytes.data(), name.size()) != name) continue;
+        if (found) return 0;
+        found = model;
+    }
+    return found;
+}
+
+inline bool finite(const Affine& m) {
+    return std::all_of(m.begin(), m.end(), [](float x) { return std::isfinite(x); });
+}
+
+inline Affine multiply(const Affine& parent, const Affine& child) {
+    Affine result{};
+    for (size_t row = 0; row < 3; ++row)
+        for (size_t col = 0; col < 4; ++col) {
+            double value = 0;
+            for (size_t k = 0; k < 3; ++k)
+                value += double(parent[4*row+k]) * child[4*k+col];
+            result[4*row+col] = static_cast<float>(value + (col == 3 ? parent[4*row+3] : 0));
+        }
+    return result;
+}
+
+inline constexpr float tolerance = 0.00025f;
+inline bool matches(const Affine& a, const Affine& b) {
+    return std::equal(a.begin(), a.end(), b.begin(),
+                      [](float x, float y) { return std::abs(x-y) <= tolerance; });
+}
+
+inline bool rigid_basis(const Affine& matrix) {
+    const auto dot = [&](size_t a, size_t b) {
+        return matrix[a] * matrix[b] + matrix[4+a] * matrix[4+b] + matrix[8+a] * matrix[8+b];
+    };
+    for (size_t col = 0; col < 3; ++col) {
+        if (std::abs(dot(col, col) - 1) > tolerance) return false;
+        for (size_t adjacent = 0; adjacent < col; ++adjacent)
+            if (std::abs(dot(col, adjacent)) > tolerance) return false;
+    }
+    const float determinant = matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9])
+                            - matrix[1] * (matrix[4] * matrix[10] - matrix[6] * matrix[8])
+                            + matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+    return std::abs(determinant - 1) <= tolerance;
+}
+
+struct Shell {
+    Owner owner{};
+    U leaf = 0;
+    Affine world{};
+    bool operator==(const Shell&) const = default;
+};
+
+struct Door {
+    Owner owner{};
+    U leaf = 0, skeleton = 0;
+    std::array<Affine, 3> bones{};
+    bool operator==(const Door&) const = default;
+};
+
+struct Frame {
+    U id = UINT64_MAX;
+    Shell wall{}, roof{};
+    Door door{};
+    bool shell_conflict = false, door_conflict = false;
+};
+
+inline std::mutex lock;
+inline std::array<Frame, 3> frames;
+
+inline Frame* slot_for(U id) {
+    auto& slot = frames[id % frames.size()];
+    if (slot.id != id) {
+        if (slot.id != UINT64_MAX && slot.id > id) return nullptr;
+        slot = Frame{id};
+    }
+    return &slot;
+}
+
+inline void observe_shell(U id, const Owner& owner, U base, U matrix, bool roof) {
+    if (!owner.actor || !primary(owner, base)) return;
+    const auto leaf = named_leaf(owner.assembly, roof ? roof_name : wall_name);
+    if (!leaf || !matrix) return;
+    Shell observation{owner, leaf};
+    if (!read_metadata(observation.world.data(), matrix, sizeof(Affine)) ||
+        !finite(observation.world) || native_capture::frame() != id ||
+        current(owner.actor, roof ? roof_type : wall_type, base) != owner) return;
+    if (!roof && (observation.world[3] != wall_x || observation.world[11] != wall_z)) return;
+    std::lock_guard guard(lock);
+    auto* slot = slot_for(id);
+    if (!slot) return;
+    auto& previous = roof ? slot->roof : slot->wall;
+    if (!previous.owner.actor) previous = observation;
+    else slot->shell_conflict |= previous != observation;
+}
+
+inline void observe_wall(U body, U result, U base) {
+    const U frame = native_capture::frame();
+    if (!observing(frame) || !body) return;
+    const U actor = load<U>(body, 0x48);
+    if (!actor || load<U>(actor) != base + wall_type) return;
+    const auto owner = current(actor, wall_type, base);
+    if (owner.body == body) observe_shell(frame, owner, base, result, false);
+}
+
+inline void observe_roof(U component, U body, U assembly, U base) {
+    const U frame = native_capture::frame();
+    if (!observing(frame) || !component || !body || !assembly) return;
+    const U actor = load<U>(component, 0x48);
+    if (!actor || load<U>(actor) != base + roof_type) return;
+    const auto owner = current(actor, roof_type, base);
+    if (owner.component == component && owner.body == body && owner.assembly == assembly)
+        observe_shell(frame, owner, base, assembly + 0x238, true);
+}
+
+struct DoorScopeState {
+    Owner owner{};
+    U base = 0, frame = 0;
+};
+inline thread_local DoorScopeState active_door;
+struct DoorScope {
+    DoorScopeState previous = active_door;
+    DoorScope(U component, U body, U base) {
+        active_door = {};
+        const U frame = native_capture::frame();
+        if (!observing(frame) || door_name.empty() || !component || !body) return;
+        const U actor = load<U>(component, 0x48);
+        if (!actor || load<U>(actor) != base + door_type) return;
+        const auto owner = current(actor, door_type, base);
+        if (owner.component == component && owner.body == body)
+            active_door = {owner, base, frame};
+    }
+    ~DoorScope() { active_door = previous; }
+};
+
+inline void observe_door(U model) {
+    const auto [owner, base, id] = active_door;
+    if (!door_bone_count || !owner.actor || !model || native_capture::frame() != id ||
+        named_leaf(owner.assembly, door_name) != model) return;
+    const U skeleton = load<U>(model, 0x110);
+    const U address = load<U>(skeleton, 0x20);
+    std::array<std::array<float, 16>, 3> source{};
+    if (load<uint16_t>(skeleton, 0x50) != door_bone_count ||
+        !read_metadata(source.data(), address, door_bone_count * sizeof(source[0]))) return;
+    Door observation{owner, model, skeleton};
+    for (size_t i = 0; i < door_bone_count; ++i) {
+        const auto& m = source[i];
+        if (m[3] != 0 || m[7] != 0 || m[11] != 0 || (m[15] != 0 && m[15] != 1)) return;
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 4; ++col)
+                observation.bones[i][4*row+col] = m[4*col+row];
+        if (!finite(observation.bones[i])) return;
+    }
+    const auto& root = observation.bones[0];
+    if (std::abs(root[3] - (wall_x + closed_socket[3])) > tolerance ||
+        std::abs(root[11] - (wall_z + closed_socket[11])) > tolerance ||
+        native_capture::frame() != id || current(owner.actor, door_type, base) != owner) return;
+    std::lock_guard guard(lock);
+    auto* slot = slot_for(id);
+    if (!slot) return;
+    if (!slot->door.owner.actor) slot->door = observation;
+    else slot->door_conflict |= slot->door != observation;
+}
+
+inline bool valid_shell(const Shell& shell, bool roof, U base) {
+    return shell.owner.actor && current(shell.owner.actor, roof ? roof_type : wall_type, base) == shell.owner &&
+           primary(shell.owner, base) && named_leaf(shell.owner.assembly, roof ? roof_name : wall_name) == shell.leaf;
+}
+
+enum class PublishedHouse { none, shell, closed, articulated };
+
+inline PublishedHouse door_pose(const Frame& frame, U base) {
+    const auto& door = frame.door;
+    if (!door_bone_count || frame.door_conflict || !door.owner.actor ||
+        current(door.owner.actor, door_type, base) != door.owner ||
+        named_leaf(door.owner.assembly, door_name) != door.leaf ||
+        load<U>(door.leaf, 0x110) != door.skeleton) return PublishedHouse::shell;
+    const auto root = multiply(frame.wall.world, closed_socket);
+    if (!matches(door.bones[0], root) || !rigid_basis(door.bones[1]) ||
+        (door_bone_count == 3 && !rigid_basis(door.bones[2])))
+        return PublishedHouse::shell;
+    const auto hinge = multiply(root, closed_door);
+    if (matches(door.bones[1], hinge) &&
+        (door_bone_count == 2 || matches(door.bones[2], multiply(hinge, closed_knob))))
+        return PublishedHouse::closed;
+    return PublishedHouse::articulated;
+}
+
+inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
+                             std::vector<NativeSceneLiveInstance>& instances,
+                             std::vector<uint32_t>& palette_offsets) {
+    if (!observing(id) || first_house_mesh != house_mesh_start ||
+        palette_offsets.size() != instances.size() ||
+        instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - house_mesh_count) return PublishedHouse::none;
+    Frame frame;
+    {
+        std::lock_guard guard(lock);
+        frame = frames[id % frames.size()];
+    }
+    if (frame.id != id || frame.shell_conflict || !valid_shell(frame.wall, false, base) ||
+        !valid_shell(frame.roof, true, base)) return PublishedHouse::none;
+    const auto& m = frame.wall.world;
+    const Affine saved_basis{1, 0, 0, wall_x, 0, 1, 0, m[7], 0, 0, 1, wall_z};
+    if (!matches(m, saved_basis) || !matches(m, frame.roof.world)) return PublishedHouse::none;
+    const auto pose = door_pose(frame, base);
+    const bool with_door = pose != PublishedHouse::shell;
+    if (native_capture::frame() != id) return PublishedHouse::none;
+
+    const auto add = [&](uint32_t slot, const Affine& transform) {
+        NativeSceneLiveInstance instance{first_house_mesh + slot, {1, 1, 1, 1}, {}};
+        std::copy(transform.begin(), transform.end(), instance.model);
+        instances.push_back(instance);
+        palette_offsets.push_back(UINT32_MAX);
+    };
+    instances.reserve(instances.size() + (with_door ? house_mesh_count : 2));
+    palette_offsets.reserve(palette_offsets.size() + (with_door ? house_mesh_count : 2));
+    add(0, m);
+    add(1, frame.roof.world);
+    if (with_door)
+        for (uint32_t bone = 1; bone < door_bone_count; ++bone)
+            add(bone + 1, frame.door.bones[bone]);
+    return pose;
+}
+}

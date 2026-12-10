@@ -1,0 +1,197 @@
+// Included after the resident terrain catalog in native_capture::live.
+
+struct FieldModel {
+    uint32_t key;
+    const TerrainModel* terrain;
+    bool river;
+};
+
+struct FieldRoad {
+    uint32_t key, mesh;
+};
+
+#include "live_field_map_catalog.h"
+
+namespace field_terrain {
+using native_field_grid::cell_count;
+using native_field_grid::height;
+using native_field_grid::width;
+using native_field_grid::Tiles;
+using native_field_grid::Land;
+
+constexpr std::array<std::array<float, 2>, 4> turns{{{1, 0}, {0, 1}, {-1, 0}, {0, -1}}};
+constexpr float origin = 165, spacing = 10, elevation_spacing = 15;
+constexpr float path_lift = 0.04f;
+
+struct Cell {
+    const FieldModel* model{};
+    std::array<float, 12> transform{};
+    bool operator==(const Cell&) const = default;
+};
+
+struct Patch {
+    NativeSceneLiveInstance instance;
+    size_t cell;
+};
+
+struct ChangedCell {
+    size_t index;
+    Cell previous;
+};
+
+struct Cache {
+    Tiles observed{}, decoded{};
+    Land observed_land, decoded_land;
+    bool loaded{}, valid{};
+    U changed_frame = UINT64_MAX;
+    std::array<Cell, cell_count> cells{};
+    std::vector<ChangedCell> changed;
+    std::vector<Patch> patches;
+    std::vector<size_t> rivers;
+    std::vector<Patch> roads;
+
+    bool update(U frame) {
+        if (!native_field_grid::read(frame, field_expected_acres, observed, observed_land)) return false;
+        if (loaded && observed == decoded && observed_land == decoded_land) return valid;
+        const bool had_field = valid;
+        decoded = observed;
+        decoded_land = observed_land;
+        loaded = true;
+        valid = false;
+        changed_frame = frame;
+        changed.clear();
+        patches.clear();
+        rivers.clear();
+        roads.clear();
+        for (size_t i = 0; i < cells.size(); ++i) {
+            auto& cell = cells[i];
+            const Cell previous = cell;
+            cell = {};
+            const auto& tile = decoded[i];
+            const uint32_t key = uint32_t(tile.model) << 16 | tile.variation;
+            const auto entry = std::ranges::lower_bound(field_models, key, {}, &FieldModel::key);
+            if (entry == std::end(field_models) || entry->key != key ||
+                tile.rotation >= turns.size() || tile.elevation > 3) {
+                if (decoded_land[i]) return false;
+                continue;
+            }
+            const auto [c, s] = turns[tile.rotation];
+            const float x = origin + float(i / height) * spacing, z = origin + float(i % height) * spacing;
+            cell = {entry, {c, 0, s, x, 0, 1, 0, tile.elevation * elevation_spacing, -s, 0, c, z}};
+            if (had_field && previous.model && previous != cell) changed.push_back({i, previous});
+            if (!decoded_land[i]) continue;
+            if (entry->river) rivers.push_back(i);
+            for (const auto& section : entry->terrain->sections) {
+                NativeSceneLiveInstance instance{};
+                instance.mesh = section.mesh;
+                std::ranges::copy(section.color, instance.rgba);
+                std::ranges::copy(cell.transform, instance.model);
+                patches.push_back({instance, i});
+            }
+            if (tile.road_model && tile.road_rotation < turns.size()) {
+                const uint32_t road_key = uint32_t(tile.road_model) << 16 | tile.road_variation;
+                const auto road = std::ranges::lower_bound(field_road_models, road_key, {}, &FieldRoad::key);
+                if (road != field_road_models.end() && road->key == road_key) {
+                    const auto [cosine, sine] = turns[tile.road_rotation];
+                    roads.push_back({{road->mesh, {1, 1, 1, 1},
+                                      {cosine, 0, sine, x, 0, 1, 0, cell.transform[7] + path_lift, -sine, 0, cosine, z}}, i});
+                }
+            }
+        }
+        // Batch the stable field geometry while leaving existing scene order intact.
+        const auto mesh = [](const Patch& patch) { return patch.instance.mesh; };
+        std::ranges::sort(patches, {}, mesh);
+        std::ranges::sort(roads, {}, mesh);
+        valid = true;
+        return true;
+    }
+};
+
+inline std::optional<size_t> cell_at(float x, float z, float center) {
+    if (!(x >= center && z >= center && x <= center + (width - 1) * spacing &&
+          z <= center + (height - 1) * spacing)) return std::nullopt;
+    const int col = int(std::lround((x - center) / spacing));
+    const int row = int(std::lround((z - center) / spacing));
+    if (std::abs(x - (center + col * spacing)) > 1e-3f ||
+        std::abs(z - (center + row * spacing)) > 1e-3f) return std::nullopt;
+    return size_t(col) * height + row;
+}
+
+struct Result {
+    size_t covered{}, added{}, water{}, roads{}, transitioning{};
+};
+
+inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh) {
+    static const auto tile_meshes = [] {
+        std::bitset<terrain_mesh_count> meshes;
+        for (const auto& entry : field_models)
+            for (const auto& section : entry.terrain->sections)
+                meshes.set(section.mesh);
+        return meshes;
+    }();
+    thread_local const auto cached = std::make_unique<Cache>();
+    auto& cache = *cached;
+    if (!cache.update(frame)) return {};
+    std::bitset<cell_count> covered, water, transitioning;
+    std::optional<float> river_offset;
+    bool uniform_water = true;
+    for (const auto& instance : instances) {
+        const auto& transform = instance.model;
+        if (instance.mesh == river_mesh) {
+            if (const auto i = cell_at(transform[3], transform[11], origin - spacing / 2)) {
+                water.set(*i);
+                const auto& cell = cache.cells[*i];
+                if (cell.model && cell.model->river) {
+                    const float offset = transform[7] - cell.transform[7];
+                    if (river_offset && std::abs(offset - *river_offset) > 1e-3f) uniform_water = false;
+                    river_offset = offset;
+                }
+            }
+        }
+        if (instance.mesh >= terrain_mesh_count || !tile_meshes[instance.mesh]) continue;
+        if (const auto i = cell_at(transform[3], transform[11], origin)) {
+            const auto matches = [&](const Cell& cell) {
+                return cell.model && std::ranges::find(cell.model->terrain->sections, instance.mesh, &TerrainSection::mesh)
+                                     != cell.model->terrain->sections.end() &&
+                       std::ranges::equal(cell.transform, transform, [](float a, float b) { return std::abs(a - b) <= 1e-3f; });
+            };
+            if (!matches(cache.cells[*i])) {
+                // On the edit frame, evaluated geometry can still represent the previous tile.
+                if (cache.changed_frame != frame) return {};
+                const auto old = std::ranges::lower_bound(cache.changed, *i, {}, &ChangedCell::index);
+                if (old == cache.changed.end() || old->index != *i || !matches(old->previous)) return {};
+                transitioning.set(*i);
+            }
+            covered.set(*i);
+        }
+    }
+    if ((covered & ~transitioning).none() ||
+        instances.size() + cache.patches.size() + cache.rivers.size() + cache.roads.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES)
+        return {};
+    const auto start = instances.size();
+    for (const Patch& patch : cache.patches)
+        if (!covered[patch.cell]) instances.push_back(patch.instance);
+    Result result{covered.count(), instances.size() - start, 0, 0, transitioning.count()};
+    if (river_offset && uniform_water) {
+        // A visible riverbed can still lack a placement from the live water source.
+        for (const auto i : cache.rivers) {
+            if (transitioning[i] || water[i]) continue;
+            const auto& transform = cache.cells[i].transform;
+            NativeSceneLiveInstance surface{
+                *river_mesh, {0.17f, 0.50f, 0.81f, 1},
+                {spacing, 0, 0, transform[3] - spacing / 2, 0, 1, 0, transform[7] + *river_offset,
+                 0, 0, spacing, transform[11] - spacing / 2},
+            };
+            instances.push_back(surface);
+            ++result.water;
+        }
+    }
+    for (const Patch& road : cache.roads) {
+        if (transitioning[road.cell]) continue;
+        instances.push_back(road.instance);
+        ++result.roads;
+    }
+    return result;
+}
+
+}  // namespace field_terrain

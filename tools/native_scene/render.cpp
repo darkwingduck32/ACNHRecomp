@@ -280,7 +280,18 @@ struct MeshOffsets {
     WaterSurface water;
     bool alpha_blend;
     uint32_t geometry_batch{};
+    bool front_faces_only{};
 };
+
+using TexturedVertex = std::array<float, 3>;
+
+void upload_texcoords(std::byte* destination, const Mesh& mesh) {
+    auto* uv = reinterpret_cast<TexturedVertex*>(destination);
+    for (size_t i = 0; i < mesh.texcoords.size(); ++i) {
+        const auto& coord = mesh.texcoords[i];
+        uv[i] = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
+    }
+}
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
@@ -479,7 +490,7 @@ Point normalized(Point point) {
 }
 
 using LightConstants = std::array<uint32_t, 4>;
-constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104;
+constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
 constexpr uint32_t light_offset = 112;
 
 LightConstants light_constants(const std::optional<OutdoorLighting>& lighting) {
@@ -1065,13 +1076,15 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
+        if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
         has_water_ |= mesh.water != WaterSurface::none;
 
         if (mesh.positions.size() > INT32_MAX - vertex_count || mesh.indices.size() > UINT32_MAX - index_count)
             throw std::invalid_argument("native scene geometry exceeds indexed draw limits");
         offsets_.push_back({static_cast<std::int32_t>(vertex_count), static_cast<std::uint32_t>(index_count),
                             static_cast<std::uint32_t>(mesh.indices.size()), mesh.texture, mesh.alpha_cutoff,
-                            mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend});
+                            mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend, 0,
+                            mesh.front_faces_only});
         vertex_count += mesh.positions.size();
         index_count += mesh.indices.size();
         if (needs_bounds) {
@@ -1086,7 +1099,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         }
     }
     texcoords_offset_ = vertex_count * sizeof(std::array<float, 3>);
-    skin_offset_ = texcoords_offset_ + (has_texcoords_ ? vertex_count * sizeof(std::array<float, 2>) : 0);
+    skin_offset_ = texcoords_offset_ + (has_texcoords_ ? vertex_count * sizeof(TexturedVertex) : 0);
     index_offset_ = skin_offset_ + (has_skin_ ? vertex_count * sizeof(SkinInfluence) : 0);
     const auto total = index_offset_ + index_count * sizeof(std::uint32_t);
     if (total > std::numeric_limits<std::size_t>::max())
@@ -1111,8 +1124,7 @@ void OffscreenRenderer::Impl::upload_geometry(std::span<const Mesh> meshes, VkDe
         std::memcpy(bytes + index_offset_ + first_index * sizeof(std::uint32_t), mesh.indices.data(),
                     mesh.indices.size() * sizeof(std::uint32_t));
         if (mesh.texture || mesh.foliage)
-            std::memcpy(bytes + texcoords_offset_ + first_vertex * sizeof(std::array<float, 2>), mesh.texcoords.data(),
-                        mesh.texcoords.size() * sizeof(std::array<float, 2>));
+            upload_texcoords(bytes + texcoords_offset_ + first_vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(bytes + skin_offset_ + first_vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
@@ -1554,7 +1566,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array<VkVertexInputBindingDescription, 4> bindings{{
         {0, sizeof(std::array<float, 3>), VK_VERTEX_INPUT_RATE_VERTEX},
         {1, sizeof(Instance), VK_VERTEX_INPUT_RATE_INSTANCE},
-        {2, sizeof(std::array<float, 2>), VK_VERTEX_INPUT_RATE_VERTEX},
+        {2, sizeof(TexturedVertex), VK_VERTEX_INPUT_RATE_VERTEX},
         {3, sizeof(SkinInfluence), VK_VERTEX_INPUT_RATE_VERTEX},
     }};
     const std::array<VkVertexInputAttributeDescription, 9> attributes{{
@@ -1563,7 +1575,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, model + row},
         {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, model + 2 * row},
         {4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Instance, rgba)},
-        {5, 2, VK_FORMAT_R32G32_SFLOAT, 0},
+        {5, 2, VK_FORMAT_R32G32B32_SFLOAT, 0},
         {6, 3, VK_FORMAT_R8G8B8A8_UINT, offsetof(SkinInfluence, joints)},
         {7, 3, VK_FORMAT_R8G8B8A8_UINT, offsetof(SkinInfluence, weights)},
         {8, 1, VK_FORMAT_R32_UINT, offsetof(Instance, palette_offset)},
@@ -1750,6 +1762,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     const Pipeline* active = nullptr;
     std::optional<std::uint32_t> active_texture;
     std::optional<float> active_cutoff;
+    std::optional<bool> active_front_faces_only;
     std::optional<GrassTextures> active_grass;
     std::optional<FoliageTextures> active_foliage;
     WaterSurface active_water{};
@@ -1790,6 +1803,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
+            active_front_faces_only.reset();
             active_grass.reset();
             active_foliage.reset();
         }
@@ -1819,6 +1833,12 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(float), &*cutoff);
             active_cutoff = cutoff;
+        }
+        if (offsets.alpha_cutoff && !offsets.foliage && offsets.front_faces_only != active_front_faces_only) {
+            const uint32_t front_faces_only = offsets.front_faces_only;
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, front_faces_only_offset,
+                               sizeof(front_faces_only), &front_faces_only);
+            active_front_faces_only = offsets.front_faces_only;
         }
         if (offsets.water != WaterSurface::none && offsets.water != active_water) {
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_kind_offset,
@@ -2016,7 +2036,8 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
         }
         if (mesh.alpha_cutoff) {
             const uint32_t texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
-            struct { float cutoff; uint32_t use_red; } mask{*mesh.alpha_cutoff, mesh.foliage ? 1u : 0u};
+            struct { float cutoff; uint32_t use_red, front_faces_only; }
+                mask{*mesh.alpha_cutoff, mesh.foliage ? 1u : 0u, mesh.front_faces_only ? 1u : 0u};
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                     &texture_sets_[texture], 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
@@ -2254,7 +2275,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
-            !valid_alpha_blend_mesh(mesh))
+            !valid_alpha_blend_mesh(mesh) || !valid_vertex_coverage(mesh))
             throw std::invalid_argument("unsupported streamed mesh");
         skinned |= mesh.joint_count != 0;
         const auto texture = mesh.texture ? std::optional{(resident_materials ? 0 : first_texture) + *mesh.texture} :
@@ -2270,7 +2291,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
-                           mesh.alpha_blend, batch});
+                           mesh.alpha_blend, batch, mesh.front_faces_only});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2290,7 +2311,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         texture_bytes = texture_offset(texture_bytes, texture) + texture.rgba.size();
     }
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
-    const auto uv_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 2>);
+    const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
     const auto geometry_bytes = position_bytes + uv_bytes + skin_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
     if (texture_bytes + geometry_bytes > (64ull << 20) ||
@@ -2342,8 +2363,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
                     mesh.positions.size() * sizeof(mesh.positions.front()));
         if (mesh.texture || mesh.foliage)
-            std::memcpy(data + geometry.uv_offset + vertex * sizeof(mesh.texcoords.front()), mesh.texcoords.data(),
-                        mesh.texcoords.size() * sizeof(mesh.texcoords.front()));
+            upload_texcoords(data + geometry.uv_offset + vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));

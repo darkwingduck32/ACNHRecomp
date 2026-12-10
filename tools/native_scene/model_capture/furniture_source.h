@@ -139,6 +139,26 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
     return enroll(request);
 }
 
+inline std::optional<uint32_t> hair_reference(std::string_view model, uint32_t bones, uint32_t coverage,
+                                              const std::array<float, 4>& color) {
+    if (!enabled()) return {};
+    Asset request;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
+    // Preserve the live linear RGB values in the registry without a text-to-float round trip.
+    constexpr std::string_view hex{"0123456789abcdef"};
+    for (size_t channel = 0; channel < 3; ++channel) {
+        uint32_t bits;
+        std::memcpy(&bits, &color[channel], sizeof(bits));
+        for (unsigned digit = 0; digit != 8; ++digit)
+            request.body[8 * channel + digit] = hex[(bits >> (28 - 4 * digit)) & 15];
+    }
+    request.kind = native_scene::asset_channel::Kind::hair;
+    request.bone_count = bones;
+    request.item_id = coverage;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> socks_reference(uint16_t item, uint8_t skin) {
     if (!enabled()) return {};
     Asset request;

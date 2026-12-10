@@ -12,8 +12,11 @@ layout(location = 3) in vec4 model_row_2;
 layout(location = 4) in vec4 color;
 #endif
 #if !defined(NATIVE_SCENE_SHADOW) || defined(NATIVE_SCENE_MASK_ALPHA)
-layout(location = 5) in vec2 texcoord;
+layout(location = 5) in vec3 texcoord_coverage;
 layout(location = 1) out vec2 uv;
+#ifndef NATIVE_SCENE_FOLIAGE
+layout(location = 4) out float vertex_coverage;
+#endif
 #endif
 #ifdef NATIVE_SCENE_FOLIAGE
 layout(location = 6) in float atlas_v;
@@ -78,7 +81,10 @@ void main() {
     instance_color = color;
 #endif
 #if !defined(NATIVE_SCENE_SHADOW) || defined(NATIVE_SCENE_MASK_ALPHA)
-    uv = texcoord;
+    uv = texcoord_coverage.xy;
+#ifndef NATIVE_SCENE_FOLIAGE
+    vertex_coverage = texcoord_coverage.z;
+#endif
 #endif
 #ifdef NATIVE_SCENE_FOLIAGE
     foliage_v = atlas_v;

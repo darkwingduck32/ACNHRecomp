@@ -206,6 +206,7 @@ private:
         const auto& asset = request.asset;
         const bool equipment = asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
@@ -221,7 +222,8 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
+        if (equipment || asset.kind == asset_channel::Kind::hair ||
+            (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }

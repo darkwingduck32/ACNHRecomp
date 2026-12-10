@@ -81,6 +81,8 @@ class Mesh:
     foliage: FoliageTextures | None = None
     water: WaterSurface | None = None
     alpha_blend: bool = False
+    vertex_coverage: Sequence[float] = ()
+    front_faces_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,14 @@ def write_snapshot(path: Path, scene: Scene) -> None:
     if any(scene.textures[sprite.texture].bc5_signed for sprite in scene.sprites):
         raise ValueError('signed BC5 is only supported for grass normals')
     alpha_blend_meshes = [i for i, mesh in enumerate(scene.meshes) if mesh.alpha_blend]
+    coverage_meshes = {}
+    for i, mesh in enumerate(scene.meshes):
+        if not mesh.vertex_coverage and not mesh.front_faces_only:
+            continue
+        if (mesh.texture is None or mesh.alpha_cutoff is None or len(mesh.vertex_coverage) != len(mesh.positions) or
+                any(not 0 <= value <= 4 for value in mesh.vertex_coverage)):
+            raise ValueError('invalid vertex coverage mesh')
+        coverage_meshes[i] = float_bytes(mesh.vertex_coverage, len(mesh.positions), 'vertex coverage')
     for i in alpha_blend_meshes:
         mesh = scene.meshes[i]
         if (mesh.texture is None or mesh.alpha_cutoff is not None or mesh.grass is not None or
@@ -189,7 +199,7 @@ def write_snapshot(path: Path, scene: Scene) -> None:
         if (not isinstance(material, WaterSurface) or mesh.texture is not None or mesh.alpha_cutoff is not None or
                 mesh.grass is not None or mesh.foliage is not None or mesh.joint_count):
             raise ValueError('invalid water surface mesh layout')
-    has_normals = bool(water_meshes or alpha_blend_meshes) or any(
+    has_normals = bool(water_meshes or alpha_blend_meshes or coverage_meshes) or any(
         mesh.grass and mesh.grass.normal is not None for mesh in scene.meshes) or any(
         texture.bc5_signed for texture in scene.textures)
     has_foliage = has_normals or any(mesh.foliage is not None for mesh in scene.meshes) or any(
@@ -251,10 +261,12 @@ def write_snapshot(path: Path, scene: Scene) -> None:
         size += 4 + sum((12 if has_materials else 8) + len(texture.rgba) for texture in scene.textures)
     if has_pose_fields:
         size += 4 + palette_count * 48
-    if water_meshes or alpha_blend_meshes:
+    if water_meshes or alpha_blend_meshes or coverage_meshes:
         size += 4 + len(water_meshes) * 8
-    if alpha_blend_meshes:
+    if alpha_blend_meshes or coverage_meshes:
         size += 4 + len(alpha_blend_meshes) * 4
+    if coverage_meshes:
+        size += 4 + sum(8 + len(data) for data in coverage_meshes.values())
     if size > 512 << 20:
         raise ValueError('invalid file size')
 
@@ -262,7 +274,9 @@ def write_snapshot(path: Path, scene: Scene) -> None:
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=path.name + '.', delete=False) as stream:
             temporary = Path(stream.name)
-            if alpha_blend_meshes:
+            if coverage_meshes:
+                version = b'NXSC'
+            elif alpha_blend_meshes:
                 version = b'NXSB'
             elif water_meshes:
                 version = b'NXSA'
@@ -389,14 +403,19 @@ def write_snapshot(path: Path, scene: Scene) -> None:
                 if has_foliage:
                     stream.write(pack('<f', -2 if foliage_v is None else foliage_v))
             stream.write(sprite_bytes)
-            if water_meshes or alpha_blend_meshes:
+            if water_meshes or alpha_blend_meshes or coverage_meshes:
                 stream.write(pack('<I', len(water_meshes)))
                 for index, material in water_meshes:
                     stream.write(pack('<2I', index, material))
-            if alpha_blend_meshes:
+            if alpha_blend_meshes or coverage_meshes:
                 stream.write(pack('<I', len(alpha_blend_meshes)))
                 for index in alpha_blend_meshes:
                     stream.write(pack('<I', index))
+            if coverage_meshes:
+                stream.write(pack('<I', len(coverage_meshes)))
+                for index, data in coverage_meshes.items():
+                    stream.write(pack('<II', index, scene.meshes[index].front_faces_only))
+                    stream.write(data)
         temporary.replace(path)
     finally:
         if temporary is not None:

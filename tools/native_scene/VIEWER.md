@@ -40,6 +40,8 @@ Use `--stream-clothing` when creating the player bootstrap to omit its worn mesh
 
 The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.
 
+The live hair slot reports the evaluated hair model, bone transforms, base color and hat coverage mask. The worker loads the matching hairstyle from the game archives. The viewer interpolates its authored vertex coverage on the animated mesh and applies the same front-face cutout in color and shadows. Styles with a separate scalp material still need support.
+
 ## Live island layout
 
 The minimap uses the current field grid and exterior acre IDs. Changes to terrain, roads or exterior acreage get a new map revision. The viewer composes the atlas from the supplied revision and local game assets on its worker, then caches it by layout and source contents. A frame can display only its own revision. Shoreline placement uses the exterior acre IDs because tile and road edits do not change which coastal archives are placed.

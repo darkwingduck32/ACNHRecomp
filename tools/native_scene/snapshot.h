@@ -118,7 +118,17 @@ struct Mesh {
     std::optional<FoliageTextures> foliage;
     WaterSurface water{};
     bool alpha_blend{};
+    std::vector<float> vertex_coverage;
+    bool front_faces_only{};
 };
+
+inline bool valid_vertex_coverage(const Mesh& mesh) {
+    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only;
+    if (!mesh.texture || !mesh.alpha_cutoff || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
+    for (float value : mesh.vertex_coverage)
+        if (!(value >= 0 && value <= 4)) return false;
+    return true;
+}
 
 inline bool valid_alpha_blend_mesh(const Mesh& mesh) {
     return !mesh.alpha_blend || (mesh.texture && !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage &&

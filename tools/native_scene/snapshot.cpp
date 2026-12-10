@@ -76,7 +76,8 @@ bool valid_extent(uint32_t width, uint32_t height) {
 Scene load_snapshot(const std::filesystem::path& path) {
     SnapshotReader input(path);
     const auto version = input.read<std::array<char, 4>>();
-    const bool has_alpha_blend = version == std::array{'N', 'X', 'S', 'B'};
+    const bool has_coverage = version == std::array{'N', 'X', 'S', 'C'};
+    const bool has_alpha_blend = has_coverage || version == std::array{'N', 'X', 'S', 'B'};
     const bool has_water = has_alpha_blend || version == std::array{'N', 'X', 'S', 'A'};
     const bool has_normals = has_water || version == std::array{'N', 'X', 'S', '9'};
     const bool has_foliage = has_normals || version == std::array{'N', 'X', 'S', '8'};
@@ -280,7 +281,7 @@ Scene load_snapshot(const std::filesystem::path& path) {
     }
     if (has_alpha_blend) {
         const auto count = input.read<uint32_t>();
-        if (!count || count > mesh_count) invalid("alpha-blended material count");
+        if ((!count && !has_coverage) || count > mesh_count) invalid("alpha-blended material count");
         input.require(uint64_t{count} * 4);
         uint32_t first_unused = 0;
         for (uint32_t i = 0; i < count; ++i) {
@@ -289,6 +290,25 @@ Scene load_snapshot(const std::filesystem::path& path) {
             auto& mesh = scene.meshes[index];
             mesh.alpha_blend = true;
             if (!valid_alpha_blend_mesh(mesh)) invalid("alpha-blended mesh layout");
+            first_unused = index + 1;
+        }
+    }
+    if (has_coverage) {
+        const auto count = input.read<uint32_t>();
+        if (!count || count > mesh_count) invalid("vertex coverage mesh count");
+        uint32_t first_unused = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto index = input.read<uint32_t>();
+            const auto flags = input.read<uint32_t>();
+            if (index < first_unused || index >= mesh_count || flags > 1) invalid("vertex coverage mesh reference");
+            auto& mesh = scene.meshes[index];
+            if (!mesh.texture || !mesh.alpha_cutoff) invalid("vertex coverage requires a masked color material");
+            input.require(uint64_t{mesh.positions.size()} * sizeof(float));
+            mesh.vertex_coverage.resize(mesh.positions.size());
+            input.read(mesh.vertex_coverage.data(), mesh.vertex_coverage.size());
+            if (!std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0 && value <= 4; }))
+                invalid("vertex coverage range");
+            mesh.front_faces_only = flags != 0;
             first_unused = index + 1;
         }
     }

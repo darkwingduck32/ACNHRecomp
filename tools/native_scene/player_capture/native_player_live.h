@@ -253,6 +253,8 @@ inline void observe(U frame, uint32_t part, const Owner& owner, U model, U base)
 
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
 inline void observe_clothing_root(U frame, U assembly, U base, U type);
+inline void observe_hair_root(U frame, U component, U body, U assembly, U base);
+inline constexpr U hair_slot = 0xbe10, hair_type = 0x4984be8;
 #endif
 
 inline void observe_root(U component, U body, U assembly, U base) {
@@ -262,6 +264,7 @@ inline void observe_root(U component, U body, U assembly, U base) {
     const U type = value_at<U>(value_at<U>(component, 0x48)) - base;
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     observe_clothing_root(frame, assembly, base, type);
+    if (type == hair_type) observe_hair_root(frame, component, body, assembly, base);
 #endif
     for (uint32_t part = 0; part < part_count; ++part) {
         const auto& spec = actor_parts[part];
@@ -332,6 +335,24 @@ struct EquipmentLane {
 
 inline std::array<std::array<EquipmentLane, equipped_slots.size()>, 3> equipped_poses;
 
+inline bool read_equipment_bones(EquipmentPose& pose, U model) {
+    const U skeleton = value_at<U>(model, 0x110);
+    pose.count = value_at<uint16_t>(skeleton, 0x50);
+    if (!pose.count || pose.count > pose.world.size()) return false;
+    std::array<std::array<float, 16>, 46> columns{};
+    if (!read_metadata(columns.data(), value_at<U>(skeleton, 0x20), pose.count * sizeof(columns.front()))) return false;
+    for (uint16_t bone = 0; bone < pose.count; ++bone) {
+        const auto& source = columns[bone];
+        if (source[3] != 0 || source[7] != 0 || source[11] != 0 || (source[15] != 0 && source[15] != 1)) return false;
+        auto& matrix = pose.world[bone];
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 4; ++col)
+                matrix[4 * row + col] = source[4 * col + row];
+        if (!finite(matrix)) return false;
+    }
+    return true;
+}
+
 inline std::pair<U, uint32_t> equipped_item(U base, const EquippedSlot& slot) {
     const auto [table, resident, handle] = resident_zero(base);
     const U component = value_at<U>(resident, 0x60);
@@ -352,27 +373,14 @@ inline void observe_streamed_equipment(U frame, U model, U base, std::string_vie
     if (!item) return;
     const PartSpec spec{.name = name, .type = type, .slot = slot.offset, .item_id = item};
     const auto owner = owner_for(base, spec);
-    const U skeleton = value_at<U>(model, 0x110);
     EquipmentPose fresh{};
     fresh.frame = frame;
     fresh.model = model;
     fresh.type = type;
     fresh.item = item;
-    fresh.count = value_at<uint16_t>(skeleton, 0x50);
     fresh.owner = owner;
     if (!owner.assembly || select_model(owner.assembly, name, model) != model ||
-        !fresh.count || fresh.count > fresh.world.size()) return;
-    std::array<std::array<float, 16>, 46> columns{};
-    if (!read_metadata(columns.data(), value_at<U>(skeleton, 0x20), fresh.count * sizeof(columns.front()))) return;
-    for (uint16_t bone = 0; bone < fresh.count; ++bone) {
-        const auto& source = columns[bone];
-        if (source[3] != 0 || source[7] != 0 || source[11] != 0 || (source[15] != 0 && source[15] != 1)) return;
-        auto& matrix = fresh.world[bone];
-        for (size_t row = 0; row < 3; ++row)
-            for (size_t col = 0; col < 4; ++col)
-                matrix[4 * row + col] = source[4 * col + row];
-        if (!finite(matrix)) return;
-    }
+        !read_equipment_bones(fresh, model)) return;
     if (native_capture::frame() != frame || owner_for(base, spec) != owner) return;
     std::lock_guard guard(poses_lock);
     auto& lane = equipped_poses[frame % equipped_poses.size()][index];
@@ -460,6 +468,109 @@ inline void append_socks(U frame, U base, const Pose& body, const NativeSceneLiv
     part.mesh = *reference;
     instances.push_back(part);
     offsets.push_back(palette);
+}
+
+struct HairPose {
+    EquipmentPose equipment;
+    std::array<float, 4> color{};
+    uint32_t coverage{};
+    bool operator==(const HairPose&) const = default;
+};
+
+struct HairFrame {
+    U conflict = UINT64_MAX;
+    HairPose pose{};
+};
+
+inline std::array<HairFrame, 3> hair_frames;
+
+inline bool hair_parameter(U model, U selector, std::string_view expected, std::array<float, 4>& result) {
+    using native_face_binding_probe::header_name;
+    using native_face_binding_probe::name;
+    const auto material_index = uint16_t(selector >> 16), parameter_index = uint16_t(selector >> 32);
+    if (material_index >= value_at<uint16_t>(value_at<U>(model, 0xd8), 108)) return false;
+    const U material = value_at<U>(model, 0x120) + U(material_index) * 0x80;
+    U header = 0;
+    std::array<char, 32> label{};
+    if (!header_name(label, material, header) || std::string_view(label.data()) != "mHair") return false;
+    const U dictionary = value_at<U>(header, 0x58), parameters = value_at<U>(header, 0x50);
+    if (parameter_index >= value_at<uint32_t>(dictionary, 4) ||
+        !name(label, value_at<U>(dictionary, 32 + U(parameter_index) * 16)) ||
+        std::string_view(label.data()) != expected) return false;
+    const U parameter = parameters + U(parameter_index) * 32;
+    if (value_at<uint8_t>(parameter, 16) != 0x0f || value_at<uint8_t>(parameter, 17) != sizeof(result)) return false;
+    const U data = value_at<U>(material, 0x48);
+    const uint16_t offset = value_at<uint16_t>(parameter, 18);
+    return data && read_metadata(result.data(), data + offset, sizeof(result));
+}
+
+inline void observe_hair_root(U frame, U component, U body, U assembly, U base) {
+    if (!clothing_enabled()) return;
+    const auto [table, resident, handle] = resident_zero(base);
+    const U player = value_at<U>(resident, 0x60);
+    if (!player) return;
+    const auto equipped = equipment_handle(player, hair_slot);
+    const U actor = live_actor(table, equipped);
+    if (!actor || value_at<U>(actor, 0x60) != component || value_at<U>(actor, 0x68) != body ||
+        value_at<U>(component, 0x1150) != assembly) return;
+
+    const U slots = value_at<U>(component, 0x1180);
+    const U color = value_at<U>(slots), coverage = value_at<U>(slots, 5 * sizeof(U));
+    const uint16_t leaf = static_cast<uint16_t>(color);
+    const auto count = value_at<int32_t>(assembly, 0x30);
+    if (leaf != static_cast<uint16_t>(coverage) || count <= leaf || count > 32) return;
+    const U model = value_at<U>(value_at<U>(value_at<U>(assembly, 0x38), U(leaf) * sizeof(U)));
+    const auto model_label = model_name(model);
+    if (!model_label.view().starts_with("PlayerHair")) return;
+    HairPose fresh;
+    fresh.equipment.frame = frame;
+    fresh.equipment.model = model;
+    fresh.equipment.owner = {resident, actor, component, body, assembly, handle, equipped};
+    std::array<float, 4> mask{};
+    if (!hair_parameter(model, color, "const_color0", fresh.color) ||
+        !hair_parameter(model, coverage, "material_normal_scale_mask", mask) ||
+        !std::ranges::all_of(fresh.color, [](float value) { return value >= 0 && value <= 1; }) ||
+        fresh.color[3] != 1 || !read_equipment_bones(fresh.equipment, model)) return;
+    for (size_t i = 0; i < mask.size(); ++i) {
+        if (mask[i] != 0 && mask[i] != 1) return;
+        if (mask[i] == 1) fresh.coverage |= 1u << i;
+    }
+    if (native_capture::frame() != frame || equipment_handle(player, hair_slot) != equipped) return;
+    std::lock_guard guard(poses_lock);
+    auto& lane = hair_frames[frame % hair_frames.size()];
+    if (lane.pose.equipment.frame > frame) return;
+    if (lane.pose.equipment.frame == frame && lane.pose != fresh) {
+        lane.conflict = frame;
+        return;
+    }
+    lane.pose = fresh;
+}
+
+inline void append_hair(U frame, U base, const Owner& resident, std::vector<NativeSceneLiveInstance>& instances,
+                        std::vector<uint32_t>& offsets, std::vector<NativeSceneLiveBone>& bones) {
+    if (!clothing_enabled() || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return;
+    HairFrame lane;
+    {
+        std::lock_guard guard(poses_lock);
+        lane = hair_frames[frame % hair_frames.size()];
+    }
+    const auto& [pose, color, coverage] = lane.pose;
+    if (pose.frame != frame || lane.conflict == frame || !coverage || pose.count > UINT32_MAX - bones.size() ||
+        pose.owner.resident != resident.resident || pose.owner.resident_handle != resident.resident_handle) return;
+    const auto [table, current, handle] = resident_zero(base);
+    if (current != resident.resident || handle != resident.resident_handle ||
+        equipment_handle(resident.component, hair_slot) != pose.owner.actor_handle ||
+        live_actor(table, pose.owner.actor_handle) != pose.owner.actor) return;
+    const auto name = model_name(pose.model);
+    if (select_model(pose.owner.assembly, name.view()) != pose.model) return;
+    const auto reference = native_furniture_source::hair_reference(name.view(), pose.count, coverage, color);
+    if (!reference) return;
+    NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
+    std::ranges::copy(identity, instance.model);
+    instances.push_back(instance);
+    offsets.push_back(static_cast<uint32_t>(bones.size()));
+    for (size_t bone = 0; bone < pose.count; ++bone)
+        std::ranges::copy(pose.world[bone], bones.emplace_back().model);
 }
 #endif
 
@@ -580,6 +691,7 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     append_equipment(frame_id, base, instances, palette_offsets, bones);
     append_socks(frame_id, base, copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
+    append_hair(frame_id, base, copied.parts[0].owner, instances, palette_offsets, bones);
 #ifdef NX_PLAYER_CATALOG_STREAM_FACES
     append_faces(copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
 #endif

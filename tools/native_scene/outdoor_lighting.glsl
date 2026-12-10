@@ -7,6 +7,7 @@ layout(push_constant) uniform Material {
     layout(offset = 96) float alpha_cutoff;
     layout(offset = 100) uint water_kind;
     layout(offset = 104) float water_phase;
+    layout(offset = 108) uint front_faces_only;
     layout(offset = 112) uvec4 lights;
 } material;
 

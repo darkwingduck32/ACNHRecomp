@@ -511,7 +511,7 @@ void test_streamed_rigid_geometry() {
     native_scene::Scene asset;
     asset.meshes = {triangle};
     asset.textures = {new_texture};
-    const auto first = renderer.register_rigid_asset(asset);
+    const auto first = renderer.register_asset(asset);
     require(first == 1, "streaming changed the bootstrap mesh ID");
     const auto streamed = place(first, {255, 255, 255, 255}, .45f, .4f);
     const auto combined = renderer.render(identity, std::array{original, streamed});
@@ -521,6 +521,19 @@ void test_streamed_rigid_geometry() {
             "streaming altered previously resident assets");
     require(renderer.render(identity, std::array{streamed, original}).rgba == combined.rgba,
             "re-entering the scene changed the cached furniture");
+
+    asset.meshes.front().joint_count = 1;
+    asset.meshes.front().skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    asset.textures = {Texture{1, 1, {0, 0, 255, 255}}};
+    auto animated = place(renderer.register_asset(asset), {255, 255, 255, 255}, 0, .3f);
+    animated.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> first_pose{place(0, red, -.45f, 0).model};
+    const std::array<native_scene::BoneMatrix, 1> moved_pose{place(0, red, .45f, 0).model};
+    const auto left = renderer.render(identity, std::array{animated, original, streamed}, {}, first_pose);
+    const auto right = renderer.render(identity, std::array{animated, original, streamed}, {}, moved_pose);
+    require(pixel(left, 35, 45) == blue && pixel(left, 93, 45) == green &&
+            pixel(right, 35, 45) == red && pixel(right, 93, 45) == blue,
+            "streamed animation did not apply the current palette across geometry batches");
 }
 
 void test_viewer_status_cards() {

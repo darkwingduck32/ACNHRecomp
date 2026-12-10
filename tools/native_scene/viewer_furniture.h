@@ -44,7 +44,7 @@ public:
         if (!result.scene) return;
         uint32_t first = 0;
         try {
-            first = renderer.register_rigid_asset(*result.scene);
+            first = renderer.register_asset(*result.scene);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                       << " " << error.what() << std::endl;
@@ -53,7 +53,7 @@ public:
         if (first != meshes.size()) throw std::logic_error("live furniture mesh IDs are misaligned");
         const auto uses = mesh_uses(result.scene->meshes);
         meshes.insert(meshes.end(), uses.begin(), uses.end());
-        resident_[result.index] = {first, static_cast<uint32_t>(uses.size())};
+        resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose)};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -78,10 +78,34 @@ public:
                 continue;
             }
             const auto id = item.mesh & ~asset_channel::dynamic_bit;
-            if (id >= asset_channel::capacity || palette != UINT32_MAX || foliage != no_foliage)
-                throw std::invalid_argument("invalid live furniture instance");
-            const auto [first, count] = resident_[id];
+            if (id >= asset_channel::capacity || foliage != no_foliage)
+                throw std::invalid_argument("invalid live asset instance");
+            const auto& [first, count, pose] = resident_[id];
             if (!count || count > remaining) continue;
+            uint32_t palette_start = UINT32_MAX;
+            if (pose) {
+                if (palette >= frame.bone_palette.size() || pose->source_bones > frame.bone_palette.size() - palette)
+                    throw std::invalid_argument("invalid live tool pose");
+                if (pose->attachment >= 0) {
+                    std::ranges::copy(frame.bone_palette[palette + pose->attachment].model, item.model);
+                } else {
+                    if (frame.bone_palette.size() + pose->binds.size() > frame_stream::max_bones) continue;
+                    palette_start = static_cast<uint32_t>(frame.bone_palette.size());
+                    for (const auto& bind : pose->binds) {
+                        const auto world = frame.bone_palette[palette + bind.bone];
+                        auto& transformed = frame.bone_palette.emplace_back();
+                        for (size_t row = 0; row < 3; ++row)
+                            for (size_t col = 0; col < 4; ++col) {
+                                double value = col == 3 ? world.model[4 * row + 3] : 0;
+                                for (size_t term = 0; term < 3; ++term)
+                                    value += double(world.model[4 * row + term]) * bind.inverse[4 * term + col];
+                                transformed.model[4 * row + col] = static_cast<float>(value);
+                            }
+                    }
+                }
+            } else if (palette != UINT32_MAX) {
+                throw std::invalid_argument("rigid live furniture supplied a bone palette");
+            }
             remaining -= count;
             if (!last_placement_[id] || frame.id > last_placement_[id] + 30) {
                 std::cout << "live asset " << (last_placement_[id] ? "reused" : "placed") << " id=" << id
@@ -91,7 +115,7 @@ public:
             for (uint32_t offset = 0; offset < count; ++offset) {
                 item.mesh = first + offset;
                 instances_.push_back(item);
-                palettes_.push_back(UINT32_MAX);
+                palettes_.push_back(palette_start);
                 foliage_.push_back(no_foliage);
             }
         }
@@ -101,14 +125,47 @@ public:
     }
 
 private:
+    struct Bind {
+        uint32_t bone;
+        BoneMatrix inverse;
+    };
+    struct Pose {
+        uint32_t source_bones;
+        int32_t attachment;
+        std::vector<Bind> binds;
+    };
     struct Result {
         uint32_t index{};
         asset_channel::Asset asset;
         std::optional<Scene> scene;
+        std::optional<Pose> pose;
     };
-    struct Range { uint32_t first{}, count{}; };
+    struct Range {
+        uint32_t first{}, count{};
+        std::optional<Pose> pose;
+    };
 
-    Scene fetch(const Result& request, std::stop_token stop) const {
+    static Pose tool_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
+        static_assert(sizeof(Bind) == 52);
+        std::ifstream input(path, std::ios::binary);
+        uint32_t count{};
+        int32_t attachment{};
+        if (!input.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
+            !input.read(reinterpret_cast<char*>(&attachment), sizeof(attachment)) ||
+            scene.meshes.size() != 1 || count != scene.meshes.front().joint_count ||
+            (count && attachment != -1) || (!count && (attachment < 0 || uint32_t(attachment) >= source_bones)))
+            throw std::invalid_argument("invalid cached held tool skeleton");
+        Pose result{source_bones, attachment, std::vector<Bind>(count)};
+        for (auto& bind : result.binds)
+            if (!input.read(reinterpret_cast<char*>(&bind), sizeof(bind)) || bind.bone >= source_bones ||
+                !finite_frame_values(bind.inverse))
+                throw std::invalid_argument("invalid cached held tool binding");
+        if (input.peek() != std::istream::traits_type::eof())
+            throw std::invalid_argument("trailing cached held tool data");
+        return result;
+    }
+
+    Scene fetch(Result& request, std::stop_token stop) const {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         fs::create_directories(cache_);
@@ -131,6 +188,7 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::held_tool) command += L" --tool-item " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
                    L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
                    L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
@@ -161,7 +219,10 @@ private:
         std::string digest;
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
-        return load_snapshot(cache_ / (digest + ".nxs"));
+        auto scene = load_snapshot(cache_ / (digest + ".nxs"));
+        if (asset.kind == asset_channel::Kind::held_tool)
+            request.pose = tool_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
+        return scene;
     }
 
     void decode(std::stop_token stop) {

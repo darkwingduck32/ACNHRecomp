@@ -538,7 +538,7 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
-    uint32_t register_rigid_asset(const Scene& asset);
+    uint32_t register_asset(const Scene& asset);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
     VulkanSceneImage gpu_image() const;
     std::optional<GpuRenderTiming> completed_gpu_timing() const;
@@ -577,7 +577,7 @@ private:
     void create_shadow_targets();
     void create_shadow_pipelines();
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
-    void ensure_pipeline(Pipeline& program, MaterialPass material);
+    void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
     void create_commands();
     Clock::time_point submit_commands(bool wait = true);
@@ -667,7 +667,7 @@ private:
     Buffer geometry_;
     struct GeometryBatch {
         Buffer buffer;
-        VkDeviceSize uv_offset, index_offset;
+        VkDeviceSize uv_offset, skin_offset, index_offset;
     };
     std::vector<GeometryBatch> geometry_batches_;
     std::vector<VkDescriptorPool> asset_descriptor_pools_;
@@ -1732,10 +1732,10 @@ void OffscreenRenderer::Impl::create_commands() {
     }
 }
 
-void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass material) {
+void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster) {
     if (program.handle) return;
     try {
-        create_pipeline(program, material);
+        create_pipeline(program, material, skinned, caster);
     } catch (...) {
         destroy_pipeline(program);
         program = {};
@@ -2216,9 +2216,10 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
 void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) {
     if (batch) {
         const auto& geometry = geometry_batches_[batch - 1];
-        const std::array buffers{geometry.buffer.handle, instances, geometry.buffer.handle};
-        const std::array<VkDeviceSize, 3> starts{0, 0, geometry.uv_offset};
-        vkCmdBindVertexBuffers(commands_, 0, static_cast<uint32_t>(buffers.size()), buffers.data(), starts.data());
+        const std::array buffers{geometry.buffer.handle, instances, geometry.buffer.handle, geometry.buffer.handle};
+        const std::array<VkDeviceSize, 4> starts{0, 0, geometry.uv_offset, geometry.skin_offset};
+        vkCmdBindVertexBuffers(commands_, 0, geometry.skin_offset == geometry.index_offset ? 3 : 4,
+                               buffers.data(), starts.data());
         vkCmdBindIndexBuffer(commands_, geometry.buffer.handle, geometry.index_offset, VK_INDEX_TYPE_UINT32);
         return;
     }
@@ -2228,7 +2229,7 @@ void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) 
     vkCmdBindIndexBuffer(commands_, geometry_.handle, index_offset_, VK_INDEX_TYPE_UINT32);
 }
 
-uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
+uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset) {
     if (!texture_layout_ || asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
         asset.textures.size() > UINT32_MAX - texture_images_.size())
         throw std::invalid_argument("invalid streamed asset catalog");
@@ -2239,19 +2240,23 @@ uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
     std::vector<MeshOffsets> offsets;
     std::vector<Bounds> bounds;
     uint32_t vertices = 0, indices = 0;
+    bool skinned = false;
     for (const auto& mesh : asset.meshes) {
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
-            mesh.joint_count || mesh.grass || mesh.foliage || mesh.water != WaterSurface::none ||
+            mesh.grass || mesh.foliage || mesh.water != WaterSurface::none ||
+            mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
+            !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             !mesh.texture || *mesh.texture >= asset.textures.size() ||
             mesh.texcoords.size() != mesh.positions.size() ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
             !valid_alpha_blend_mesh(mesh))
-            throw std::invalid_argument("unsupported streamed furniture mesh");
+            throw std::invalid_argument("unsupported streamed mesh");
+        skinned |= mesh.joint_count != 0;
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
-                           first_texture + *mesh.texture, mesh.alpha_cutoff, 0, {}, {}, WaterSurface::none,
+                           first_texture + *mesh.texture, mesh.alpha_cutoff, mesh.joint_count, {}, {}, WaterSurface::none,
                            mesh.alpha_blend, batch});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
@@ -2268,28 +2273,43 @@ uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
         if (texture.clamp || texture.repeat_v || texture.bc5_signed || !texture.width || !texture.height ||
             texture.width > 8192 || texture.height > 8192 ||
             texture_payload_bytes(texture) != texture.rgba.size())
-            throw std::invalid_argument("unsupported streamed furniture texture");
+            throw std::invalid_argument("unsupported streamed asset texture");
         texture_bytes = texture_offset(texture_bytes, texture) + texture.rgba.size();
     }
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 2>);
-    const auto geometry_bytes = position_bytes + uv_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
+    const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
+    const auto geometry_bytes = position_bytes + uv_bytes + skin_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
     if (texture_bytes + geometry_bytes > (64ull << 20) ||
         live_asset_bytes_ + texture_bytes + geometry_bytes > (256ull << 20))
-        throw std::length_error("streamed furniture exceeds the graphics cache budget");
+        throw std::length_error("streamed asset exceeds the graphics cache budget");
 
     // The graphics thread owns Vulkan queue submissions. The worker supplies only decoded CPU data.
     wait_for_submission();
-    if (std::ranges::any_of(offsets, &MeshOffsets::alpha_blend))
-        ensure_pipeline(alpha_blend_, MaterialPass::alpha_blend);
-    if (std::ranges::any_of(offsets, [](const auto& mesh) { return mesh.alpha_cutoff.has_value(); }))
-        ensure_pipeline(masked_, MaterialPass::masked);
-    if (options_.shadows && masked_.handle && !shadow_masked_.handle)
-        create_pipeline(shadow_masked_, MaterialPass::masked, false, true);
-    auto& geometry = geometry_batches_.emplace_back(GeometryBatch{{}, position_bytes, position_bytes + uv_bytes});
+    if (skinned && !palette_layout_) {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+        create_descriptor(bindings, palette_layout_, palette_pool_, palette_set_);
+    }
+    for (const auto& mesh : offsets) {
+        const bool skin = mesh.joint_count != 0;
+        if (mesh.alpha_blend) {
+            ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
+        } else {
+            auto& color = mesh.alpha_cutoff ? (skin ? skinned_masked_ : masked_) :
+                                            (skin ? skinned_textured_ : textured_);
+            ensure_pipeline(color, mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured, skin);
+            if (options_.shadows && (mesh.alpha_cutoff || skin)) {
+                auto& caster = mesh.alpha_cutoff ? (skin ? shadow_skinned_masked_ : shadow_masked_) : shadow_skinned_;
+                ensure_pipeline(caster, mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured, skin, true);
+            }
+        }
+    }
+    auto& geometry = geometry_batches_.emplace_back(
+        GeometryBatch{{}, position_bytes, position_bytes + uv_bytes, position_bytes + uv_bytes + skin_bytes});
     create_buffer(geometry.buffer, geometry_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     void* mapped = nullptr;
-    check(vkMapMemory(device_, geometry.buffer.memory, 0, geometry_bytes, 0, &mapped), "vkMapMemory (streamed furniture)");
+    check(vkMapMemory(device_, geometry.buffer.memory, 0, geometry_bytes, 0, &mapped), "vkMapMemory (streamed asset)");
     auto* data = static_cast<std::byte*>(mapped);
     for (size_t i = 0; i < asset.meshes.size(); ++i) {
         const auto& mesh = asset.meshes[i];
@@ -2299,12 +2319,15 @@ uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
                     mesh.positions.size() * sizeof(mesh.positions.front()));
         std::memcpy(data + geometry.uv_offset + vertex * sizeof(mesh.texcoords.front()), mesh.texcoords.data(),
                     mesh.texcoords.size() * sizeof(mesh.texcoords.front()));
+        if (mesh.joint_count)
+            std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
+                        mesh.skin.size() * sizeof(SkinInfluence));
         std::memcpy(data + geometry.index_offset + VkDeviceSize(offset.first_index) * sizeof(uint32_t),
                     mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
     }
     vkUnmapMemory(device_, geometry.buffer.memory);
 
-    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed furniture)");
+    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
     upload_textures(asset.textures, texture_bytes);
     const auto count = static_cast<uint32_t>(asset.textures.size());
     const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count};
@@ -2314,7 +2337,7 @@ uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &size;
     auto& descriptor_pool = asset_descriptor_pools_.emplace_back();
-    check(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptor_pool), "vkCreateDescriptorPool (streamed furniture)");
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptor_pool), "vkCreateDescriptorPool (streamed asset)");
     const std::vector layouts(count, texture_layout_);
     texture_sets_.resize(texture_sets_.size() + count);
     VkDescriptorSetAllocateInfo allocation{};
@@ -2323,7 +2346,7 @@ uint32_t OffscreenRenderer::Impl::register_rigid_asset(const Scene& asset) {
     allocation.descriptorSetCount = count;
     allocation.pSetLayouts = layouts.data();
     check(vkAllocateDescriptorSets(device_, &allocation, texture_sets_.data() + first_texture),
-          "vkAllocateDescriptorSets (streamed furniture)");
+          "vkAllocateDescriptorSets (streamed asset)");
     for (uint32_t i = first_texture; i < texture_sets_.size(); ++i)
         write_texture_descriptor(texture_sets_[i], 0, i, texture_sampler_);
     edge_atlases_.resize(texture_sets_.size(), false);
@@ -2358,7 +2381,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (instances.size() > UINT32_MAX ||
         instances.size() > std::numeric_limits<std::size_t>::max() / sizeof(Instance))
         throw std::invalid_argument("too many native scene instances");
-    if ((!palette.empty() && !has_skin_) || palette.size() > max_bone_matrices ||
+    if ((!palette.empty() && !palette_layout_) || palette.size() > max_bone_matrices ||
         palette.size_bytes() > properties_.limits.maxStorageBufferRange || !std::ranges::all_of(palette, finite<12>))
         throw std::invalid_argument("invalid native scene bone palette");
     if (grass && (!has_grass_ || !finite(grass->project_u) || !finite(grass->project_v) || !finite(grass->uv0) ||
@@ -2560,8 +2583,8 @@ OffscreenRenderer::OffscreenRenderer(const VulkanDeviceContext& context, std::ui
 
 OffscreenRenderer::~OffscreenRenderer() = default;
 
-std::uint32_t OffscreenRenderer::register_rigid_asset(const Scene& asset) {
-    return impl_->register_rigid_asset(asset);
+std::uint32_t OffscreenRenderer::register_asset(const Scene& asset) {
+    return impl_->register_asset(asset);
 }
 
 std::string_view OffscreenRenderer::device_name() const noexcept {

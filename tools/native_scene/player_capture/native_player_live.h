@@ -266,12 +266,116 @@ inline void observe_root(U component, U body, U assembly, U base) {
     }
 }
 
+#ifdef NX_LIVE_ASSET_TOOLS
+inline bool live_tools() {
+    static const bool requested = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_HELD_TOOLS");
+        return value && std::string_view(value) == "1" && native_furniture_source::enabled();
+    }();
+    return requested;
+}
+
+struct ToolPose {
+    U frame{};
+    U model{};
+    uint32_t item{};
+    uint16_t count{};
+    Owner owner;
+    std::array<Matrix, 46> world;
+    bool operator==(const ToolPose&) const = default;
+};
+
+inline std::array<ToolPose, 3> tool_poses;
+inline std::array<U, 3> tool_conflicts{UINT64_MAX, UINT64_MAX, UINT64_MAX};
+
+inline uint32_t held_item(U base) {
+    const auto [table, resident, handle] = resident_zero(base);
+    const U component = value_at<U>(resident, 0x60);
+    if (!component) return 0;
+    const U actor = live_actor(table, equipment_handle(component, held_tool_slot));
+    const auto item = value_at<uint32_t>(value_at<U>(actor, 0x228));
+    return item <= 0xffffu ? item : 0;
+}
+
+inline void observe_tool(U frame, U model, U base, std::string_view name) {
+    if (!live_tools() || !(name == "Main" || name.starts_with("Tool"))) return;
+    const uint32_t item = held_item(base);
+    if (!item) return;
+    const PartSpec spec{.name = name, .slot = held_tool_slot, .item_id = item};
+    const auto owner = owner_for(base, spec);
+    const U skeleton = value_at<U>(model, 0x110);
+    ToolPose fresh{};
+    fresh.frame = frame;
+    fresh.model = model;
+    fresh.item = item;
+    fresh.count = value_at<uint16_t>(skeleton, 0x50);
+    fresh.owner = owner;
+    if (!owner.assembly || select_model(owner.assembly, name, model) != model ||
+        !fresh.count || fresh.count > fresh.world.size()) return;
+    std::array<std::array<float, 16>, 46> columns{};
+    if (!read_metadata(columns.data(), value_at<U>(skeleton, 0x20), fresh.count * sizeof(columns.front()))) return;
+    for (uint16_t bone = 0; bone < fresh.count; ++bone) {
+        const auto& source = columns[bone];
+        if (source[3] != 0 || source[7] != 0 || source[11] != 0 || (source[15] != 0 && source[15] != 1)) return;
+        auto& matrix = fresh.world[bone];
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 4; ++col)
+                matrix[4 * row + col] = source[4 * col + row];
+        if (!finite(matrix)) return;
+    }
+    if (native_capture::frame() != frame || owner_for(base, spec) != owner) return;
+    std::lock_guard guard(poses_lock);
+    auto& stored = tool_poses[frame % tool_poses.size()];
+    if (stored.frame > frame) return;
+    if (stored.frame == frame && stored != fresh) {
+        tool_conflicts[frame % tool_poses.size()] = frame;
+        return;
+    }
+    stored = fresh;
+}
+
+inline void append_tool(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
+                        std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
+    if (!live_tools() || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return;
+    ToolPose pose;
+    {
+        std::lock_guard guard(poses_lock);
+        const auto lane = frame % tool_poses.size();
+        if (tool_poses[lane].frame != frame || tool_conflicts[lane] == frame) return;
+        pose = tool_poses[lane];
+    }
+    const auto name = model_name(pose.model);
+    const PartSpec spec{.name = name.view(), .slot = held_tool_slot, .item_id = pose.item};
+    if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
+        return;
+    const auto reference = native_furniture_source::tool_reference(name.view(), pose.item, pose.count);
+    if (!reference || pose.count > UINT32_MAX - bones.size()) return;
+    NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
+    std::ranges::copy(identity, instance.model);
+    instances.push_back(instance);
+    palette_offsets.push_back(static_cast<uint32_t>(bones.size()));
+    for (size_t i = 0; i < pose.count; ++i)
+        std::ranges::copy(pose.world[i], bones.emplace_back().model);
+    static const bool trace = std::getenv("NX_NATIVE_SCENE_TOOL_STREAM_TRACE") != nullptr;
+    if (trace) {
+        const auto& root = pose.world[0];
+        const auto& tip = pose.world[pose.count - 1];
+        std::fprintf(stderr, "live tool pose %llu %u %u %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                     static_cast<unsigned long long>(frame), pose.item, pose.count,
+                     root[3], root[7], root[11], tip[3], tip[7], tip[11]);
+    }
+}
+#endif
+
 inline void observe_equipment(U model, U base) {
     if (!enabled() || !model) return;
     const U frame = native_capture::frame();
     if (!native_capture::live::frame_window().contains(frame)) return;
     const auto name = model_name(model);
     if (!name.size) return;
+#ifdef NX_LIVE_ASSET_TOOLS
+    observe_tool(frame, model, base, name.view());
+#endif
     for (uint32_t part = 1; part < part_count; ++part) {
         const auto& spec = actor_parts[part];
         if ((spec.bind.empty() && spec.evaluated_rigid_bone < 0) || name.view() != spec.name) continue;
@@ -305,6 +409,9 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     for (uint32_t i = 0; i < part_count; ++i) {
         const auto& pose = copied.parts[i];
         const auto& spec = actor_parts[i];
+#ifdef NX_LIVE_ASSET_TOOLS
+        if (spec.slot == held_tool_slot && live_tools()) continue;
+#endif
         const auto owner = owner_for(base, spec);
         const U model = owner.assembly ? select_model(owner.assembly, spec.name) : 0;
         const uint32_t mask = 1u << i;
@@ -339,6 +446,9 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     instances.insert(instances.end(), prepared.begin(), prepared.begin() + count);
     palette_offsets.insert(palette_offsets.end(), offsets.begin(), offsets.begin() + count);
     bones.insert(bones.end(), palette.begin(), palette.begin() + next);
+#ifdef NX_LIVE_ASSET_TOOLS
+    append_tool(frame_id, base, instances, palette_offsets, bones);
+#endif
 #ifdef NX_PLAYER_CATALOG_MOUTH_MESH
     const auto& body_pose = copied.parts[0];
 #ifdef NX_PLAYER_CATALOG_EXPRESSION_FAMILIES

@@ -47,6 +47,26 @@ inline void opened_archive(std::string_view path) {
         opened[std::string(name)].base = true;
 }
 
+inline std::optional<uint32_t> enroll(const Asset& request) {
+    try {
+        static Registry registry(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true);
+        const auto previous = registry.size();
+        const auto id = registry.enroll(request);
+        if (registry.size() != previous)
+            std::fprintf(stderr, "live asset requested %.*s id=%u item=%u body=%.*s fabric=%.*s hashes=%016llx/%016llx\n",
+                         int(Asset::name(request.model).size()), request.model.data(), id.value() & ~native_scene::asset_channel::dynamic_bit, request.item_id,
+                         int(Asset::name(request.body).size()), request.body.data(),
+                         int(Asset::name(request.fabric).size()), request.fabric.data(),
+                         static_cast<unsigned long long>(request.body_digest),
+                         static_cast<unsigned long long>(request.fabric_digest));
+        return id;
+    } catch (const std::exception& error) {
+        static const auto reported = std::fprintf(stderr, "live asset registry: %s\n", error.what());
+        (void)reported;
+        return {};
+    }
+}
+
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
                                                std::array<uint64_t, 2> remakes) {
     if (!enabled() || !model.starts_with("Ftr") || !native_scene::asset_channel::valid_name(model)) return {};
@@ -65,23 +85,18 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     };
     if (!select(request.body, match->second.body, request.body_digest) ||
         !select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
-    try {
-        static Registry registry(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true);
-        const auto previous = registry.size();
-        const auto id = registry.enroll(request);
-        if (registry.size() != previous)
-            std::fprintf(stderr, "live furniture requested %.*s id=%u body=%.*s fabric=%.*s hashes=%016llx/%016llx\n",
-                         int(model.size()), model.data(), id.value() & ~native_scene::asset_channel::dynamic_bit,
-                         int(Asset::name(request.body).size()), request.body.data(),
-                         int(Asset::name(request.fabric).size()), request.fabric.data(),
-                         static_cast<unsigned long long>(request.body_digest),
-                         static_cast<unsigned long long>(request.fabric_digest));
-        return id;
-    } catch (const std::exception& error) {
-        static const auto reported = std::fprintf(stderr, "live furniture registry: %s\n", error.what());
-        (void)reported;
-        return {};
-    }
+    return enroll(request);
+}
+
+inline std::optional<uint32_t> tool_reference(std::string_view model, uint32_t item_id, uint32_t bones) {
+    if (!enabled() || !(model == "Main" || model.starts_with("Tool"))) return {};
+    Asset request;
+    if (!Asset::assign(request.archive, "Tool") || !Asset::assign(request.model, model)) return {};
+    request.kind = native_scene::asset_channel::Kind::held_tool;
+    request.item_id = item_id;
+    request.bone_count = bones;
+    std::lock_guard guard(lock);
+    return enroll(request);
 }
 
 }  // namespace native_furniture_source

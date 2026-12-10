@@ -253,7 +253,7 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if furniture_untiler is not None:
             command.extend(('--furniture', str(game / 'romfs'), str(session / 'furniture-cache'),
                             sys.executable, str(furniture_untiler)))
-            env['NX_NATIVE_SCENE_FURNITURE'] = '1'
+            env['NX_NATIVE_SCENE_FURNITURE'] = env['NX_NATIVE_SCENE_HELD_TOOLS'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)
@@ -267,8 +267,8 @@ def main():
     parser.add_argument('--clock', type=datetime.fromisoformat, help='Freeze the local game clock when creating the session')
     parser.add_argument('--mute', action='store_true', help='Run without audio output')
     parser.add_argument('--deadline-trace', action='store_true', help='Save source and viewer timing traces')
-    parser.add_argument('--furniture-untiler', type=Path,
-                        help='Enable on-demand rigid furniture with this local texture untiler')
+    parser.add_argument('--asset-untiler', '--furniture-untiler', dest='furniture_untiler', type=Path,
+                        help='Enable on-demand furniture and held tools with this local texture untiler')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),

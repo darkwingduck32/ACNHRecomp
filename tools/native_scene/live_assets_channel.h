@@ -13,6 +13,7 @@ namespace native_scene::asset_channel {
 // low IDs and their catalog digest retain their existing wire format.
 inline constexpr uint32_t dynamic_bit = 0x80000000u;
 inline constexpr uint32_t capacity = 512;
+enum class Kind : uint32_t { furniture, held_tool };
 
 inline bool valid_name(std::string_view name) {
     return !name.empty() && name.size() < 64 && std::ranges::all_of(name, [](char c) {
@@ -24,6 +25,8 @@ inline bool valid_name(std::string_view name) {
 struct Asset {
     std::array<char, 64> archive{}, model{}, body{}, fabric{};
     uint32_t bone_count{};
+    Kind kind{};
+    uint32_t item_id{};
     uint64_t body_digest{}, fabric_digest{};
 
     static std::string_view name(const std::array<char, 64>& field) {
@@ -38,7 +41,10 @@ struct Asset {
     }
 
     bool valid() const {
-        return valid_name(name(archive)) && valid_name(name(model)) && bone_count &&
+        const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+                                    (kind == Kind::held_tool && item_id && item_id <= 0xffffu &&
+                                     !body.front() && !fabric.front() && !body_digest && !fabric_digest);
+        return supported_kind && valid_name(name(archive)) && valid_name(name(model)) && bone_count &&
                (!body.front() || valid_name(name(body))) && (!fabric.front() || valid_name(name(fabric)));
     }
     bool operator==(const Asset&) const = default;
@@ -52,7 +58,7 @@ struct Shared {
 class Registry {
 public:
     Registry(std::wstring_view channel, bool publisher)
-        : key_(win32_channel::prefix(channel) + L".assets"), publisher_(publisher) {
+        : key_(win32_channel::prefix(channel) + L".assets-v2"), publisher_(publisher) {
         if (publisher_) {
             win32_channel::Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                                         0, sizeof(Shared), key_.c_str()));

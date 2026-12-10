@@ -33,6 +33,14 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
         if '#define NX_LIVE_FURNITURE' not in text:
             text = insert(text, '#include "native_capture.h"', f'#include "{bindings}"', after=True)
             room.write_text('#define NX_LIVE_FURNITURE 1\n' + text, encoding='utf-8')
+    player_headers = re.findall(r'#include "([^"\n]*native_player_live\.h)"', evaluator)
+    adapters = set(source.glob('*/native_player_live.h')) | {Path(path) for path in player_headers}
+    for player in sorted(adapters):
+        if not player.resolve().is_relative_to(ROOT / 'private'):
+            raise ValueError('expected a private copy of the player header')
+        text = player.read_text(encoding='utf-8')
+        if '#define NX_LIVE_ASSET_TOOLS' not in text:
+            player.write_text(f'#define NX_LIVE_ASSET_TOOLS 1\n#include "{header}"\n' + text, encoding='utf-8')
     target = source / 'hle_fs.cpp'
     base = Path(mapping.get('hle_fs.cpp', filesystem))
     text = rebase_includes(base.read_text(encoding='utf-8'), base.parent)

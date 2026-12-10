@@ -4,11 +4,14 @@ from dataclasses import replace
 from hashlib import file_digest, sha256
 import json
 from pathlib import Path
+from struct import pack
 import re
 
 from tools.maxwell.bntx import find_textures
 
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
+from .player_capture.equipment_assets import load_held_tool_asset
+from .player_capture.item_asset import item_asset_name
 from .snapshot import Instance, Scene, write_snapshot
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
@@ -92,12 +95,48 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     return scene_path
 
 
+def decode_held_tool(romfs, untiler, cache, model, bones, item):
+    archive = item_asset_name(romfs, item)
+    if not archive.startswith('Tool') or not MODEL_NAME.fullmatch(archive):
+        raise ValueError('expected an authored held tool')
+    directory = (romfs / 'Model').resolve()
+    paths = [(directory / (name + SUFFIX)).resolve() for name in (archive, archive+'ReBody0')]
+    digest = sha256(b'ACNH held tool v1\0' + repr((archive, model, bones, item)).encode('ascii'))
+    for path in paths:
+        if path.parent != directory:
+            raise ValueError('held tool archive is outside the local Model directory')
+        if path.is_file():
+            with path.open('rb') as source:
+                digest.update(file_digest(source, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    scene_path = cache / (digest.hexdigest()+'.nxs')
+    pose_path = scene_path.with_suffix('.pose')
+    if scene_path.is_file() and pose_path.is_file():
+        print(f'live tool disk hit {model} item={item}', flush=True)
+        return scene_path
+    tool = load_held_tool_asset(romfs, untiler, item)
+    if (tool.model, tool.bones) != (model, bones):
+        raise ValueError('authored held tool differs from the evaluated model or skeleton')
+    joints = len(tool.bindings)
+    palette = (IDENTITY[:12],) * joints
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0 if joints else None)
+    scene = Scene(1, 1, IDENTITY, (tool.mesh,), (instance,), (tool.texture,), bone_palette=palette)
+    write_snapshot(scene_path, scene)
+    with pose_path.open('wb') as output:
+        output.write(pack('<Ii', joints, tool.attachment))
+        for bone, inverse in tool.bindings:
+            output.write(pack('<I12f', bone, *inverse))
+    print(f'live tool decoded {model} item={item} archive={archive} joints={joints}', flush=True)
+    return scene_path
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--romfs', type=Path, required=True)
     parser.add_argument('--untiler', type=Path, required=True)
     parser.add_argument('--cache', type=Path, required=True)
     parser.add_argument('--result', type=Path, required=True)
+    parser.add_argument('--tool-item', type=int)
     parser.add_argument('archive')
     parser.add_argument('model')
     parser.add_argument('body')
@@ -107,9 +146,12 @@ def main():
     parser.add_argument('fabric_digest', type=int)
     args = parser.parse_args()
     try:
-        scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
-                            args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '', args.bones,
-                            args.body_digest, args.fabric_digest)
+        if args.tool_item:
+            scene_path = decode_held_tool(args.romfs, args.untiler, args.cache, args.model, args.bones, args.tool_item)
+        else:
+            scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
+                                args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '',
+                                args.bones, args.body_digest, args.fabric_digest)
         args.result.write_text(scene_path.stem + '\n', encoding='ascii')
     except (OSError, ValueError) as error:
         parser.exit(1, f'live asset rejected {args.model}: {error}\n')

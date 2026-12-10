@@ -15,6 +15,7 @@ from .player_capture.equipment_assets import MATERIAL, load_held_tool_asset, loa
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .snapshot import Instance, Scene, write_snapshot
+from .terrain_material.stream_road import decode as decode_road
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
@@ -154,6 +155,7 @@ def main():
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
     parser.add_argument('--face', type=int)
+    parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
     parser.add_argument('archive')
     parser.add_argument('model')
@@ -169,6 +171,8 @@ def main():
         elif args.face is not None:
             scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
                                      args.body_digest, args.fabric_digest)
+        elif args.road is not None:
+            scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, args.item)
         else:

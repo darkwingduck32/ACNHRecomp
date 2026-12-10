@@ -14,7 +14,7 @@ from ..tree_capture.canopy import _untile_base
 FAMILIES = ('Brick', 'DarkSoil', 'FanPattern', 'Sand', 'Soil', 'Stone', 'Tile', 'Wood')
 
 
-def append_roads(scene, romfs, untiler):
+def append_roads(scene, romfs, untiler, *, selected=None):
     from PIL import Image
 
     model_root = romfs / 'Model'
@@ -22,8 +22,12 @@ def append_roads(scene, romfs, untiler):
     maps = {texture.name: texture for texture in find_textures(str(shared))}
     selectors = read_unit_models((romfs / 'Bcsv/FieldLandMakingUnitModelParam.bcsv').read_bytes())
     keys = {name: selector for selector, name in selectors.items() if name.startswith('Road')}
+    if selected is not None:
+        keys = {name: selector for name, selector in keys.items() if selector in {key >> 16 for key in selected}}
     meshes, textures, entries = list(scene.meshes), list(scene.textures), {}
     for family in FAMILIES:
+        if selected is not None and not any(name.startswith(f'Road{family}') for name in keys):
+            continue
         archive = model_root / f'FldUnitRoad{family}.Nin_NX_NVN.zs'
         material = f'mRoad{family}'
         color = material + '_Alb'
@@ -51,6 +55,9 @@ def append_roads(scene, romfs, untiler):
             selector = keys.get(family_name)
             if selector is None or not variation.isdecimal():
                 continue
+            key = selector << 16 | int(variation)
+            if selected is not None and key not in selected:
+                continue
             sections = [section for section in asset.sections(name) if section.material == material]
             if len(sections) != 1 or sections[0].mesh_count != 1:
                 raise ValueError(f'expected one authored road surface for {name}')
@@ -58,7 +65,6 @@ def append_roads(scene, romfs, untiler):
             geometry = asset.decode(name, shape, 0, with_texcoords=True)
             if any(reference not in geometry.texture_names for reference in texture_names):
                 raise ValueError(f'the authored material maps differ for {name}')
-            key = selector << 16 | int(variation)
             if key in entries:
                 raise ValueError(f'duplicate authored path selector {key:#x}')
             entries[key] = dict(mesh=len(meshes), name=name, family=family, texture=texture_names, shape=shape)

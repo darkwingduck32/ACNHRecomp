@@ -115,6 +115,25 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
     return enroll(request);
 }
 
+inline bool stream_roads() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_ROADS");
+        return setting && std::string_view(setting) == "1" && enabled();
+    }();
+    return requested;
+}
+
+inline std::optional<uint32_t> road_reference(uint32_t key) {
+    Asset request;
+    Asset::assign(request.archive, "FldUnitRoad");
+    Asset::assign(request.model, "Road");
+    request.kind = native_scene::asset_channel::Kind::road;
+    request.bone_count = 1;
+    request.item_id = key;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> house_reference(std::string_view name, uint32_t attachment, uint32_t bones) {
     if (!enabled()) return {};
     Asset request;

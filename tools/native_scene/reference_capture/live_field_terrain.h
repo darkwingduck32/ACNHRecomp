@@ -49,6 +49,9 @@ struct Cache {
     std::vector<Patch> patches;
     std::vector<size_t> rivers;
     std::vector<Patch> roads;
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    std::map<uint32_t, uint32_t> streamed_roads;
+#endif
 
     bool update(U frame) {
         if (!native_field_grid::read(frame, field_expected_acres, observed, observed_land)) return false;
@@ -90,10 +93,24 @@ struct Cache {
             }
             if (tile.road_model && tile.road_rotation < turns.size()) {
                 const uint32_t road_key = uint32_t(tile.road_model) << 16 | tile.road_variation;
-                const auto road = std::ranges::lower_bound(field_road_models, road_key, {}, &FieldRoad::key);
-                if (road != field_road_models.end() && road->key == road_key) {
+                std::optional<uint32_t> mesh;
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+                if (native_furniture_source::stream_roads()) {
+                    const auto found = streamed_roads.find(road_key);
+                    if (found != streamed_roads.end()) mesh = found->second;
+                    else if (auto reference = native_furniture_source::road_reference(road_key)) {
+                        streamed_roads.emplace(road_key, *reference);
+                        mesh = reference;
+                    }
+                } else
+#endif
+                {
+                    const auto road = std::ranges::lower_bound(field_road_models, road_key, {}, &FieldRoad::key);
+                    if (road != field_road_models.end() && road->key == road_key) mesh = road->mesh;
+                }
+                if (mesh) {
                     const auto [cosine, sine] = turns[tile.road_rotation];
-                    roads.push_back({{road->mesh, {1, 1, 1, 1},
+                    roads.push_back({{*mesh, {1, 1, 1, 1},
                                       {cosine, 0, sine, x, 0, 1, 0, cell.transform[7] + path_lift, -sine, 0, cosine, z}}, i});
                 }
             }

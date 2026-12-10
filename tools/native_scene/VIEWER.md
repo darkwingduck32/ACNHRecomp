@@ -63,3 +63,5 @@ python -m tools.native_scene.house_capture.stream_house_overlay private/my-compo
 Launch with `--live-house` and `--asset-untiler`. The wall and roof use the primary house actor's evaluated transforms. Each rigid door section uses its evaluated hinge or knob transform from the same source frame.
 
 Use `--stream-terrain` to generate a bootstrap with lightweight terrain identifiers and the shared material inputs. The viewer requests only the geometry referenced by the current scene and reads those BFRES sections from the game. The existing native grass, cliff, water and shadow passes use the same material inputs when the geometry arrives.
+
+For standard Island Designer paths, omit `--roads` from the bootstrap and launch with `--live-roads`. The native scene uses the model selector, variation, rotation and elevation of each evaluated land cell. Only path variants present in those cells are requested.

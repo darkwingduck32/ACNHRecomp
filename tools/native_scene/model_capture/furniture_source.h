@@ -29,12 +29,26 @@ struct Archives {
 inline std::mutex lock;
 inline std::map<std::string, Archives, std::less<>> opened;
 
+inline bool field_model(std::string_view name) {
+    constexpr std::array<std::string_view, 6> families{"Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp"};
+    return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
+}
+
+inline bool stream_field() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_FIELD_PROPS");
+        return setting && std::string_view(setting) == "1" && enabled();
+    }();
+    return requested;
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
-    if (!name.starts_with("Ftr") || !native_scene::asset_channel::valid_name(name)) return;
+    if ((!name.starts_with("Ftr") && !(stream_field() && field_model(name))) ||
+        !native_scene::asset_channel::valid_name(name)) return;
     size_t digits = name.size();
     while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
     const auto stem = name.substr(0, digits);
@@ -68,15 +82,25 @@ inline std::optional<uint32_t> enroll(const Asset& request) {
 }
 
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
-                                               std::array<uint64_t, 2> remakes) {
-    if (!enabled() || !model.starts_with("Ftr") || !native_scene::asset_channel::valid_name(model)) return {};
+                                               std::array<uint64_t, 2> remakes, bool field = false) {
+    if (!enabled() || !(field ? field_model(model) : model.starts_with("Ftr")) ||
+        !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
-    const auto match = opened.find(model);
+    auto match = opened.find(model);
+    if (field && (match == opened.end() || !match->second.base))
+        for (size_t length = model.size(); length > 3; --length) {
+            const auto parent = opened.find(model.substr(0, length));
+            if (parent != opened.end() && parent->second.base) {
+                match = parent;
+                break;
+            }
+        }
     if (match == opened.end() || !match->second.base) return {};
     Asset request;
     Asset::assign(request.archive, match->first);
     Asset::assign(request.model, model);
     request.bone_count = bones;
+    request.kind = field ? native_scene::asset_channel::Kind::field : native_scene::asset_channel::Kind::furniture;
     request.body_digest = remakes[0];
     request.fabric_digest = remakes[1];
     const auto select = [](auto& target, const auto& candidates, uint64_t digest) {

@@ -18,6 +18,7 @@ from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .materials import is_alpha_blend
 from .skin import matrix_bindings, vertex_influences
+from .stream_world_assets import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .visibility import section_visibility
 
 
@@ -92,7 +93,8 @@ def opened_archives(log):
     return set(re.findall(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN\.zs,', text[start:]))
 
 
-def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False, model_visibility=False):
+def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False, model_visibility=False,
+                       stream=False):
     observed = {pose.name: pose.bone_count for pose in placements(capture)
                 if (pose.name.startswith(ROOM_ROOT) or (shell_family and STANDARD_SHELL.fullmatch(pose.name)))
                 and not pose.name.startswith('RoomMdlFloorCover')}
@@ -104,7 +106,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
         names = (path.name.removesuffix(SUFFIX) for path in (romfs / 'Model').glob('RoomMdl*' + SUFFIX))
         additional = sorted(name for name in names if STANDARD_SHELL.fullmatch(name) and name not in observed)
     scene, report = _append_models(scene, observed, additional, romfs, untiler, opened,
-                                   skin=skin, model_visibility=model_visibility)
+                                   skin=skin, model_visibility=model_visibility, stream=stream)
     entries = report['entries']
     if not any(name.startswith('RoomMdlFloor') for name in entries) or 'RoomMdlWall' not in entries:
         raise ValueError('could not decode an authored room shell')
@@ -114,7 +116,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
 
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
-                   skin=False, model_visibility=False, furniture_archive=None):
+                   skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -139,6 +141,10 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 return (match, texture) if texture in asset_textures(match) else None
         if texture in asset_textures(owner):
             return owner, texture
+        if field:
+            for candidate in (owner + '_Tex_' + texture, owner + '_USen', 'BridgeShareTexture', 'StrcShareTexture'):
+                if (directory / (candidate + SUFFIX)).is_file() and texture in asset_textures(candidate):
+                    return candidate, texture
         if texture in DUMMY_ALBEDO:
             matches = [name for name in opened if name.startswith(DUMMY_ALBEDO[texture])]
             if len(matches) == 1 and matches[0] + '_Alb' in asset_textures(matches[0]):
@@ -152,8 +158,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
     def add(color, opacity):
         if (color, opacity) not in slots:
             archive, name = color
-            decoded = load_albedo(directory / (archive + SUFFIX), name, untiler)
-            if opacity:
+            decoded = PLACEHOLDER_TEXTURE if stream else load_albedo(directory / (archive + SUFFIX), name, untiler)
+            if opacity and not stream:
                 mask_archive, mask_name = opacity
                 mask = _untile_base(asset_textures(mask_archive)[mask_name], untiler).convert('L')
                 rgb = Image.frombytes('RGBA', (decoded.width, decoded.height), decoded.rgba)
@@ -213,8 +219,9 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                         raise GeometryError('skinned room section requires a resolved color map')
                     if not bindings:
                         bindings = matrix_bindings(asset, skeleton)
-                    influences = vertex_influences(asset, shape, len(bindings))
-                geom = asset.decode(name, section.name, 0, with_texcoords=color is not None)
+                    influences = PLACEHOLDER_SKIN if stream else vertex_influences(asset, shape, len(bindings))
+                positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, color is not None,
+                                                                      stream)
                 rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
                 texture = add(color, opacity) if color else None
             except (GeometryError, ValueError) as error:
@@ -228,10 +235,10 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                         or state.get('gsys_alpha_test_func') != 'gequal'):
                     report.append(dict(shape=section.name, omitted='unsupported authored alpha test'))
                     continue
-            mesh = Mesh(geom.positions, geom.indices, geom.texcoords, texture, cutoff,
+            mesh = Mesh(positions, indices, uv, texture, cutoff,
                         skin=influences, joint_count=len(bindings) if influences else 0, alpha_blend=blend)
             section_report = dict(shape=section.name, color=color, opacity=opacity,
-                                  triangles=len(geom.indices) // 3, alpha_blend=blend)
+                                  triangles=triangles, alpha_blend=blend)
             if color_ref and not color:
                 section_report['missing_albedo'] = color_ref
             parts.append((wall, mesh, section_report, rule))

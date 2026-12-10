@@ -33,9 +33,10 @@ def remake_matches(path, texture_name, expected):
     return False
 
 
-def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_digest=0, fabric_digest=0):
-    if not all(MODEL_NAME.fullmatch(name) and name.startswith('Ftr') for name in (archive, model)):
-        raise ValueError('expected a local furniture archive and model')
+def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_digest=0, fabric_digest=0, *, field=False):
+    families = ('Strc','Bridge','Slope','Plaza','EvtobjBbs','EvtobjLamp') if field else ('Ftr',)
+    if not all(MODEL_NAME.fullmatch(name) and name.startswith(families) for name in (archive, model)):
+        raise ValueError('expected a local authored rigid model and archive')
     if not 1 <= bones <= 256:
         raise ValueError('invalid furniture skeleton')
     owner = (romfs / 'Model').resolve()
@@ -68,10 +69,18 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     body = selected_remake('Body', body, body_digest)
     fabric = selected_remake('Fabric', fabric, fabric_digest)
     variants = tuple(filter(None, (body, fabric)))
-    digest = sha256(CACHE_SCHEMA + repr((archive, model, variants, bones)).encode('ascii'))
+    identity = (archive, model, variants, bones) + (('field',) if field else ())
+    digest = sha256(CACHE_SCHEMA + repr(identity).encode('ascii'))
     for name in (archive, *variants):
         with local(name).open('rb') as source:
             digest.update(file_digest(source, 'sha256').digest())
+    if field:
+        candidates = sorted(owner.glob(archive+'_*'+SUFFIX))
+        candidates += [local('BridgeShareTexture'), local('StrcShareTexture')]
+        for path in candidates:
+            if path.resolve().parent == owner and path.is_file():
+                with path.open('rb') as source:
+                    digest.update(file_digest(source, 'sha256').digest())
     cache.mkdir(parents=True, exist_ok=True)
     scene_path = cache / (digest.hexdigest() + '.nxs')
     report_path = scene_path.with_suffix('.json')
@@ -80,7 +89,7 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
         return scene_path
     scene = Scene(1, 1, IDENTITY, (), ())
     scene, report = _append_models(scene, {model: bones}, (), romfs, untiler, set(variants),
-                                   furniture_archive=archive)
+                                   furniture_archive=archive, field=field)
     if model not in report['entries']:
         raise ValueError(f'no supported rigid sections for {model}: {report["skipped"]}')
     entry = report['entries'][model]
@@ -157,6 +166,7 @@ def main():
     parser.add_argument('--face', type=int)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
+    parser.add_argument('--field', action='store_true')
     parser.add_argument('archive')
     parser.add_argument('model')
     parser.add_argument('body')
@@ -168,17 +178,17 @@ def main():
     try:
         if args.house is not None:
             scene_path = decode_house(args.romfs, args.untiler, args.cache, args.model, args.house, args.bones)
+        elif args.road is not None:
+            scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.face is not None:
             scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
                                      args.body_digest, args.fabric_digest)
-        elif args.road is not None:
-            scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, args.item)
         else:
             scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
                                 args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '',
-                                args.bones, args.body_digest, args.fabric_digest)
+                                args.bones, args.body_digest, args.fabric_digest, field=args.field)
         args.result.write_text(scene_path.stem + '\n', encoding='ascii')
     except (OSError, ValueError) as error:
         parser.exit(1, f'live asset rejected {args.model}: {error}\n')

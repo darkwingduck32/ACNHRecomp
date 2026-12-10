@@ -1,10 +1,12 @@
-"""Decode only the terrain sections requested by the live viewer."""
+"""Decode terrain and world model sections requested by the live viewer."""
 import argparse
+import json
 from hashlib import file_digest, sha256
 from pathlib import Path
 import re
 
 from .bfres_geometry import _Bfres, _resource_member
+from .model_capture.stream_world_assets import decode as decode_world_asset
 from .reference_capture.live_assets import IDENTITY, MEMBER, archive_path
 from .snapshot import Instance, Mesh, Scene, Texture, write_snapshot
 
@@ -48,18 +50,61 @@ def decode(romfs, manifest, ids, cache):
         yield index, digest
 
 
+def decode_world(romfs, manifest, ids, cache, untiler):
+    recipes = {}
+    for line in manifest.read_text(encoding='ascii').splitlines():
+        slot, data = line.split('\t', 1)
+        index = int(slot)
+        if not 0 <= index < 4096 or index in recipes:
+            raise ValueError('invalid world model mesh index')
+        recipes[index] = json.loads(data)
+    if not ids or any(index not in recipes for index in ids):
+        raise ValueError('unexpected world model request')
+    directory = (romfs / 'Model').resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    archives, assets, texture_maps, materials = {}, {}, {}, {}
+    hits = 0
+    for index in ids:
+        recipe = recipes[index]
+        names = {recipe['archive'], *(reference[0] for reference in (recipe['color'], recipe['opacity']) if reference)}
+        digest = sha256(b'ACNH streamed model mesh v1\0' + json.dumps(recipe, sort_keys=True).encode('ascii'))
+        for name in sorted(names):
+            if not NAME.fullmatch(name):
+                raise ValueError('invalid authored model archive identifier')
+            path = (romfs / archive_path(name)).resolve()
+            if path.parent != directory:
+                raise ValueError('model source is outside the model directory')
+            if path not in archives:
+                with path.open('rb') as source:
+                    archives[path] = file_digest(source, 'sha256').digest()
+            digest.update(archives[path])
+        key = digest.hexdigest()
+        result = cache / ('world-' + key + '.nxs')
+        if result.is_file():
+            hits += 1
+        else:
+            write_snapshot(result, decode_world_asset(recipe, directory, untiler, assets, texture_maps, materials))
+        yield index, key
+    print(f'live world models cache hits={hits} decoded={len(ids) - hits}', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ('romfs', 'manifest', 'request', 'cache', 'result'):
         parser.add_argument('--' + option, type=Path, required=True)
+    parser.add_argument('--world-untiler', type=Path)
     args = parser.parse_args()
     try:
         ids = sorted(set(map(int, args.request.read_text(encoding='ascii').split())))
-        entries = tuple(decode(args.romfs, args.manifest, ids, args.cache))
+        if args.world_untiler:
+            entries = tuple(decode_world(args.romfs, args.manifest, ids, args.cache, args.world_untiler))
+        else:
+            entries = tuple(decode(args.romfs, args.manifest, ids, args.cache))
         args.result.write_text(''.join(f'{index} {key}\n' for index, key in entries), encoding='ascii')
-        print(f'live terrain decoded {len(entries)} requested sections', flush=True)
+        label = 'world models' if args.world_untiler else 'terrain'
+        print(f'live {label} decoded {len(entries)} requested sections', flush=True)
     except (OSError, ValueError) as error:
-        parser.exit(1, f'live terrain rejected: {error}\n')
+        parser.exit(1, f'live mesh decoder rejected: {error}\n')
 
 
 if __name__ == '__main__':

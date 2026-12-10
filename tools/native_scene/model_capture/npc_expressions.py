@@ -5,9 +5,11 @@ import re
 from tools.maxwell.bntx import parse_bntx
 
 from ..albedo import decode_albedo
+from .stream_world_assets import PLACEHOLDER_TEXTURE
 
 
-def append_expression(asset, model, material, material_index, part, base_mesh, meshes, textures, texels, untiler):
+def append_expression(asset, model, material, material_index, part, base_mesh, meshes, textures, texels, untiler,
+                      *, stream=False):
     """Catalog alternate albedos for one evaluated material and its existing mesh section."""
     if material not in ('mEye', 'mMouth') or part.alpha_cutoff is not None or part.alpha_blend:
         return None
@@ -53,7 +55,7 @@ def append_expression(asset, model, material, material_index, part, base_mesh, m
             if index is None:
                 index = len(textures)
                 texels[key] = index
-                textures.append(decode_albedo(texture, untiler))
+                textures.append(PLACEHOLDER_TEXTURE if stream else decode_albedo(texture, untiler))
         if index not in parts:
             parts[index] = len(meshes)
             meshes.append(replace(part, texture=index))

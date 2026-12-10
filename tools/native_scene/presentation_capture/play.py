@@ -213,7 +213,7 @@ def supervise(player, command, env, logs, channel):
             raise RuntimeError(f'The game source stopped with status {source.returncode}')
 
 
-def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None, live_minimap=False, live_shoreline=False, live_house=False, live_roads=False):
+def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False, live_house=False, live_field_props=False):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
     if session.is_relative_to(game) or game.is_relative_to(session):
@@ -221,7 +221,7 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     if any(not (game / folder).is_dir() for folder in GAME_DIRECTORIES) or any(
             not (game / name).is_file() for name in ('game.ini', 'users.txt')):
         raise ValueError('Choose a prepared game directory with local assets and an account')
-    if (live_minimap or live_shoreline or live_house or live_roads) and furniture_untiler is None:
+    if (live_minimap or live_shoreline or live_roads or live_house or live_field_props) and furniture_untiler is None:
         raise ValueError('Use --asset-untiler for streamed island assets')
     if furniture_untiler is not None and (not furniture_untiler.is_file() or not (game / 'romfs/Model').is_dir()):
         raise ValueError('Live furniture requires loose Model archives and the local texture untiler')
@@ -231,13 +231,18 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
-    if any(profile.get(flag) for flag in ('stream_clothing','stream_faces','stream_terrain')) and furniture_untiler is None:
+    if any(profile.get(flag) for flag in ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world')) and furniture_untiler is None:
         raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
     terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None
     if terrain_manifest is not None:
         with terrain_manifest.open('rb') as input:
             if file_digest(input, 'sha256').hexdigest() != profile.get('terrain_manifest_sha256'):
                 raise ValueError('The streamed terrain manifest differs from the bootstrap')
+    world_manifest = assets.with_name('live-world-models.tsv') if profile.get('stream_world') else None
+    if world_manifest is not None:
+        with world_manifest.open('rb') as input:
+            if file_digest(input, 'sha256').hexdigest() != profile.get('world_manifest_sha256'):
+                raise ValueError('The streamed world model manifest differs from the bootstrap')
     if save is None:
         if clock is not None or not marker.is_file():
             raise ValueError('Set --save and any --clock value when creating a new session')
@@ -270,12 +275,16 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if live_shoreline:
             command.append('--live-shoreline')
             env['NX_NATIVE_SCENE_STREAM_SHORELINE'] = '1'
+        if live_roads:
+            env['NX_NATIVE_SCENE_STREAM_ROADS'] = '1'
         if live_house:
             env['NX_NATIVE_SCENE_LIVE_HOUSE'] = env['NX_NATIVE_SCENE_STREAM_HOUSE'] = '1'
         if terrain_manifest is not None:
             command.extend(('--live-terrain', str(terrain_manifest)))
-        if live_roads:
-            env['NX_NATIVE_SCENE_STREAM_ROADS'] = '1'
+        if world_manifest:
+            command.extend(('--live-world-models', str(world_manifest)))
+        if live_field_props:
+            env['NX_NATIVE_SCENE_STREAM_FIELD_PROPS'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)
@@ -293,15 +302,16 @@ def main():
                         help='Enable on-demand furniture and held tools with this local texture untiler')
     parser.add_argument('--live-minimap', action='store_true', help='Build the minimap from the active island layout')
     parser.add_argument('--live-shoreline', action='store_true', help='Load the shore from the active exterior acres')
-    parser.add_argument('--live-house', action='store_true', help='Load the evaluated primary house models')
     parser.add_argument('--live-roads', action='store_true', help='Load standard path models from live field cells')
+    parser.add_argument('--live-house', action='store_true', help='Load the evaluated primary house models')
+    parser.add_argument('--live-field-props', action='store_true', help='Load newly observed rigid outdoor models')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
              args.player.resolve(), args.viewer.resolve(), args.assets.resolve(),
              clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
              furniture_untiler=args.furniture_untiler.resolve() if args.furniture_untiler else None,
-             live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_house=args.live_house, live_roads=args.live_roads)
+             live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_roads=args.live_roads, live_house=args.live_house, live_field_props=args.live_field_props)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
     except KeyboardInterrupt:

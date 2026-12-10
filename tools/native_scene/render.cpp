@@ -2288,7 +2288,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
     const auto geometry_bytes = position_bytes + uv_bytes + skin_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
     if (texture_bytes + geometry_bytes > (64ull << 20) ||
-        live_asset_bytes_ + texture_bytes + geometry_bytes > (256ull << 20))
+        live_asset_bytes_ + texture_bytes + geometry_bytes > (512ull << 20))
         throw std::length_error("streamed asset exceeds the graphics cache budget");
 
     // The graphics thread owns Vulkan queue submissions. The worker supplies only decoded CPU data.
@@ -2403,7 +2403,7 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
         texture.bc5_signed || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
         texture.rgba.size() != texture_payload_bytes(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
-    if (live_asset_bytes_ + texture.rgba.size() > (256ull << 20))
+    if (live_asset_bytes_ + texture.rgba.size() > (512ull << 20))
         throw std::length_error("streamed overlay exceeds the graphics cache budget");
     const auto slot = static_cast<uint32_t>(texture_sets_.size());
     const auto input = std::span(&texture, 1);

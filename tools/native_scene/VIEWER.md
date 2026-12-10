@@ -32,7 +32,7 @@ Pass `--asset-untiler <tiling_test.exe>` to the managed launcher. The viewer rea
 
 The first live path handles rigid floor furniture in player houses. A model in the bootstrap retains its existing path. New instances can arrive before the worker finishes, so the viewer presents the surrounding scene while it waits for the asset. The live asset registry travels beside the frame channel. Recorded streams still require their fixed catalog.
 
-Recolor selection compares the evaluated material's active texture and view with the binding that supplied the tiled texture bytes. When the game supplies that binding, the decoder checks its bytes against the authored body and fabric variants. Otherwise a single successful archive open can identify a variant. Ambiguous archive opens require the evaluated binding. It uses the existing opaque, alpha-cutout and supported alpha-blend material passes. The viewer retains uploaded assets for reuse within the session and bounds that graphics cache to 256 MiB.
+Recolor selection compares the evaluated material's active texture and view with the binding that supplied the tiled texture bytes. When the game supplies that binding, the decoder checks its bytes against the authored body and fabric variants. Otherwise a single successful archive open can identify a variant. Ambiguous archive opens require the evaluated binding. It uses the existing opaque, alpha-cutout and supported alpha-blend material passes. The viewer retains uploaded assets for reuse within the session and bounds that graphics cache to 512 MiB.
 
 Held tools use the live held-slot item ID and evaluated skeleton to select the local model. The decoder loads the authored mesh, texture and inverse binds as needed. The viewer uses the source frame's bone transforms for both rigid attachments and skinned tools. New tool models can load with no tool meshes in the bootstrap catalog. Rebuild both the viewer and the source when installing the asset registry for held tools.
 
@@ -65,3 +65,9 @@ Launch with `--live-house` and `--asset-untiler`. The wall and roof use the prim
 Use `--stream-terrain` to generate a bootstrap with lightweight terrain identifiers and the shared material inputs. The viewer requests only the geometry referenced by the current scene and reads those BFRES sections from the game. The existing native grass, cliff, water and shadow passes use the same material inputs when the geometry arrives.
 
 For standard Island Designer paths, omit `--roads` from the bootstrap and launch with `--live-roads`. The native scene uses the model selector, variation, rotation and elevation of each evaluated land cell. Only path variants present in those cells are requested.
+
+## Room, facility, and outdoor models
+
+Generate the bootstrap with `--stream-world-models` alongside the room, facility or field metadata you want to use. This retains section, material and skeleton identifiers. Evaluated draws request the needed sections, including NPC expression changes. The viewer loads their geometry, color and opacity from the game archives. It retains them in Vulkan memory during play and reuses decoded sections on later launches when the source archives match.
+
+Use `--live-field-props` with `--asset-untiler` to stream additional rigid structures and props when the game opens their archive and evaluates their model. The source publishes each model's transform. The viewer requests opaque, masked and supported translucent sections from that archive.

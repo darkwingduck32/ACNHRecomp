@@ -12,6 +12,7 @@ from ..house_capture.live_assets import append_house_catalog, cpp_house_catalog
 from ..hud_capture.road_picker_assets import add_road_picker
 from ..hud_capture.dialogue_assets import add_dialogue_catalog
 from ..model_capture import field_assets, room_assets
+from ..model_capture.stream_world_assets import world_recipes, write_world_recipes
 from ..reference_capture.live_assets import (base_ground_slot, catalog_fingerprint, catalog_snapshot, field_grass_slots,
                                              resident_sections, terrain_catalog, waterfall_bank_grass_slots, waterfall_slots,
                                              with_terrain_albedo)
@@ -86,7 +87,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False, stream_terrain=False):
+             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False, stream_terrain=False, stream_world=False):
     if stream_faces and (not skin_base or mouth_from is not None or eye_from is not None or expression_families):
         raise ValueError('streamed expressions use live bindings and require the resident skin profile')
     if stream_clothing and equipment_from:
@@ -292,12 +293,12 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if room_from is not None:
         scene, room = room_assets.append_room_assets(scene, read_capture(room_from), romfs, untiler, room_open_log,
                                                     shell_family=room_shell_family, skin=True,
-                                                    model_visibility=model_visibility)
+                                                    model_visibility=model_visibility, stream=stream_world)
         room_metadata = dict(room=room)
     if field_from is not None:
         scene, field = field_assets.append_field_assets(scene, read_capture(field_from), romfs, untiler, field_open_log,
                                                         expression_texels=expression_texels,
-                                                        model_visibility=model_visibility)
+                                                        model_visibility=model_visibility, stream=stream_world)
         field_metadata = dict(field_models=field)
     if roads:
         scene, path_catalog = append_roads(scene, romfs, untiler)
@@ -328,7 +329,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     for capture_path, open_log in zip(facilities_from, facility_logs, strict=True):
         scene, facility = field_assets.append_field_assets(scene, read_capture(capture_path), romfs, untiler,
                                                            open_log, facility=True, expression_texels=expression_texels,
-                                                           model_visibility=model_visibility)
+                                                           model_visibility=model_visibility, stream=stream_world)
         shell = facility['shell']
         if shell in facilities:
             raise ValueError(f'facility shell {shell} has more than one capture')
@@ -368,6 +369,11 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         manifest_bytes = ('\n'.join(rows)+'\n').encode('ascii')
         manifest.write_bytes(manifest_bytes)
         scene = replace(scene, meshes=tuple(slots))
+    if stream_world:
+        recipes = world_recipes(scene, room_metadata.get('room'), field_metadata.get('field_models'), facilities.values())
+        if not recipes:
+            raise ValueError('streamed world models require room, field or facility metadata')
+        world_manifest = write_world_recipes(recipes, output)
     write_snapshot(snapshot, scene)
     digest = sha256(snapshot.read_bytes()).hexdigest()
     header.append(f'inline constexpr std::string_view actor_catalog_sha256 = "{digest}";')
@@ -387,6 +393,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         report['equipment_variants'] = variants
     if stream_clothing:
         report['stream_clothing'] = True
+    if stream_world:
+        report['stream_world'] = True
+        report['world_manifest_sha256'] = sha256(world_manifest).hexdigest()
     if stream_terrain:
         report['stream_terrain'] = True
         report['terrain_manifest_sha256'] = sha256(manifest_bytes).hexdigest()
@@ -416,6 +425,7 @@ def main():
                         help='Include supported equipment variants from an additional resident capture')
     parser.add_argument('--held-tool', type=int, action='append', default=[],
                         help='Include a held tool body by its authored item ID')
+    parser.add_argument('--stream-world-models', action='store_true', help='Load room, facility and field models during play')
     parser.add_argument('--stream-terrain', action='store_true', help='Load authored ground geometry from the game during play')
     parser.add_argument('--stream-faces', action='store_true', help='Load the live resident eye and mouth expressions')
     parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
@@ -471,7 +481,7 @@ def main():
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
                  dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions,
-                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces, stream_terrain=args.stream_terrain)
+                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces, stream_terrain=args.stream_terrain, stream_world=args.stream_world_models)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

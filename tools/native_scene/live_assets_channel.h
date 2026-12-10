@@ -13,7 +13,7 @@ namespace native_scene::asset_channel {
 // low IDs and their catalog digest retain their existing wire format.
 inline constexpr uint32_t dynamic_bit = 0x80000000u;
 inline constexpr uint32_t capacity = 512;
-enum class Kind : uint32_t { furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5 };
+enum class Kind : uint32_t { furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5, field = 6 };
 
 inline bool valid_name(std::string_view name) {
     return !name.empty() && name.size() < 64 && std::ranges::all_of(name, [](char c) {
@@ -41,7 +41,7 @@ struct Asset {
     }
 
     bool valid() const {
-        const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+        const bool supported_kind = ((kind == Kind::furniture || kind == Kind::field) && !item_id) ||
                                     ((kind == Kind::held_tool || kind == Kind::clothing) && item_id && item_id <= 0xffffu &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&

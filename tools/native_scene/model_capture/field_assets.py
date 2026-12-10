@@ -13,6 +13,7 @@ from .materials import is_alpha_blend
 from .npc_expressions import append_expression
 from .room_assets import placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
+from .stream_world_assets import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .visibility import section_visibility
 
 
@@ -27,7 +28,7 @@ NPC_GARMENT = re.compile(r'NpcSp(Tops|Bottoms)([A-Z][a-z]{2})([A-Za-z0-9]+)')
 
 
 def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False, expression_texels=None,
-                        model_visibility=False):
+                        model_visibility=False, stream=False):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -92,8 +93,8 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
     def add_texture(color, mask):
         key = color, mask
         if key not in slots:
-            decoded = load_albedo(archive(color[0]), color[1], untiler)
-            if mask:
+            decoded = PLACEHOLDER_TEXTURE if stream else load_albedo(archive(color[0]), color[1], untiler)
+            if mask and not stream:
                 opacity = _untile_base(texture_maps(mask[0])[mask[1]], untiler).convert('L')
                 image = Image.frombytes('RGBA', (decoded.width, decoded.height), decoded.rgba)
                 image = image.resize(opacity.size, Image.Resampling.BILINEAR)
@@ -153,7 +154,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 if mode == 'mask' and (not mask or not isinstance(cutoff, (int, float)) or
                                        not 0 <= cutoff <= 1 or state.get('gsys_alpha_test_func') != 'gequal'):
                     raise GeometryError('unsupported alpha test')
-                geometry = asset.decode(name, section.name, 0, with_texcoords=True)
+                positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, True, stream)
                 skin = ()
                 joint = asset.u16(shape + 84)
                 if joint >= bones:
@@ -164,7 +165,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                     # Preserve the authored shader indices at the start of the shared palette.
                     if not bindings:
                         bindings.extend(source_bindings)
-                    skin = vertex_influences(asset, shape, len(source_bindings))
+                    skin = PLACEHOLDER_SKIN if stream else vertex_influences(asset, shape, len(source_bindings))
                 elif joint:
                     if source_bindings is None:
                         try:
@@ -178,7 +179,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                             raise GeometryError('too many distinct bone bindings')
                         bindings.append(bind)
                     weight = SkinInfluence((bindings.index(bind), 0, 0, 0), (255, 0, 0, 0))
-                    skin = (weight,) * len(geometry.positions)
+                    skin = (weight,) * len(positions)
                 color_source = color_archive, color
                 mask_source = (mask_archive, mask) if mask_archive else None
                 rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
@@ -186,10 +187,10 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 if (expression_texels is not None and name.startswith('Npc') and not mask_source and
                         color_source == (owner, f'{section.material}_Alb.0')):
                     facial_materials.append((len(parts), section.material, asset.u16(shape + 82)))
-                parts.append(Mesh(geometry.positions, geometry.indices, geometry.texcoords, texture, cutoff,
+                parts.append(Mesh(positions, indices, uv, texture, cutoff,
                                   skin=skin, joint_count=len(bindings) if skin else 0, alpha_blend=blend))
                 sections.append(dict(shape=section.name, color=color_source, opacity=mask_source,
-                                     triangles=len(geometry.indices) // 3, posed=bool(skin),
+                                     triangles=triangles, posed=bool(skin),
                                      alpha_blend=blend))
                 if rule is not None:
                     visibility.append(rule)
@@ -209,7 +210,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
             for section, material, material_index in facial_materials:
                 base_mesh = entry['first_mesh'] + section
                 animation = append_expression(asset, model, material, material_index, meshes[base_mesh], base_mesh,
-                                              meshes, textures, expression_texels, untiler)
+                                              meshes, textures, expression_texels, untiler, stream=stream)
                 if animation is not None:
                     animations.append(dict(section=section, **animation))
             if animations:

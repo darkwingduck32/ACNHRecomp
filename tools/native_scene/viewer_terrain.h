@@ -5,6 +5,8 @@
 #include "viewer_playback.h"
 
 #include <condition_variable>
+#include <deque>
+#include <sstream>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -14,31 +16,51 @@ namespace native_scene {
 
 class LiveTerrain {
 public:
-    LiveTerrain(const std::array<std::filesystem::path, 4>& paths, std::filesystem::path manifest, size_t bootstrap_meshes)
-        : romfs_(paths[0]), cache_(paths[1]), python_(paths[2]), manifest_(std::move(manifest)),
-          resident_(read_count(manifest_, bootstrap_meshes), UINT32_MAX), requested_(resident_.size()),
+    LiveTerrain(const std::array<std::filesystem::path, 4>& paths, std::filesystem::path manifest, size_t bootstrap_meshes, bool world = false)
+        : romfs_(paths[0]), cache_(paths[1]), python_(paths[2]), manifest_(std::move(manifest)), untiler_(paths[3]),
+          selected_(read_slots(manifest_, bootstrap_meshes)), resident_(selected_.size(), UINT32_MAX),
+          requested_(resident_.size()), world_(world),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         Batch ready;
+        Scene world;
         {
             std::lock_guard lock(mutex_);
-            ready.ids.swap(ready_.ids);
-            ready.meshes.swap(ready_.meshes);
+            size_t texture_bytes = 0;
+            while (!ready_.empty()) {
+                auto& next = ready_.front();
+                const auto bytes = next.texture ? next.texture->rgba.size() : 0;
+                if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
+                ready.ids.push_back(next.id);
+                if (next.texture) {
+                    next.mesh.texture = static_cast<uint32_t>(world.textures.size());
+                    world.textures.push_back(std::move(*next.texture));
+                }
+                ready.meshes.push_back(std::move(next.mesh));
+                texture_bytes += bytes;
+                ready_.pop_front();
+            }
         }
         if (ready.ids.empty()) return;
         try {
-            const auto first = renderer.register_terrain(ready.meshes, ready.ids);
-            if (first != meshes.size()) throw std::logic_error("live terrain mesh IDs are misaligned");
+            uint32_t first;
+            if (world_) {
+                world.meshes = std::move(ready.meshes);
+                first = renderer.register_asset(world);
+            } else {
+                first = renderer.register_terrain(ready.meshes, ready.ids);
+            }
+            if (first != meshes.size()) throw std::logic_error("streamed mesh IDs are misaligned");
             for (size_t i = 0; i < ready.ids.size(); ++i) {
                 const auto slot = ready.ids[i];
                 const auto material = meshes[slot];
                 meshes.push_back(material);
                 resident_[slot] = first + static_cast<uint32_t>(i);
             }
-            std::cout << "live terrain registered sections=" << ready.ids.size() << std::endl;
+            std::cout << "live " << label() << " registered sections=" << ready.ids.size() << std::endl;
         } catch (const std::length_error& error) {
-            std::cerr << "live terrain unavailable " << error.what() << std::endl;
+            std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
         }
     }
 
@@ -47,7 +69,7 @@ public:
         size_t write = 0, loaded = 0;
         for (size_t read = 0; read < frame.instances.size(); ++read) {
             auto instance = frame.instances[read];
-            if (instance.mesh < resident_.size()) {
+            if (instance.mesh < selected_.size() && selected_[instance.mesh]) {
                 const uint32_t original = instance.mesh;
                 instance.mesh = resident_[original];
                 if (instance.mesh == UINT32_MAX) {
@@ -76,7 +98,7 @@ public:
         }
         if (loaded && !reported_) {
             reported_ = true;
-            std::cout << "live terrain placed frame=" << frame.id << " instances=" << loaded << std::endl;
+            std::cout << "live " << label() << " placed frame=" << frame.id << " instances=" << loaded << std::endl;
         }
     }
 
@@ -86,21 +108,35 @@ private:
         std::vector<Mesh> meshes;
     };
 
-    static size_t read_count(const std::filesystem::path& manifest, size_t bootstrap_meshes) {
+    struct Decoded {
+        uint32_t id;
+        Mesh mesh;
+        std::optional<Texture> texture;
+    };
+
+    std::string_view label() const { return world_ ? "world models" : "terrain"; }
+
+    static std::vector<bool> read_slots(const std::filesystem::path& manifest, size_t bootstrap_meshes) {
         std::ifstream input(manifest);
         std::string row;
+        std::vector<bool> slots(bootstrap_meshes);
         size_t count = 0;
         while (std::getline(input, row)) {
-            if (row.empty() || ++count > 4096) throw std::invalid_argument("invalid terrain source manifest");
+            uint32_t slot{};
+            std::istringstream record(row);
+            if (!(record >> slot) || record.peek() != '\t' || slot >= slots.size() || slots[slot])
+                throw std::invalid_argument("invalid streamed model manifest");
+            slots[slot] = true;
+            ++count;
         }
-        if (!count || count > bootstrap_meshes) throw std::invalid_argument("terrain source manifest differs from the bootstrap");
-        return count;
+        if (!count) throw std::invalid_argument("missing streamed model manifest");
+        return slots;
     }
 
-    Batch fetch(std::vector<uint32_t> ids, std::stop_token stop) const {
+    std::vector<Decoded> fetch(std::vector<uint32_t> ids, std::stop_token stop) const {
         namespace fs = std::filesystem;
         fs::create_directories(cache_);
-        const auto job = cache_ / (L"terrain-job-" + std::to_wstring(GetCurrentProcessId()));
+        const auto job = cache_ / ((world_ ? L"world-job-" : L"terrain-job-") + std::to_wstring(GetCurrentProcessId()));
         const auto request = fs::path(job).replace_extension(L".request");
         const auto result = fs::path(job).replace_extension(L".result");
         struct Cleanup {
@@ -126,18 +162,21 @@ private:
         path(L"--cache", cache_);
         path(L"--request", request);
         path(L"--result", result);
+        if (world_) path(L"--world-untiler", untiler_);
         run_asset_decoder(python_, std::move(command), stop);
         std::ifstream response(result);
-        Batch ready;
+        std::vector<Decoded> ready;
         for (uint32_t id : ids) {
             uint32_t received{};
             std::string digest;
             if (!(response >> received >> digest) || received != id || !frame_stream::valid_digest(digest))
                 throw std::runtime_error("terrain decoder returned the wrong mesh key");
-            auto snapshot = load_snapshot(cache_ / ("terrain-" + digest + ".nxs"));
-            if (snapshot.meshes.size() != 1) throw std::invalid_argument("invalid cached terrain geometry");
-            ready.meshes.push_back(std::move(snapshot.meshes.front()));
-            ready.ids.push_back(id);
+            auto snapshot = load_snapshot(cache_ / ((world_ ? "world-" : "terrain-") + digest + ".nxs"));
+            if (snapshot.meshes.size() != 1 || snapshot.textures.size() > 1)
+                throw std::invalid_argument("invalid cached model geometry");
+            Decoded decoded{id, std::move(snapshot.meshes.front()), {}};
+            if (world_ && !snapshot.textures.empty()) decoded.texture.emplace(std::move(snapshot.textures.front()));
+            ready.push_back(std::move(decoded));
         }
         return ready;
     }
@@ -153,23 +192,22 @@ private:
             try {
                 auto ready = fetch(std::move(ids), stop);
                 std::lock_guard lock(mutex_);
-                ready_.ids.insert(ready_.ids.end(), ready.ids.begin(), ready.ids.end());
-                ready_.meshes.insert(ready_.meshes.end(), std::make_move_iterator(ready.meshes.begin()),
-                                     std::make_move_iterator(ready.meshes.end()));
+                ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
             } catch (const std::exception& error) {
-                std::cerr << "live terrain unavailable " << error.what() << std::endl;
+                std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
             }
         }
     }
 
-    std::filesystem::path romfs_, cache_, python_, manifest_;
+    std::filesystem::path romfs_, cache_, python_, manifest_, untiler_;
+    std::vector<bool> selected_;
     std::vector<uint32_t> resident_;
     std::vector<bool> requested_;
-    bool reported_{};
+    bool world_, reported_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::vector<uint32_t> pending_;
-    Batch ready_;
+    std::deque<Decoded> ready_;
     std::jthread worker_;
 };
 

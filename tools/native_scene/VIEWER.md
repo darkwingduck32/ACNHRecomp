@@ -36,7 +36,9 @@ Recolor selection compares the evaluated material's active texture and view with
 
 Held tools use the live held-slot item ID and evaluated skeleton to select the local model. The decoder loads the authored mesh, texture and inverse binds as needed. The viewer uses the source frame's bone transforms for both rigid attachments and skinned tools. New tool models can load with no tool meshes in the bootstrap catalog. Rebuild both the viewer and the source when installing the asset registry for held tools.
 
-Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. In a session launched with `--asset-untiler`, the game reports the equipped cap, top, bottoms and face accessories by slot, item ID and evaluated model. Their local geometry, color and opacity textures, and authored skin bindings load through the same registry as held tools. Eyewear and mouth accessories can appear together and follow their own evaluated attachments. Glasses can use separate opaque frames and straight-alpha lenses, and supported masks use their authored cutout threshold.
+Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. In a session launched with `--asset-untiler`, the game reports the equipped cap, top, bottoms, face accessories, shoes and bag by slot, item ID and evaluated model. Their local geometry, color and opacity textures, and authored skin bindings load through the same registry as held tools. Eyewear and mouth accessories can appear together and follow their own evaluated attachments. Glasses can use separate opaque frames and straight-alpha lenses, and supported masks use their authored cutout threshold. Shoes and bags use their own evaluated bones for both color and shadows.
+
+The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.
 
 ## Live island layout
 

@@ -291,18 +291,24 @@ inline constexpr std::array equipped_slots{
     EquippedSlot{0xbde0, "accessory", "Accessory", AssetKind::clothing, 0x49847a8, 0, true},
     EquippedSlot{0xbde8, "tops", "PlayerTops", AssetKind::clothing, 0x4985068, 0x4974ca0},
     EquippedSlot{0xbdf0, "bottoms", "PlayerBottoms", AssetKind::clothing, 0x49849c8},
+    EquippedSlot{0xbe00, "shoes", "Shoes", AssetKind::clothing, 0x4984cf8},
+    EquippedSlot{0xbe08, "bag", "Bag", AssetKind::clothing, 0x49848b8},
 };
+
+inline bool clothing_enabled() {
+    static const bool clothing = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_CLOTHING");
+        return value && std::string_view(value) == "1";
+    }();
+    return clothing && native_furniture_source::enabled();
+}
 
 inline bool streamed(const EquippedSlot& slot) {
     static const bool tools = [] {
         const auto* value = std::getenv("NX_NATIVE_SCENE_HELD_TOOLS");
         return value && std::string_view(value) == "1";
     }();
-    static const bool clothing = [] {
-        const auto* value = std::getenv("NX_NATIVE_SCENE_CLOTHING");
-        return value && std::string_view(value) == "1";
-    }();
-    return native_furniture_source::enabled() && (slot.kind == AssetKind::held_tool ? tools : clothing);
+    return slot.kind == AssetKind::held_tool ? tools && native_furniture_source::enabled() : clothing_enabled();
 }
 
 inline bool matches(std::string_view name, const EquippedSlot& slot) {
@@ -428,6 +434,33 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
         }
     }
 }
+
+inline void append_socks(U frame, U base, const Pose& body, const NativeSceneLiveInstance& instance, uint32_t palette,
+                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
+    constexpr U slot = 0xbdf8, actor_type = 0x4984f58;
+    if (!clothing_enabled() || palette == rigid || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES ||
+        !value_at<U>(body.owner.component, slot)) return;
+    const auto [table, resident, handle] = resident_zero(base);
+    if (resident != body.owner.resident || handle != body.owner.resident_handle) return;
+    const uint32_t equipped = equipment_handle(body.owner.component, slot);
+    uint32_t item = 0;
+    if (equipped) {
+        const U actor = live_actor(table, equipped);
+        if (!actor || value_at<U>(actor) != base + actor_type ||
+            !read_metadata(&item, value_at<U>(actor, 0x228), sizeof(item)) || item > 0xffffu) return;
+        if (item == 0xfffeu) item = 0;
+        if (item >= 0xfffdu) return;
+    }
+    uint8_t skin = 0;
+    if (!read_metadata(&skin, body.owner.component + 0xc1b0, sizeof(skin)) ||
+        equipment_handle(body.owner.component, slot) != equipped || native_capture::frame() != frame) return;
+    const auto reference = native_furniture_source::socks_reference(static_cast<uint16_t>(item), skin);
+    if (!reference) return;
+    auto part = instance;
+    part.mesh = *reference;
+    instances.push_back(part);
+    offsets.push_back(palette);
+}
 #endif
 
 inline void observe_equipment(U model, U base) {
@@ -546,6 +579,7 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     bones.insert(bones.end(), palette.begin(), palette.begin() + next);
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     append_equipment(frame_id, base, instances, palette_offsets, bones);
+    append_socks(frame_id, base, copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
 #ifdef NX_PLAYER_CATALOG_STREAM_FACES
     append_faces(copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
 #endif

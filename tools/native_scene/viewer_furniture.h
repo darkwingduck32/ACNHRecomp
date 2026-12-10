@@ -54,7 +54,9 @@ public:
         if (first != meshes.size()) throw std::logic_error("live furniture mesh IDs are misaligned");
         const auto uses = mesh_uses(result.scene->meshes);
         meshes.insert(meshes.end(), uses.begin(), uses.end());
-        resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose), result.asset.kind == asset_channel::Kind::face};
+        const auto kind = result.asset.kind;
+        resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
+                                   kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -205,6 +207,7 @@ private:
         const bool equipment = asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::house)

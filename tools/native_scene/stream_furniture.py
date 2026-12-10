@@ -12,14 +12,16 @@ from tools.maxwell.bntx import find_textures
 
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
-from .player_capture.equipment_assets import MATERIAL, append_face_accessory, load_held_tool_asset, load_worn_model
+from .player_capture.equipment_assets import MATERIAL, append_worn_resource, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
+from .player_capture.stream_socks import decode as decode_socks
 from .snapshot import Instance, Scene, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
+WORN_RESOURCE_PREFIXES = {'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
 
 
 def write_pose(path, bindings, attachment):
@@ -138,9 +140,10 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
         if not resource.startswith('Tool'):
             raise ValueError('expected an authored held tool')
         names = (resource, resource + 'ReBody0')
-    elif category == 'accessory':
-        if resource != model or not resource.startswith('Accessory') or bones != 1:
-            raise ValueError('face accessory differs from its equipped item or evaluated skeleton')
+    elif category in WORN_RESOURCE_PREFIXES:
+        if (resource != model or not resource.startswith(WORN_RESOURCE_PREFIXES[category]) or
+                (category == 'accessory' and bones != 1)):
+            raise ValueError('worn model differs from its equipped item or evaluated skeleton')
         names = (resource,)
     elif category in MATERIAL:
         names = (model, resource)
@@ -163,9 +166,9 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
         print(f'live {label} disk hit {model} item={item}', flush=True)
         return scene_path
     scene = Scene(1, 1, IDENTITY, (), (), ())
-    if category == 'accessory':
-        scene = append_face_accessory(scene, romfs, untiler, model)
-        bindings, attachment = (), 0
+    if category in WORN_RESOURCE_PREFIXES:
+        scene, bindings = append_worn_resource(scene, romfs, untiler, model, bones)
+        attachment = -1 if bindings else 0
     else:
         if category == 'Tool':
             tool = load_held_tool_asset(romfs, untiler, item)
@@ -194,6 +197,7 @@ def main():
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
     parser.add_argument('--face', type=int)
+    parser.add_argument('--socks', type=int)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
     parser.add_argument('--field', action='store_true')
@@ -213,6 +217,8 @@ def main():
         elif args.face is not None:
             scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
                                      args.body_digest, args.fabric_digest)
+        elif args.socks is not None:
+            scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, args.item)
         else:

@@ -97,21 +97,24 @@ def load_equipment_asset(equipment, romfs, untiler):
     return load_worn_model(romfs, untiler, equipment.kind, part.name, item_id, part.bone_count)
 
 
-def append_face_accessory(scene, romfs, untiler, name):
-    """Load every authored section of a one-bone face accessory."""
+def append_worn_resource(scene, romfs, untiler, name, bone_count):
+    """Load the sections and skin bindings of an item with its own model archive."""
     archive = romfs / 'Model' / f'{name}.Nin_NX_NVN.zs'
     asset = _Bfres(_resource_member(archive, 'output.bfres'))
-    model = asset.model(name)
     shapes = asset.sections(name)
-    for section in shapes:
-        shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', section.name)
-        if section.mesh_count != 1 or asset.u16(shape + 84) or asset.data[shape + 90]:
-            raise GeometryError('expected a rigid face-accessory section attached to its root')
-    scene, report = _append_models(scene, {name: 1}, (), romfs, untiler, (), furniture_archive=name)
-    sections = report['entries'].get(name, {}).get('sections', ())
-    if not shapes or {entry['shape'] for entry in sections if 'omitted' not in entry} != {s.name for s in shapes}:
-        raise GeometryError(f'incomplete face-accessory materials for {name}')
-    return scene
+    if not shapes or any(section.mesh_count != 1 for section in shapes):
+        raise GeometryError(f'expected one mesh per section of {name}')
+    first = len(scene.meshes)
+    scene, report = _append_models(scene, {name: bone_count}, (), romfs, untiler, (),
+                                   furniture_archive=name, skin=bone_count > 1)
+    entry = report['entries'].get(name, {})
+    sections = {section['shape'] for section in entry.get('sections', ()) if 'omitted' not in section}
+    if sections != {shape.name for shape in shapes}:
+        raise GeometryError(f'incomplete worn materials or geometry for {name}')
+    bindings = entry.get('bindings', ())
+    if bindings and any(not mesh.joint_count for mesh in scene.meshes[first:]):
+        raise GeometryError(f'unsupported mix of root and skinned sections for {name}')
+    return scene, bindings
 
 
 def load_worn_model(romfs, untiler, kind, name, item_id, bone_count):

@@ -74,15 +74,16 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
     color = recipe.get('color')
     opacity = recipe.get('opacity')
     gradient = recipe.get('gradient')
+    channel = recipe.get('channel')
     if opacity and not color:
         raise ValueError('a streamed model mask requires a color map')
     textures = ()
     foliage = None
     if color:
-        material = bool(recipe.get('foreground')), tuple(color), tuple(opacity or ()), tuple(gradient or ())
+        material = bool(recipe.get('foreground')), tuple(color), tuple(opacity or ()), tuple(gradient or ()), channel
         if material not in materials:
             if gradient:
-                gray = decode_foreground_texture(source(color), untiler)
+                gray = decode_foreground_texture(source(color), untiler, channel=channel)
                 grade = decode_foreground_texture(source(gradient), untiler, gradient=True)
                 mask = (decode_foreground_texture(source(opacity), untiler),) if opacity else ()
                 materials[material] = (gray, grade, *mask)

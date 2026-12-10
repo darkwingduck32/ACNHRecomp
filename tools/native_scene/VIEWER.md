@@ -72,4 +72,6 @@ Generate the bootstrap with `--stream-world-models` alongside the room, facility
 
 Combine `--foreground` with `--stream-world-models` to load supported plants and stones when their item placements appear. The foreground pass uses the existing foliage atlas rows and the authored gradient and opacity maps, including the opacity test in the directional shadow pass.
 
+With the live field grid installed, the same profile streams supported fences from the current item layers. Neighbors on the same terrain level and in the same authored fence family select the end, straight, corner, three-way, or four-way mesh. Painted variants share the model and select their color from the authored gradient. The fence path uses the regular surface sections and omits the separate winter snow cap.
+
 Use `--live-field-props` with `--asset-untiler` to stream additional rigid structures and props when the game opens their archive and evaluates their model. The source publishes each model's transform. The viewer requests opaque, masked and supported translucent sections from that archive.

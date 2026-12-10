@@ -35,7 +35,7 @@ def decode_albedo(texture, untiler: Path) -> Texture:
 
     name = texture.name
     width, height = texture.width, texture.height
-    formats = {0x1A06: (8, 1, 'DXT1'), 0x2006: (16, 7, 'BC7')}
+    formats = {0x1A01: (8, 1, 'DXT1'), 0x1A06: (8, 1, 'DXT1'), 0x2006: (16, 7, 'BC7')}
     if (texture.format not in formats or texture.tile_mode != 0 or texture.depth != 1 or texture.layers != 1
             or not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 16 << 20
             or not 0 < texture.levels <= 15 or texture.block_height_log2 > 5):

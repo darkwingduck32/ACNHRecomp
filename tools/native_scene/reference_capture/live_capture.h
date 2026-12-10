@@ -56,8 +56,10 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -1184,8 +1186,16 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_RIVER
             if (native_water_live::enabled()) river = native_scene_extras::river_mesh;
 #endif
-            field = field_terrain::append(frame_id, instances, river);
+            field = field_terrain::append(frame_id, instances, river, &foliage_v);
             if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
+            if (field.fences) {
+                static bool reported_fences = false;
+                if (!reported_fences) {
+                    reported_fences = true;
+                    std::fprintf(stderr, "native scene live fences: frame %llu instances %zu\n",
+                                 static_cast<unsigned long long>(frame_id), field.fences);
+                }
+            }
         }
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_OAKS

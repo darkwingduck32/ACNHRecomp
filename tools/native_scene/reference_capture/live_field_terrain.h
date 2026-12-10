@@ -134,11 +134,114 @@ inline std::optional<size_t> cell_at(float x, float z, float center) {
     return size_t(col) * height + row;
 }
 
-struct Result {
-    size_t covered{}, added{}, water{}, roads{}, transitioning{};
+#ifdef NX_LIVE_FENCE_CATALOG
+struct FencePlacement {
+    const native_foreground_live::FenceItem* item{};
+    uint32_t facing{};
 };
 
-inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh) {
+struct FenceCache {
+    native_field_grid::FieldItems previous{}, observed{};
+    std::array<FencePlacement, native_field_grid::item_count> cells{};
+    std::vector<size_t> placed;
+    bool loaded{};
+
+    bool update(U frame) {
+        if (!native_field_grid::read_items(frame, observed)) return false;
+        if (loaded && std::memcmp(previous.data(), observed.data(), sizeof(observed)) == 0) return true;
+        loaded = true;
+        previous = observed;
+        cells.fill({});
+        placed.clear();
+        for (size_t i = 0; i < observed.size(); ++i) {
+            const auto& field = observed[i];
+            if (field.id < 60000 || field.id >= 0xfffdu || field.flags & 0x20 || field.options > 1) continue;
+            const auto& catalog = native_foreground_live::fence_items;
+            const auto item = std::ranges::lower_bound(catalog, field.id, {}, &native_foreground_live::FenceItem::item);
+            if (item == std::end(catalog) || item->item != field.id) continue;
+            const auto cell = i % cells.size();
+            if (cells[cell].item) continue;
+            cells[cell] = {item, field.options};
+            placed.push_back(cell);
+        }
+        return true;
+    }
+};
+
+inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSceneLiveInstance>& instances,
+                            std::vector<float>& foliage) {
+    using native_field_grid::item_height;
+    using native_field_grid::item_width;
+    constexpr std::array<std::array<int, 2>, 4> direction{{{2, 0}, {0, -2}, {-2, 0}, {0, 2}}};
+    // The local meshes extend east, north, west, and south in this bit order.
+    constexpr std::array<unsigned, 6> edges{0, 4, 5, 3, 13, 15};
+    const auto elevation = [&](int x, int z) -> std::optional<uint16_t> {
+        const int column = x / 2 - 16, row = z / 2 - 16;
+        if (column < 0 || column >= width || row < 0 || row >= height) return {};
+        const size_t cell = size_t(column) * height + row;
+        if (!terrain.decoded_land.test(cell) || terrain.decoded[cell].elevation > 3) return {};
+        return terrain.decoded[cell].elevation;
+    };
+    thread_local auto cache = std::make_unique<FenceCache>();
+    if (!cache->update(frame)) return 0;
+    static const bool trace = std::getenv("NX_NATIVE_SCENE_FENCE_TRACE") != nullptr;
+    const auto before = instances.size();
+    for (const size_t cell : cache->placed) {
+        const int x = static_cast<int>(cell / item_height), z = static_cast<int>(cell % item_height);
+        const auto height_level = elevation(x, z);
+        if (!height_level) continue;
+        const auto placement = cache->cells[cell];
+        const auto& forms = native_foreground_live::fence_models[placement.item->model];
+        unsigned connected = 0;
+        for (size_t axis = 0; axis < direction.size(); ++axis) {
+            const int nx = x + direction[axis][0], nz = z + direction[axis][1];
+            if (nx < 0 || nx >= int(item_width) || nz < 0 || nz >= int(item_height)) continue;
+            const auto* neighbor = cache->cells[size_t(nx) * item_height + nz].item;
+            if (neighbor && neighbor->model == placement.item->model && elevation(nx, nz) == height_level)
+                connected |= 1u << axis;
+        }
+        auto turn = placement.facing & 3;
+        size_t form = 0;
+        if (connected) {
+            bool matched = false;
+            for (size_t index = 1; index < edges.size() && !matched; ++index) {
+                if (std::popcount(edges[index]) != std::popcount(connected)) continue;
+                for (unsigned rotate = 0; rotate != 4; ++rotate) {
+                    const unsigned step = (placement.facing + rotate) & 3;
+                    if (((edges[index] << step | edges[index] >> (4 - step)) & 15u) != connected) continue;
+                    form = index;
+                    turn = step;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
+        const auto [sections, count] = forms[form];
+        if (count > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size()) break;
+        foliage.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        const auto [c, s] = turns[turn];
+        if (trace && frame % 60 == 0)
+            std::fprintf(stderr, "native fence placement %llu %u %d %d %c %u %.9f %zu\n",
+                         static_cast<unsigned long long>(frame), unsigned(placement.item->item), x, z,
+                         "ABCDGH"[form], unsigned(turn), placement.item->row, count);
+        for (const auto& mesh : std::span(sections, count)) {
+            instances.push_back({mesh.mesh, {1, 1, 1, 1},
+                {c, 0, s, float(x + 1) * spacing / 2, 0, 1, 0, *height_level * elevation_spacing,
+                 -s, 0, c, float(z + 1) * spacing / 2}});
+            foliage.push_back(mesh.graded ? placement.item->row : float(NATIVE_SCENE_LIVE_NO_FOLIAGE));
+        }
+    }
+    return instances.size() - before;
+}
+#endif
+
+struct Result {
+    size_t covered{}, added{}, water{}, roads{}, transitioning{}, fences{};
+};
+
+inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh,
+                     [[maybe_unused]] std::vector<float>* foliage = nullptr) {
     static const auto tile_meshes = [] {
         std::bitset<terrain_mesh_count> meshes;
         for (const auto& entry : field_models)
@@ -208,6 +311,9 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
         instances.push_back(road.instance);
         ++result.roads;
     }
+#ifdef NX_LIVE_FENCE_CATALOG
+    if (foliage) result.fences = append_fences(frame, cache, instances, *foliage);
+#endif
     return result;
 }
 

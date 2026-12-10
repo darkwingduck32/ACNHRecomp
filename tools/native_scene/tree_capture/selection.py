@@ -33,7 +33,7 @@ class FieldTree:
     foliage_row: float | None = None
 
 
-def foreground_labels(game_root: Path):
+def foreground_parameters(game_root: Path):
     data = (game_root / 'Bcsv/FgMainParam.bcsv').read_bytes()
     count, stride, columns, endian, version, magic = unpack_from('<IIHBB4s', data)
     start = 28 + columns * 8
@@ -42,17 +42,24 @@ def foreground_labels(game_root: Path):
     fields = dict(unpack_from('<2I', data, 28 + 8 * col) for col in range(columns))
     id_col = fields.get(crc32(b'UniqueID u16'), stride)
     name_col = fields.get(crc32(b'Label string32'), stride)
-    if id_col + 2 > stride or name_col + 32 > stride:
-        raise ValueError('foreground parameter table lacks ID or label field')
-    labels = {}
+    model_col = fields.get(crc32(b'ModelName string32'), stride)
+    palette_col = fields.get(0x64B8FFF8, stride)
+    if id_col + 2 > stride or name_col + 32 > stride or model_col + 32 > stride or palette_col >= stride:
+        raise ValueError('foreground parameter table lacks an ID, label, model or palette field')
+    parameters = {}
     for row in range(start, len(data), stride):
         name = data[row + name_col:row + name_col + 32].partition(b'\0')[0]
         if name:
             item_id, = unpack_from('<H', data, row + id_col)
-            if item_id in labels:
+            if item_id in parameters:
                 raise ValueError(f'duplicate foreground parameter ID {item_id}')
-            labels[item_id] = name.decode('ascii')
-    return labels
+            model = data[row + model_col:row + model_col + 32].partition(b'\0')[0]
+            parameters[item_id] = name.decode('ascii'), model.decode('ascii'), data[row + palette_col]
+    return parameters
+
+
+def foreground_labels(game_root: Path):
+    return {item_id: name for item_id, (name, _, _) in foreground_parameters(game_root).items()}
 
 
 def tree_labels(game_root: Path):

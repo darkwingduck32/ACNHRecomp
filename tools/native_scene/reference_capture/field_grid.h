@@ -28,6 +28,15 @@ using Tiles = std::array<Tile, cell_count>;
 using Acres = std::array<uint16_t, 9 * 8>;
 using Land = std::bitset<cell_count>;
 
+struct FieldItem {
+    uint16_t id;
+    uint8_t flags, additional;
+    uint32_t options;
+};
+static_assert(sizeof(FieldItem) == 8);
+inline constexpr size_t item_width = 9 * 32, item_height = 6 * 32, item_count = item_width * item_height;
+using FieldItems = std::array<FieldItem, 2 * item_count>;
+
 struct Grid {
     U frame, map, accessor, data, base;
 };
@@ -129,6 +138,14 @@ inline bool read(U id, const Acres& expected_acres, Tiles& tiles, Land& land) {
     Acres acres{};
     return grid && copy_layout(*grid, acres, tiles) && acres == expected_acres &&
            read_land(grid->map, grid->base, land) &&
+           data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
+}
+
+inline bool read_items(U id, FieldItems& items) {
+    constexpr U item_offset = 0x22f500;
+    const auto grid = current_grid(id);
+    return grid && grid->data >= land_map_offset && data_pointer(grid->accessor, grid->base) == grid->data &&
+           read_metadata(items.data(), grid->data - land_map_offset + item_offset, sizeof(items)) &&
            data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
 }
 

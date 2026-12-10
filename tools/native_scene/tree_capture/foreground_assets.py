@@ -9,13 +9,14 @@ from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..snapshot import FoliageTextures, Mesh, Texture
 from ..model_capture.asset_recipe import PLACEHOLDER_TEXTURE, section_geometry
 from .canopy import _assignments, _dictionary_names, _untile_base, render_info
-from .selection import _ROOT, foreground_labels
+from .selection import _ROOT, foreground_labels, foreground_parameters
 
 
 SUFFIX = '.Nin_NX_NVN.zs'
 RENDER_FIELDS = ('gsys_render_state_mode', 'gsys_render_state_blend_mode',
                  'gsys_depth_test_enable', 'gsys_depth_test_write',
                  'gsys_alpha_test_func', 'gsys_alpha_test_value')
+FENCE_FORMS = 'ABCDGH'
 
 
 def sections(asset, name, *, include_skin=False, include_attachments=False):
@@ -44,19 +45,52 @@ def sections(asset, name, *, include_skin=False, include_attachments=False):
         yield section, shape, material, assign
 
 
-def decode_foreground_texture(source, untiler, *, gradient=False, mask=None):
+def decode_foreground_texture(source, untiler, *, gradient=False, mask=None, channel=None):
     from PIL import Image
 
-    if source.format == 0x1a06:
+    if source.format in (0x1a01, 0x1a06):
         albedo = decode_albedo(source, untiler)
         image = Image.frombytes('RGBA', (albedo.width, albedo.height), albedo.rgba)
     else:
         image = _untile_base(source, untiler).convert('RGBA')
+    if channel:
+        image = image.getchannel(channel).convert('RGBA')
     if mask:
         opacity = _untile_base(mask, untiler).convert('L')
         image = image.resize(opacity.size, Image.Resampling.BILINEAR)
         image.putalpha(opacity)
     return Texture(image.width, image.height, image.tobytes(), srgb=gradient, clamp=gradient, repeat_v=gradient)
+
+
+def foreground_material(asset, model, section, shape, material, assignment, textures, *, fence=False):
+    state = render_info(asset, material, RENDER_FIELDS)
+    options = _assignments(asset, asset.u64(assignment + 48), asset.u64(assignment + 56))
+    aliases = _assignments(asset, asset.u64(assignment + 32), asset.u64(assignment + 40))
+    refs = asset.material_textures(model, shape, section.material)
+    bindings = dict(zip(_dictionary_names(asset, asset.u64(material + 72)), refs, strict=True))
+    color, opacity, gradient = (bindings.get(aliases.get(role)) for role in ('_a0', '_op0', '_ex0'))
+    channel = None
+    if fence and color is None:
+        # Paintable wooden fences use the blue Mix channel as the atlas U coordinate.
+        lookup = {'material_diffuse_color': '0', 'enable_tev0_color': '1', 'enable_tev0_texture': '1',
+                  'tev_tev0_texture_select': '5', 'tev_tev0_texture_u_select': '2',
+                  'tev_tev0_texture_u_select_channel': '2', 'tev_tev0_texture_v_select': '305'}
+        if all(options.get(key) == value for key, value in lookup.items()):
+            mix = bindings.get(aliases.get('_s0'))
+            paint = bindings.get(aliases.get('_ex1'))
+            if (mix in textures and textures[mix].format == 0x1a01 and
+                    paint in textures and textures[paint].format == 0x0b06):
+                color, gradient, channel = mix, paint, 'B'
+    cutoff = state.get('gsys_alpha_test_value') if opacity else None
+    if (color not in textures or options.get('albed_texcoord') != '0' or
+            options.get('tex_coord0_uv') != '0' or state.get('gsys_render_state_mode') not in ('opaque', 'mask') or
+            any(state.get(key) != 'true' for key in ('gsys_depth_test_enable', 'gsys_depth_test_write')) or
+            (opacity and (opacity not in textures or options.get('opacity_texcoord') != '0' or
+                          cutoff != 0.5 or state.get('gsys_alpha_test_func') != 'gequal'))):
+        return None
+    use_grade = (gradient in textures and (textures[color].format == 0x1d01 or channel is not None) and
+                 textures[gradient].format == 0x0b06)
+    return color, opacity, gradient if use_grade else None, cutoff, channel
 
 
 def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, stream=False):
@@ -97,6 +131,7 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
             return slots[key]
 
         for name in matching:
+            model = asset.model(name)
             item_id = candidates[name.casefold()]
             if item_id in entries:
                 raise GeometryError(f'multiple authored foreground models for {name!r}')
@@ -105,25 +140,13 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
             omitted = []
             try:
                 for section, shape, material, assign in sections(asset, name):
-                    state = render_info(asset, material, RENDER_FIELDS)
-                    options = _assignments(asset, asset.u64(assign + 48), asset.u64(assign + 56))
-                    aliases = _assignments(asset, asset.u64(assign + 32), asset.u64(assign + 40))
-                    refs = asset.material_textures(asset.model(name), shape, section.material)
-                    bindings = dict(zip(_dictionary_names(asset, asset.u64(material + 72)), refs, strict=True))
-                    color, opacity, gradient = (bindings.get(aliases.get(role)) for role in ('_a0', '_op0', '_ex0'))
-                    cutoff = state.get('gsys_alpha_test_value') if opacity else None
-                    if (color not in source or options.get('albed_texcoord') != '0' or
-                            options.get('tex_coord0_uv') != '0' or
-                            state.get('gsys_render_state_mode') not in ('opaque', 'mask') or
-                            any(state.get(key) != 'true' for key in ('gsys_depth_test_enable', 'gsys_depth_test_write')) or
-                            (opacity and (opacity not in source or options.get('opacity_texcoord') != '0' or
-                                          cutoff != 0.5 or state.get('gsys_alpha_test_func') != 'gequal'))):
+                    textures_used = foreground_material(asset, model, section, shape, material, assign, source)
+                    if textures_used is None:
                         omitted.append(section.name)
                         continue
+                    color, opacity, gradient, cutoff, _ = textures_used
                     positions, indices, uv, _ = section_geometry(asset, name, section.name, shape, True, stream)
-                    use_grade = (gradient in source and source[color].format == 0x1d01 and
-                                 source[gradient].format == 0x0b06)
-                    if use_grade:
+                    if gradient:
                         foliage = FoliageTextures(add(color), add(gradient, gradient=True),
                                                   add(opacity) if opacity else None)
                         mesh = Mesh(positions, indices, uv,
@@ -131,11 +154,11 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
                     else:
                         mesh = Mesh(positions, indices, uv,
                                     add(color, mask=opacity), cutoff)
-                    graded.append(use_grade)
+                    graded.append(bool(gradient))
                     if stream:
                         recipes[len(meshes)] = dict(archive=archive, model=name, shape=section.name, foreground=True,
                                                      color=(archive, color), opacity=(archive, opacity) if opacity else None,
-                                                     gradient=(archive, gradient) if use_grade else None, cutoff=cutoff,
+                                                     gradient=(archive, gradient) if gradient else None, cutoff=cutoff,
                                                      blend=False, joints=0)
                     meshes.append(mesh)
             except (GeometryError, ValueError) as error:
@@ -147,10 +170,75 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
                 skipped[name] = omitted or ['no supported rigid sections']
     if not entries:
         raise ValueError('no authored rigid foreground objects were decoded')
+    fences = _append_fence_recipes(romfs, meshes, textures, recipes) if stream else {}
     report = dict(first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
     if stream:
         report['recipes'] = recipes
+        report['fences'] = fences
     return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
+
+
+def _append_fence_recipes(romfs, meshes, textures, recipes):
+    items = {}
+    for item, (label, model, palette) in foreground_parameters(romfs).items():
+        if label.startswith('Fence') and model.startswith('Fence'):
+            items.setdefault(model, []).append((item, palette))
+    report = {}
+    plain = len(textures)
+    textures.extend((PLACEHOLDER_TEXTURE, replace(PLACEHOLDER_TEXTURE, srgb=True, clamp=True, repeat_v=True)))
+    for archive, variants in sorted(items.items()):
+        path = romfs / 'Model' / (archive + SUFFIX)
+        if not path.is_file():
+            continue
+        try:
+            asset = _Bfres(_resource_member(path, 'output.bfres'))
+            bntx = asset.data.find(b'BNTX\0\0\0\0')
+            names = set(asset.model_names())
+            if bntx < 0 or any(f'{archive}_{form}' not in names for form in FENCE_FORMS):
+                continue
+            maps = {entry.name: entry for entry in parse_bntx(asset.data, bntx)}
+            forms = []
+            paint_height = 0
+            for form in FENCE_FORMS:
+                name = f'{archive}_{form}'
+                model = asset.model(name)
+                parts = []
+                for section, shape, material, assign in sections(asset, name):
+                    if section.material == 'mWinterSnow':
+                        continue
+                    maps_used = foreground_material(asset, model, section, shape, material, assign, maps, fence=True)
+                    if maps_used is None:
+                        raise GeometryError(f'unsupported fence section {section.name}')
+                    color, opacity, gradient, cutoff, channel = maps_used
+                    positions, indices, uv, _ = section_geometry(asset, name, section.name, shape, True, True)
+                    if channel:
+                        paint_height = maps[gradient].height
+                    foliage = FoliageTextures(plain, plain+1, plain if opacity else None) if gradient else None
+                    mesh = Mesh(positions, indices, uv, None if foliage else plain, cutoff, foliage=foliage)
+                    recipe = dict(archive=archive, model=name, shape=section.name, foreground=True,
+                                  color=(archive, color), opacity=(archive, opacity) if opacity else None,
+                                  gradient=(archive, gradient) if gradient else None, cutoff=cutoff,
+                                  channel=channel, blend=False, joints=0)
+                    parts.append((mesh, recipe))
+                if not parts:
+                    raise GeometryError(f'no supported fence sections in {name}')
+                forms.append(parts)
+        except (OSError, ValueError):
+            continue
+        colors = {item: (palette + 0.5) / paint_height if paint_height else 0.5 for item, palette in variants
+                  if not paint_height or palette < paint_height}
+        if not colors:
+            continue
+        ranges = {}
+        for form, parts in zip(FENCE_FORMS, forms, strict=True):
+            ranges[form] = [(len(meshes) + i, mesh.foliage is not None) for i, (mesh, _) in enumerate(parts)]
+            for mesh, recipe in parts:
+                recipes[len(meshes)] = recipe
+                meshes.append(mesh)
+        report[archive] = dict(items=colors, forms=ranges)
+    if not report:
+        del textures[plain:]
+    return report
 
 
 def cpp_catalog(report):
@@ -159,4 +247,24 @@ def cpp_catalog(report):
         for offset, graded in enumerate(entry['graded']):
             lines.append(f'    {{{item_id}, {entry["first_mesh"] + offset}, {str(graded).lower()}}},')
     lines.extend(('};', ''))
+    if fences := report.get('fences'):
+        lines.extend(('#define NX_LIVE_FENCE_CATALOG',
+                      'struct FenceMesh { uint32_t mesh; bool graded; };',
+                      'struct FenceItem { uint16_t item, model; float row; };',
+                      'using FenceForms = std::array<std::pair<const FenceMesh*, size_t>, 6>;'))
+        items = []
+        for index, fence in enumerate(fences.values()):
+            for item, row in fence['items'].items():
+                items.append((item, index, row))
+            for form, parts in fence['forms'].items():
+                values = ', '.join(f'{{{mesh}u, {str(graded).lower()}}}' for mesh, graded in parts)
+                lines.append(f'inline constexpr FenceMesh fence_{index}_{form}[] = {{{values}}};')
+        lines.append('inline constexpr FenceForms fence_models[] = {')
+        for index in range(len(fences)):
+            refs = ', '.join(f'{{fence_{index}_{form}, std::size(fence_{index}_{form})}}' for form in FENCE_FORMS)
+            lines.append(f'    {{{{{refs}}}}},')
+        lines.extend(('};', 'inline constexpr FenceItem fence_items[] = {'))
+        for item, index, row in sorted(items):
+            lines.append(f'    {{{item}u, {index}u, {row:.9f}f}},')
+        lines.extend(('};', ''))
     return '\n'.join(lines)

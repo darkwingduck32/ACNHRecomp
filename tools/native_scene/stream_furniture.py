@@ -12,7 +12,7 @@ from tools.maxwell.bntx import find_textures
 
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
-from .player_capture.equipment_assets import MATERIAL, load_held_tool_asset, load_worn_model
+from .player_capture.equipment_assets import MATERIAL, append_face_accessory, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .snapshot import Instance, Scene, write_snapshot
@@ -138,6 +138,10 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
         if not resource.startswith('Tool'):
             raise ValueError('expected an authored held tool')
         names = (resource, resource + 'ReBody0')
+    elif category == 'accessory':
+        if resource != model or not resource.startswith('Accessory') or bones != 1:
+            raise ValueError('face accessory differs from its equipped item or evaluated skeleton')
+        names = (resource,)
     elif category in MATERIAL:
         names = (model, resource)
     else:
@@ -158,19 +162,25 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
     if scene_path.is_file() and pose_path.is_file():
         print(f'live {label} disk hit {model} item={item}', flush=True)
         return scene_path
-    if category == 'Tool':
-        tool = load_held_tool_asset(romfs, untiler, item)
-        if (tool.model, tool.bones) != (model, bones):
-            raise ValueError('authored held tool differs from the evaluated model or skeleton')
-        mesh, texture, bindings, attachment = tool.mesh, tool.texture, tool.bindings, tool.attachment
+    scene = Scene(1, 1, IDENTITY, (), (), ())
+    if category == 'accessory':
+        scene = append_face_accessory(scene, romfs, untiler, model)
+        bindings, attachment = (), 0
     else:
-        mesh, texture, bindings, _ = load_worn_model(romfs, untiler, category, model, item, bones)
-        attachment = -1 if bindings else 0
+        if category == 'Tool':
+            tool = load_held_tool_asset(romfs, untiler, item)
+            if (tool.model, tool.bones) != (model, bones):
+                raise ValueError('authored held tool differs from the evaluated model or skeleton')
+            mesh, texture, bindings, attachment = tool.mesh, tool.texture, tool.bindings, tool.attachment
+        else:
+            mesh, texture, bindings, _ = load_worn_model(romfs, untiler, category, model, item, bones)
+            attachment = -1 if bindings else 0
+        scene = replace(scene, meshes=(mesh,), textures=(texture,))
     joints = len(bindings)
     palette = (IDENTITY[:12],) * joints
-    instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0 if joints else None)
-    scene = Scene(1, 1, IDENTITY, (mesh,), (instance,), (texture,), bone_palette=palette)
-    write_snapshot(scene_path, scene)
+    instances = tuple(Instance(index, (1, 1, 1, 1), IDENTITY[:12], 0 if mesh.joint_count else None)
+                      for index, mesh in enumerate(scene.meshes))
+    write_snapshot(scene_path, replace(scene, instances=instances, bone_palette=palette))
     write_pose(pose_path, bindings, attachment)
     print(f'live {label} decoded {model} item={item} archive={resource} joints={joints}', flush=True)
     return scene_path

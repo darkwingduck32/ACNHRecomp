@@ -6,6 +6,7 @@ from tools.maxwell.bntx import find_textures
 from ..albedo import load_albedo
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..house_capture.shell import _rigid_geometry
+from ..model_capture.room_assets import _append_models
 from ..model_capture.skin import matrix_bindings, vertex_influences
 from ..snapshot import Mesh, Texture
 from ..tree_capture.canopy import _assignments, _dictionary_names, _render_state, _untile_base, render_info
@@ -94,6 +95,23 @@ def load_equipment_asset(equipment, romfs, untiler):
     if equipment.kind == 'cap' and (part.bone_count != 1 or part.bones[0] != equipment.assembly.world):
         raise ValueError('cap model or world transform differs from its equipment assembly')
     return load_worn_model(romfs, untiler, equipment.kind, part.name, item_id, part.bone_count)
+
+
+def append_face_accessory(scene, romfs, untiler, name):
+    """Load every authored section of a one-bone face accessory."""
+    archive = romfs / 'Model' / f'{name}.Nin_NX_NVN.zs'
+    asset = _Bfres(_resource_member(archive, 'output.bfres'))
+    model = asset.model(name)
+    shapes = asset.sections(name)
+    for section in shapes:
+        shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', section.name)
+        if section.mesh_count != 1 or asset.u16(shape + 84) or asset.data[shape + 90]:
+            raise GeometryError('expected a rigid face-accessory section attached to its root')
+    scene, report = _append_models(scene, {name: 1}, (), romfs, untiler, (), furniture_archive=name)
+    sections = report['entries'].get(name, {}).get('sections', ())
+    if not shapes or {entry['shape'] for entry in sections if 'omitted' not in entry} != {s.name for s in shapes}:
+        raise GeometryError(f'incomplete face-accessory materials for {name}')
+    return scene
 
 
 def load_worn_model(romfs, untiler, kind, name, item_id, bone_count):

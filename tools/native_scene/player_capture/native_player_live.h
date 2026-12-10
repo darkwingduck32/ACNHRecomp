@@ -281,11 +281,14 @@ struct EquippedSlot {
     std::string_view category, model_prefix;
     AssetKind kind;
     U primary_type{}, secondary_type{};
+    bool rigid_root{};
 };
 
 inline constexpr std::array equipped_slots{
     EquippedSlot{held_tool_slot, "Tool", "Tool", AssetKind::held_tool},
-    EquippedSlot{0xbdd0, "cap", "Cap", AssetKind::clothing, 0x4984ad8},
+    EquippedSlot{0xbdd0, "cap", "Cap", AssetKind::clothing, 0x4984ad8, 0, true},
+    EquippedSlot{0xbdd8, "accessory", "Accessory", AssetKind::clothing, 0x4984698, 0, true},
+    EquippedSlot{0xbde0, "accessory", "Accessory", AssetKind::clothing, 0x49847a8, 0, true},
     EquippedSlot{0xbde8, "tops", "PlayerTops", AssetKind::clothing, 0x4985068, 0x4974ca0},
     EquippedSlot{0xbdf0, "bottoms", "PlayerBottoms", AssetKind::clothing, 0x49849c8},
 };
@@ -378,7 +381,7 @@ inline void observe_streamed_equipment(U frame, U model, U base, std::string_vie
 inline void observe_clothing_root(U frame, U assembly, U base, U type) {
     for (size_t index = 1; index < equipped_slots.size(); ++index) {
         const auto& slot = equipped_slots[index];
-        if (slot.category != "cap" || !streamed(slot) || type != slot.primary_type) continue;
+        if (!slot.rigid_root || !streamed(slot) || type != slot.primary_type) continue;
         const auto count = value_at<int32_t>(assembly, 0x30);
         const auto entries = value_at<U>(assembly, 0x38);
         if (!entries || count < 1 || count > 32) return;
@@ -435,7 +438,7 @@ inline void observe_equipment(U model, U base) {
     if (!name.size) return;
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     for (size_t index = 0; index < equipped_slots.size(); ++index)
-        if (equipped_slots[index].category != "cap")
+        if (!equipped_slots[index].rigid_root)
             observe_streamed_equipment(frame, model, base, name.view(), index);
 #endif
     for (uint32_t part = 1; part < part_count; ++part) {

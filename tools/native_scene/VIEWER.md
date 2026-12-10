@@ -19,3 +19,17 @@ Run `native_scene_viewer.exe <catalog.nxs> --follow <channel>` with a compatible
 The scene channel holds the latest frame and one consecutive predecessor. The viewer can recover a single overwritten game frame and jumps to the latest frame after a longer gap. Rebuild the viewer and publisher together to use the three-slot channel. The rebuilt viewer also accepts older publishers. Its exit log reports the channel version and how many frames it recovered.
 
 **Shelved experiment.** Frame interpolation is on hold. The desktop trial reached 72 camera updates per second with about 37 ms of camera buffering. The live trial recorded 35 late game frames. Keep the original 30 Hz game camera path for play and retain those results for any future revisit.
+
+## On-demand furniture
+
+Install the discovery hooks on a composed exclusive player overlay before relinking.
+
+```powershell
+python -m tools.native_scene.model_capture.furniture_overlay private/my-exclusive-player
+```
+
+Pass `--furniture-untiler <tiling_test.exe>` to the managed launcher. The viewer reads loose archives from the prepared game's `romfs/Model` directory. It decodes on a worker, registers Vulkan meshes and textures on the viewer thread, and stores decoded assets under the copied session's `furniture-cache`. Source archive contents and observed texture bindings identify cache entries. New furniture requires no change to the bootstrap catalog or its hash.
+
+The first live path handles rigid floor furniture in player houses. A model in the bootstrap retains its existing path. New instances can arrive before the worker finishes, so the viewer presents the surrounding scene while it waits for the asset. The live asset registry travels beside the frame channel. Recorded streams still require their fixed catalog.
+
+Recolor selection compares the evaluated material's active texture and view with the binding that supplied the tiled texture bytes. When the game supplies that binding, the decoder checks its bytes against the authored body and fabric variants. Otherwise a single successful archive open can identify a variant. Ambiguous archive opens require the evaluated binding. It uses the existing opaque, alpha-cutout and supported alpha-blend material passes. The viewer retains uploaded assets for reuse within the session and bounds that graphics cache to 256 MiB.

@@ -1,3 +1,4 @@
+#include "viewer_furniture.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -25,7 +26,7 @@ namespace {
 using namespace native_scene;
 constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
-constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
+constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler>] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
 uint64_t performance_counter_ns() {
@@ -582,6 +583,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     try {
         std::optional<std::filesystem::path> stream_path;
+        std::optional<std::array<std::filesystem::path, 4>> furniture_paths;
         std::optional<std::filesystem::path> deadline_path;
         std::optional<std::filesystem::path> stages_path;
         std::optional<std::filesystem::path> camera_path;
@@ -598,6 +600,10 @@ int wmain(int argc, wchar_t** argv) {
                 shadows = true;
             else if (flag == L"--input" && !input_enabled)
                 input_enabled = true;
+            else if (flag == L"--furniture" && !furniture_paths && index + 4 < argc) {
+                furniture_paths.emplace();
+                for (auto& path : *furniture_paths) path = std::filesystem::absolute(argv[++index]);
+            }
             else if (flag == L"--camera-trace" && !camera_path && index + 1 < argc)
                 camera_path = argv[++index];
             else if (flag == L"--deadline-trace" && !deadline_path && index + 1 < argc)
@@ -615,7 +621,7 @@ int wmain(int argc, wchar_t** argv) {
                 return 2;
             }
         }
-        if (((input_enabled || deadline_path || camera_path) && !channel_name) ||
+        if (((input_enabled || deadline_path || camera_path || furniture_paths) && !channel_name) ||
             (camera_path && (camera_path == deadline_path || camera_path == stages_path)) ||
             (stages_path && (!deadline_path || *stages_path == *deadline_path))) {
             std::cerr << usage;
@@ -658,7 +664,7 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             scene = load_snapshot(catalog_path);
         }
-        const auto live_meshes = follow ? mesh_uses(scene.meshes) : std::vector<MeshUse>{};
+        auto live_meshes = follow ? mesh_uses(scene.meshes) : std::vector<MeshUse>{};
         const auto catalog_textures = scene.textures.size();
         const RenderFrameInput static_input{.camera = scene.view_projection, .instances = std::move(scene.instances),
                                              .deformation = scene.drum, .bone_palette = std::move(scene.bone_palette),
@@ -678,6 +684,11 @@ int wmain(int argc, wchar_t** argv) {
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows});
+        std::optional<LiveFurniture> furniture;
+        if (furniture_paths) {
+            const auto& [romfs, cache, python, untiler] = *furniture_paths;
+            furniture.emplace(*channel_name, romfs, cache, python, untiler);
+        }
         std::cout << "device=" << renderer.device_name() << std::endl;
         std::uint64_t frames = 0;
         std::uint64_t recovered_scene_frames = 0;
@@ -713,6 +724,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
+                    if (furniture) furniture->poll(renderer, live_meshes);
                     const auto progress = status->sample();
                     const auto next = follow->next(live_frame);
                     channel_closed = next.closed;
@@ -740,6 +752,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
                     if (deadline_path) scene_received = performance_counter_ns();
+                    if (furniture) furniture->resolve(live_frame);
                     copy_viewer_frame(live_input, live_frame, live_meshes, catalog_textures);
                     live_title = progress.phase == scene_status::Phase::title && live_input.id >= progress.frame;
                     if (live_title) {

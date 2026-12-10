@@ -93,19 +93,32 @@ def opened_archives(log):
 
 
 def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=False, skin=False, model_visibility=False):
-    from PIL import Image
-
     observed = {pose.name: pose.bone_count for pose in placements(capture)
                 if (pose.name.startswith(ROOM_ROOT) or (shell_family and STANDARD_SHELL.fullmatch(pose.name)))
                 and not pose.name.startswith('RoomMdlFloorCover')}
     if not any(name.startswith('RoomMdlFloor') for name in observed) or 'RoomMdlWall' not in observed:
         raise ValueError('the selected frame has no evaluated room shell')
     opened = opened_archives(log)
-    directory = romfs / 'Model'
     additional = []
     if shell_family:
-        names = (path.name.removesuffix(SUFFIX) for path in directory.glob('RoomMdl*' + SUFFIX))
+        names = (path.name.removesuffix(SUFFIX) for path in (romfs / 'Model').glob('RoomMdl*' + SUFFIX))
         additional = sorted(name for name in names if STANDARD_SHELL.fullmatch(name) and name not in observed)
+    scene, report = _append_models(scene, observed, additional, romfs, untiler, opened,
+                                   skin=skin, model_visibility=model_visibility)
+    entries = report['entries']
+    if not any(name.startswith('RoomMdlFloor') for name in entries) or 'RoomMdlWall' not in entries:
+        raise ValueError('could not decode an authored room shell')
+    if shell_family:
+        report['additional_shell_models'] = [name for name in additional if name in entries]
+    return scene, report
+
+
+def _append_models(scene, observed, additional, romfs, untiler, opened, *,
+                   skin=False, model_visibility=False, furniture_archive=None):
+    from PIL import Image
+
+    directory = romfs / 'Model'
+    first_mesh = len(scene.meshes)
     textures = list(scene.textures)
     meshes = list(scene.meshes)
     slots, sources = {}, {}
@@ -116,8 +129,16 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
         return sources[archive]
 
     def resolve(model, texture):
-        if texture in asset_textures(model):
-            return model, texture
+        owner = furniture_archive or model
+        # A witnessed remake overrides the base texture in the furniture archive.
+        remake = re.match(r'm(ReBody|ReFabric)_', texture)
+        if furniture_archive and remake:
+            matches = [name for name in opened if name.startswith(owner + remake[1])]
+            if matches:
+                match, = matches
+                return (match, texture) if texture in asset_textures(match) else None
+        if texture in asset_textures(owner):
+            return owner, texture
         if texture in DUMMY_ALBEDO:
             matches = [name for name in opened if name.startswith(DUMMY_ALBEDO[texture])]
             if len(matches) == 1 and matches[0] + '_Alb' in asset_textures(matches[0]):
@@ -145,7 +166,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
     entries, skipped = {}, {}
     for name in [*sorted(observed), *additional]:
-        archive = directory / (name + SUFFIX)
+        archive = directory / ((furniture_archive or name) + SUFFIX)
         if not archive.is_file():
             skipped[name] = 'no matching local model archive'
             continue
@@ -180,6 +201,8 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
                 mask_ref = next((ref for ref in refs if ref.endswith('_OP')), None)
                 color = resolve(name, color_ref) if color_ref else None
                 opacity = resolve(name, mask_ref) if mask_ref else None
+                if furniture_archive and (not color or (mode == 'mask' and not opacity)):
+                    raise GeometryError('streamed furniture requires a resolved color and mask')
                 if mask_ref and opacity is None:
                     continue
                 if blend and not (color and opacity):
@@ -199,6 +222,12 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
                 continue
             wall = wall_model or (name.startswith('RoomMdlEntrance') and section.material == 'mDummyWall')
             cutoff = 0.5 if opacity and color and not blend else None
+            if furniture_archive and mode == 'mask':
+                cutoff = state.get('gsys_alpha_test_value')
+                if (not isinstance(cutoff, (int, float)) or not 0 <= cutoff <= 1
+                        or state.get('gsys_alpha_test_func') != 'gequal'):
+                    report.append(dict(shape=section.name, omitted='unsupported authored alpha test'))
+                    continue
             mesh = Mesh(geom.positions, geom.indices, geom.texcoords, texture, cutoff,
                         skin=influences, joint_count=len(bindings) if influences else 0, alpha_blend=blend)
             section_report = dict(shape=section.name, color=color, opacity=opacity,
@@ -222,11 +251,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
             entries[name] = entry
         else:
             skipped[name] = report or 'no supported opaque or masked sections'
-    if not any(name.startswith('RoomMdlFloor') for name in entries) or 'RoomMdlWall' not in entries:
-        raise ValueError('could not decode an authored room shell')
-    report = dict(first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
-    if shell_family:
-        report['additional_shell_models'] = [name for name in additional if name in entries]
+    report = dict(first_mesh=first_mesh, mesh_count=len(meshes) - first_mesh, entries=entries, skipped=skipped)
     return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
 
 

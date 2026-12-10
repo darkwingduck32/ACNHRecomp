@@ -1,0 +1,119 @@
+"""Decode a requested rigid furniture model from the local game archives."""
+from argparse import ArgumentParser
+from dataclasses import replace
+from hashlib import file_digest, sha256
+import json
+from pathlib import Path
+import re
+
+from tools.maxwell.bntx import find_textures
+
+from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
+from .snapshot import Instance, Scene, write_snapshot
+
+IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
+
+
+def remake_matches(path, texture_name, expected):
+    for texture in find_textures(str(path)):
+        if texture.name != texture_name:
+            continue
+        data = texture.tiled()
+        actual = 14695981039346656037
+        for value in data:
+            actual = ((actual ^ value) * 1099511628211) & 0xffffffffffffffff
+        return actual == expected
+    return False
+
+
+def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_digest=0, fabric_digest=0):
+    if not all(MODEL_NAME.fullmatch(name) and name.startswith('Ftr') for name in (archive, model)):
+        raise ValueError('expected a local furniture archive and model')
+    if not 1 <= bones <= 256:
+        raise ValueError('invalid furniture skeleton')
+    owner = (romfs / 'Model').resolve()
+
+    def local(name):
+        path = (owner / (name + SUFFIX)).resolve()
+        if path.parent != owner:
+            raise ValueError('furniture archive is outside the local Model directory')
+        return path
+
+    def selected_remake(kind, witnessed, expected):
+        prefix = archive + 'Re' + kind
+        pattern = re.escape(prefix) + r'[0-9]+'
+        texture = f'mRe{kind}_Alb'
+        if witnessed and not re.fullmatch(pattern, witnessed):
+            raise ValueError(f'invalid active {kind} archive')
+        if not expected:
+            return witnessed
+        if witnessed and remake_matches(local(witnessed), texture, expected):
+            return witnessed
+        if remake_matches(local(archive), texture, expected):
+            return ''
+        matches = [name for path in sorted(owner.glob(prefix + '*' + SUFFIX))
+                   if re.fullmatch(pattern, name := path.name.removesuffix(SUFFIX))
+                   and remake_matches(local(name), texture, expected)]
+        if len(matches) != 1:
+            raise ValueError(f'expected one authored {kind} archive matching the live binding for {model}')
+        return matches[0]
+
+    body = selected_remake('Body', body, body_digest)
+    fabric = selected_remake('Fabric', fabric, fabric_digest)
+    variants = tuple(filter(None, (body, fabric)))
+    digest = sha256(CACHE_SCHEMA + repr((archive, model, variants, bones)).encode('ascii'))
+    for name in (archive, *variants):
+        with local(name).open('rb') as source:
+            digest.update(file_digest(source, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    scene_path = cache / (digest.hexdigest() + '.nxs')
+    report_path = scene_path.with_suffix('.json')
+    if scene_path.is_file() and report_path.is_file():
+        print(f'live asset disk hit {model} body={body or "-"} fabric={fabric or "-"}', flush=True)
+        return scene_path
+    scene = Scene(1, 1, IDENTITY, (), ())
+    scene, report = _append_models(scene, {model: bones}, (), romfs, untiler, set(variants),
+                                   furniture_archive=archive)
+    if model not in report['entries']:
+        raise ValueError(f'no supported rigid sections for {model}: {report["skipped"]}')
+    entry = report['entries'][model]
+    if any('omitted' in section for section in entry['sections']):
+        raise ValueError(f'incomplete material support for {model}: {entry["sections"]}')
+    for variant in variants:
+        if not any(any(source and source[0] == variant for source in (section['color'], section['opacity']))
+                   for section in entry['sections']):
+            raise ValueError(f'no authored material uses reported remake {variant}')
+    write_snapshot(scene_path, replace(scene, instances=tuple(
+        Instance(index, (1, 1, 1, 1), IDENTITY[:12]) for index in range(len(scene.meshes)))))
+    report_path.write_text(json.dumps({'archive': archive, 'model': model, 'body': body,
+                                      'fabric': fabric, 'sections': entry['sections']}, indent=2)+'\n')
+    print(f'live asset decoded {model} body={body or "-"} fabric={fabric or "-"} meshes={len(scene.meshes)}', flush=True)
+    return scene_path
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--romfs', type=Path, required=True)
+    parser.add_argument('--untiler', type=Path, required=True)
+    parser.add_argument('--cache', type=Path, required=True)
+    parser.add_argument('--result', type=Path, required=True)
+    parser.add_argument('archive')
+    parser.add_argument('model')
+    parser.add_argument('body')
+    parser.add_argument('fabric')
+    parser.add_argument('bones', type=int)
+    parser.add_argument('body_digest', type=int)
+    parser.add_argument('fabric_digest', type=int)
+    args = parser.parse_args()
+    try:
+        scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
+                            args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '', args.bones,
+                            args.body_digest, args.fabric_digest)
+        args.result.write_text(scene_path.stem + '\n', encoding='ascii')
+    except (OSError, ValueError) as error:
+        parser.exit(1, f'live asset rejected {args.model}: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

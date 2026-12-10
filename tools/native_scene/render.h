@@ -72,6 +72,9 @@ public:
     OffscreenRenderer& operator=(const OffscreenRenderer&) = delete;
 
     std::string_view device_name() const noexcept;
+    // Append decoded furniture without changing prior mesh or texture IDs.
+    // Call on the render thread after the bootstrap's texture layout exists.
+    std::uint32_t register_rigid_asset(const Scene& asset);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
     // Empty instances clear the frame.

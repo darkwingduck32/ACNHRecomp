@@ -499,6 +499,30 @@ void test_directional_shadows() {
 }
 
 #ifdef _WIN32
+void test_streamed_rigid_geometry() {
+    const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}},
+                        {0, 1, 2}, {{0, 0}, {1, 0}, {.5f, 1}}, 0};
+    const Texture old_texture{1, 1, {255, 0, 0, 255}};
+    const Texture new_texture{1, 1, {0, 255, 0, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&old_texture, 1),
+                               {.frustum_culling = true, .shadows = true});
+    const auto original = place(0, {255, 255, 255, 255}, -.45f, .4f);
+    const auto bootstrap = renderer.render(identity, std::span(&original, 1));
+    native_scene::Scene asset;
+    asset.meshes = {triangle};
+    asset.textures = {new_texture};
+    const auto first = renderer.register_rigid_asset(asset);
+    require(first == 1, "streaming changed the bootstrap mesh ID");
+    const auto streamed = place(first, {255, 255, 255, 255}, .45f, .4f);
+    const auto combined = renderer.render(identity, std::array{original, streamed});
+    require(pixel(combined, 35, 45) == red && pixel(combined, 93, 45) == green,
+            "the two geometry batches or texture slots were not independent");
+    require(renderer.render(identity, std::span(&original, 1)).rgba == bootstrap.rgba,
+            "streaming altered previously resident assets");
+    require(renderer.render(identity, std::array{streamed, original}).rgba == combined.rgba,
+            "re-entering the scene changed the cached furniture");
+}
+
 void test_viewer_status_cards() {
     constexpr std::uint32_t width = 640, height = 360;
     constexpr uint32_t atlas_slot = 129;
@@ -547,6 +571,7 @@ int main() {
         test_water_material();
         test_directional_shadows();
 #ifdef _WIN32
+        test_streamed_rigid_geometry();
         test_viewer_status_cards();
 #endif
         std::cout << "Native Vulkan backend rendered flat, textured, curved, and skinned frames with fenced reuse\n";

@@ -1,0 +1,87 @@
+#pragma once
+
+#include "../live_assets_channel.h"
+
+#include <cstdlib>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <set>
+
+namespace native_furniture_source {
+
+using native_scene::asset_channel::Asset;
+using native_scene::asset_channel::Registry;
+
+inline bool enabled() {
+    static const bool active = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_FURNITURE");
+        const auto* channel = _wgetenv(L"NX_NATIVE_SCENE_CHANNEL");
+        return value && std::string_view(value) == "1" && channel && *channel;
+    }();
+    return active;
+}
+
+struct Archives {
+    bool base{};
+    std::set<std::string, std::less<>> body, fabric;
+};
+inline std::mutex lock;
+inline std::map<std::string, Archives, std::less<>> opened;
+
+inline void opened_archive(std::string_view path) {
+    constexpr std::string_view prefix = "content:/Model/";
+    constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+    if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
+    const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
+    if (!name.starts_with("Ftr") || !native_scene::asset_channel::valid_name(name)) return;
+    size_t digits = name.size();
+    while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
+    const auto stem = name.substr(0, digits);
+    std::lock_guard guard(lock);
+    if (digits < name.size() && stem.ends_with("ReBody"))
+        opened[std::string(stem.substr(0, stem.size()-6))].body.emplace(name);
+    else if (digits < name.size() && stem.ends_with("ReFabric"))
+        opened[std::string(stem.substr(0, stem.size()-8))].fabric.emplace(name);
+    else
+        opened[std::string(name)].base = true;
+}
+
+inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
+                                               std::array<uint64_t, 2> remakes) {
+    if (!enabled() || !model.starts_with("Ftr") || !native_scene::asset_channel::valid_name(model)) return {};
+    std::lock_guard guard(lock);
+    const auto match = opened.find(model);
+    if (match == opened.end() || !match->second.base) return {};
+    Asset request;
+    Asset::assign(request.archive, match->first);
+    Asset::assign(request.model, model);
+    request.bone_count = bones;
+    request.body_digest = remakes[0];
+    request.fabric_digest = remakes[1];
+    const auto select = [](auto& target, const auto& candidates, uint64_t digest) {
+        if (digest || candidates.empty()) return true;
+        return candidates.size() == 1 && Asset::assign(target, *candidates.begin());
+    };
+    if (!select(request.body, match->second.body, request.body_digest) ||
+        !select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
+    try {
+        static Registry registry(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true);
+        const auto previous = registry.size();
+        const auto id = registry.enroll(request);
+        if (registry.size() != previous)
+            std::fprintf(stderr, "live furniture requested %.*s id=%u body=%.*s fabric=%.*s hashes=%016llx/%016llx\n",
+                         int(model.size()), model.data(), id.value() & ~native_scene::asset_channel::dynamic_bit,
+                         int(Asset::name(request.body).size()), request.body.data(),
+                         int(Asset::name(request.fabric).size()), request.fabric.data(),
+                         static_cast<unsigned long long>(request.body_digest),
+                         static_cast<unsigned long long>(request.fabric_digest));
+        return id;
+    } catch (const std::exception& error) {
+        static const auto reported = std::fprintf(stderr, "live furniture registry: %s\n", error.what());
+        (void)reported;
+        return {};
+    }
+}
+
+}  // namespace native_furniture_source

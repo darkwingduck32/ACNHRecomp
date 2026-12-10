@@ -1,0 +1,76 @@
+"""Install live furniture discovery in a composed Windows game source."""
+from argparse import ArgumentParser
+import json
+import re
+from pathlib import Path
+
+from ..terminal_cut.overlay import rebase_includes
+from ..reference_capture.overlay import in_function, insert
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+
+
+def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
+    if not source.resolve().is_relative_to(ROOT / 'private'):
+        raise ValueError('use a private exclusive player overlay')
+    source = source.resolve()
+    header = (HERE / 'furniture_source.h').as_posix()
+    bindings = (HERE / 'furniture_bindings.h').as_posix()
+    mappings = source / 'mapping.json'
+    rebuild_file = source / 'rebuild.json'
+    mapping = json.loads(mappings.read_text(encoding='utf-8'))
+    rebuild = set(json.loads(rebuild_file.read_text(encoding='utf-8')))
+    evaluator = Path(mapping['code_1241.cpp']).read_text(encoding='utf-8')
+    evaluator_headers = re.findall(r'#include "([^"\n]*native_room_live\.h)"', evaluator)
+    room_headers = sorted(set(source.glob('*/native_room_live.h')) | {Path(header) for header in evaluator_headers})
+    if not room_headers:
+        raise ValueError('the exclusive player needs a composed room source')
+    for room in room_headers:
+        if not room.resolve().is_relative_to(ROOT / 'private'):
+            raise ValueError('expected a private copy of the evaluator header')
+        text = room.read_text(encoding='utf-8')
+        if '#define NX_LIVE_FURNITURE' not in text:
+            text = insert(text, '#include "native_capture.h"', f'#include "{bindings}"', after=True)
+            room.write_text('#define NX_LIVE_FURNITURE 1\n' + text, encoding='utf-8')
+    target = source / 'hle_fs.cpp'
+    base = Path(mapping.get('hle_fs.cpp', filesystem))
+    text = rebase_includes(base.read_text(encoding='utf-8'), base.parent)
+    if 'native_furniture_source::opened_archive' not in text:
+        start = text.index('void OpenFile(CPU& c)')
+        end = text.index('std::shared_ptr<File> open_file', start)
+        body = text[start:end]
+        marker = 'note_open("OpenFile", guest, "ok");'
+        if body.count(marker) != 2:
+            raise ValueError('could not identify both successful archive opens')
+        lines = body.splitlines(keepends=True)
+        parts = []
+        for line in lines:
+            parts.append(line)
+            if marker in line:
+                indent = line[:len(line) - len(line.lstrip())]
+                parts.append(indent + 'if (!(mode & 2)) native_furniture_source::opened_archive(guest);\n')
+        text = f'#include "{header}"\n' + text[:start] + ''.join(parts) + text[end:]
+    target.write_text(text, encoding='utf-8')
+    mapping['hle_fs.cpp'] = str(target)
+    rebuild.add('hle_fs.cpp')
+    bind_source = Path(mapping['code_467.cpp'])
+    bind_code = bind_source.read_text(encoding='utf-8')
+    if 'native_furniture_source::observe_texture' not in bind_code:
+        includes = [line for line in bind_code.splitlines() if 'native_face_binding_probe.h"' in line]
+        if len(includes) != 1:
+            raise ValueError('expected the resident material binding hook')
+        bind_code = insert(bind_code, includes[0], f'#include "{bindings}"', after=True)
+        bind_code = in_function(bind_code, '01564990', lambda body: insert(
+            body, '// str x8, [x12, x28]',
+            '    native_furniture_source::observe_texture(x22, x0, uint32_t(x23));', after=True))
+        bind_source.write_text(bind_code, encoding='utf-8')
+    rebuild.update(('code_467.cpp', 'code_1241.cpp'))
+    mappings.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
+    rebuild_file.write_text(json.dumps(sorted(rebuild), indent=2)+'\n', encoding='utf-8')
+
+
+if __name__ == '__main__':
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    install(parser.parse_args().source)

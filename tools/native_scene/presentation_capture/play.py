@@ -12,6 +12,7 @@ import mmap
 import os
 from pathlib import Path
 import subprocess
+import sys
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -170,8 +171,13 @@ def supervise(player, command, env, logs, channel):
     with signals(channel) as (ready, request_stop), (logs / 'source.log').open('xb') as source_log, \
             (logs / 'viewer.log').open('xb') as viewer_log:
         try:
+            viewer_env = os.environ.copy()
+            if env.get('NX_NATIVE_SCENE_FURNITURE') == '1':
+                repo = str(Path(__file__).resolve().parents[3])
+                inherited = viewer_env.get('PYTHONPATH')
+                viewer_env['PYTHONPATH'] = os.pathsep.join((repo, inherited)) if inherited else repo
             viewer = subprocess.Popen(command, cwd=logs, stdin=subprocess.DEVNULL, stdout=viewer_log,
-                                      stderr=subprocess.STDOUT)
+                                      stderr=subprocess.STDOUT, env=viewer_env)
             source = subprocess.Popen([str(player)], cwd=logs, env=env, stdin=subprocess.DEVNULL,
                                       stdout=source_log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
             startup_deadline = monotonic() + 20
@@ -207,7 +213,7 @@ def supervise(player, command, env, logs, channel):
             raise RuntimeError(f'The game source stopped with status {source.returncode}')
 
 
-def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False):
+def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
     if session.is_relative_to(game) or game.is_relative_to(session):
@@ -215,6 +221,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     if any(not (game / folder).is_dir() for folder in GAME_DIRECTORIES) or any(
             not (game / name).is_file() for name in ('game.ini', 'users.txt')):
         raise ValueError('Choose a prepared game directory with local assets and an account')
+    if furniture_untiler is not None and (not furniture_untiler.is_file() or not (game / 'romfs/Model').is_dir()):
+        raise ValueError('Live furniture requires loose Model archives and the local texture untiler')
     if not viewer.is_file():
         raise ValueError('Choose a built native scene viewer')
     verify_inputs(game / 'exefs/main', game / 'analysis/main.bin')
@@ -242,6 +250,10 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if deadlines:
             command.extend(('--deadline-trace', str(logs / 'viewer-deadlines.bin')))
         env = source_environment(session, logs, profile, channel, mute=mute, deadlines=deadlines)
+        if furniture_untiler is not None:
+            command.extend(('--furniture', str(game / 'romfs'), str(session / 'furniture-cache'),
+                            sys.executable, str(furniture_untiler)))
+            env['NX_NATIVE_SCENE_FURNITURE'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)
@@ -255,11 +267,14 @@ def main():
     parser.add_argument('--clock', type=datetime.fromisoformat, help='Freeze the local game clock when creating the session')
     parser.add_argument('--mute', action='store_true', help='Run without audio output')
     parser.add_argument('--deadline-trace', action='store_true', help='Save source and viewer timing traces')
+    parser.add_argument('--furniture-untiler', type=Path,
+                        help='Enable on-demand rigid furniture with this local texture untiler')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
              args.player.resolve(), args.viewer.resolve(), args.assets.resolve(),
-             clock=args.clock, mute=args.mute, deadlines=args.deadline_trace)
+             clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
+             furniture_untiler=args.furniture_untiler.resolve() if args.furniture_untiler else None)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
     except KeyboardInterrupt:

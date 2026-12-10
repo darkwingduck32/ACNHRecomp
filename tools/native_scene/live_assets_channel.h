@@ -1,0 +1,113 @@
+#pragma once
+
+#include "windows_channel.h"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+
+namespace native_scene::asset_channel {
+
+// High-bit references describe an object in the optional live registry. The
+// low IDs and their catalog digest retain their existing wire format.
+inline constexpr uint32_t dynamic_bit = 0x80000000u;
+inline constexpr uint32_t capacity = 512;
+
+inline bool valid_name(std::string_view name) {
+    return !name.empty() && name.size() < 64 && std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    });
+}
+
+struct Asset {
+    std::array<char, 64> archive{}, model{}, body{}, fabric{};
+    uint32_t bone_count{};
+    uint64_t body_digest{}, fabric_digest{};
+
+    static std::string_view name(const std::array<char, 64>& field) {
+        return {field.data(), static_cast<size_t>(std::ranges::find(field, '\0') - field.begin())};
+    }
+
+    static bool assign(std::array<char, 64>& field, std::string_view value) {
+        if (!valid_name(value)) return false;
+        field = {};
+        std::memcpy(field.data(), value.data(), value.size());
+        return true;
+    }
+
+    bool valid() const {
+        return valid_name(name(archive)) && valid_name(name(model)) && bone_count &&
+               (!body.front() || valid_name(name(body))) && (!fabric.front() || valid_name(name(fabric)));
+    }
+    bool operator==(const Asset&) const = default;
+};
+
+struct Shared {
+    alignas(4) volatile LONG count;
+    std::array<Asset, capacity> assets;
+};
+
+class Registry {
+public:
+    Registry(std::wstring_view channel, bool publisher)
+        : key_(win32_channel::prefix(channel) + L".assets"), publisher_(publisher) {
+        if (publisher_) {
+            win32_channel::Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                                        0, sizeof(Shared), key_.c_str()));
+            if (!map.get() || GetLastError() == ERROR_ALREADY_EXISTS)
+                throw std::runtime_error("could not reserve live asset registry");
+            connect(map.get());
+            mapping_.swap(map);
+        }
+    }
+    ~Registry() { if (shared_) UnmapViewOfFile(shared_); }
+    Registry(const Registry&) = delete;
+    Registry& operator=(const Registry&) = delete;
+
+    // Single publisher, serialized by its scene source. Entries are immutable
+    // once committed. Retaining them makes late viewer attachment safe.
+    std::optional<uint32_t> enroll(const Asset& asset) {
+        if (!publisher_ || !asset.valid()) return {};
+        const auto count = size();
+        for (uint32_t i = 0; i < count; ++i)
+            if (shared_->assets[i] == asset) return dynamic_bit | i;
+        if (count == capacity) return {};
+        shared_->assets[count] = asset;
+        InterlockedExchange(&shared_->count, static_cast<LONG>(count + 1));
+        return dynamic_bit | count;
+    }
+
+    uint32_t size() {
+        if (!shared_) {
+            win32_channel::Handle map(OpenFileMappingW(FILE_MAP_WRITE, FALSE, key_.c_str()));
+            if (!map.get() && GetLastError() == ERROR_FILE_NOT_FOUND) return 0;
+            if (!map.get()) throw std::runtime_error("could not open live asset registry");
+            connect(map.get());
+            mapping_.swap(map);
+        }
+        const auto count = InterlockedCompareExchange(&shared_->count, 0, 0);
+        if (count < 0 || count > capacity) throw std::invalid_argument("invalid live asset registry length");
+        return static_cast<uint32_t>(count);
+    }
+
+    Asset at(uint32_t index) {
+        if (index >= size()) throw std::out_of_range("missing live asset registration");
+        const auto asset = shared_->assets[index];
+        if (!asset.valid()) throw std::invalid_argument("invalid live asset registration");
+        return asset;
+    }
+
+private:
+    void connect(HANDLE map) {
+        shared_ = static_cast<Shared*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(Shared)));
+        if (!shared_) throw std::runtime_error("could not map live asset registry");
+    }
+    std::wstring key_;
+    bool publisher_;
+    win32_channel::Handle mapping_;
+    Shared* shared_{};
+};
+
+}  // namespace native_scene::asset_channel

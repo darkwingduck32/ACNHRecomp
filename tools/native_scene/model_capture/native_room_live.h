@@ -70,6 +70,9 @@ struct Frame {
     bool conflicting_facilities = false;
     std::map<U, Pose> poses;
     std::map<U, Pose> field_poses;
+#ifdef NX_LIVE_FURNITURE
+    std::map<U, std::pair<uint32_t, Affine>> furniture;
+#endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
 
     bool interior() const { return floor || facility != no_facility; }
@@ -221,6 +224,19 @@ inline void observe(U wrapper) {
             for (size_t i = 0; i < facilities.size(); ++i)
                 facilities[i] = find_pose(*evaluated, facility_catalogs[i].models);
     }
+#ifdef NX_LIVE_FURNITURE
+    std::optional<std::pair<uint32_t, Affine>> furniture;
+    if (!room && enabled() && evaluated->name().starts_with("Ftr") && evaluated->bone_count == 1) {
+        const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated->resource);
+        const auto reference = native_furniture_source::model_reference(evaluated->name(), evaluated->bone_count, remakes);
+        WorldColumns root{};
+        Affine transform{};
+        if (reference && native_capture::read_metadata(root.data(), evaluated->root, sizeof(root)) &&
+            world_affine(root, transform))
+            furniture.emplace(*reference, transform);
+    }
+    if (!furniture)
+#endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
 
@@ -234,12 +250,18 @@ inline void observe(U wrapper) {
         frame.conflicting_facilities = false;
         frame.poses.clear();
         frame.field_poses.clear();
+#ifdef NX_LIVE_FURNITURE
+        frame.furniture.clear();
+#endif
         for (auto& poses : frame.facility_poses) poses.clear();
     }
     if (room) {
         frame.floor |= evaluated->name().starts_with("RoomMdlFloor");
         frame.poses.insert_or_assign(wrapper, std::move(*room));
     }
+#ifdef NX_LIVE_FURNITURE
+    if (furniture) frame.furniture.insert_or_assign(wrapper, *furniture);
+#endif
     if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
     for (size_t i = 0; i < facilities.size(); ++i) {
         if (!facilities[i]) continue;
@@ -288,6 +310,20 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
             count.facility = facility_catalogs[frame.facility].shell;
         }
     }
+#ifdef NX_LIVE_FURNITURE
+    if (view && frame.floor) {
+        for (const auto& [wrapper, furniture] : frame.furniture) {
+            if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
+            if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+            const auto& [mesh, transform] = furniture;
+            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(transform, instance.model);
+            instances.push_back(instance);
+            palette_offsets.push_back(UINT32_MAX);
+            ++count.objects;
+        }
+    }
+#endif
     for (const auto& [wrapper, pose] : *poses) {
         const auto& [model, resource, transform, palette] = pose;
         const float side = transform[2] * (eye[0] - transform[3]) + transform[6] * (eye[1] - transform[7])

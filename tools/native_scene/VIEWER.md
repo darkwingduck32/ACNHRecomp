@@ -40,6 +40,8 @@ Use `--stream-clothing` when creating the player bootstrap to omit its worn mesh
 
 Basic Custom Designs worn as a top use the design's current 32×32 colors. The source pairs the completed design with the texture and view bound to the worn shirt. The viewer loads the shirt's authored mesh and opacity mask, applies the evaluated skeleton, and caches the combined material by the design pixels and game archive contents. Reinstall the furniture discovery hooks and rebuild the source and viewer to enable this path.
 
+Mannequins displaying a Basic Custom Design use the same shirt decoder. The native scene verifies that the garment and stand belong to the same mannequin actor. The stand uses its authored furniture mesh, while the garment uses its own placement bones and design binding.
+
 Headwear uses the equipped model's evaluated bone transforms. The native passes handle masked fabric, separate straight-alpha visors, and supported wigs whose grayscale hair texture takes its base color from the live material.
 
 The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.

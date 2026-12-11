@@ -146,7 +146,7 @@ struct Asset {
                                      name(archive) == "Tool" && (!body.front() || name(body).size() == 4) && !fabric.front()) ||
                                     (kind == Kind::clothing && item_id && item_id <= 0xffffu &&
                                      (!body.front() || headwear_color) && !fabric.front() && !body_digest && !fabric_digest) ||
-                                    (kind == Kind::custom_shirt && item_id && item_id <= 0xffffu && bone_count == 18 &&
+                                    (kind == Kind::custom_shirt && item_id <= 0xffffu && bone_count == 18 &&
                                      name(archive) == "tops" && name(model) == custom_shirt && !body.front() &&
                                      !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::island_flag && !item_id && bone_count == 12 &&

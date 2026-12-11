@@ -62,6 +62,18 @@ void check_design(const std::wstring& name) {
                 design_channel::read(name, next) == second, "design change replaced immutable pixels");
     }
     require(!design_channel::read(name, digest), "design pixels outlived their source");
+
+    asset_channel::Asset garment;
+    require(garment.assign(garment.archive, "tops") && garment.assign(garment.model, asset_channel::custom_shirt),
+            "custom garment identifier was rejected");
+    garment.kind = asset_channel::Kind::custom_shirt;
+    garment.bone_count = 18;
+    require(!garment.valid(), "custom garment was accepted without a design");
+    garment.body_digest = digest;
+    require(garment.valid(), "mannequin garment was rejected without an equipped item");
+    garment.kind = asset_channel::Kind::clothing;
+    garment.body_digest = 0;
+    require(!garment.valid(), "regular clothing was accepted without an equipped item");
 }
 
 void check_input(const std::wstring& name) {

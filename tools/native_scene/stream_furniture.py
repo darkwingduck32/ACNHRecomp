@@ -234,7 +234,7 @@ def decode_held_tool(romfs, untiler, cache, resource, model, bones, item, mask, 
 
 
 def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits='', remakes=(0, 0), *, design=None):
-    if not MODEL_NAME.fullmatch(model) or not 0 < item <= 0xffff or not 0 < bones <= 46:
+    if not MODEL_NAME.fullmatch(model) or not 0 <= item <= 0xffff or (not item and design is None) or not 0 < bones <= 46:
         raise ValueError('invalid live equipment model, item or joint count')
     if design is not None and ((category, model, bones) != ('tops', CUSTOM_SHIRT, 18) or
                                len(design) != DESIGN_SIZE**2 * 4):
@@ -446,7 +446,7 @@ def main():
                 scene, bindings = decoded
                 write_snapshot(scene_path, scene)
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
-        elif args.item:
+        elif args.item is not None:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
                                           args.item, '' if args.body == '-' else args.body,
                                           (args.body_digest, args.fabric_digest), design=design)

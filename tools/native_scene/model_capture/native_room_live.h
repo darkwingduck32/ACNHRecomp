@@ -288,6 +288,37 @@ inline std::optional<AssetPose> find_design_easel(const native_models::Evaluated
     return pose;
 }
 
+inline bool mannequin_assembly(U wrapper, U component, U assembly, U base, std::string_view sibling_name) {
+    constexpr U mannequin_type = 0x48a4a78;
+    U actor{}, type{}, entries{};
+    int32_t count{};
+    if (!read(actor, component + 0x48) || !actor || !read(type, actor) || type != base + mannequin_type ||
+        !read(count, assembly + 0x30) || count < 2 || count > 32 || !read(entries, assembly + 0x38) || !entries) return false;
+    for (int32_t i = 0; i < count; ++i) {
+        U entry{}, sibling{}, resource{}, name{};
+        uint32_t tag{};
+        std::array<char, 64> label{};
+        if (read(entry, entries + i * 8) && entry && read(sibling, entry) && sibling && sibling != wrapper &&
+            read(resource, sibling + 0xd8) && resource && read(tag, resource) && tag == 0x4c444d46u &&
+            read(name, resource + 8) && native_furniture_source::room_texture_name(name, label) == sibling_name)
+            return true;
+    }
+    return false;
+}
+
+inline std::optional<AssetPose> find_mannequin_shirt(const native_models::EvaluatedModel& model, U wrapper) {
+    if (model.bone_count != 18) return {};
+    const auto visibility = read_visibility(wrapper, model.resource, 1);
+    if (!visibility || !visibility->visible(0)) return {};
+    const auto texture = native_furniture_source::active_shirt_design(wrapper, model.resource);
+    // The display owns a shirt model and a design binding without an equipped item.
+    const auto reference = native_design_source::shirt_reference(texture, 0, model.bone_count);
+    AssetPose pose{};
+    if (!reference || !read_asset_world(model, pose.transform, pose.palette, true)) return {};
+    pose.mesh = *reference;
+    return pose;
+}
+
 inline std::optional<RoomShellPose> find_room_shell(const native_models::EvaluatedModel& model, U wrapper) {
     const U resource = model.resource;
     uint16_t shapes{}, materials{};
@@ -464,7 +495,15 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool design_easel = evaluated->name() == native_scene::asset_channel::design_easel;
     auto easel = design_easel && scene_owner && scene_owner(wrapper, component, assembly, base)
         ? find_design_easel(*evaluated, wrapper) : std::nullopt;
-    if (easel) {
+    constexpr std::string_view torso_stand = "FtrTorsoTops";
+    constexpr auto custom_shirt = native_scene::asset_channel::custom_shirt;
+    const bool stand = evaluated->name() == torso_stand;
+    const bool shirt = evaluated->name() == custom_shirt;
+    const bool mannequin = (stand || shirt) && scene_owner && scene_owner(wrapper, component, assembly, base) &&
+        mannequin_assembly(wrapper, component, assembly, base, stand ? custom_shirt : torso_stand);
+    auto display = mannequin ? (stand ? find_asset_pose(*evaluated, wrapper, false) :
+                                        find_mannequin_shirt(*evaluated, wrapper)) : std::nullopt;
+    if (easel || display) {
         room.reset();
         field.reset();
     }
@@ -498,9 +537,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (villager) villager->scene_heap = scene_heap;
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
-    if (field_asset || (!design_easel && !room && enabled() && evaluated->name().starts_with("Ftr")))
+    if (field_asset || (!design_easel && !display && !room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture && !villager && !facility_asset && !room_shell && !flag && !easel && streamed_shell.empty())
+    if (!furniture && !villager && !facility_asset && !room_shell && !flag && !easel && !display && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -541,6 +580,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (flag) frame.field_designs.insert_or_assign(wrapper, std::move(*flag));
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
+    if (display) frame.placed_designs.insert_or_assign(wrapper, std::move(*display));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
     if (!streamed_shell.empty()) {
         frame.set_facility(streamed_shell, scene_heap);

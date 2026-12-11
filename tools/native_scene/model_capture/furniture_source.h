@@ -38,9 +38,21 @@ inline bool field_model(std::string_view name) {
     return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
+inline bool facility_model(std::string_view name) {
+    return name.starts_with("Idr") && name.size() > 3;
+}
+
 inline bool stream_field() {
     static const bool requested = [] {
         const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_FIELD_PROPS");
+        return setting && std::string_view(setting) == "1" && enabled();
+    }();
+    return requested;
+}
+
+inline bool stream_facilities() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_FACILITIES");
         return setting && std::string_view(setting) == "1" && enabled();
     }();
     return requested;
@@ -64,6 +76,7 @@ inline void opened_archive(std::string_view path) {
         return;
     }
     if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
+        !(stream_facilities() && facility_model(name)) &&
         !native_scene::asset_channel::npc_body_model(name) &&
         !native_scene::asset_channel::npc_outfit_model(name) &&
         !native_scene::asset_channel::npc_attachment_model(name)) return;
@@ -101,7 +114,7 @@ inline std::optional<uint32_t> enroll(const Asset& request) {
 
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
                                                std::array<uint64_t, 2> remakes, bool field = false) {
-    if (!enabled() || !(field ? field_model(model) : model.starts_with("Ftr")) ||
+    if (!enabled() || !(field ? field_model(model) || facility_model(model) : model.starts_with("Ftr")) ||
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
     auto match = opened.find(model);

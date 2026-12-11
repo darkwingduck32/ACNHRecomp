@@ -26,6 +26,14 @@ inline bool valid_name(std::string_view name) {
     });
 }
 
+inline std::string_view facility_shell(std::string_view name) {
+    constexpr std::array<std::string_view, 6> shells{
+        "IdrAirPort00", "IdrMarket01", "IdrMarket02", "IdrOffice01", "IdrOfficeDemo01", "IdrTailor00"
+    };
+    const auto shell = std::ranges::find(shells, name);
+    return shell == shells.end() ? std::string_view{} : *shell;
+}
+
 inline bool npc_species(std::string_view name) {
     return name.size() >= 3 && name[0] >= 'A' && name[0] <= 'Z' &&
            name[1] >= 'a' && name[1] <= 'z' && name[2] >= 'a' && name[2] <= 'z';

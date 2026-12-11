@@ -31,6 +31,7 @@ STANDARD_SHELL = re.compile(
 DUMMY_ALBEDO = {'mDummyWall_Alb': 'RoomTexWall', 'mDummyFloor_Alb': 'RoomTexFloor',
                 'mDummyStairs_Alb': 'RoomTexStairs', 'mDummyCurtain_Alb': 'RoomTexCurtain',
                 'mDummyArch_Alb': 'RoomTexArch', 'mDummyLanding_Alb': 'RoomTexLanding'}
+FACILITY_MAP_MATERIALS = {'mAirportMap', 'mOfficeMap', 'mTailorMap', 'mWallMap'}
 VIEW_SITE, PROJECTION_SITES = 0x374B944, (0x37E567C, 0x3883AB0)
 
 
@@ -144,7 +145,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
         if texture in asset_textures(owner):
             return owner, texture
         if field:
-            for candidate in (owner + '_Tex_' + texture, owner + '_USen', 'BridgeShareTexture', 'StrcShareTexture'):
+            shared = ('IdrShareTexture',) if owner.startswith('Idr') else ('BridgeShareTexture', 'StrcShareTexture')
+            for candidate in (owner + '_Tex_' + texture, owner + '_USen', *shared):
                 if (directory / (candidate + SUFFIX)).is_file() and texture in asset_textures(candidate):
                     return candidate, texture
         if texture in DUMMY_ALBEDO:
@@ -205,6 +207,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             mode = state.get('gsys_render_state_mode')
             if section.material in ('mShadow', 'mOutside', 'mDummyCeling') or (
                     field and section.material in ('mDummy', 'mCapVis', 'mWinterSnow')):
+                continue
+            if field and name.startswith('Idr') and section.material in FACILITY_MAP_MATERIALS:
                 continue
             try:
                 blend = mode == 'translucent' and is_alpha_blend(asset, material)

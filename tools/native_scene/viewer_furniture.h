@@ -179,7 +179,11 @@ private:
                 else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
                     villager_neutral_[requests_] = neutral->second;
             }
-            queue_.push_back({requests_, asset, {}});
+            if (asset.kind == asset_channel::Kind::field &&
+                !asset_channel::facility_shell(asset_channel::Asset::name(asset.model)).empty())
+                queue_.push_front({requests_, asset, {}});
+            else
+                queue_.push_back({requests_, asset, {}});
             ++requests_;
         }
         changed_.notify_one();

@@ -54,7 +54,7 @@ def remake_matches(path, texture_name, expected):
 
 
 def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_digest=0, fabric_digest=0, *, field=False):
-    families = ('Strc', 'Bridge', 'Slope', 'Plaza', 'EvtobjBbs', 'EvtobjLamp', 'EvtobjHarvest') if field else ('Ftr',)
+    families = ('Strc', 'Bridge', 'Slope', 'Plaza', 'EvtobjBbs', 'EvtobjLamp', 'EvtobjHarvest', 'Idr') if field else ('Ftr',)
     if not all(MODEL_NAME.fullmatch(name) and name.startswith(families) for name in (archive, model)):
         raise ValueError('expected a local authored model and archive')
     if not 1 <= bones <= 256:
@@ -100,7 +100,8 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
             digest.update(file_digest(source, 'sha256').digest())
     if field:
         candidates = sorted(owner.glob(archive+'_*'+SUFFIX))
-        candidates += [local('BridgeShareTexture'), local('StrcShareTexture')]
+        shared = ('IdrShareTexture',) if archive.startswith('Idr') else ('BridgeShareTexture', 'StrcShareTexture')
+        candidates.extend(local(name) for name in shared)
         for path in candidates:
             if path.resolve().parent == owner and path.is_file():
                 with path.open('rb') as source:

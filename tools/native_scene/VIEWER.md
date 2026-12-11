@@ -82,6 +82,8 @@ Outdoor special characters with `NpcSp` body archives use the same on-demand pat
 
 Public interiors use the current facility shell and the actors' shared scene heap to admit character bodies and expressions. Separately evaluated garments join the wearer by authored character identity and current root position. With `--stream-world-models`, those meshes and textures load directly from the game archives. The decoder matches shirts and bottoms to the live color and opacity fingerprints. Shoes use the textures embedded in the authored model.
 
+Use `--stream-facilities` and omit `--facility-from` to discover the airport, shop, tailor, Resident Services and studio room shells during play. Launch with `--asset-untiler`. The source checks that each fixture belongs to the active shell's allocation group and sends evaluated bones for moving parts. The viewer loads their meshes and supported opaque, cutout and straight-alpha materials from the game archives.
+
 Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
 
 Tools, hats, and accessories with their own model archives can follow outdoor NPCs. The source verifies the evaluated actor assembly and publishes its admitted sections. The worker uses each section's authored bone attachment, skin bindings, and supported material state. For recolored sections it matches the live texture fingerprint to the authored variant. Resident equipment uses the held and worn item slots.

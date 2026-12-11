@@ -12,7 +12,7 @@ from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
 from .materials import is_alpha_blend
 from .npc_expressions import append_expression
-from .room_assets import placements
+from .room_assets import FACILITY_MAP_MATERIALS, placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 from .villagers import NPC_BODY, NPC_OUTFIT
 from .visibility import section_visibility
@@ -23,7 +23,6 @@ FACILITY_FAMILIES = ('Idr', 'Ftr', 'Npc')
 FACILITY_SHELLS = frozenset(
     ('IdrAirPort00', 'IdrMarket01', 'IdrMarket02', 'IdrOffice01', 'IdrOfficeDemo01', 'IdrTailor00'))
 HIDDEN_MATERIALS = {'mCapVis', 'mOutside', 'mShadow', 'mWinterSnow'}
-FACILITY_MAP_MATERIALS = {'mAirportMap', 'mOfficeMap', 'mTailorMap', 'mWallMap'}
 ARCHIVE_OPEN = re.compile(r'OpenFile\(content:/Model/([A-Za-z0-9_]+)\.Nin_NX_NVN\.zs, \d+\) -> \d+')
 NPC_GARMENT = re.compile(r'NpcSp(Tops|Bottoms)([A-Z][a-z]{2})([A-Za-z0-9]+)')
 

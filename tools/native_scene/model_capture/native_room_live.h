@@ -80,6 +80,8 @@ struct AssetPose {
     uint32_t mesh;
     Affine transform;
     std::vector<NativeSceneLiveBone> palette;
+    U scene_heap{};
+    U scene_parent{};
 };
 struct VillagerPose {
     std::vector<uint32_t> sections;
@@ -94,19 +96,30 @@ struct Frame {
     U id = UINT64_MAX;
     bool floor = false;
     size_t facility = no_facility;
+    std::string_view facility_name;
     U facility_heap = 0;
+    U facility_parent = 0;
     bool conflicting_facilities = false;
     std::map<U, Pose> poses;
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
-    std::map<U, AssetPose> furniture, field_assets;
+    std::map<U, AssetPose> furniture, field_assets, facility_assets;
     std::map<U, VillagerPose> villagers;
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
 
-    bool interior() const { return floor || facility != no_facility; }
+    void set_facility(std::string_view name, U heap) {
+        conflicting_facilities |= !facility_name.empty() && facility_name != name;
+        facility_name = name;
+        if (heap) {
+            conflicting_facilities |= facility_heap && facility_heap != heap;
+            facility_heap = heap;
+        }
+    }
+
+    bool interior() const { return floor || !facility_name.empty(); }
     bool conflicting_interiors() const {
-        return conflicting_facilities || (floor && facility != no_facility);
+        return conflicting_facilities || (floor && !facility_name.empty());
     }
 };
 
@@ -142,6 +155,13 @@ inline bool world_affine(const WorldColumns& columns, Affine& matrix) {
 }
 
 #ifdef NX_LIVE_FURNITURE
+inline U scene_heap_parent(U heap) {
+    U parent{}, owner{};
+    if (!heap || !native_capture::read_metadata(&parent, heap + 8, sizeof(parent)) ||
+        !native_capture::read_metadata(&owner, heap + 0x40, sizeof(owner)) || parent != owner) return 0;
+    return parent;
+}
+
 inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Affine& transform,
                              std::vector<NativeSceneLiveBone>& palette, bool skinned) {
     WorldColumns root{};
@@ -377,7 +397,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 facilities[i] = find_pose(*evaluated, facility_catalogs[i].models);
     }
 #ifdef NX_LIVE_FURNITURE
-    std::optional<AssetPose> furniture;
+    std::optional<AssetPose> furniture, facility_asset;
     const bool collect_actor = field_enabled() && !field;
     const bool attachment = collect_actor && attachment_owner &&
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
@@ -386,8 +406,19 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                                               native_scene::asset_channel::npc_outfit_model(evaluated->name()));
     const bool facility_shell = enabled() &&
         std::ranges::find(facility_catalogs, evaluated->name(), &FacilityCatalog::shell) != std::end(facility_catalogs);
-    const U scene_heap = scene_owner && (facility_actor || facility_shell)
+    const bool stream_facilities = enabled() && native_furniture_source::stream_facilities();
+    const auto shell = stream_facilities ? native_scene::asset_channel::facility_shell(evaluated->name()) : std::string_view{};
+    const bool fixture = stream_facilities && evaluated->name().starts_with("IdrObj");
+    const U scene_heap = scene_owner && (facility_actor || facility_shell || !shell.empty() || fixture)
         ? scene_owner(wrapper, component, assembly, base) : 0;
+    const auto streamed_shell = scene_heap ? shell : std::string_view{};
+    if (scene_heap && (!streamed_shell.empty() || fixture)) {
+        facility_asset = find_asset_pose(*evaluated, wrapper, true);
+        if (facility_asset) {
+            facility_asset->scene_heap = scene_heap;
+            facility_asset->scene_parent = scene_heap_parent(scene_heap);
+        }
+    }
     const bool separate_outfit = native_scene::asset_channel::special_outfit_model(evaluated->name()) != nullptr;
     auto villager = collect_actor || (facility_actor && (scene_heap || separate_outfit))
         ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
@@ -396,7 +427,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                              native_furniture_source::field_model(evaluated->name());
     if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture && !villager)
+    if (!furniture && !villager && !facility_asset && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -408,13 +439,16 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.id = id;
         frame.floor = false;
         frame.facility = no_facility;
+        frame.facility_name = {};
         frame.facility_heap = 0;
+        frame.facility_parent = 0;
         frame.conflicting_facilities = false;
         frame.poses.clear();
         frame.field_poses.clear();
 #ifdef NX_LIVE_FURNITURE
         frame.furniture.clear();
         frame.field_assets.clear();
+        frame.facility_assets.clear();
         frame.villagers.clear();
 #endif
         for (auto& poses : frame.facility_poses) poses.clear();
@@ -426,18 +460,22 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
 #ifdef NX_LIVE_FURNITURE
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
+    if (!streamed_shell.empty()) {
+        frame.set_facility(streamed_shell, scene_heap);
+        frame.facility_parent = scene_heap_parent(scene_heap);
+    }
+    if (facility_asset)
+        frame.facility_assets.insert_or_assign(wrapper, std::move(*facility_asset));
 #endif
     if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
     for (size_t i = 0; i < facilities.size(); ++i) {
         if (!facilities[i]) continue;
         if (evaluated->name() == facility_catalogs[i].shell) {
-            frame.conflicting_facilities |= frame.facility != no_facility && frame.facility != i;
             frame.facility = i;
 #ifdef NX_LIVE_FURNITURE
-            if (scene_heap) {
-                frame.conflicting_facilities |= frame.facility_heap && frame.facility_heap != scene_heap;
-                frame.facility_heap = scene_heap;
-            }
+            frame.set_facility(facility_catalogs[i].shell, scene_heap);
+#else
+            frame.set_facility(facility_catalogs[i].shell, 0);
 #endif
         }
         frame.facility_poses[i].insert_or_assign(wrapper, std::move(*facilities[i]));
@@ -475,11 +513,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     RoomCounts count;
     const auto* poses = &frame.field_poses;
     if (view) {
-        poses = &frame.poses;
-        if (frame.facility != no_facility) {
-            poses = &frame.facility_poses[frame.facility];
-            count.facility = facility_catalogs[frame.facility].shell;
-        }
+        count.facility = frame.facility_name;
+        poses = frame.facility == no_facility ? &frame.poses : &frame.facility_poses[frame.facility];
     }
 #ifdef NX_LIVE_FURNITURE
     for (const auto& [wrapper, villager] : frame.villagers) {
@@ -512,20 +547,23 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         ++count.objects;
         count.skinned_meshes += villager.sections.size();
     }
-    if (!view || frame.floor) {
-        const auto& dynamic = view ? frame.furniture : frame.field_assets;
-        for (const auto& [wrapper, asset] : dynamic) {
-            if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
-            if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
-            const auto& [mesh, transform, palette] = asset;
-            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
-            std::ranges::copy(transform, instance.model);
-            if (palette.size() > UINT32_MAX - bones.size()) return restore();
-            palette_offsets.push_back(palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
-            bones.insert(bones.end(), palette.begin(), palette.end());
-            instances.push_back(instance);
-            ++count.objects;
+    const auto& dynamic = !view ? frame.field_assets : frame.floor ? frame.furniture : frame.facility_assets;
+    for (const auto& [wrapper, asset] : dynamic) {
+        if (!count.facility.empty()) {
+            // Fixed fixtures can use a sibling allocation heap under the active field scene.
+            const bool belongs = asset.scene_heap == frame.facility_heap ||
+                                 (frame.facility_parent && asset.scene_parent == frame.facility_parent);
+            if (!belongs || poses->contains(wrapper)) continue;
         }
+        if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
+        if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+        NativeSceneLiveInstance instance{asset.mesh, {1, 1, 1, 1}, {}};
+        std::ranges::copy(asset.transform, instance.model);
+        if (asset.palette.size() > UINT32_MAX - bones.size()) return restore();
+        palette_offsets.push_back(asset.palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
+        bones.insert(bones.end(), asset.palette.begin(), asset.palette.end());
+        instances.push_back(instance);
+        ++count.objects;
     }
 #endif
     for (const auto& [wrapper, pose] : *poses) {

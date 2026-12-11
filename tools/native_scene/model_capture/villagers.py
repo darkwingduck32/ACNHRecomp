@@ -19,7 +19,7 @@ VILLAGER_OUTFIT = re.compile(r'NpcNmlTops[A-Z][a-z]{2}(?:Onepiece|Tshirts)[HLN]'
 SPECIAL_OUTFIT = re.compile(r'NpcSp(Tops|Bottoms|Shoes)([A-Z][a-z]{2})[A-Z][A-Za-z0-9]*')
 NPC_OUTFIT = re.compile(f'(?:{VILLAGER_OUTFIT.pattern}|{SPECIAL_OUTFIT.pattern})')
 NPC_ATTACHMENT = re.compile(r'(?:Tool[A-Za-z0-9_]+|Cap[A-Za-z0-9_]{2,}|Accessory[A-Za-z0-9_]+)')
-OUTFIT_ARCHIVE = re.compile(r'(?:TopsTex[A-Za-z0-9_]{1,56}|BottomsTex[A-Za-z0-9_]{1,48}[A-Z][a-z]{2}[0-9]{2})')
+OUTFIT_ARCHIVE = re.compile(r'(?=.{1,63}$)(?:TopsTex|BottomsTex|SocksTex)[A-Za-z0-9_]+')
 
 
 def packed_fingerprint(texture):
@@ -31,7 +31,7 @@ def packed_fingerprint(texture):
 
 def outfit_maps(directory, opened, color, opacity, digests, *, model=None):
     """Match the bound color and cutout to a texture archive opened during play."""
-    prefixes = {'mTops_Alb': 'TopsTex', 'mBottoms_Alb': 'BottomsTex', 'mShoes_Alb': ''}
+    prefixes = {'mTops_Alb': 'TopsTex', 'mBottoms_Alb': 'BottomsTex', 'mSocks_Alb': 'SocksTex', 'mShoes_Alb': ''}
     prefix = prefixes.get(color)
     special = SPECIAL_OUTFIT.fullmatch(model) if model else None
     embedded = special is not None and special[1] == 'Shoes'

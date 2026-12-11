@@ -22,7 +22,7 @@ enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
-    island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19,
+    island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
 };
 
 inline constexpr uint32_t island_flag_bones(std::string_view archive) {
@@ -132,11 +132,24 @@ inline bool npc_outfit_model(std::string_view name) {
 }
 
 inline bool outfit_texture_archive(std::string_view name) {
-    if (name.starts_with("TopsTex")) return true;
-    if (!name.starts_with("BottomsTex") || name.size() <= 15) return false;
-    const auto variant = name.substr(name.size() - 5);
-    return npc_species(variant) && variant[3] >= '0' && variant[3] <= '9' &&
-           variant[4] >= '0' && variant[4] <= '9';
+    return name.starts_with("TopsTex") || name.starts_with("BottomsTex") || name.starts_with("SocksTex");
+}
+
+inline constexpr std::array display_materials{
+    OutfitMaterial{"FurnitureTops", "mTops", "mTops_Alb", "mTops_OP"},
+    OutfitMaterial{"FurnitureBottoms", "mBottoms", "mBottoms_Alb", "mBottoms_OP"},
+    OutfitMaterial{"Cap", "mCap", "mCap_Alb", {}},
+    OutfitMaterial{"FtrHangerSocks", "mSocks", "mSocks_Alb", {}},
+    OutfitMaterial{"FtrTorsoSocks", "mSocks", "mSocks_Alb", {}},
+    OutfitMaterial{"FtrTorsoSocksBandage", "mSocks", "mSocks_Alb", {}},
+};
+
+inline const OutfitMaterial* clothing_display_model(std::string_view name) {
+    for (const auto& material : display_materials) {
+        if (material.material == "mSocks" ? name == material.model_prefix : name.starts_with(material.model_prefix))
+            return &material;
+    }
+    return nullptr;
 }
 
 inline bool npc_attachment_model(std::string_view name) {
@@ -164,6 +177,7 @@ struct Asset {
 
     bool valid() const {
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
+        const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const bool supported_kind = ((kind == Kind::furniture || kind == Kind::field) && !item_id) ||
                                     (kind == Kind::held_tool && item_id && item_id <= 0xffffu && bone_count <= 46 &&
                                      name(archive) == "Tool" && (!body.front() || name(body).size() == 4) && !fabric.front()) ||
@@ -185,6 +199,9 @@ struct Asset {
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&
                                      (!body.front() || localized_structure(name(body)) == name(model)) &&
                                      !fabric.front() && body_digest && !fabric_digest) ||
+                                    (display && item_id && bone_count == 1 && name(archive) == name(model) &&
+                                     !body.front() && !fabric.front() && body_digest &&
+                                     bool(fabric_digest) == !display->opacity.empty()) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&
                                      !body.front() && !fabric.front() && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&

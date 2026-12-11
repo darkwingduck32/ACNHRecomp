@@ -184,7 +184,7 @@ private:
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
             if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
-                asset.kind == asset_channel::Kind::ground_design ||
+                asset.kind == asset_channel::Kind::ground_design || asset.kind == asset_channel::Kind::clothing_display ||
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::hair ||
@@ -297,6 +297,7 @@ private:
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
+        const bool display = asset.kind == asset_channel::Kind::clothing_display;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
         if (custom_shirt || island_flag || easel || ground_design) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
@@ -315,7 +316,8 @@ private:
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::npc_attachment) command += L" --npc-attachment " + std::to_wstring(asset.item_id);
-        if (outfit) {
+        if (display) command += L" --clothing-display " + std::to_wstring(asset.item_id);
+        if (outfit || (display && !asset_channel::Asset::name(asset.model).starts_with("Cap"))) {
             std::vector<std::string> opened;
             {
                 std::lock_guard lock(mutex_);
@@ -325,7 +327,7 @@ private:
             std::ofstream list(cleanup.sources, std::ios::binary | std::ios::trunc);
             for (const auto& name : opened) list << name << '\n';
             if (!list.flush()) throw std::runtime_error("could not pass outfit texture archives to the decoder");
-            command += L" --villager-outfit " + std::to_wstring(asset.item_id);
+            if (outfit) command += L" --villager-outfit " + std::to_wstring(asset.item_id);
             path(L"--outfit-sources", cleanup.sources);
         }
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);

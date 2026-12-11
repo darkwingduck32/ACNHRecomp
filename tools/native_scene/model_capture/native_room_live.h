@@ -300,22 +300,76 @@ inline std::optional<AssetPose> find_design_easel(const native_models::Evaluated
     return pose;
 }
 
-inline bool mannequin_assembly(U wrapper, U component, U assembly, U base, std::string_view sibling_name) {
+inline bool mannequin_actor(U component, U base) {
     constexpr U mannequin_type = 0x48a4a78;
-    U actor{}, type{}, entries{};
+    U actor{}, type{};
+    return component && base && read(actor, component + 0x48) && actor &&
+           read(type, actor) && type == base + mannequin_type;
+}
+
+inline bool mannequin_assembly(U wrapper, U assembly, std::span<const std::string_view> stand_names) {
+    U entries{};
     int32_t count{};
-    if (!read(actor, component + 0x48) || !actor || !read(type, actor) || type != base + mannequin_type ||
-        !read(count, assembly + 0x30) || count < 2 || count > 32 || !read(entries, assembly + 0x38) || !entries) return false;
+    if (!assembly || !read(count, assembly + 0x30) || count < 2 || count > 32 ||
+        !read(entries, assembly + 0x38) || !entries) return false;
     for (int32_t i = 0; i < count; ++i) {
         U entry{}, sibling{}, resource{}, name{};
         uint32_t tag{};
         std::array<char, 64> label{};
         if (read(entry, entries + i * 8) && entry && read(sibling, entry) && sibling && sibling != wrapper &&
             read(resource, sibling + 0xd8) && resource && read(tag, resource) && tag == 0x4c444d46u &&
-            read(name, resource + 8) && native_furniture_source::room_texture_name(name, label) == sibling_name)
-            return true;
+            read(name, resource + 8)) {
+            const auto part = native_furniture_source::room_texture_name(name, label);
+            if (std::ranges::find(stand_names, part) != stand_names.end()) return true;
+        }
     }
     return false;
+}
+
+inline std::optional<AssetPose> find_clothing_display(const native_models::EvaluatedModel& model, U wrapper,
+                                                       U assembly, const native_scene::asset_channel::OutfitMaterial& fabric) {
+    using namespace std::literals;
+    constexpr std::array tops{"FtrHangerTops"sv, "FtrTorsoTops"sv, "FtrTorsoTopsPants"sv};
+    constexpr std::array bottoms{"FtrHangerBottoms"sv, "FtrTorsoBottoms"sv, "FtrTorsoBottomsPants"sv};
+    constexpr std::array caps{"FtrHangerCap"sv, "FtrTorsoCap"sv, "FtrHangerCapFullface"sv,
+                              "FtrHangerCapMask"sv, "FtrHangerCapOrnament"sv};
+    const std::span<const std::string_view> stands = fabric.material == "mTops" ? std::span{tops} :
+        fabric.material == "mBottoms" ? std::span{bottoms} : std::span<const std::string_view>{caps};
+    // In a sock display the garment and hanger are sections of the same model.
+    if (model.bone_count != 1 || (fabric.material != "mSocks" && !mannequin_assembly(wrapper, assembly, stands))) return {};
+    uint16_t shape_count{}, material_count{};
+    U shapes{}, materials{};
+    if (!read(shape_count, model.resource + 106) || !shape_count || shape_count > 32 ||
+        !read(material_count, model.resource + 108) || !material_count || material_count > 32 ||
+        !read(shapes, model.resource + 40) || !shapes || !read(materials, wrapper + 0x120) || !materials) return {};
+    const auto visibility = read_visibility(wrapper, model.resource, shape_count);
+    if (!visibility) return {};
+    uint32_t mask{};
+    std::array<uint64_t, 2> textures{};
+    for (uint16_t index = 0; index < shape_count; ++index) {
+        if (!visibility->visible(index)) continue;
+        const auto shape = shapes + index * 96;
+        uint16_t slot{};
+        U header{}, name{};
+        uint32_t tag{};
+        if (!read(slot, shape + 82) || slot >= material_count) return {};
+        const U material = materials + slot * 0x80;
+        if (!read(header, material) || !read(tag, header) || tag != 0x54414d46 || !read(name, header + 8)) return {};
+        std::array<char, 64> label{};
+        const auto active = native_furniture_source::room_texture_name(name, label);
+        if (active == "mShadow" || active == "mCapVis") continue;
+        mask |= 1u << index;
+        if (active != fabric.material) continue;
+        const auto bound = native_furniture_source::active_texture_digests(material, header, {fabric.albedo, fabric.opacity});
+        if (!bound[0] || (!fabric.opacity.empty() && !bound[1]) || (textures[0] && textures != bound)) return {};
+        textures = bound;
+    }
+    AssetPose pose{};
+    if (!textures[0] || !read_asset_world(model, pose.transform, pose.palette, false)) return {};
+    const auto reference = native_furniture_source::clothing_display_reference(model.name(), mask, textures);
+    if (!reference) return {};
+    pose.mesh = *reference;
+    return pose;
 }
 
 inline std::optional<AssetPose> find_mannequin_shirt(const native_models::EvaluatedModel& model, U wrapper) {
@@ -522,10 +576,16 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     constexpr auto custom_shirt = native_scene::asset_channel::custom_shirt;
     const bool stand = evaluated->name() == torso_stand;
     const bool shirt = evaluated->name() == custom_shirt;
-    const bool mannequin = (stand || shirt) && scene_owner && scene_owner(wrapper, component, assembly, base) &&
-        mannequin_assembly(wrapper, component, assembly, base, stand ? custom_shirt : torso_stand);
+    const std::array custom_siblings{stand ? custom_shirt : torso_stand};
+    const bool mannequin = (stand || shirt) && mannequin_actor(component, base) && scene_owner &&
+        scene_owner(wrapper, component, assembly, base) && mannequin_assembly(wrapper, assembly, custom_siblings);
     auto display = mannequin ? (stand ? find_asset_pose(*evaluated, wrapper, false) :
                                         find_mannequin_shirt(*evaluated, wrapper)) : std::nullopt;
+    const auto* fabric = enabled() ? native_scene::asset_channel::clothing_display_model(evaluated->name()) : nullptr;
+    if (!display) {
+        if (fabric && mannequin_actor(component, base) && scene_owner && scene_owner(wrapper, component, assembly, base))
+            display = find_clothing_display(*evaluated, wrapper, assembly, *fabric);
+    }
     if (easel || display) {
         room.reset();
         field.reset();
@@ -537,7 +597,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                  (!field || !field->model->visibility.empty()) &&
                  native_furniture_source::has_localized_sign(evaluated->name())
         ? find_surfaces(*evaluated, wrapper, true) : std::nullopt;
-    const bool collect_actor = field_enabled() && !field;
+    const bool collect_actor = field_enabled() && !field && !display;
     const bool attachment = collect_actor && attachment_owner &&
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
                             attachment_owner(wrapper, component, assembly, base);
@@ -564,7 +624,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (villager) villager->scene_heap = scene_heap;
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name()) && !field_marker(*evaluated);
-    if (field_asset || (!design_easel && !display && !room && enabled() && evaluated->name().starts_with("Ftr")))
+    const bool requires_sock_binding = fabric && fabric->material == "mSocks";
+    if (field_asset || (!design_easel && !display && !room && !requires_sock_binding && enabled() &&
+                        evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
     if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display &&
         streamed_shell.empty())

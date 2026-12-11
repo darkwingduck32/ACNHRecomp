@@ -118,13 +118,15 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                    skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False,
-                   color_overrides=None, room_shape=None, shape_mask=None, require_identity_root=True):
+                   color_overrides=None, room_shape=None, shape_mask=None, require_identity_root=True,
+                   albedo_masks=(), texture_archives=None):
     directory = romfs / 'Model'
     first_mesh = len(scene.meshes)
     textures = list(scene.textures)
     meshes = list(scene.meshes)
     slots, sources = {}, {}
     color_overrides = color_overrides or {}
+    texture_archives = texture_archives or {}
 
     def asset_textures(archive):
         if archive not in sources:
@@ -135,6 +137,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
         owner = furniture_archive or model
         if (owner, texture) in color_overrides:
             return owner, texture
+        if texture in texture_archives:
+            return texture_archives[texture], texture
         # A witnessed remake overrides the base texture in the furniture archive.
         remake = re.match(r'm(ReBody|ReFabric)_', texture)
         if furniture_archive and remake:
@@ -231,7 +235,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 opacity = resolve(name, mask_ref) if mask_ref else None
                 tint = constant_glass_rgb(asset, material) if blend and opacity and color_ref is None else None
                 textured = color is not None or tint is not None
-                if furniture_archive and (mode == 'mask' and not opacity or not textured and (
+                embedded_mask = color and not mask_ref and color_ref in albedo_masks
+                if furniture_archive and (mode == 'mask' and not (opacity or embedded_mask) or not textured and (
                         room_shape is None or color_ref != 'mDummyLanding_Alb')):
                     raise GeometryError('streamed furniture requires a resolved color and mask')
                 if mask_ref and opacity is None:

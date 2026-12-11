@@ -42,6 +42,8 @@ Basic Custom Designs worn as a top use the design's current 32×32 colors. The s
 
 Mannequins displaying a Basic Custom Design use the same shirt decoder. The native scene verifies that the garment and stand belong to the same mannequin actor. The stand uses its authored furniture mesh, while the garment uses its own placement bones and design binding.
 
+Rigid clothing displays load their own garment geometry. Tops and bottoms use the color and opacity textures bound to the display. Caps use the matching texture in their model archive, and sock displays use the alpha in the bound sock texture. The source verifies the display actor and its stand for separate garment models, then sends the visible sections and evaluated placement.
+
 Headwear uses the equipped model's evaluated bone transforms. The native passes handle masked fabric, separate straight-alpha visors, and supported wigs whose grayscale hair texture takes its base color from the live material.
 
 The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.
@@ -52,7 +54,9 @@ Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand.
 
 ## Live island layout
 
-The source publishes a new island layout revision when the current field grid or exterior acre IDs change. The viewer composes the minimap atlas from the current terrain tiles, exterior acre IDs, and local game assets. Standard paths use the selected shapes, rotations, and average albedo of the authored road surfaces. A frame can display only the atlas for its own revision. The shoreline worker uses the exterior acre IDs to select and place the authored shore and ocean sections. Its result can serve later revisions with the same exterior acre IDs. Both workers cache results by their layout inputs and source archive contents.
+The running game supplies the current island layout. It publishes the terrain and path grid together with the exterior acre IDs, and advances the layout revision when any of those inputs change.
+
+The 3D shoreline worker uses the exterior acre IDs to select and place authored shore and ocean sections. The minimap worker uses those same acre IDs plus the terrain and path grid to draw the island's geography. Standard paths use the selected shapes, rotations, and average albedo of the authored road surfaces. A frame can display only the minimap atlas for its own revision. An inland edit can rebuild the map while reusing the shoreline. Both workers generate their outputs on demand and cache them by their layout inputs and source archive contents.
 
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 

@@ -197,6 +197,19 @@ inline std::optional<uint32_t> localized_sign_reference(std::string_view model, 
     return enroll(request);
 }
 
+inline std::optional<uint32_t> clothing_display_reference(std::string_view model, uint32_t shapes,
+                                                           const std::array<uint64_t, 2>& textures) {
+    Asset request;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
+    request.kind = native_scene::asset_channel::Kind::clothing_display;
+    request.bone_count = 1;
+    request.item_id = shapes;
+    request.body_digest = textures[0];
+    request.fabric_digest = textures[1];
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline void encode_base_color(char* field, const std::array<float, 4>& color) {
     // Preserve the live linear RGB values in the registry without a text-to-float round trip.
     constexpr std::string_view hex{"0123456789abcdef"};

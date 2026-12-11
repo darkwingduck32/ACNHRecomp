@@ -14,7 +14,7 @@ from .albedo import load_albedo
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.materials import LOCALIZED_SIGN_ALBEDOS
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
-from .model_capture.villagers import attachment_remake, section as decode_villager_section
+from .model_capture.villagers import attachment_remake, outfit_maps, section as decode_villager_section
 from .bfres_geometry import _Bfres, _resource_member
 from .player_capture.equipment_assets import (
     CUSTOM_SHIRT, CUSTOM_SHIRT_TEXTURE, DESIGN_SIZE, MATERIAL, append_worn_resource, bind_root_meshes,
@@ -28,12 +28,14 @@ from .player_capture.stream_face import decode_skin
 from .snapshot import Instance, Scene, Texture, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
 from .terrain_material.stream_road import decode_design as decode_ground_design
+from .tree_capture.canopy import _assignments, _dictionary_names, render_info
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v5\0'
 WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
 ISLAND_FLAG_SKELETONS = {'StrcOfficeA01': 12, 'StrcAirPortA00Deck': 11}
 DESIGN_EASEL = 'FtrMydesignEasel'
+SOCK_DISPLAYS = {'FtrHangerSocks', 'FtrTorsoSocks', 'FtrTorsoSocksBandage'}
 
 
 def write_pose(path, bindings, attachment):
@@ -429,6 +431,75 @@ def decode_design_easel(romfs, untiler, cache, archive, model, bones, shapes, de
     return scene_path
 
 
+def decode_clothing_display(romfs, untiler, cache, archive, model, bones, shapes, fingerprints, opened):
+    if archive != model or not MODEL_NAME.fullmatch(model) or bones != 1 or not 0 < shapes <= 0xffffffff:
+        raise ValueError('invalid clothing display request')
+    if model in SOCK_DISPLAYS:
+        material = 'mSocks'
+    else:
+        material = next((label for prefix, label in (('FurnitureTops', 'mTops'), ('FurnitureBottoms', 'mBottoms'),
+                                                     ('Cap', 'mCap')) if model.startswith(prefix)), None)
+    if material is None:
+        raise ValueError('unknown clothing display model')
+    albedo = material + '_Alb'
+    opacity = material + '_OP' if material in ('mTops', 'mBottoms') else None
+    directory = (romfs / 'Model').resolve()
+    geometry = directory / (model + SUFFIX)
+    if not fingerprints[0] or bool(fingerprints[1]) != bool(opacity):
+        raise ValueError('the displayed garment lacks its evaluated texture bindings')
+    if material == 'mCap':
+        resource = model
+        if not remake_matches(geometry, albedo, fingerprints[0]):
+            raise ValueError('the cap archive differs from the display material binding')
+    else:
+        resource, _ = outfit_maps(directory, opened, albedo, opacity, fingerprints)
+    digest = sha256(b'ACNH clothing display v1\0' + pack('<I', shapes))
+    for path in dict.fromkeys((geometry, directory / (resource + SUFFIX))):
+        with path.open('rb') as stream:
+            digest.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (digest.hexdigest() + '.nxs')
+    if path.is_file():
+        print(f'live clothing display disk hit {model} archive={resource}', flush=True)
+        return path
+
+    asset = _Bfres(_resource_member(geometry, 'output.bfres'))
+    record = asset.model(model)
+    sections = asset.sections(model)
+    active = [i for i, section in enumerate(sections) if shapes & 1 << i and section.material == material]
+    if not active or shapes >> len(sections):
+        raise ValueError('the authored display lacks the active garment sections')
+    embedded_alpha = material == 'mSocks'
+    for index in active:
+        shape = asset.u64(record + 40) + 96 * index
+        header = asset.u64(record + 56) + 168 * asset.u16(shape + 82)
+        assignment = asset.u64(header + 32)
+        shaders = _assignments(asset, asset.u64(assignment + 32), asset.u64(assignment + 40))
+        options = _assignments(asset, asset.u64(assignment + 48), asset.u64(assignment + 56))
+        textures = dict(zip(_dictionary_names(asset, asset.u64(header + 72)),
+                            asset.material_textures(record, shape, material), strict=True))
+        if (textures.get(shaders.get('_a0')) != albedo or options.get('albed_texcoord') != '0' or
+                options.get('tex_coord0_uv') != '0' or opacity and textures.get(shaders.get('_op0')) != opacity):
+            raise ValueError('unsupported display texture assignment')
+        if embedded_alpha:
+            state = {'gsys_render_state_mode': 'mask', 'gsys_render_state_display_face': 'both'}
+            if (render_info(asset, header, state) != state or options.get('material_alpha') != '0' or
+                    options.get('material_alpha_channel') != '3'):
+                raise ValueError('unsupported displayed sock mask')
+    sources = {albedo: resource}
+    if opacity:
+        sources[opacity] = resource
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {model: bones}, (), romfs, untiler, (),
+                                   furniture_archive=model, shape_mask=shapes, texture_archives=sources,
+                                   albedo_masks=(albedo,) if embedded_alpha else ())
+    if len(scene.meshes) != shapes.bit_count():
+        raise ValueError(f'incomplete clothing display geometry or material: {report}')
+    instances = tuple(Instance(i, (1, 1, 1, 1), IDENTITY[:12]) for i in range(len(scene.meshes)))
+    write_snapshot(path, replace(scene, instances=instances))
+    print(f'live clothing display decoded {model} archive={resource}', flush=True)
+    return path
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--romfs', type=Path, required=True)
@@ -442,6 +513,7 @@ def main():
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
+    parser.add_argument('--clothing-display', type=int)
     parser.add_argument('--skin', type=int)
     parser.add_argument('--villager', type=int)
     parser.add_argument('--villager-outfit', type=int)
@@ -496,6 +568,11 @@ def main():
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.socks is not None:
             scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
+        elif args.clothing_display is not None:
+            opened = args.outfit_sources.read_text(encoding='ascii').splitlines() if args.outfit_sources else ()
+            scene_path = decode_clothing_display(args.romfs, args.untiler, args.cache, args.archive, args.model,
+                                                 args.bones, args.clothing_display,
+                                                 (args.body_digest, args.fabric_digest), opened)
         elif args.skin is not None:
             scene_path = decode_skin(args.romfs, args.untiler, args.cache, args.skin)
         elif args.villager is not None or args.villager_outfit is not None or args.npc_attachment is not None:

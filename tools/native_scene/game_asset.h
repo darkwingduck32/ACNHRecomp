@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace native_scene {
 
@@ -23,6 +24,16 @@ struct DecodedGameModel {
     Scene scene;
     std::vector<GameSkinBinding> bindings;
     std::array<std::string, 2> variants;
+    int32_t attachment{};
+};
+
+class GameItemResources {
+public:
+    explicit GameItemResources(const std::filesystem::path& romfs);
+    std::string_view name(uint32_t item) const;
+
+private:
+    std::unordered_map<uint16_t, std::string> names_;
 };
 
 struct ResidentExpression {
@@ -41,12 +52,19 @@ public:
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                               GameMaterialVariant fabric) const;
+    std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
+                                             uint64_t body, uint64_t fabric) const;
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
                                                           std::string_view observed_archive, uint64_t albedo_binding,
                                                           uint64_t mix_binding) const;
     Scene resident_skin(uint32_t selector) const;
 
 private:
+    std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
+                                                  std::optional<uint16_t> tool_shapes,
+                                                  GameMaterialVariant body, GameMaterialVariant fabric) const;
+    std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,
+                                                  bool first_match) const;
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;
     bool matches_texture(std::string_view name, uint64_t fingerprint) const;
     struct Archive;

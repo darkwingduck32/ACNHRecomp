@@ -9,6 +9,7 @@
 #include "windows_catalog.h"
 
 #include <bit>
+#include <charconv>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -329,6 +330,41 @@ private:
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::held_tool) {
+            const auto model = Asset::name(asset.model);
+            const auto active_shapes = Asset::name(asset.body);
+            try {
+                uint16_t mask = 0;
+                if (!active_shapes.empty()) {
+                    const auto* end = active_shapes.data() + active_shapes.size();
+                    const auto parsed = std::from_chars(active_shapes.data(), end, mask, 16);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || !mask)
+                        throw std::invalid_argument("invalid held-tool shape mask");
+                }
+                if (!item_resources_) item_resources_.emplace(romfs_);
+                const auto resource = item_resources_->name(asset.item_id);
+                const GameAssetArchive archive(romfs_, resource);
+                if (auto decoded = archive.held_tool(model, asset.bone_count, mask, asset.body_digest,
+                                                     asset.fabric_digest)) {
+                    const auto& [body, fabric] = decoded->variants;
+                    std::ostringstream trace;
+                    trace << "live tool decoded " << model << " item=" << asset.item_id << " archive=";
+                    if (body.empty() && fabric.empty()) trace << resource;
+                    else {
+                        trace << (body.empty() ? fabric : body);
+                        if (!body.empty() && !fabric.empty()) trace << '+' << fabric;
+                    }
+                    trace << " joints=" << decoded->bindings.size();
+                    if (!active_shapes.empty()) trace << " shapes=" << active_shapes;
+                    trace << " in C++\n";
+                    request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+                    std::cout << trace.str() << std::flush;
+                    return std::move(decoded->scene);
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "live native asset decoder " << model << ' ' << error.what() << std::endl;
+            }
+        }
         if (asset.kind == asset_channel::Kind::face || asset.kind == asset_channel::Kind::resident_skin) {
             try {
                 if (!player_body_) player_body_.emplace(romfs_, "PlayerBody");
@@ -542,6 +578,7 @@ private:
     std::wstring channel_;
     std::filesystem::path romfs_, cache_, python_, untiler_;
     std::optional<GameAssetArchive> player_body_;
+    std::optional<GameItemResources> item_resources_;
     std::optional<catalog_digest::Digest> reaction_archive_digest_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

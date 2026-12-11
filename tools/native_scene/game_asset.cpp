@@ -14,6 +14,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace native_scene {
 namespace {
@@ -66,6 +67,44 @@ bool archive_name(std::string_view name) {
     return !name.empty() && name.size() <= 95 && name.find_first_not_of(allowed) == std::string_view::npos;
 }
 
+class BcsvTable {
+public:
+    explicit BcsvTable(Bytes data) : file_(data) {
+        file_.bytes(0, 28);
+        count_ = file_.u32(0);
+        stride_ = file_.u32(4);
+        columns_ = file_.u16(8);
+        start_ = 28 + uint64_t{columns_} * 8;
+        if (file_.u8(10) != 1 || file_.u8(11) != 1 || !file_.is(12, "VSCB") ||
+            !stride_ || start_ > file_.size() || uint64_t{count_} * stride_ != file_.size() - start_)
+            throw std::invalid_argument("invalid authored BCSV layout");
+    }
+
+    uint32_t count() const { return count_; }
+
+    BinaryView row(uint32_t ordinal) const {
+        if (ordinal >= count_) throw std::invalid_argument("BCSV row exceeds the authored table");
+        return BinaryView(file_.bytes(start_ + uint64_t{ordinal} * stride_, stride_));
+    }
+
+    uint32_t column(uint32_t key, uint32_t size) const {
+        std::optional<uint32_t> offset;
+        for (uint64_t i = 0; i < columns_; ++i) {
+            const auto field = 28 + i * 8;
+            if (file_.u32(field) != key) continue;
+            if (offset) throw std::invalid_argument("duplicate BCSV column");
+            offset = file_.u32(field + 4);
+        }
+        if (!offset || uint64_t{*offset} + size > stride_) throw std::invalid_argument("missing BCSV column");
+        return *offset;
+    }
+
+private:
+    BinaryView file_;
+    uint64_t start_{};
+    uint32_t count_{}, stride_{}, columns_{};
+};
+
 std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t limit) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
@@ -99,29 +138,12 @@ std::array<float, 3> resident_preset(const std::filesystem::path& path, uint32_t
                                      const std::array<uint32_t, 3>& channels) {
     constexpr uint32_t row_id = 0x54706054;
     const auto data = read_asset_file(path, 1ull << 20);
-    const BinaryView file(data);
-    file.bytes(0, 28);
-    const uint64_t count = file.u32(0), stride = file.u32(4), columns = file.u16(8);
-    const auto start = 28 + columns * 8;
-    if (file.u8(10) != 1 || file.u8(11) != 1 || !file.is(12, "VSCB") ||
-        ordinal >= count || !stride || start > file.size() || count * stride != file.size() - start)
-        throw std::invalid_argument("invalid resident color preset table");
-    const auto row = start + ordinal * stride;
-    const auto column = [&](uint32_t key, uint32_t size) {
-        std::optional<uint64_t> offset;
-        for (uint64_t i = 0; i < columns; ++i) {
-            const auto field = 28 + i * 8;
-            if (file.u32(field) != key) continue;
-            if (offset) throw std::invalid_argument("duplicate resident color preset column");
-            offset = file.u32(field + 4);
-        }
-        if (!offset || *offset + size > stride) throw std::invalid_argument("missing resident color preset column");
-        return row + *offset;
-    };
-    if (file.u16(column(row_id, 2)) != ordinal) throw std::invalid_argument("resident color preset row differs");
+    const BcsvTable table(data);
+    const auto row = table.row(ordinal);
+    if (row.u16(table.column(row_id, 2)) != ordinal) throw std::invalid_argument("resident color preset row differs");
     std::array<float, 3> result{};
     for (size_t i = 0; i < channels.size(); ++i) {
-        result[i] = file.f32(column(channels[i], 4));
+        result[i] = row.f32(table.column(channels[i], 4));
         if (!std::isfinite(result[i])) throw std::invalid_argument("nonfinite resident color preset");
     }
     return result;
@@ -393,10 +415,13 @@ struct VertexStream {
 struct ModelSection {
     uint64_t shape{};
     std::string_view name;
+    std::string_view material;
     std::string_view color;
     std::string_view opacity;
     std::optional<float> alpha_cutoff;
+    std::optional<std::array<float, 3>> tint;
     bool front_faces_only{};
+    bool alpha_blend{};
 };
 
 constexpr BoneMatrix identity_bind{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -468,7 +493,25 @@ public:
         return named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
     }
 
-    std::optional<uint64_t> skeleton(uint64_t model, uint32_t bones) const {
+    bool tool_assembly(std::string_view resource, std::string_view model, bool masked) const {
+        constexpr uint32_t record_size = 120;
+        const auto count = file_.u16(0xdc);
+        const auto start = file_.u64(0x28);
+        if (!count || count > 2) return false;
+        file_.bytes(start, uint64_t{count} * record_size);
+        const auto name = [&](uint32_t index) {
+            const auto record = start + index * record_size;
+            if (!file_.is(record, "FMDL")) throw std::invalid_argument("invalid held-tool model table");
+            return file_.name(file_.u64(record + 8));
+        };
+        const auto first = name(0);
+        if (count == 1) return first == model && (first == resource || first == "Main");
+        const auto second = name(1);
+        return (model == "Main" || (masked && model == "Sub")) &&
+               ((first == "Main" && second == "Sub") || (first == "Sub" && second == "Main"));
+    }
+
+    std::optional<uint64_t> skeleton(uint64_t model, uint32_t bones, bool require_identity_root = true) const {
         const auto skeleton = file_.u64(model + 24);
         file_.bytes(skeleton, 64);
         if (!bones || bones > 256 || !file_.is(skeleton, "FSKL") || file_.u16(skeleton + 56) != bones)
@@ -476,21 +519,25 @@ public:
         const auto bone = file_.u64(skeleton + 16);
         file_.bytes(bone, 96);
         constexpr std::array<float, 10> identity{1, 1, 1, 0, 0, 0, 1, 0, 0, 0};
-        if (file_.u16(bone + 48) != 0xffff || !std::ranges::all_of(
+        if (file_.u16(bone + 48) != 0xffff || (require_identity_root && !std::ranges::all_of(
             std::views::iota(size_t{0}, identity.size()), [&](size_t i) {
                 return file_.f32(bone + 56 + 4 * i) == identity[i];
-            }))
+            })))
             return std::nullopt;
         return skeleton;
     }
 
-    std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated) const {
+    std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint16_t mask) const {
         const auto count = file_.u16(model + 106);
+        if (count < 16 && (mask >> count)) throw std::invalid_argument("held shape mask exceeds the model");
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
         std::vector<std::optional<ModelSection>> sections;
         sections.reserve(count);
-        for (uint64_t i = 0; i < count; ++i) sections.push_back(section(model, shapes + i * 96, animated));
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!mask || (i < 16 && (mask & (1u << i))))
+                sections.push_back(section(model, shapes + i * 96, animated));
+        }
         return sections;
     }
 
@@ -530,6 +577,16 @@ public:
         mesh.skin.assign(mesh.positions.size(), SkinInfluence{{static_cast<uint8_t>(slot), 0, 0, 0}, {255, 0, 0, 0}});
     }
 
+    bool legacy_tool_part(const ModelSection& section) const {
+        return file_.u8(section.shape + 91) == 1 && section.color == std::string(section.material) + "_Alb" &&
+               (section.material == "mTool" || section.material == "mMain" || section.material == "mReBody") &&
+               !section.alpha_cutoff && !section.alpha_blend && section.opacity.empty();
+    }
+
+    std::optional<uint16_t> rigid_attachment(uint64_t shape) const {
+        return file_.u8(shape + 90) ? std::nullopt : std::optional{file_.u16(shape + 84)};
+    }
+
 private:
     // A missing result requires the general decoder. An empty section is
     // filtered by both the native and the reference paths.
@@ -553,7 +610,8 @@ private:
         file_.bytes(assignment, 64);
         if (!assignment || !file_.u64(assignment + 40) || !file_.u64(assignment + 56)) return ModelSection{};
         const auto mode = render_string(material, "gsys_render_state_mode");
-        if (mode != "opaque" && mode != "mask") return std::nullopt;
+        const bool blend = mode == "translucent" && straight_alpha(material);
+        if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
         const bool front_only = mode == "opaque" && render_string(material, "gsys_render_state_display_face") == "front" &&
             file_.name(file_.u64(assignment)) == "Park_UBER" &&
             shader_alias(assignment, "_a0") == "_albgry0";
@@ -566,7 +624,12 @@ private:
             if (opacity.empty() && ref.ends_with("_OP")) opacity = ref;
             if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry"))) color = ref;
         }
-        if (color.empty()) return std::nullopt;
+        std::optional<std::array<float, 3>> tint;
+        if (color.empty()) {
+            if (!blend || opacity.empty()) return std::nullopt;
+            tint = constant_tint(material, assignment);
+            if (!tint) return std::nullopt;
+        }
         std::optional<float> cutoff;
         if (mode == "mask") {
             const auto value = render_value(material, "gsys_alpha_test_value", 1);
@@ -576,24 +639,78 @@ private:
             if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
         } else if (front_only) {
             cutoff = 0.0f;
-        } else if (!opacity.empty()) {
+        } else if (!opacity.empty() && !blend) {
             cutoff = 0.5f;
         }
-        return ModelSection{shape, file_.name(file_.u64(shape + 8)), color, opacity, cutoff, front_only};
+        return ModelSection{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
+                            cutoff, tint, front_only, blend};
     }
 
-    std::string_view shader_alias(uint64_t assignment, std::string_view key) const {
-        const auto dictionary = file_.u64(assignment + 40);
+    bool straight_alpha(uint64_t material) const {
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "color"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_write", "false"}, {"gsys_alpha_test_enable", "false"},
+            {"gsys_color_blend_rgb_op", "add"}, {"gsys_color_blend_rgb_src_func", "src_alpha"},
+            {"gsys_color_blend_rgb_dst_func", "one_minus_src_alpha"}, {"gsys_color_blend_alpha_op", "add"},
+            {"gsys_color_blend_alpha_src_func", "one"}, {"gsys_color_blend_alpha_dst_func", "zero"},
+        };
+        return std::ranges::all_of(state, [&](const auto& field) {
+            return render_string(material, field.first) == field.second;
+        });
+    }
+
+    std::optional<uint64_t> dictionary_index(uint64_t dictionary, std::string_view key) const {
         file_.bytes(dictionary, 24);
         const auto count = file_.u32(dictionary + 4);
         file_.bytes(dictionary, 24 + uint64_t{count} * 16);
-        const auto table = file_.u64(assignment + 32);
-        file_.bytes(table, uint64_t{count} * 8);
-        for (uint64_t i = 0; i < count; ++i) {
-            if (file_.name(file_.u64(dictionary + 32 + i * 16)) == key)
-                return file_.name(file_.u64(table + i * 8));
-        }
-        return {};
+        for (uint64_t i = 0; i < count; ++i)
+            if (file_.name(file_.u64(dictionary + 32 + i * 16)) == key) return i;
+        return std::nullopt;
+    }
+
+    std::string_view shader_entry(uint64_t table, uint64_t dictionary, std::string_view key) const {
+        const auto index = dictionary_index(dictionary, key);
+        if (!index) return {};
+        file_.bytes(table, (*index + 1) * 8);
+        return file_.name(file_.u64(table + *index * 8));
+    }
+
+    std::string_view shader_alias(uint64_t assignment, std::string_view key) const {
+        return shader_entry(file_.u64(assignment + 32), file_.u64(assignment + 40), key);
+    }
+
+    std::optional<std::array<float, 3>> constant_tint(uint64_t material, uint64_t assignment) const {
+        if (file_.name(file_.u64(assignment)) != "Park_UBER" || shader_alias(assignment, "_op0") != "_o0")
+            return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "100"}, {"material_alpha", "200"}, {"material_alpha_channel", "3"},
+            {"opacity_texcoord", "0"}, {"tex_coord0_uv", "0"},
+        };
+        const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
+        if (!std::ranges::all_of(options, [&](const auto& option) {
+            return shader_entry(choices, keys, option.first) == option.second;
+        })) return std::nullopt;
+        const auto records = file_.u64(material + 0x50), dictionary = file_.u64(material + 0x58);
+        const auto data = file_.u64(material + 0x60);
+        file_.bytes(data, 1);
+        const auto parameter = [&](std::string_view key, uint8_t kind, uint8_t size) {
+            const auto index = dictionary_index(dictionary, key);
+            if (!index) throw std::invalid_argument("missing authored constant tint parameter");
+            file_.bytes(records, (*index + 1) * 32);
+            const auto entry = records + 32 * *index;
+            if (file_.u8(entry + 16) != kind || file_.u8(entry + 17) != size)
+                throw std::invalid_argument("invalid authored constant tint parameter");
+            const auto value = data + file_.u16(entry + 18);
+            file_.bytes(value, size);
+            return value;
+        };
+        const auto color = parameter("const_color0", 0x0f, 16);
+        if (file_.f32(parameter("material_force_alpha", 0x0c, 4)) != 1.0f) return std::nullopt;
+        const std::array rgb{file_.f32(color), file_.f32(color + 4), file_.f32(color + 8)};
+        if (!std::ranges::all_of(rgb, [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; }))
+            return std::nullopt;
+        return rgb;
     }
 
     std::string_view render_string(uint64_t material, std::string_view key) const {
@@ -777,6 +894,31 @@ private:
 
 }  // namespace
 
+GameItemResources::GameItemResources(const std::filesystem::path& romfs) {
+    const auto data = read_asset_file(romfs / "Bcsv/ItemParam.bcsv", 64ull << 20);
+    const BcsvTable table(data);
+    const auto ids = table.column(0x54706054, 2);  // UniqueID u16
+    const auto resources = table.column(0x48ef0398, 64);  // ResName string64
+    names_.reserve(table.count());
+    for (uint32_t i = 0; i < table.count(); ++i) {
+        const auto row = table.row(i);
+        const auto field = row.bytes(resources, 64);
+        const auto end = std::ranges::find(field, uint8_t{0});
+        std::string_view name(reinterpret_cast<const char*>(field.data()), end - field.begin());
+        if (end == field.end() || !archive_name(name)) name = {};
+        const auto [entry, inserted] = names_.try_emplace(row.u16(ids), name);
+        if (!inserted && entry->second != name) entry->second.clear();
+    }
+}
+
+std::string_view GameItemResources::name(uint32_t item) const {
+    if (!item || item > 0xffff) throw std::invalid_argument("invalid equipped item ID");
+    const auto match = names_.find(static_cast<uint16_t>(item));
+    if (match == names_.end() || match->second.empty())
+        throw std::invalid_argument("equipped item resource is missing or ambiguous");
+    return match->second;
+}
+
 struct GameAssetArchive::Archive {
     Archive(const std::filesystem::path& root, std::string_view archive)
         : romfs(root), name(archive), bytes(load_archive(romfs, archive)), members(archive_members(bytes)) {}
@@ -916,7 +1058,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         if (!shared) shared.emplace(archive_->romfs, "RoomTexShareTexture");
         return shared->texture(name, mask);
     };
-    auto color = texture(section->color);
+    auto color = section->color.empty() ? std::nullopt : texture(section->color);
     if (color && !finish.empty()) return std::nullopt;
     if (!color && !finish.empty()) {
         constexpr std::pair<std::string_view, std::string_view> finishes[]{
@@ -930,12 +1072,12 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         })) return std::nullopt;
         color = GameAssetArchive(archive_->romfs, finish).texture(std::string(finish) + "_Alb");
     }
-    if (!color && finish.empty()) color = room_texture(section->color, false);
-    if (!color) return std::nullopt;
+    if (!color && finish.empty() && !section->color.empty()) color = room_texture(section->color, false);
+    if (!color && !section->tint) return std::nullopt;
     if (!section->opacity.empty()) {
         const auto opacity = room_texture(section->opacity, true);
         if (!opacity) return std::nullopt;
-        color = apply_opacity(std::move(*color), *opacity);
+        color = section->tint ? tint_opacity(*opacity, *section->tint) : apply_opacity(std::move(*color), *opacity);
     }
     DecodedGameModel result{};
     auto mesh = file.geometry(section->shape, true);
@@ -945,6 +1087,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     mesh.texture = 0;
     mesh.alpha_cutoff = section->alpha_cutoff;
     mesh.front_faces_only = section->front_faces_only;
+    mesh.alpha_blend = section->alpha_blend;
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
     result.scene.meshes.push_back(std::move(mesh));
     result.scene.textures.push_back(std::move(*color));
@@ -954,45 +1097,76 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
 std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,
                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
-    const ModelFile file(model_member(archive_->members));
-    const auto record = file.model_record(model);
-    const auto skeleton = file.skeleton(record, bones);
-    if (!skeleton) return std::nullopt;
-    const auto sections = file.sections(record, bones > 1);
-    if (std::ranges::any_of(sections, [](const auto& section) { return !section; })) return std::nullopt;
+    return assemble_model(model, bones, std::nullopt, body, fabric);
+}
 
-    const auto select = [&](GameMaterialVariant request, std::string_view tag) -> std::optional<GameAssetArchive> {
-        const auto prefix = archive_->name + std::string(tag);
-        const auto valid_variant = [&](std::string_view name) {
-            if (!name.starts_with(prefix)) return false;
-            name.remove_prefix(prefix.size());
-            return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
-        };
-        const auto albedo = "m" + std::string(tag) + "_Alb";
-        if (!request.archive.empty()) {
-            if (!valid_variant(request.archive)) throw std::invalid_argument("furniture remake archive differs from the model");
-            GameAssetArchive witnessed(archive_->romfs, request.archive);
-            if (!request.fingerprint || witnessed.matches_texture(albedo, request.fingerprint)) return witnessed;
-        }
-        if (!request.fingerprint || matches_texture(albedo, request.fingerprint)) return std::nullopt;
-        constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
-        std::optional<GameAssetArchive> selected;
-        for (const auto& entry : std::filesystem::directory_iterator(archive_->romfs / "Model")) {
-            const auto filename = entry.path().filename().string();
-            if (!filename.ends_with(suffix)) continue;
-            const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
-            if (!valid_variant(name)) continue;
-            GameAssetArchive candidate(archive_->romfs, name);
-            if (!candidate.matches_texture(albedo, request.fingerprint)) continue;
-            if (selected) throw std::invalid_argument("ambiguous furniture remake fingerprint");
-            selected = std::move(candidate);
-        }
-        if (!selected) throw std::invalid_argument("missing furniture remake fingerprint");
-        return selected;
+std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,
+                                                           uint16_t shape_mask, uint64_t body, uint64_t fabric) const {
+    if (!archive_->name.starts_with("Tool") || !bones || bones > 46 || (!shape_mask && (body || fabric)))
+        return std::nullopt;
+    return assemble_model(model, bones, shape_mask, {{}, body}, {{}, fabric});
+}
+
+std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVariant request, std::string_view tag,
+                                                                bool first_match) const {
+    const auto prefix = archive_->name + std::string(tag);
+    const auto valid_variant = [&](std::string_view name) {
+        if (!name.starts_with(prefix)) return false;
+        name.remove_prefix(prefix.size());
+        return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
     };
+    const auto albedo = "m" + std::string(tag) + "_Alb";
+    if (!request.archive.empty()) {
+        if (!valid_variant(request.archive)) throw std::invalid_argument("remake archive differs from the model");
+        GameAssetArchive witnessed(archive_->romfs, request.archive);
+        if (!request.fingerprint || witnessed.matches_texture(albedo, request.fingerprint)) return witnessed;
+    }
+    if (!request.fingerprint || matches_texture(albedo, request.fingerprint)) return std::nullopt;
+    constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+    std::vector<std::string> variants;
+    for (const auto& entry : std::filesystem::directory_iterator(archive_->romfs / "Model")) {
+        const auto filename = entry.path().filename().string();
+        if (!filename.ends_with(suffix)) continue;
+        const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+        if (valid_variant(name)) variants.emplace_back(name);
+    }
+    if (first_match) std::ranges::sort(variants);
+    std::optional<GameAssetArchive> selected;
+    for (const auto& name : variants) {
+        GameAssetArchive candidate(archive_->romfs, name);
+        if (!candidate.matches_texture(albedo, request.fingerprint)) continue;
+        if (first_match) return candidate;
+        if (selected) throw std::invalid_argument("ambiguous remake fingerprint");
+        selected = std::move(candidate);
+    }
+    if (!selected) throw std::invalid_argument("missing remake fingerprint");
+    return selected;
+}
 
-    const auto body_archive = select(body, "ReBody");
-    const auto fabric_archive = select(fabric, "ReFabric");
+std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_view model, uint32_t bones,
+                                                                std::optional<uint16_t> tool_shapes,
+                                                                GameMaterialVariant body, GameMaterialVariant fabric) const {
+    const auto mask = tool_shapes.value_or(0);
+    const bool is_tool = tool_shapes.has_value(), legacy_tool = is_tool && !mask;
+    const ModelFile file(model_member(archive_->members));
+    if (is_tool && !file.tool_assembly(archive_->name, model, mask != 0)) return std::nullopt;
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones, !is_tool);
+    if (!skeleton) return std::nullopt;
+    const auto sections = file.sections(record, is_tool || bones > 1, mask);
+    if (std::ranges::any_of(sections, [is_tool](const auto& section) {
+        return !section || (is_tool && section->name.empty()) || (section->alpha_blend && section->opacity.empty());
+    })) return std::nullopt;
+    std::string legacy_variant;
+    if (legacy_tool) {
+        if (sections.size() != 1 || !file.legacy_tool_part(*sections.front())) return std::nullopt;
+        if (sections.front()->material == "mReBody") {
+            legacy_variant = archive_->name + "ReBody0";
+            body.archive = legacy_variant;
+        }
+    }
+    const auto body_archive = select_variant(body, "ReBody", is_tool);
+    const auto fabric_archive = select_variant(fabric, "ReFabric", is_tool);
     bool used_body = false, used_fabric = false;
     const auto resolve = [&](std::string_view name, bool mask) {
         if (body_archive && name.starts_with("mReBody_")) {
@@ -1005,35 +1179,58 @@ std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view mod
         }
         return texture(name, mask);
     };
-    std::map<std::pair<std::string_view, std::string_view>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
     DecodedGameModel result{};
     size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
         const auto [material, added] = materials.try_emplace(
-            std::pair{section->color, section->opacity}, static_cast<uint32_t>(materials.size()));
+            std::tuple{section->color, section->opacity, section->tint}, static_cast<uint32_t>(materials.size()));
         if (added) {
-            auto color = resolve(section->color, false);
-            if (!color) return std::nullopt;
+            auto color = section->color.empty() ? std::nullopt : resolve(section->color, false);
+            if (!color && !section->tint) return std::nullopt;
             if (!section->opacity.empty()) {
                 const auto opacity = resolve(section->opacity, true);
                 if (!opacity) return std::nullopt;
-                color = apply_opacity(std::move(*color), *opacity);
+                color = section->tint ? tint_opacity(*opacity, *section->tint) : apply_opacity(std::move(*color), *opacity);
             }
             result.scene.textures.push_back(std::move(*color));
         }
         auto mesh = file.geometry(section->shape, true);
-        file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+        const auto rigid = legacy_tool ? file.rigid_attachment(section->shape) : std::nullopt;
+        if (rigid) {
+            if (*rigid >= bones) return std::nullopt;
+            result.attachment = *rigid;
+        } else {
+            file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+        }
         mesh.texture = material->second;
         mesh.alpha_cutoff = section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
+        mesh.alpha_blend = section->alpha_blend;
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
         result.scene.meshes.push_back(std::move(mesh));
     }
-    if (result.scene.meshes.empty() || (body_archive && !used_body) || (fabric_archive && !used_fabric))
+    if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||
+        (legacy_tool && result.bindings.size() > 30))
         return std::nullopt;
+    if (is_tool && !result.bindings.empty() &&
+        std::ranges::any_of(result.scene.meshes, [](const auto& mesh) { return mesh.skin.empty(); })) {
+        const auto root = std::ranges::find_if(result.bindings, [](const auto& bind) {
+            return bind.bone == 0 && bind.inverse == identity_bind;
+        });
+        const auto slot = static_cast<size_t>(root - result.bindings.begin());
+        if (root == result.bindings.end()) {
+            if (result.bindings.size() >= 256) return std::nullopt;
+            result.bindings.push_back({0, identity_bind});
+        }
+        const SkinInfluence rigid{{static_cast<uint8_t>(slot), 0, 0, 0}, {255, 0, 0, 0}};
+        for (auto& mesh : result.scene.meshes)
+            if (mesh.skin.empty()) mesh.skin.assign(mesh.positions.size(), rigid);
+    }
     for (auto& mesh : result.scene.meshes)
         if (!mesh.skin.empty()) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+    if (!result.bindings.empty()) result.attachment = -1;
     if (body_archive) result.variants[0] = body_archive->archive_->name;
     if (fabric_archive) result.variants[1] = fabric_archive->archive_->name;
     return result;

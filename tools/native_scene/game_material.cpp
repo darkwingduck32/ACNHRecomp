@@ -129,6 +129,15 @@ Texture apply_opacity(Texture color, const Texture& opacity) {
     return color;
 }
 
+Texture tint_opacity(const Texture& opacity, const std::array<float, 3>& tint) {
+    Texture color{opacity.width, opacity.height, std::vector<uint8_t>(opacity.rgba.size())};
+    std::array<uint8_t, 3> rgb{};
+    std::ranges::transform(tint, rgb.begin(), srgb_byte);
+    for (size_t i = 0; i < color.rgba.size(); i += 4)
+        std::ranges::copy(rgb, color.rgba.begin() + i);
+    return apply_opacity(std::move(color), opacity);
+}
+
 Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,
                                  const std::optional<std::array<float, 3>>& iris) {
     if (albedo.width != mix.width || albedo.height != mix.height ||

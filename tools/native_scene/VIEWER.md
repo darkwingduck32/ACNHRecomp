@@ -106,6 +106,8 @@ With the live field grid installed, set `NX_NATIVE_SCENE_LIVE_FENCES=1` on the s
 
 Generate a bootstrap with `--stream-field-props` and launch with `--asset-untiler` for on-demand outdoor structures. The source discovers models in opened archives and publishes their evaluated transforms and bone palettes. The viewer loads the authored geometry, materials and bindings, including rigid sections attached to moving bones. Use `--live-field-props` with an existing player that already has the field observers to stream additional structures alongside its catalog entries.
 
+The same outdoor stream handles placed furniture absent from the bootstrap. The source verifies that the furniture actor belongs to the island's current scene and sends its placement, active recolor textures, and evaluated bones. The viewer loads the furniture directly from the game archives using the same decoder as house furniture.
+
 Localized outdoor signs use the game's active albedo binding. The viewer matches it to an authored language archive and loads that sign section separately. When the bootstrap has field shape metadata, the live sign can replace its catalog counterpart.
 
 The flags at Resident Services and the airport dock use the design pixels bound to their cloth and the bones evaluated for the current frame. Each cloth mesh loads independently from its authored archive, alongside either streamed or catalog-backed outdoor structures.

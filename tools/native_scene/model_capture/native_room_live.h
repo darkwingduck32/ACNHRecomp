@@ -112,6 +112,8 @@ struct Frame {
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
     std::map<U, RoomShellPose> room_shells, field_signs;
     std::map<U, VillagerPose> villagers;
+    U island_heap{};
+    bool conflicting_island_heaps{};
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
 
@@ -300,11 +302,16 @@ inline std::optional<AssetPose> find_design_easel(const native_models::Evaluated
     return pose;
 }
 
-inline bool mannequin_actor(U component, U base) {
-    constexpr U mannequin_type = 0x48a4a78;
+inline bool furniture_actor(U component, U base) {
+    constexpr U furniture_type = 0x48a4a78;
     U actor{}, type{};
     return component && base && read(actor, component + 0x48) && actor &&
-           read(type, actor) && type == base + mannequin_type;
+           read(type, actor) && type == base + furniture_type;
+}
+
+inline bool island_building(std::string_view name) {
+    return name == "StrcAirPortA00" || name == "StrcOfficeA00Build" || name == "StrcOfficeA01" ||
+           name == "StrcMarketA01" || name == "StrcMarketA02";
 }
 
 inline bool mannequin_assembly(U wrapper, U assembly, std::span<const std::string_view> stand_names) {
@@ -577,13 +584,13 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool stand = evaluated->name() == torso_stand;
     const bool shirt = evaluated->name() == custom_shirt;
     const std::array custom_siblings{stand ? custom_shirt : torso_stand};
-    const bool mannequin = (stand || shirt) && mannequin_actor(component, base) && scene_owner &&
+    const bool mannequin = (stand || shirt) && furniture_actor(component, base) && scene_owner &&
         scene_owner(wrapper, component, assembly, base) && mannequin_assembly(wrapper, assembly, custom_siblings);
     auto display = mannequin ? (stand ? find_asset_pose(*evaluated, wrapper, false) :
                                         find_mannequin_shirt(*evaluated, wrapper)) : std::nullopt;
     const auto* fabric = enabled() ? native_scene::asset_channel::clothing_display_model(evaluated->name()) : nullptr;
     if (!display) {
-        if (fabric && mannequin_actor(component, base) && scene_owner && scene_owner(wrapper, component, assembly, base))
+        if (fabric && furniture_actor(component, base) && scene_owner && scene_owner(wrapper, component, assembly, base))
             display = find_clothing_display(*evaluated, wrapper, assembly, *fabric);
     }
     if (easel || display) {
@@ -625,11 +632,20 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name()) && !field_marker(*evaluated);
     const bool requires_sock_binding = fabric && fabric->material == "mSocks";
-    if (field_asset || (!design_easel && !display && !room && !requires_sock_binding && enabled() &&
-                        evaluated->name().starts_with("Ftr")))
+    const bool ordinary_furniture = !design_easel && !display && !requires_sock_binding &&
+        evaluated->name().starts_with("Ftr") && evaluated->name() != "FtrClearModel";
+    const bool stream_outdoor = field_enabled() && native_furniture_source::stream_field();
+    const U furniture_heap = stream_outdoor && ordinary_furniture && !field && scene_owner &&
+        furniture_actor(component, base) ? scene_owner(wrapper, component, assembly, base) : 0;
+    // The permanent buildings and placed furniture share the island's scene heap.
+    const U island_heap = stream_outdoor && scene_owner && island_building(evaluated->name())
+        ? scene_owner(wrapper, component, assembly, base) : 0;
+    if (field_asset || (ordinary_furniture && ((enabled() && !room) || furniture_heap))) {
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
+        if (furniture) furniture->scene_heap = furniture_heap;
+    }
     if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display &&
-        streamed_shell.empty())
+        !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -656,6 +672,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.room_shells.clear();
         frame.field_signs.clear();
         frame.villagers.clear();
+        frame.island_heap = 0;
+        frame.conflicting_island_heaps = false;
 #endif
         for (auto& poses : frame.facility_poses) poses.clear();
     }
@@ -669,6 +687,10 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.room_shells.insert_or_assign(wrapper, std::move(*room_shell));
     }
     if (signs) frame.field_signs.insert_or_assign(wrapper, std::move(*signs));
+    if (island_heap) {
+        frame.conflicting_island_heaps |= frame.island_heap && frame.island_heap != island_heap;
+        frame.island_heap = island_heap;
+    }
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (flag) frame.field_designs.insert_or_assign(wrapper, std::move(*flag));
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
@@ -792,8 +814,9 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         count.skinned_meshes += villager.sections.size();
     }
     const auto& dynamic = !view ? frame.field_assets : frame.floor ? frame.furniture : frame.facility_assets;
-    const auto append_assets = [&](const auto& assets) {
+    const auto append_assets = [&](const auto& assets, U island_heap = 0) {
         for (const auto& [wrapper, asset] : assets) {
+            if (island_heap && asset.scene_heap != island_heap) continue;
             if (!count.facility.empty()) {
                 // Fixed fixtures can use a sibling allocation heap under the active field scene.
                 const bool belongs = asset.scene_heap == frame.facility_heap ||
@@ -813,6 +836,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         return true;
     };
     if (!append_assets(dynamic) || (!view && !append_assets(frame.field_designs)) ||
+        (!view && frame.island_heap && !frame.conflicting_island_heaps &&
+         !append_assets(frame.furniture, frame.island_heap)) ||
         ((!view || frame.floor) && !append_assets(frame.placed_designs))) return restore();
 #endif
     for (const auto& [wrapper, pose] : *poses) {

@@ -181,7 +181,7 @@ inline size_t append_ground_designs(U frame, const Cache& terrain, const Land& t
 inline bool fences_enabled() {
     static const bool enabled = [] {
         const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_FENCES");
-        return setting && std::string_view(setting) == "1";
+        return !setting || std::string_view(setting) == "1";
     }();
     return enabled;
 }
@@ -223,12 +223,17 @@ inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSce
                             std::vector<float>& foliage) {
     using native_field_grid::item_height;
     using native_field_grid::item_width;
+    constexpr float item_spacing = spacing / 2;
+    constexpr float terrain_edge = origin - item_spacing;
+    constexpr int terrain_item_column = static_cast<int>(terrain_edge / item_spacing);
     constexpr std::array<std::array<int, 2>, 4> direction{{{2, 0}, {0, -2}, {-2, 0}, {0, 2}}};
     // The local meshes extend east, north, west, and south in this bit order.
     constexpr std::array<unsigned, 6> edges{0, 4, 5, 3, 13, 15};
     const auto elevation = [&](int x, int z) -> std::optional<uint16_t> {
-        const int column = x / 2 - 16, row = z / 2 - 16;
-        if (column < 0 || column >= width || row < 0 || row >= height) return {};
+        // The item layers include the west exterior acre, and their first row starts at the inland north edge.
+        if (x < terrain_item_column || z < 0) return {};
+        const int column = (x - terrain_item_column) / 2, row = z / 2;
+        if (column >= width || row >= height) return {};
         const size_t cell = size_t(column) * height + row;
         if (!terrain.decoded_land.test(cell) || terrain.decoded[cell].elevation > 3) return {};
         return terrain.decoded[cell].elevation;
@@ -278,8 +283,8 @@ inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSce
                          "ABCDGH"[form], unsigned(turn), placement.item->row, count);
         for (const auto& mesh : std::span(sections, count)) {
             instances.push_back({mesh.mesh, {1, 1, 1, 1},
-                {c, 0, s, float(x + 1) * spacing / 2, 0, 1, 0, *height_level * elevation_spacing,
-                 -s, 0, c, float(z + 1) * spacing / 2}});
+                {c, 0, s, float(x + 1) * item_spacing, 0, 1, 0, *height_level * elevation_spacing,
+                 -s, 0, c, terrain_edge + float(z + 1) * item_spacing}});
             foliage.push_back(mesh.graded ? placement.item->row : float(NATIVE_SCENE_LIVE_NO_FOLIAGE));
         }
     }

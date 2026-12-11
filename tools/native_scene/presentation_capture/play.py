@@ -132,6 +132,8 @@ def source_environment(session, logs, profile, channel, *, mute, deadlines):
                     MINIMAP='minimap_texture' in profile, DIALOGUE='dialogue' in profile,
                     ROAD_PICKER='road_picker' in profile)
     env.update({f'NX_NATIVE_SCENE_LIVE_{name}': '1' for name, enabled in features.items() if enabled})
+    if profile.get('stream_field_props'):
+        env['NX_NATIVE_SCENE_STREAM_FIELD_PROPS'] = '1'
     if features['MINIMAP']:
         env['NX_NATIVE_SCENE_LIVE_MINIMAP_FINGERPRINT'] = profile['minimap_fingerprint']
     if mute:
@@ -231,7 +233,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
-    if any(profile.get(flag) for flag in ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world')) and furniture_untiler is None:
+    streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props')
+    if any(profile.get(flag) for flag in streaming) and furniture_untiler is None:
         raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
     terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None
     if terrain_manifest is not None:

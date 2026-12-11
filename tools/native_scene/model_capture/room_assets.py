@@ -189,7 +189,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             if name in observed and observed[name] != bones:
                 raise GeometryError('authored room skeleton differs from the observed skeleton')
             attachments = skin and furniture_archive is not None
-            model_sections = tuple(sections(asset, name, include_skin=skin, include_attachments=attachments))
+            model_sections = tuple(sections(asset, name, include_skin=skin, include_attachments=attachments,
+                                            require_identity_root=not field))
             source_bindings = None
         except GeometryError as error:
             skipped[name] = str(error)
@@ -202,7 +203,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
         for section, shape, material, _ in model_sections:
             state = render_info(asset, material, RENDER_FIELDS)
             mode = state.get('gsys_render_state_mode')
-            if section.material in ('mShadow', 'mOutside', 'mDummyCeling'):
+            if section.material in ('mShadow', 'mOutside', 'mDummyCeling') or (
+                    field and section.material in ('mDummy', 'mCapVis', 'mWinterSnow')):
                 continue
             try:
                 blend = mode == 'translucent' and is_alpha_blend(asset, material)
@@ -252,7 +254,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 report.append(dict(shape=section.name, omitted=str(error)))
                 continue
             wall = wall_model or (name.startswith('RoomMdlEntrance') and section.material == 'mDummyWall')
-            cutoff = 0.5 if opacity and color and not blend else None
+            cutoff = 0.5 if opacity and color and not blend and not field else None
             if furniture_archive and mode == 'mask':
                 cutoff = state.get('gsys_alpha_test_value')
                 if (not isinstance(cutoff, (int, float)) or not 0 <= cutoff <= 1

@@ -307,7 +307,8 @@ private:
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
         if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
-            (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
+            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field) &&
+             asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }

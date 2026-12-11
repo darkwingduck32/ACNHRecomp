@@ -33,7 +33,8 @@ inline std::atomic<uint64_t> outfit_epoch{};
 inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
-    constexpr std::array<std::string_view, 6> families{"Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp"};
+    constexpr std::array<std::string_view, 7> families{
+        "Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp", "EvtobjHarvest"};
     return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 

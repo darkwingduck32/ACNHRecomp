@@ -19,7 +19,7 @@ RENDER_FIELDS = ('gsys_render_state_mode', 'gsys_render_state_blend_mode',
 FENCE_FORMS = 'ABCDGH'
 
 
-def sections(asset, name, *, include_skin=False, include_attachments=False):
+def sections(asset, name, *, include_skin=False, include_attachments=False, require_identity_root=True):
     model = asset.model(name)
     skeleton = asset.u64(model + 24)
     asset.extent(skeleton, 64, 'foreground skeleton')
@@ -27,7 +27,7 @@ def sections(asset, name, *, include_skin=False, include_attachments=False):
         raise GeometryError('missing foreground root skeleton')
     root = asset.u64(skeleton + 16)
     asset.extent(root, 96, 'foreground root bone')
-    if asset.u16(root + 48) != 0xffff or unpack_from('<10f', asset.data, root + 56) != _ROOT:
+    if asset.u16(root + 48) != 0xffff or (require_identity_root and unpack_from('<10f', asset.data, root + 56) != _ROOT):
         raise GeometryError('foreground model requires a rigid identity root')
     for section in asset.sections(name):
         shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', section.name)

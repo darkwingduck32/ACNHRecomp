@@ -107,6 +107,9 @@ inline bool enabled() {
 
 inline bool field_enabled() {
     static const bool requested = [] {
+#ifdef NX_LIVE_FURNITURE
+        if (native_furniture_source::stream_field()) return true;
+#endif
         const auto* input = std::getenv("NX_NATIVE_SCENE_LIVE_FIELD_MODELS");
         return input && std::string_view(input) == "1";
     }();
@@ -141,8 +144,7 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
 }
 
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
-    if (!native_furniture_source::enabled() || evaluated.bone_count > 256 || (field && evaluated.bone_count != 1))
-        return {};
+    if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     AssetPose pose{};
     if (!read_asset_world(evaluated, pose.transform, pose.palette, evaluated.bone_count > 1)) return {};
     const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated.resource);
@@ -356,7 +358,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
                             attachment_owner(wrapper, component, assembly, base);
     auto villager = collect_actor ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
-    const bool field_asset = field_enabled() && !field && native_furniture_source::stream_field() &&
+    const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
     if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);

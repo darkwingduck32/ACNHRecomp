@@ -54,9 +54,9 @@ def remake_matches(path, texture_name, expected):
 
 
 def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_digest=0, fabric_digest=0, *, field=False):
-    families = ('Strc','Bridge','Slope','Plaza','EvtobjBbs','EvtobjLamp') if field else ('Ftr',)
+    families = ('Strc', 'Bridge', 'Slope', 'Plaza', 'EvtobjBbs', 'EvtobjLamp', 'EvtobjHarvest') if field else ('Ftr',)
     if not all(MODEL_NAME.fullmatch(name) and name.startswith(families) for name in (archive, model)):
-        raise ValueError('expected a local authored rigid model and archive')
+        raise ValueError('expected a local authored model and archive')
     if not 1 <= bones <= 256:
         raise ValueError('invalid furniture skeleton')
     owner = (romfs / 'Model').resolve()
@@ -90,8 +90,10 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     fabric = selected_remake('Fabric', fabric, fabric_digest)
     variants = tuple(filter(None, (body, fabric)))
     identity = (archive, model, variants, bones) + (('field',) if field else ())
-    animated = bones > 1 and not field
+    animated = bones > 1
     schema = b'ACNH posed furniture v1\0' if animated else CACHE_SCHEMA
+    if field:
+        schema = b'ACNH live field model v1\0'
     digest = sha256(schema + repr(identity).encode('ascii'))
     for name in (archive, *variants):
         with local(name).open('rb') as source:
@@ -116,7 +118,7 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     if model not in report['entries']:
         raise ValueError(f'no supported sections for {model}: {report["skipped"]}')
     entry = report['entries'][model]
-    if any('omitted' in section for section in entry['sections']):
+    if not field and any('omitted' in section for section in entry['sections']):
         raise ValueError(f'incomplete material support for {model}: {entry["sections"]}')
     for variant in variants:
         if not any(any(source and source[0] == variant for source in (section['color'], section['opacity']))

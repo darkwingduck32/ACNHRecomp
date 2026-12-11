@@ -87,7 +87,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              foreground=False, room_from=None, room_open_log=None, room_shell_family=False, field_grass=False,
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
-             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False, stream_terrain=False, stream_world=False):
+             expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False,
+             stream_faces=False, stream_terrain=False, stream_world=False, stream_field_props=False):
     if stream_faces and (mouth_from is not None or eye_from is not None or expression_families):
         raise ValueError('choose --stream-faces or a recorded expression profile')
     if stream_clothing and equipment_from:
@@ -343,7 +344,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         if shell in facilities:
             raise ValueError(f'facility shell {shell} has more than one capture')
         facilities[shell] = facility
-    if room_metadata or field_metadata or facilities:
+    if room_metadata or field_metadata or facilities or stream_field_props:
         descriptions = room_metadata.get('room'), field_metadata.get('field_models'), facilities.values()
         (output / 'live_room_catalog.h').write_text(room_assets.cpp_catalog(*descriptions), encoding='ascii')
     dialogue_metadata = {}
@@ -406,6 +407,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if stream_world:
         report['stream_world'] = True
         report['world_manifest_sha256'] = sha256(world_manifest).hexdigest()
+    if stream_field_props:
+        report['stream_field_props'] = True
     if stream_terrain:
         report['stream_terrain'] = True
         report['terrain_manifest_sha256'] = sha256(manifest_bytes).hexdigest()
@@ -436,6 +439,7 @@ def main():
     parser.add_argument('--held-tool', type=int, action='append', default=[],
                         help='Include a held tool body by its authored item ID')
     parser.add_argument('--stream-world-models', action='store_true', help='Load room, facility and field models during play')
+    parser.add_argument('--stream-field-props', action='store_true', help='Discover outdoor structures from the game during play')
     parser.add_argument('--stream-terrain', action='store_true', help='Load authored ground geometry from the game during play')
     parser.add_argument('--stream-faces', action='store_true', help='Load resident skin and live eye and mouth expressions on demand')
     parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
@@ -491,7 +495,8 @@ def main():
                  held_tools=(*args.held_tool, *(STANDARD_HELD_TOOLS if args.standard_held_tools else ())),
                  road_picker=args.road_picker,
                  dialogue=args.dialogue, expression_families=args.expression_families, npc_expressions=args.npc_expressions,
-                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces, stream_terrain=args.stream_terrain, stream_world=args.stream_world_models)
+                 model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces,
+                 stream_terrain=args.stream_terrain, stream_world=args.stream_world_models, stream_field_props=args.stream_field_props)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

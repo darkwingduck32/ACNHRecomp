@@ -25,6 +25,11 @@ struct DecodedGameModel {
     std::array<std::string, 2> variants;
 };
 
+struct ResidentExpression {
+    Scene scene;
+    std::string texture_archive;
+};
+
 // Reads original game archives. Each immutable archive can serve multiple
 // concurrent requests for sections of the same model.
 class GameAssetArchive {
@@ -36,6 +41,10 @@ public:
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                               GameMaterialVariant fabric) const;
+    std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
+                                                          std::string_view observed_archive, uint64_t albedo_binding,
+                                                          uint64_t mix_binding) const;
+    Scene resident_skin(uint32_t selector) const;
 
 private:
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;

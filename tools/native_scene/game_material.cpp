@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace native_scene {
 namespace {
@@ -95,6 +96,27 @@ void resize_albedo(Texture& color, uint32_t width, uint32_t height) {
     }
 }
 
+const std::array<double, 256>& linear_channels() {
+    static const auto channels = [] {
+        std::array<double, 256> table{};
+        for (size_t i = 0; i < table.size(); ++i) {
+            const double value = double(i) / 255;
+            table[i] = value <= 0.04045 ? value / 12.92 : std::pow((value + 0.055) / 1.055, 2.4);
+        }
+        return table;
+    }();
+    return channels;
+}
+
+uint8_t srgb_byte(double linear) {
+    linear = std::clamp(linear, 0.0, 1.0);
+    const double value = 255 * (linear <= 0.0031308 ? 12.92 * linear :
+        1.055 * std::pow(linear, 1.0 / 2.4) - 0.055);
+    const auto low = static_cast<unsigned>(value);
+    const double fraction = value - low;
+    return static_cast<uint8_t>(low + (fraction > 0.5 || (fraction == 0.5 && (low & 1))));
+}
+
 }  // namespace
 
 Texture apply_opacity(Texture color, const Texture& opacity) {
@@ -105,6 +127,40 @@ Texture apply_opacity(Texture color, const Texture& opacity) {
         color.rgba[i + 3] = static_cast<uint8_t>(luminance);
     }
     return color;
+}
+
+Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,
+                                 const std::optional<std::array<float, 3>>& iris) {
+    if (albedo.width != mix.width || albedo.height != mix.height ||
+        albedo.rgba.size() != mix.rgba.size() || albedo.rgba.size() != texture_payload_bytes(albedo))
+        throw std::invalid_argument("resident expression texture grids differ");
+    const auto& linear = linear_channels();
+    for (size_t i = 0; i < albedo.rgba.size(); i += 4) {
+        const double factor = double(mix.rgba[i]) / 255;
+        const double alpha = double(albedo.rgba[i + 3]) / 255;
+        for (size_t channel = 0; channel < skin.size(); ++channel) {
+            const double color = linear[albedo.rgba[i + channel]];
+            const double base = iris ? std::clamp(color + alpha * (*iris)[channel], 0.0, 1.0)
+                                     : color * (1 - factor);
+            albedo.rgba[i + channel] = srgb_byte(base + factor * skin[channel]);
+        }
+        albedo.rgba[i + 3] = 255;
+    }
+    return albedo;
+}
+
+Texture tint_resident_skin(Texture albedo, const std::array<float, 3>& skin) {
+    const auto& linear = linear_channels();
+    std::array<std::array<uint8_t, 256>, 3> tinted{};
+    for (size_t channel = 0; channel < skin.size(); ++channel) {
+        if (!std::isfinite(skin[channel]) || skin[channel] < 0)
+            throw std::invalid_argument("invalid resident skin preset");
+        for (size_t i = 0; i < linear.size(); ++i) tinted[channel][i] = srgb_byte(linear[i] * skin[channel]);
+    }
+    for (size_t i = 0; i < albedo.rgba.size(); i += 4)
+        for (size_t channel = 0; channel < skin.size(); ++channel)
+            albedo.rgba[i + channel] = tinted[channel][albedo.rgba[i + channel]];
+    return albedo;
 }
 
 }  // namespace native_scene

@@ -5,6 +5,8 @@
 int main() {
     using native_scene::Texture;
     using native_scene::apply_opacity;
+    using native_scene::bake_resident_expression;
+    using native_scene::tint_resident_skin;
 
     const Texture color{2, 1, {255, 0, 0, 255, 0, 0, 255, 0}};
     const Texture mask{4, 1, {255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255}};
@@ -19,6 +21,20 @@ int main() {
     const Texture short_result{1, 2, {57, 57, 57, 112, 183, 183, 183, 184}};
     if (apply_opacity(tall, short_mask) != short_result) {
         std::cerr << "Bilinear downsampling did not preserve the authored opacity grid\n";
+        return 1;
+    }
+
+    const Texture albedo{2, 1, {255, 0, 0, 255, 0, 0, 255, 0}};
+    const Texture mix{2, 1, {0, 255, 255, 255, 255, 0, 0, 255}};
+    const std::array<float, 3> skin{0, 1, 0};
+    const std::array<float, 3> iris{0, 1, 0};
+    const Texture eye{2, 1, {255, 255, 0, 255, 0, 255, 255, 255}};
+    const Texture mouth{2, 1, {255, 0, 0, 255, 0, 255, 0, 255}};
+    const Texture tinted{2, 1, {0, 0, 0, 255, 0, 0, 0, 0}};
+    if (bake_resident_expression(albedo, mix, skin, iris) != eye ||
+        bake_resident_expression(albedo, mix, skin, std::nullopt) != mouth ||
+        tint_resident_skin(albedo, skin) != tinted) {
+        std::cerr << "Resident eye, mouth, or skin lost its authored color inputs\n";
         return 1;
     }
     return 0;

@@ -66,19 +66,24 @@ bool archive_name(std::string_view name) {
     return !name.empty() && name.size() <= 95 && name.find_first_not_of(allowed) == std::string_view::npos;
 }
 
+std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t limit) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (size < 0 || static_cast<uint64_t>(size) > limit)
+        throw std::runtime_error("could not open game asset " + path.filename().string());
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), size))
+        throw std::runtime_error("could not read game asset " + path.filename().string());
+    return bytes;
+}
+
 std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::string_view archive) {
     if (!archive_name(archive)) throw std::invalid_argument("invalid game archive name");
     const auto directory = std::filesystem::canonical(romfs / "Model");
     const auto path = std::filesystem::canonical(directory / (std::string(archive) + ".Nin_NX_NVN.zs"));
     if (path.parent_path() != directory) throw std::invalid_argument("game archive is outside Model");
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    const auto size = input.tellg();
-    if (size < 0 || static_cast<uint64_t>(size) > max_archive_bytes)
-        throw std::runtime_error("could not open game archive " + std::string(archive));
-    std::vector<uint8_t> compressed(static_cast<size_t>(size));
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(compressed.data()), size))
-        throw std::runtime_error("could not read game archive " + std::string(archive));
+    const auto compressed = read_asset_file(path, max_archive_bytes);
     const auto expected = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
     if (expected == ZSTD_CONTENTSIZE_ERROR || expected == ZSTD_CONTENTSIZE_UNKNOWN ||
         !expected || expected > max_archive_bytes)
@@ -88,6 +93,44 @@ std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::strin
     if (ZSTD_isError(actual) || actual != decoded.size())
         throw std::invalid_argument("could not decompress game archive " + std::string(archive));
     return decoded;
+}
+
+std::array<float, 3> resident_preset(const std::filesystem::path& path, uint32_t ordinal,
+                                     const std::array<uint32_t, 3>& channels) {
+    constexpr uint32_t row_id = 0x54706054;
+    const auto data = read_asset_file(path, 1ull << 20);
+    const BinaryView file(data);
+    file.bytes(0, 28);
+    const uint64_t count = file.u32(0), stride = file.u32(4), columns = file.u16(8);
+    const auto start = 28 + columns * 8;
+    if (file.u8(10) != 1 || file.u8(11) != 1 || !file.is(12, "VSCB") ||
+        ordinal >= count || !stride || start > file.size() || count * stride != file.size() - start)
+        throw std::invalid_argument("invalid resident color preset table");
+    const auto row = start + ordinal * stride;
+    const auto column = [&](uint32_t key, uint32_t size) {
+        std::optional<uint64_t> offset;
+        for (uint64_t i = 0; i < columns; ++i) {
+            const auto field = 28 + i * 8;
+            if (file.u32(field) != key) continue;
+            if (offset) throw std::invalid_argument("duplicate resident color preset column");
+            offset = file.u32(field + 4);
+        }
+        if (!offset || *offset + size > stride) throw std::invalid_argument("missing resident color preset column");
+        return row + *offset;
+    };
+    if (file.u16(column(row_id, 2)) != ordinal) throw std::invalid_argument("resident color preset row differs");
+    std::array<float, 3> result{};
+    for (size_t i = 0; i < channels.size(); ++i) {
+        result[i] = file.f32(column(channels[i], 4));
+        if (!std::isfinite(result[i])) throw std::invalid_argument("nonfinite resident color preset");
+    }
+    return result;
+}
+
+std::array<float, 3> resident_skin_rgb(const std::filesystem::path& romfs, uint32_t selector) {
+    // mSkin channels are authored in BGR order in the preset table.
+    return resident_preset(romfs / "Bcsv/CharaMakeSkinColorParam.bcsv", selector,
+                           {0x4d4e9d26, 0xe54e85d4, 0x2dae0aa4});
 }
 
 struct ArchiveMember {
@@ -205,6 +248,26 @@ Bytes texture_payload(const TextureRecord& texture) {
     const auto mips = file.u64(info + 0x70);
     file.bytes(mips, 8);
     return file.bytes(file.u64(mips), file.u32(info + 0x50));
+}
+
+uint64_t texture_fingerprint(Bytes bytes) {
+    uint64_t hash = 14695981039346656037ull;
+    for (const auto byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+    return hash;
+}
+
+bool matches_face_binding(const TextureRecord& texture, uint32_t format, uint32_t width,
+                          uint16_t levels, uint64_t fingerprint) {
+    const auto& [file, info, name] = texture;
+    if (file.u32(info + 0x1c) != format || file.u32(info + 0x24) != width ||
+        file.u32(info + 0x28) != 128 || file.u16(info + 0x16) != levels ||
+        file.u16(info + 0x12) != 0 || file.u32(info + 0x2c) != 1 ||
+        file.u32(info + 0x30) != 1 || file.u16(info + 0x18) != 1) return false;
+    // The face observation fingerprints only the authored base mip. Furniture
+    // recolors fingerprint the full tiled payload, including the remaining levels.
+    const size_t size = width * (format == 0x1a06 ? 64 : 128);
+    const auto payload = texture_payload(texture);
+    return payload.size() >= size && texture_fingerprint(payload.first(size)) == fingerprint;
 }
 
 Texture decode_color(const TextureRecord& texture, bool mask) {
@@ -375,6 +438,30 @@ public:
         result.indices = triangles(mesh_record, result.positions.size());
         if (texcoords) result.texcoords = attributes<2>(vertex_record, "_u0");
         return result;
+    }
+
+    Mesh resident_mesh(std::string_view material) const {
+        const auto model = model_record("PlayerBody");
+        const auto skeleton = file_.u64(model + 24);
+        file_.bytes(skeleton, 64);
+        if (!file_.is(skeleton, "FSKL") || file_.u16(skeleton + 56) != 46 ||
+            file_.u16(skeleton + 58) != 30 || file_.u16(skeleton + 60) != 1)
+            throw std::invalid_argument("resident palette differs from PlayerBody");
+        const auto shape = named_record(file_.u64(model + 40), file_.u16(model + 106), 96, "FSHP",
+                                        "Body__" + std::string(material));
+        if (file_.u8(shape + 90) != 4 || file_.u8(shape + 91) != 1)
+            throw std::invalid_argument("unexpected resident skin layout");
+        const auto index = file_.u16(shape + 82), count = file_.u16(model + 108);
+        const auto table = file_.u64(model + 56);
+        file_.bytes(table, uint64_t{count} * 168);
+        const auto entry = table + uint64_t{index} * 168;
+        if (index >= count || !file_.is(entry, "FMAT") || file_.name(file_.u64(entry + 8)) != material)
+            throw std::invalid_argument("unexpected resident material");
+        auto mesh = geometry(shape, true);
+        mesh.skin = vertex_influences(file_.u64(shape + 16), 4, 30, true);
+        mesh.joint_count = 30;
+        mesh.texture = 0;
+        return mesh;
     }
 
     uint64_t model_record(std::string_view name) const {
@@ -633,7 +720,8 @@ private:
         return binds;
     }
 
-    std::vector<SkinInfluence> vertex_influences(uint64_t vertex, uint32_t active, size_t count) const {
+    std::vector<SkinInfluence> vertex_influences(uint64_t vertex, uint32_t active, size_t count,
+                                                bool keep_unused_indices = false) const {
         const auto joints = vertex_stream(vertex, "_i0");
         if ((joints.format != VertexFormat::uint8 && joints.format != VertexFormat::uint8x2 &&
              joints.format != VertexFormat::uint8x4) || vertex_width(joints.format) < active)
@@ -650,7 +738,10 @@ private:
             auto& influence = result[i];
             for (uint32_t j = 0; j < active; ++j) {
                 influence.weights[j] = weights ? file_.u8(weights->offset + i * weights->stride + j) : 255;
-                if (influence.weights[j]) influence.joints[j] = file_.u8(joints.offset + i * joints.stride + j);
+                if (influence.weights[j] || keep_unused_indices) {
+                    const auto index = file_.u8(joints.offset + i * joints.stride + j);
+                    if (influence.weights[j] || index < count) influence.joints[j] = index;
+                }
             }
             if (!valid_influence(influence, static_cast<uint32_t>(count)))
                 throw std::invalid_argument("invalid BFRES skin weights or matrix index");
@@ -727,10 +818,86 @@ std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mas
 
 bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerprint) const {
     const auto* found = archive_->texture(name);
-    if (!found) return false;
-    uint64_t hash = 14695981039346656037ull;
-    for (const auto byte : texture_payload(*found)) hash = (hash ^ byte) * 1099511628211ull;
-    return hash == fingerprint;
+    return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
+}
+
+std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::string_view expression, uint32_t selectors,
+                                                                        std::string_view observed_archive,
+                                                                        uint64_t albedo_binding,
+                                                                        uint64_t mix_binding) const {
+    if (archive_->name != "PlayerBody" || selectors > 0xffff || !albedo_binding || !mix_binding)
+        return std::nullopt;
+    const auto end = expression.find('_');
+    if (end == std::string_view::npos) return std::nullopt;
+    const auto material = expression.substr(0, end), variant = expression.substr(end + 1);
+    const bool eye = material == "mEye";
+    constexpr std::string_view digits = "0123456789";
+    if ((!eye && material != "mMouth") || variant.empty() || variant.size() > 2 ||
+        variant.find_first_not_of(digits) != std::string_view::npos) return std::nullopt;
+    const auto valid_archive = [&](std::string_view name) {
+        const std::string_view prefix = !eye ? "PlayerMouth" : name.starts_with("PlayerEyeBite") ?
+            "PlayerEyeBite" : "PlayerEye";
+        if (!name.starts_with(prefix)) return false;
+        name.remove_prefix(prefix.size());
+        return name.size() == 2 && name.find_first_not_of(digits) == std::string_view::npos;
+    };
+    const auto albedo_name = std::string(material) + "_Alb." + std::string(variant);
+    const auto mix_name = std::string(material) + "_Mix." + std::string(variant);
+    const uint32_t width = eye ? 256 : 128;
+    const uint16_t levels = eye ? 9 : 8;
+    const uint32_t albedo_format = eye ? 0x2006 : 0x1a06;
+    struct Pair { Texture albedo, mix; std::string archive; };
+    const auto decode_pair = [&](std::string_view name) -> std::optional<Pair> {
+        const GameAssetArchive candidate(archive_->romfs, name);
+        const auto* albedo = candidate.archive_->texture(albedo_name);
+        const auto* mix = candidate.archive_->texture(mix_name);
+        if (!albedo || !mix || !matches_face_binding(*albedo, albedo_format, width, levels, albedo_binding) ||
+            !matches_face_binding(*mix, 0x2001, width, levels, mix_binding)) return std::nullopt;
+        return Pair{decode_color(*albedo, false), decode_color(*mix, false), std::string(name)};
+    };
+    constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+    const auto directory = archive_->romfs / "Model";
+    std::optional<Pair> pair;
+    if (valid_archive(observed_archive) &&
+        std::filesystem::is_regular_file(directory / (std::string(observed_archive) + std::string(suffix))))
+        pair = decode_pair(observed_archive);
+    if (!pair) {
+        std::vector<std::string> candidates;
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            const auto filename = entry.path().filename().string();
+            if (!filename.ends_with(suffix)) continue;
+            const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+            if (name != observed_archive && valid_archive(name)) candidates.emplace_back(name);
+        }
+        std::ranges::sort(candidates);
+        for (const auto& name : candidates) {
+            pair = decode_pair(name);
+            if (pair) break;
+        }
+    }
+    if (!pair) return std::nullopt;
+
+    const auto skin = resident_skin_rgb(archive_->romfs, selectors & 0xff);
+    std::optional<std::array<float, 3>> iris;
+    if (eye) iris = resident_preset(archive_->romfs / "Bcsv/CharaMakeEyeColorParam.bcsv", selectors >> 8,
+                                   {0xa05e5f9f, 0x085e476d, 0x68bed0ef});
+    const ModelFile file(model_member(archive_->members));
+    ResidentExpression result{};
+    result.texture_archive = std::move(pair->archive);
+    result.scene.textures.push_back(bake_resident_expression(std::move(pair->albedo), pair->mix, skin, iris));
+    result.scene.meshes.push_back(file.resident_mesh(material));
+    return result;
+}
+
+Scene GameAssetArchive::resident_skin(uint32_t selector) const {
+    if (archive_->name != "PlayerBody" || selector > 0xff) throw std::invalid_argument("invalid resident skin request");
+    auto albedo = texture("mSkin_Alb");
+    if (!albedo) throw std::invalid_argument("resident body lacks authored skin albedo");
+    const ModelFile file(model_member(archive_->members));
+    Scene scene{};
+    scene.textures.push_back(tint_resident_skin(std::move(*albedo), resident_skin_rgb(archive_->romfs, selector)));
+    scene.meshes.push_back(file.resident_mesh("mSkin"));
+    return scene;
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,

@@ -329,6 +329,27 @@ private:
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::face || asset.kind == asset_channel::Kind::resident_skin) {
+            try {
+                if (!player_body_) player_body_.emplace(romfs_, "PlayerBody");
+                if (asset.kind == asset_channel::Kind::resident_skin) {
+                    auto scene = player_body_->resident_skin(asset.item_id);
+                    std::cout << "live resident skin decoded selector=" << asset.item_id << " in C++" << std::endl;
+                    return scene;
+                }
+                const auto expression = Asset::name(asset.model);
+                if (auto decoded = player_body_->resident_expression(expression, asset.item_id, Asset::name(asset.body),
+                                                                    asset.body_digest, asset.fabric_digest)) {
+                    std::ostringstream trace;
+                    trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
+                          << ".Nin_NX_NVN in C++\n";
+                    std::cout << trace.str() << std::flush;
+                    return std::move(decoded->scene);
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
+            }
+        }
         const bool room = asset.kind == asset_channel::Kind::room_surface;
         if (room || asset.kind == asset_channel::Kind::furniture) {
             const auto model = Asset::name(asset.model);
@@ -520,6 +541,7 @@ private:
     asset_channel::Registry registry_;
     std::wstring channel_;
     std::filesystem::path romfs_, cache_, python_, untiler_;
+    std::optional<GameAssetArchive> player_body_;
     std::optional<catalog_digest::Digest> reaction_archive_digest_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

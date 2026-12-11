@@ -142,7 +142,10 @@ def append_worn_resource(scene, romfs, untiler, name, bone_count, *, headwear=Fa
     sections = {section['shape'] for section in entry.get('sections', ()) if 'omitted' not in section}
     if sections != {shape.name for shape in shapes}:
         raise GeometryError(f'incomplete worn materials or geometry for {name}')
-    bindings = tuple(entry.get('bindings', ()))
+    return bind_root_meshes(scene, tuple(entry.get('bindings', ())), first)
+
+
+def bind_root_meshes(scene, bindings, first):
     if bindings and any(not mesh.joint_count for mesh in scene.meshes[first:]):
         root = (0, IDENTITY)
         if root not in bindings:

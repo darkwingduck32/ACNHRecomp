@@ -17,6 +17,7 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
     source = source.resolve()
     header = (HERE / 'furniture_source.h').as_posix()
     bindings = (HERE / 'furniture_bindings.h').as_posix()
+    models = (HERE / 'native_models.h').as_posix()
     mappings = source / 'mapping.json'
     rebuild_file = source / 'rebuild.json'
     mapping = json.loads(mappings.read_text(encoding='utf-8'))
@@ -41,7 +42,11 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
             raise ValueError('expected a private copy of the player header')
         text = player.read_text(encoding='utf-8')
         if '#define NX_LIVE_EQUIPMENT_ASSETS' not in text:
-            player.write_text(f'#define NX_LIVE_EQUIPMENT_ASSETS 1\n#include "{header}"\n' + text, encoding='utf-8')
+            text = '#define NX_LIVE_EQUIPMENT_ASSETS 1\n' + text
+        dependencies = [f'#include "{path}"' for path in (bindings, models) if f'#include "{path}"' not in text]
+        if dependencies:
+            text = insert(text, '#include "native_player_capture.h"', '\n'.join(dependencies), after=True)
+        player.write_text(text, encoding='utf-8')
     owner_context = ''
     owner_component = Path(mapping['code_136.cpp']).read_text(encoding='utf-8')
     if 'native_room_live::PublisherScope' in owner_component:

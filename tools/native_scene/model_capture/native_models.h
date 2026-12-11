@@ -1,4 +1,5 @@
-#pragma once
+#ifndef NX_NATIVE_MODELS_H
+#define NX_NATIVE_MODELS_H
 
 #include <algorithm>
 #include <optional>
@@ -32,6 +33,34 @@ inline std::optional<EvaluatedModel> read(U wrapper) {
     return result;
 }
 
+struct Visibility {
+    std::array<uint32_t, 8> shapes{};
+
+    bool visible(uint16_t shape) const {
+        return shapes[shape / 32] & (1u << (shape % 32));
+    }
+};
+
+inline std::optional<Visibility> read_visibility(U wrapper, U resource, uint16_t expected_shapes) {
+    const auto read = [](auto& value, U address) { return native_capture::read_metadata(&value, address, sizeof(value)); };
+    Visibility result;
+    std::array<U, 256> admitted{};
+    if (!expected_shapes || expected_shapes > admitted.size()) return {};
+    // The bone and material callbacks rebuild the admitted shape list used by the original bounds loop.
+    U current_resource = 0, list = 0;
+    uint16_t total = 0, count = 0;
+    if (!read(current_resource, wrapper + 0xd8) || current_resource != resource ||
+        !read(total, wrapper + 0x108) || total != expected_shapes ||
+        !read(count, wrapper + 0xb6) || count > total || !read(list, wrapper + 8) || !list ||
+        (count && !native_capture::read_metadata(admitted.data(), list, count * sizeof(U)))) return {};
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t shape = 0;
+        if (!admitted[i] || !read(shape, admitted[i] + 0x14) || shape >= total || result.visible(shape)) return {};
+        result.shapes[shape / 32] |= 1u << (shape % 32);
+    }
+    return result;
+}
+
 inline void observe(U wrapper) {
     const U frame = native_capture::frame();
     auto& sink = native_capture::sink();
@@ -51,3 +80,4 @@ inline void observe(U wrapper) {
     sink.add(row);
 }
 }
+#endif

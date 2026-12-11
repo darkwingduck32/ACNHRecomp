@@ -30,6 +30,7 @@ struct Archives {
 inline std::mutex lock;
 inline std::map<std::string, Archives, std::less<>> opened;
 inline std::atomic<uint64_t> outfit_epoch{};
+inline std::atomic<uint64_t> remake_epoch{};
 inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
@@ -93,12 +94,15 @@ inline void opened_archive(std::string_view path) {
     while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
     const auto stem = name.substr(0, digits);
     std::lock_guard guard(lock);
-    if (digits < name.size() && stem.ends_with("ReBody"))
+    if (digits < name.size() && stem.ends_with("ReBody")) {
         opened[std::string(stem.substr(0, stem.size()-6))].body.emplace(name);
-    else if (digits < name.size() && stem.ends_with("ReFabric"))
+        remake_epoch.fetch_add(1, std::memory_order_relaxed);
+    } else if (digits < name.size() && stem.ends_with("ReFabric")) {
         opened[std::string(stem.substr(0, stem.size()-8))].fabric.emplace(name);
-    else
+        remake_epoch.fetch_add(1, std::memory_order_relaxed);
+    } else {
         opened[std::string(name)].base = true;
+    }
 }
 
 inline std::optional<uint32_t> enroll(const Asset& request) {
@@ -187,6 +191,22 @@ inline std::optional<uint32_t> equipped_reference(native_scene::asset_channel::K
     request.item_id = item_id;
     request.bone_count = bones;
     if (color) encode_base_color(request.body.data(), *color);
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
+inline std::optional<uint32_t> held_tool_reference(std::string_view model, uint32_t item, uint32_t bones,
+                                                   uint16_t shapes, std::array<uint64_t, 2> remakes) {
+    if (!enabled() || !shapes) return {};
+    Asset request;
+    Asset::assign(request.archive, "Tool");
+    if (!Asset::assign(request.model, model)) return {};
+    std::snprintf(request.body.data(), request.body.size(), "%04x", unsigned(shapes));
+    request.kind = native_scene::asset_channel::Kind::held_tool;
+    request.item_id = item;
+    request.bone_count = bones;
+    request.body_digest = remakes[0];
+    request.fabric_digest = remakes[1];
     std::lock_guard guard(lock);
     return enroll(request);
 }

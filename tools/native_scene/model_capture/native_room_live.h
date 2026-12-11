@@ -240,33 +240,7 @@ template<class T> inline bool read(T& value, U address) {
     return native_capture::read_metadata(&value, address, sizeof(value));
 }
 
-struct Visibility {
-    std::array<uint32_t, 8> shapes{};
-
-    bool visible(uint16_t shape) const {
-        return shapes[shape / 32] & (1u << (shape % 32));
-    }
-};
-
-inline std::optional<Visibility> read_visibility(U wrapper, U resource, uint16_t expected_shapes) {
-    Visibility result;
-    std::array<U, 256> admitted{};
-    if (!expected_shapes || expected_shapes > admitted.size()) return {};
-    // The bone and material callbacks at 0x38d5180 and 0x38d5240 rebuild
-    // this admitted shape list. The original bounds loop reads it at 0x38d7020.
-    U current_resource = 0, list = 0;
-    uint16_t total = 0, count = 0;
-    if (!read(current_resource, wrapper + 0xd8) || current_resource != resource ||
-        !read(total, wrapper + 0x108) || total != expected_shapes ||
-        !read(count, wrapper + 0xb6) || count > total || !read(list, wrapper + 8) || !list ||
-        (count && !native_capture::read_metadata(admitted.data(), list, count * sizeof(U)))) return {};
-    for (uint16_t i = 0; i < count; ++i) {
-        uint16_t shape = 0;
-        if (!admitted[i] || !read(shape, admitted[i] + 0x14) || shape >= total || result.visible(shape)) return {};
-        result.shapes[shape / 32] |= 1u << (shape % 32);
-    }
-    return result;
-}
+using native_models::read_visibility;
 
 #ifdef NX_LIVE_FURNITURE
 inline std::optional<RoomShellPose> find_room_shell(const native_models::EvaluatedModel& model, U wrapper) {

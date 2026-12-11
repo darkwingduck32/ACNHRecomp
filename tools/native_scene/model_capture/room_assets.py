@@ -118,7 +118,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                    skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False,
-                   color_overrides=None, room_shape=None):
+                   color_overrides=None, room_shape=None, shape_mask=None, require_identity_root=True):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -197,7 +197,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 raise GeometryError('authored room skeleton differs from the observed skeleton')
             attachments = skin and furniture_archive is not None
             model_sections = tuple(sections(asset, name, include_skin=skin, include_attachments=attachments,
-                                            require_identity_root=not field))
+                                            require_identity_root=require_identity_root and not field))
             source_bindings = None
         except GeometryError as error:
             skipped[name] = str(error)
@@ -207,8 +207,11 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
         parts = []
         bindings = []
         wall_model = name.startswith(ROOM_WALL)
+        shape_table = asset.u64(model + 40)
         for section, shape, material, _ in model_sections:
-            if room_shape is not None and shape != asset.u64(model + 40) + 96 * room_shape:
+            if room_shape is not None and shape != shape_table + 96 * room_shape:
+                continue
+            if shape_mask is not None and not shape_mask & (1 << ((shape - shape_table) // 96)):
                 continue
             state = render_info(asset, material, RENDER_FIELDS)
             mode = state.get('gsys_render_state_mode')

@@ -18,6 +18,7 @@ struct RemakeBinding {
     uint64_t digest{};
     uint32_t slot{};
     std::array<U, 2> objects{};
+    uint64_t epoch{};
 };
 
 inline std::map<U, RemakeBinding> bindings;
@@ -139,7 +140,7 @@ inline void observe_texture(U material, U texture, uint32_t slot) {
         !read(length, label) || (length != 11 && length != 13) || !read_metadata(name.data(), label + 2, length)) return;
     const std::string_view texture_name(name.data(), length);
     if (texture_name != "mReBody_Alb" && texture_name != "mReFabric_Alb") return;
-    RemakeBinding binding{.slot = slot};
+    RemakeBinding binding{.slot = slot, .epoch = remake_epoch.load(std::memory_order_relaxed)};
     if (!read(binding.objects, texture + 0x88) || !binding.objects[0] || !binding.objects[1]) return;
     binding.digest = texture_fingerprint(texture);
     if (!binding.digest) return;
@@ -148,32 +149,65 @@ inline void observe_texture(U material, U texture, uint32_t slot) {
     bindings.insert_or_assign(material, binding);
 }
 
-inline std::array<uint64_t, 2> active_remakes(U wrapper, U resource) {
+inline std::optional<RemakeBinding> current_remake(U material, U header, std::string_view texture_name,
+                                                  uint64_t epoch) {
+    U names{};
+    uint8_t count{};
+    if (!read(count, header + 157) || count > 32 || !read(names, header + 48)) return {};
+    for (uint32_t slot = 0; slot < count; ++slot) {
+        U label{};
+        if (!read(label, names + slot * sizeof(U)) || !native_furniture_source::texture_name(label, texture_name))
+            continue;
+        const U info = active_texture(material, slot);
+        RemakeBinding binding{.slot = slot, .epoch = epoch};
+        if (!info || !read(label, info + 0x60) || !native_furniture_source::texture_name(label, texture_name) ||
+            !read(binding.objects, info + 0x88)) return {};
+        binding.digest = texture_fingerprint(info);
+        if (!binding.digest || info != active_texture(material, slot)) return {};
+        return binding;
+    }
+    return {};
+}
+
+inline std::array<uint64_t, 2> active_remakes(U wrapper, U resource, uint32_t* expected = nullptr) {
     std::array<uint64_t, 2> result{};
     U materials = 0;
     uint16_t count = 0;
     if (!read(materials, wrapper + 0x120) || !materials || !read(count, resource + 0x6c) || count > 96)
         return result;
     std::lock_guard guard(lock);
+    const auto epoch = remake_epoch.load(std::memory_order_relaxed);
     for (uint16_t i = 0; i < count; ++i) {
         const U material = materials + i * 0x80;
         const auto found = bindings.find(material);
-        if (found == bindings.end()) continue;
-        const auto& binding = found->second;
+        if (!expected && found == bindings.end()) continue;
         U header = 0, label = 0, textures = 0, views = 0;
         uint32_t tag = 0;
         uint16_t length = 0;
         std::array<char, 16> name{};
         std::array<U, 2> active{};
         if (!read(header, material) || !read(tag, header) || tag != 0x54414d46 || !read(label, header + 8) ||
-            !read(length, label) || length >= name.size() ||
-            !read_metadata(name.data(), label + 2, length) ||
-            !read(textures, material + 0x50) || !textures || !read(views, material + 0x58) || !views ||
-            !read(active[0], textures + binding.slot * sizeof(U)) ||
-            !read(active[1], views + binding.slot * sizeof(U)) || active != binding.objects) continue;
+            !read(length, label) || length >= name.size() || !read_metadata(name.data(), label + 2, length)) continue;
         const std::string_view material_name(name.data(), length);
-        if (material_name == "mReBody") result[0] = binding.digest;
-        if (material_name == "mReFabric") result[1] = binding.digest;
+        if (material_name != "mReBody" && material_name != "mReFabric") continue;
+        const unsigned index = material_name == "mReFabric";
+        if (expected) *expected |= 1u << index;
+        if (found != bindings.end()) {
+            const auto& binding = found->second;
+            if ((!expected || binding.epoch == epoch) &&
+                read(textures, material + 0x50) && textures && read(views, material + 0x58) && views &&
+                read(active[0], textures + binding.slot * sizeof(U)) &&
+                read(active[1], views + binding.slot * sizeof(U)) && active == binding.objects) {
+                result[index] = binding.digest;
+                continue;
+            }
+        }
+        if (!expected) continue;
+        const auto binding = current_remake(material, header, index ? "mReFabric_Alb" : "mReBody_Alb", epoch);
+        if (!binding) continue;
+        result[index] = binding->digest;
+        if (bindings.size() >= 4096) bindings.clear();
+        bindings.insert_or_assign(material, *binding);
     }
     return result;
 }

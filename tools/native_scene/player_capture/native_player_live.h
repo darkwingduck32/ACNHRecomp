@@ -33,6 +33,7 @@ struct PartSpec {
     uint32_t bone_count;
     std::span<const Bind> bind;
     int32_t evaluated_rigid_bone = -1;
+    uint16_t held_variant = 0;
 };
 
 struct FaceVariant {
@@ -112,7 +113,7 @@ inline Owner owner_for(U base, const PartSpec& spec) {
             return {};
         // Held items store the model variant and durability use count in separate halfwords.
         const uint32_t variant = spec.slot == held_tool_slot ? words[1] & 0xffffu : words[1];
-        if (variant) return {};
+        if (variant != spec.held_variant) return {};
     }
 
     const U actor_component = value_at<U>(actor, 0x60);
@@ -361,6 +362,7 @@ struct EquipmentPose {
     U model{}, type{};
     uint32_t item{};
     uint16_t count{};
+    uint16_t held_variant{};
     Owner owner;
     std::array<Matrix, 46> world;
     bool operator==(const EquipmentPose&) const = default;
@@ -391,31 +393,40 @@ inline bool read_equipment_bones(EquipmentPose& pose, U model) {
     return true;
 }
 
-inline std::pair<U, uint32_t> equipped_item(U base, const EquippedSlot& slot) {
+struct EquippedItem {
+    U type;
+    uint32_t id;
+    uint16_t held_variant;
+};
+
+inline EquippedItem equipped_item(U base, const EquippedSlot& slot) {
     const auto [table, resident, handle] = resident_zero(base);
     const U component = value_at<U>(resident, 0x60);
     if (!component) return {};
     const U actor = live_actor(table, equipment_handle(component, slot.offset));
-    const auto item = value_at<uint32_t>(value_at<U>(actor, 0x228));
-    if (!item || item > 0xffffu) return {};
-    if (slot.kind == AssetKind::held_tool) return {0, item};
+    std::array<uint32_t, 2> words{};
+    if (!read_metadata(words.data(), value_at<U>(actor, 0x228), sizeof(words)) || !words[0] || words[0] > 0xffffu)
+        return {};
+    if (slot.kind == AssetKind::held_tool) return {0, words[0], static_cast<uint16_t>(words[1])};
     const U type = value_at<U>(actor) - base;
     return type == slot.primary_type || (slot.secondary_type && type == slot.secondary_type) ?
-        std::pair{type, item} : std::pair<U, uint32_t>{};
+        EquippedItem{type, words[0], 0} : EquippedItem{};
 }
 
 inline void observe_streamed_equipment(U frame, U model, U base, std::string_view name, size_t index) {
     const auto& slot = equipped_slots[index];
     if (!streamed(slot) || !matches(name, slot)) return;
-    const auto [type, item] = equipped_item(base, slot);
+    const auto [type, item, held_variant] = equipped_item(base, slot);
     if (!item) return;
-    const PartSpec spec{.name = name, .type = type, .slot = slot.offset, .item_id = item};
+    const PartSpec spec{.name = name, .type = type, .slot = slot.offset, .item_id = item,
+                        .held_variant = held_variant};
     const auto owner = owner_for(base, spec);
     EquipmentPose fresh{};
     fresh.frame = frame;
     fresh.model = model;
     fresh.type = type;
     fresh.item = item;
+    fresh.held_variant = held_variant;
     fresh.owner = owner;
     if (!owner.assembly || select_model(owner.assembly, name, model) != model ||
         !read_equipment_bones(fresh, model)) return;
@@ -482,6 +493,19 @@ inline std::optional<std::array<float, 4>> headwear_color(U model) {
     return result;
 }
 
+inline std::optional<uint32_t> held_tool_reference(const EquipmentPose& pose, std::string_view name) {
+    const U resource = value_at<U>(pose.model, 0xd8);
+    const auto shapes = value_at<uint16_t>(resource, 106);
+    if (!shapes || shapes > 16) return {};
+    const auto visibility = native_models::read_visibility(pose.model, resource, shapes);
+    if (!visibility || !visibility->shapes.front()) return {};
+    uint32_t expected = 0;
+    const auto remakes = native_furniture_source::active_remakes(pose.model, resource, &expected);
+    if (((expected & 1) && !remakes[0]) || ((expected & 2) && !remakes[1])) return {};
+    return native_furniture_source::held_tool_reference(name, pose.item, pose.count,
+                                                       static_cast<uint16_t>(visibility->shapes.front()), remakes);
+}
+
 inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
                              std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
     std::array<EquipmentLane, equipped_slots.size()> lanes;
@@ -495,12 +519,13 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
         if (pose.frame != frame || conflict == frame || !streamed(slot) ||
             instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) continue;
         const auto name = model_name(pose.model);
-        const PartSpec spec{.name = name.view(), .type = pose.type, .slot = slot.offset, .item_id = pose.item};
+        const PartSpec spec{.name = name.view(), .type = pose.type, .slot = slot.offset, .item_id = pose.item,
+                            .held_variant = pose.held_variant};
         if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
             continue;
         const auto color = slot.category == "cap" ? headwear_color(pose.model) : std::nullopt;
-        const auto reference = native_furniture_source::equipped_reference(slot.kind, slot.category,
-                                                                          name.view(), pose.item, pose.count, color);
+        const auto reference = slot.kind == AssetKind::held_tool ? held_tool_reference(pose, name.view()) :
+            native_furniture_source::equipped_reference(slot.kind, slot.category, name.view(), pose.item, pose.count, color);
         if (!reference || pose.count > UINT32_MAX - bones.size()) continue;
         NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
         std::ranges::copy(identity, instance.model);

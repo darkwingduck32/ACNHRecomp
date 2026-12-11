@@ -12,8 +12,9 @@ from tools.maxwell.bntx import find_textures
 
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
-from .model_capture.villagers import section as decode_villager_section
-from .player_capture.equipment_assets import MATERIAL, append_worn_resource, load_held_tool_asset, load_worn_model
+from .model_capture.villagers import attachment_remake, section as decode_villager_section
+from .bfres_geometry import _Bfres, _resource_member
+from .player_capture.equipment_assets import MATERIAL, append_worn_resource, bind_root_meshes, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .player_capture.stream_hair import decode as decode_hair
@@ -177,13 +178,65 @@ def decode_room_surface(romfs, untiler, cache, model, finish, bones, shape):
     return path
 
 
-def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits=''):
+def decode_held_tool(romfs, untiler, cache, resource, model, bones, item, mask, remakes):
+    if not re.fullmatch(r'[0-9a-f]{4}', mask) or not int(mask, 16):
+        raise ValueError('invalid evaluated held tool shape mask')
+    shapes = int(mask, 16)
+    directory = (romfs / 'Model').resolve()
+    archive = (directory / (resource + SUFFIX)).resolve()
+    if archive.parent != directory:
+        raise ValueError('held tool archive is outside the local Model directory')
+    key = sha256(b'ACNH live held tool v1\0' + repr((resource, model, bones, shapes)).encode('ascii'))
+    variants = set()
+    for role, fingerprint in zip(('mReBody', 'mReFabric'), remakes, strict=True):
+        if fingerprint:
+            variant, path, _ = attachment_remake(directory, resource, role, role + '_Alb', fingerprint)
+            variants.add(variant)
+            with path.open('rb') as source:
+                key.update(file_digest(source, 'sha256').digest())
+    with archive.open('rb') as source:
+        key.update(file_digest(source, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (key.hexdigest() + '.nxs')
+    pose_path = path.with_suffix('.pose')
+    label = '+'.join(sorted(variants)) or resource
+    if path.is_file() and pose_path.is_file():
+        print(f'live tool disk hit {model} item={item} archive={label} shapes={mask}', flush=True)
+        return path
+
+    asset = _Bfres(_resource_member(archive, 'output.bfres'))
+    names = set(asset.model_names())
+    if (model != resource or names != {resource}) and (model != 'Main' or names != {'Main', 'Sub'}):
+        raise ValueError('held tool body does not match its live item')
+    parts = asset.sections(model)
+    if shapes >> len(parts):
+        raise ValueError('evaluated tool shape mask exceeds its archive')
+    selected = {part.name for index, part in enumerate(parts) if shapes & (1 << index)}
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {model: bones}, (), romfs, untiler,
+                                   variants, furniture_archive=resource, skin=True, shape_mask=shapes,
+                                   require_identity_root=False)
+    entry = report['entries'].get(model, {})
+    decoded = {section['shape'] for section in entry.get('sections', ()) if 'omitted' not in section}
+    if decoded != selected:
+        raise ValueError(f'incomplete held tool {resource} materials or geometry: {sorted(selected - decoded)}')
+    scene, bindings = bind_root_meshes(scene, tuple(entry.get('bindings', ())), 0)
+    instances = tuple(Instance(index, (1, 1, 1, 1), IDENTITY[:12], 0 if mesh.joint_count else None)
+                      for index, mesh in enumerate(scene.meshes))
+    write_snapshot(path, replace(scene, instances=instances, bone_palette=(IDENTITY[:12],) * len(bindings)))
+    write_pose(pose_path, bindings, -1 if bindings else 0)
+    print(f'live tool decoded {model} item={item} archive={label} joints={len(bindings)} shapes={mask}', flush=True)
+    return path
+
+
+def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits='', remakes=(0, 0)):
     if not MODEL_NAME.fullmatch(model) or not 0 < item <= 0xffff or not 0 < bones <= 46:
         raise ValueError('invalid live equipment model, item or joint count')
     resource = item_asset_name(romfs, item)
     if category == 'Tool':
         if not resource.startswith('Tool'):
             raise ValueError('expected an authored held tool')
+        if color_bits:
+            return decode_held_tool(romfs, untiler, cache, resource, model, bones, item, color_bits, remakes)
         names = (resource, resource + 'ReBody0')
     elif category in WORN_RESOURCE_PREFIXES:
         if (resource != model or not resource.startswith(WORN_RESOURCE_PREFIXES[category]) or
@@ -310,7 +363,8 @@ def main():
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
-                                          args.item, '' if args.body == '-' else args.body)
+                                          args.item, '' if args.body == '-' else args.body,
+                                          (args.body_digest, args.fabric_digest))
         else:
             scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
                                 args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '',

@@ -86,6 +86,8 @@ struct VillagerPose {
     Affine transform;
     std::vector<NativeSceneLiveBone> palette;
     U scene_heap{};
+    std::array<char, 3> species{};
+    bool special_outfit{};
 };
 #endif
 struct Frame {
@@ -256,7 +258,8 @@ inline U villager_expression(U resource, U material, std::string_view prefix) {
 
 inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper,
                                                       bool attachment) {
-    const bool outfit = native_scene::asset_channel::villager_outfit_model(model.name());
+    const auto* special_outfit = native_scene::asset_channel::special_outfit_model(model.name());
+    const bool outfit = special_outfit || native_scene::asset_channel::villager_outfit_model(model.name());
     if (!native_furniture_source::enabled() || model.bone_count > 256 ||
         !(attachment || outfit || native_scene::asset_channel::npc_body_model(model.name()))) return {};
     const U resource = model.resource;
@@ -269,6 +272,12 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
     if (!visible) return {};
     VillagerPose pose{};
     if (!read_asset_world(model, pose.transform, pose.palette, true)) return {};
+    if (special_outfit) {
+        std::ranges::copy(model.name().substr(special_outfit->model_prefix.size(), 3), pose.species.begin());
+        pose.special_outfit = true;
+    } else if (native_scene::asset_channel::special_npc_model(model.name())) {
+        std::ranges::copy(model.name().substr(5, 3), pose.species.begin());
+    }
     for (uint16_t index = 0; index < shapes; ++index) {
         if (!visible->visible(index)) continue;
         const U shape = shapes_table + index * 96;
@@ -296,9 +305,10 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
             continue;
         }
         if (outfit) {
-            if (mat != "mTops") continue;
-            const auto [color, opacity] = native_furniture_source::active_outfit(material);
-            if (color && opacity)
+            const auto& garment = special_outfit ? *special_outfit : native_scene::asset_channel::special_outfit_materials.front();
+            if (mat != garment.material && !(special_outfit && mat == "mSoftmesh")) continue;
+            const auto [color, opacity] = native_furniture_source::active_outfit(material, header, garment);
+            if (color && (special_outfit || opacity))
                 if (auto request = native_furniture_source::villager_reference(model.name(), model.bone_count,
                                                                                index, color, opacity))
                     pose.sections.push_back(*request);
@@ -373,12 +383,13 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
                             attachment_owner(wrapper, component, assembly, base);
     const bool facility_actor = enabled() && (native_scene::asset_channel::npc_body_model(evaluated->name()) ||
-                                              native_scene::asset_channel::villager_outfit_model(evaluated->name()));
+                                              native_scene::asset_channel::npc_outfit_model(evaluated->name()));
     const bool facility_shell = enabled() &&
         std::ranges::find(facility_catalogs, evaluated->name(), &FacilityCatalog::shell) != std::end(facility_catalogs);
     const U scene_heap = scene_owner && (facility_actor || facility_shell)
         ? scene_owner(wrapper, component, assembly, base) : 0;
-    auto villager = collect_actor || (facility_actor && scene_heap)
+    const bool separate_outfit = native_scene::asset_channel::special_outfit_model(evaluated->name()) != nullptr;
+    auto villager = collect_actor || (facility_actor && (scene_heap || separate_outfit))
         ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
     if (villager) villager->scene_heap = scene_heap;
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
@@ -472,7 +483,20 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     }
 #ifdef NX_LIVE_FURNITURE
     for (const auto& [wrapper, villager] : frame.villagers) {
-        if (view && (!frame.facility_heap || villager.scene_heap != frame.facility_heap)) continue;
+        if (view && !frame.facility_heap) continue;
+        if (villager.special_outfit) {
+            // The garment evaluator inherits the wearer's root position and runs outside the actor publisher.
+            const auto wearers = std::ranges::count_if(frame.villagers, [&](const auto& item) {
+                const auto& body = item.second;
+                return !body.special_outfit && body.species == villager.species &&
+                       (!view || body.scene_heap == frame.facility_heap) &&
+                       body.transform[3] == villager.transform[3] && body.transform[7] == villager.transform[7] &&
+                       body.transform[11] == villager.transform[11];
+            });
+            if (wearers != 1) continue;
+        } else if (view && villager.scene_heap != frame.facility_heap) {
+            continue;
+        }
         if (poses->contains(wrapper)) continue;
         if (villager.sections.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size() ||
             villager.palette.size() > UINT32_MAX - bones.size()) return restore();

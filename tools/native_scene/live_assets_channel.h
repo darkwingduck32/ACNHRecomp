@@ -54,6 +54,37 @@ inline bool villager_outfit_model(std::string_view name) {
            (style.substr(0, style.size() - 1) == "Tshirts" || style.substr(0, style.size() - 1) == "Onepiece");
 }
 
+struct OutfitMaterial {
+    std::string_view model_prefix, material, albedo, opacity;
+};
+inline constexpr std::array special_outfit_materials{
+    OutfitMaterial{"NpcSpTops", "mTops", "mTops_Alb", "mTops_OP"},
+    OutfitMaterial{"NpcSpBottoms", "mBottoms", "mBottoms_Alb", "mBottoms_OP"},
+    OutfitMaterial{"NpcSpShoes", "mShoes", "mShoes_Alb", "mShoes_OP"},
+};
+
+inline const OutfitMaterial* special_outfit_model(std::string_view name) {
+    for (const auto& garment : special_outfit_materials) {
+        if (!name.starts_with(garment.model_prefix)) continue;
+        const auto suffix = name.substr(garment.model_prefix.size());
+        if (suffix.size() > 3 && npc_species(suffix) && suffix[3] >= 'A' && suffix[3] <= 'Z' &&
+            suffix.find('_') == std::string_view::npos) return &garment;
+    }
+    return nullptr;
+}
+
+inline bool npc_outfit_model(std::string_view name) {
+    return villager_outfit_model(name) || special_outfit_model(name);
+}
+
+inline bool outfit_texture_archive(std::string_view name) {
+    if (name.starts_with("TopsTex")) return true;
+    if (!name.starts_with("BottomsTex") || name.size() <= 15) return false;
+    const auto variant = name.substr(name.size() - 5);
+    return npc_species(variant) && variant[3] >= '0' && variant[3] <= '9' &&
+           variant[4] >= '0' && variant[4] <= '9';
+}
+
 inline bool npc_attachment_model(std::string_view name) {
     return (name.size() > 4 && (name.starts_with("Tool") || name.starts_with("Cap"))) ||
            (name.size() > 9 && name.starts_with("Accessory"));
@@ -94,10 +125,10 @@ struct Asset {
                                      name(archive) == name(model) && npc_body_model(name(model)) &&
                                      !body.front() && !fabric.front() && body_digest < (1u << 27) && !fabric_digest) ||
                                     (kind == Kind::villager_outfit && item_id <= 0xffu && bone_count <= 256 &&
-                                     name(archive) == name(model) && villager_outfit_model(name(model)) &&
-                                     !body.front() && !fabric.front() && body_digest && fabric_digest) ||
+                                     name(archive) == name(model) && !body.front() && !fabric.front() && body_digest &&
+                                     ((villager_outfit_model(name(model)) && fabric_digest) || special_outfit_model(name(model)))) ||
                                     (kind == Kind::outfit_texture && !item_id && bone_count == 1 &&
-                                     name(archive) == name(model) && name(model).starts_with("TopsTex") &&
+                                     name(archive) == name(model) && outfit_texture_archive(name(model)) &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::npc_attachment && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_attachment_model(name(model)) &&

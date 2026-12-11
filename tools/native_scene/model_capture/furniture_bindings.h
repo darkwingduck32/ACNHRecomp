@@ -56,9 +56,34 @@ struct OutfitBinding {
     uint64_t epoch;
 };
 
-inline std::array<uint64_t, 2> active_outfit(U material) {
-    const std::array textures{active_texture(material, 0), active_texture(material, 1)};
-    if (!textures[0] || !textures[1]) return {};
+inline bool texture_name(U address, std::string_view expected) {
+    uint16_t length = 0;
+    std::array<char, 16> name{};
+    return read(length, address) && length == expected.size() && length < name.size() &&
+           read_metadata(name.data(), address + 2, length) && std::string_view(name.data(), length) == expected;
+}
+
+inline std::array<uint64_t, 2> active_outfit(U material, U header,
+                                             const native_scene::asset_channel::OutfitMaterial& garment) {
+    U names = 0;
+    uint8_t count = 0;
+    if (!read(count, header + 157) || count > 32 || !read(names, header + 48) || !names) return {};
+    constexpr size_t absent = SIZE_MAX;
+    const std::array expected{garment.albedo, garment.opacity};
+    std::array<size_t, 2> slots{absent, absent};
+    std::array<U, 2> textures{};
+    for (size_t i = 0; i < count; ++i) {
+        U label = 0;
+        if (!read(label, names + i * sizeof(U))) return {};
+        for (size_t target = 0; target < expected.size(); ++target) {
+            if (!texture_name(label, expected[target])) continue;
+            if (slots[target] != absent) return {};
+            slots[target] = i;
+            textures[target] = active_texture(material, i);
+            if (!textures[target]) return {};
+        }
+    }
+    if (!textures[0]) return {};
     static std::mutex outfit_lock;
     static std::map<U, OutfitBinding> outfits;
     const auto epoch = outfit_epoch.load(std::memory_order_relaxed);
@@ -66,18 +91,14 @@ inline std::array<uint64_t, 2> active_outfit(U material) {
     const auto found = outfits.find(material);
     if (found != outfits.end() && found->second.epoch == epoch && found->second.textures == textures)
         return found->second.digests;
-    constexpr std::array<std::string_view, 2> names{"mTops_Alb", "mTops_OP"};
     std::array<uint64_t, 2> digests{};
-    for (size_t slot = 0; slot < textures.size(); ++slot) {
+    for (size_t target = 0; target < textures.size(); ++target) {
+        if (!textures[target]) continue;
         U label = 0;
-        uint16_t length = 0;
-        std::array<char, 16> name{};
-        if (!read(label, textures[slot] + 0x60) || !read(length, label) || length != names[slot].size() ||
-            !read_metadata(name.data(), label + 2, length) || std::string_view(name.data(), length) != names[slot]) return {};
-        digests[slot] = texture_fingerprint(textures[slot]);
+        if (!read(label, textures[target] + 0x60) || !texture_name(label, expected[target])) return {};
+        digests[target] = texture_fingerprint(textures[target]);
+        if (!digests[target] || textures[target] != active_texture(material, slots[target])) return {};
     }
-    if (!digests[0] || !digests[1] || textures[0] != active_texture(material, 0) ||
-        textures[1] != active_texture(material, 1)) return {};
     if (outfits.size() >= 256) outfits.clear();
     outfits.insert_or_assign(material, OutfitBinding{textures, digests, epoch});
     return digests;

@@ -80,7 +80,7 @@ Outdoor villagers with `NpcNml` body archives load without catalog entries. The 
 
 Outdoor special characters with `NpcSp` body archives use the same on-demand path, including alternate authored body variants. Their supported translucent sections also use the authored face direction and opacity map or embedded albedo alpha.
 
-Public interiors use the current facility shell and the actors' shared scene heap to admit character bodies and facial expressions. With `--stream-world-models`, those body meshes and expression variants load directly from the game archives when the characters appear.
+Public interiors use the current facility shell and the actors' shared scene heap to admit character bodies and expressions. Separately evaluated garments join the wearer by authored character identity and current root position. With `--stream-world-models`, those meshes and textures load directly from the game archives. The decoder matches shirts and bottoms to the live color and opacity fingerprints. Shoes use the textures embedded in the authored model.
 
 Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
 

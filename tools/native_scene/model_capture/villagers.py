@@ -1,4 +1,4 @@
-"""Load outdoor actor sections and their evaluated material bindings."""
+"""Load actor sections and their evaluated material bindings."""
 from hashlib import file_digest, sha256
 import re
 
@@ -16,8 +16,10 @@ VILLAGER = re.compile(r'NpcNml[A-Z][a-z]{2}[0-9]{2}')
 SPECIAL_NPC = re.compile(r'NpcSp[A-Z][a-z]{2}[A-Z]?')
 NPC_BODY = re.compile(f'(?:{VILLAGER.pattern}|{SPECIAL_NPC.pattern})')
 VILLAGER_OUTFIT = re.compile(r'NpcNmlTops[A-Z][a-z]{2}(?:Onepiece|Tshirts)[HLN]')
+SPECIAL_OUTFIT = re.compile(r'NpcSp(Tops|Bottoms|Shoes)([A-Z][a-z]{2})[A-Z][A-Za-z0-9]*')
+NPC_OUTFIT = re.compile(f'(?:{VILLAGER_OUTFIT.pattern}|{SPECIAL_OUTFIT.pattern})')
 NPC_ATTACHMENT = re.compile(r'(?:Tool[A-Za-z0-9_]+|Cap[A-Za-z0-9_]{2,}|Accessory[A-Za-z0-9_]+)')
-OUTFIT_ARCHIVE = re.compile(r'TopsTex[A-Za-z0-9_]{1,56}')
+OUTFIT_ARCHIVE = re.compile(r'(?:TopsTex[A-Za-z0-9_]{1,56}|BottomsTex[A-Za-z0-9_]{1,48}[A-Z][a-z]{2}[0-9]{2})')
 
 
 def packed_fingerprint(texture):
@@ -27,11 +29,20 @@ def packed_fingerprint(texture):
     return digest
 
 
-def outfit_maps(directory, opened, color, opacity, digests):
+def outfit_maps(directory, opened, color, opacity, digests, *, model=None):
     """Match the bound color and cutout to a texture archive opened during play."""
-    for name in sorted(set(opened)):
-        if not OUTFIT_ARCHIVE.fullmatch(name):
+    prefixes = {'mTops_Alb': 'TopsTex', 'mBottoms_Alb': 'BottomsTex', 'mShoes_Alb': ''}
+    prefix = prefixes.get(color)
+    special = SPECIAL_OUTFIT.fullmatch(model) if model else None
+    embedded = special is not None and special[1] == 'Shoes'
+    if prefix is None or bool(opacity) != bool(digests[1]):
+        raise ValueError('live outfit fingerprints differ from its authored texture slots')
+    archives = (model,) if embedded else sorted(set(opened))
+    for name in archives:
+        if not embedded and not OUTFIT_ARCHIVE.fullmatch(name):
             raise ValueError('invalid live outfit texture archive name')
+        if not name.startswith(prefix) or (special and not embedded and name[-5:-2] != special[2]):
+            continue
         path = (directory / (name + SUFFIX)).resolve()
         if path.parent != directory:
             raise ValueError('outfit texture archive is outside the game Model directory')
@@ -39,6 +50,8 @@ def outfit_maps(directory, opened, color, opacity, digests):
             continue
         entries = tuple(find_textures(str(path)))
         for texture_name, digest in zip((color, opacity), digests, strict=True):
+            if texture_name is None:
+                continue
             matches = [entry for entry in entries if entry.name == texture_name]
             if len(matches) != 1 or packed_fingerprint(matches[0]) != digest:
                 break
@@ -88,13 +101,17 @@ def attachment_remake(directory, name, material, color, fingerprint):
 def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit=(), opened=(),
             npc_attachment=False, remake=0):
     special = SPECIAL_NPC.fullmatch(name) is not None
+    garment = SPECIAL_OUTFIT.fullmatch(name)
     model_pattern, schema = NPC_BODY, b'ACNH villager section v1\0'
     if outfit:
-        model_pattern, schema = VILLAGER_OUTFIT, b'ACNH villager outfit v1\0'
+        model_pattern, schema = NPC_OUTFIT, b'ACNH villager outfit v1\0'
+        if garment:
+            schema = b'ACNH special outfit v1\0'
     if npc_attachment:
         model_pattern, schema = NPC_ATTACHMENT, b'ACNH NPC attachment v1\0'
     if (not model_pattern.fullmatch(name) or not 0 <= ordinal < 256 or not 0 < bones <= 256 or
-            (outfit and (len(outfit) != 2 or not all(outfit) or expression or npc_attachment)) or
+            (outfit and (len(outfit) != 2 or not outfit[0] or (not garment and not outfit[1]) or
+                         expression or npc_attachment)) or
             (npc_attachment and expression) or (remake and not npc_attachment)):
         raise ValueError('invalid live villager model, shape or skeleton')
     directory = (romfs / 'Model').resolve()
@@ -106,7 +123,7 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     key = sha256(schema + source_digest + repr((name, ordinal, bones, outfit or expression)).encode('ascii'))
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / (key.hexdigest() + '.nxs')
-    if not remake and path.is_file() and path.with_suffix('.pose').is_file():
+    if not (remake or garment) and path.is_file() and path.with_suffix('.pose').is_file():
         print(f'live villager disk hit {name} shape={ordinal} expression={expression}', flush=True)
         return path, None, 0
 
@@ -124,12 +141,12 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     state = render_info(asset, material, RENDER_FIELDS)
     mode = state.get('gsys_render_state_mode')
     faces = alpha_blend_faces(asset, material) if mode == 'translucent' else None
-    blend = faces == 'front' or (special and faces is not None)
+    blend = faces == 'front' or ((special or garment is not None) and faces is not None)
     refs = asset.material_textures(model, shape, part.material)
     color = next((ref for ref in refs if re.search(r'_Alb(?:\.[0-9]+)?$', ref)), None)
     opacity = next((ref for ref in refs if re.search(r'_OP(?:\.[0-9]+)?$', ref)), None)
     albedo_alpha = False
-    if special and faces == 'back' and part.material == 'mSoftmesh' and refs == (color,):
+    if (special or garment is not None) and faces == 'back' and part.material == 'mSoftmesh' and refs == (color,):
         assign = asset.u64(material + 32)
         choices = _assignments(asset, asset.u64(assign + 48), asset.u64(assign + 56)) if assign else {}
         albedo_alpha = choices.get('material_alpha') == '1000' and choices.get('material_alpha_channel') == '3'
@@ -143,10 +160,22 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     texture_archive, texture_maps = name, {}
     opacity_archive = name
     if outfit:
-        if (part.material, mode, color, opacity) != ('mTops', 'mask', 'mTops_Alb', 'mTops_OP'):
+        if garment:
+            category = 'm' + garment[1]
+            if (part.material not in (category, 'mSoftmesh') or color != category + '_Alb' or
+                    opacity not in (None, category + '_OP')):
+                raise ValueError('unsupported special outfit texture slots')
+        elif (part.material, mode, color, opacity) != ('mTops', 'mask', 'mTops_Alb', 'mTops_OP'):
             raise ValueError('unsupported villager outfit material or texture slots')
-        texture_archive, texture_maps = outfit_maps(directory, opened, color, opacity, outfit)
+        texture_archive, texture_maps = outfit_maps(directory, opened, color, opacity, outfit, model=name)
         opacity_archive = texture_archive
+        if garment:
+            with next(iter(texture_maps)).open('rb') as stream:
+                key.update(file_digest(stream, 'sha256').digest())
+            path = cache / (key.hexdigest() + '.nxs')
+            if path.is_file() and path.with_suffix('.pose').is_file():
+                print(f'live NPC outfit disk hit {name} shape={ordinal} archive={texture_archive}', flush=True)
+                return path, None, 0
     if remake:
         texture_archive, remake_path, textures = attachment_remake(directory, name, part.material, color, remake)
         texture_maps[remake_path] = textures
@@ -167,7 +196,7 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
                   blend_faces=faces,
                   joints=len(bindings), bindings=bindings)
     scene = decode_section(recipe, directory, untiler, {archive: asset}, texture_maps, {})
-    label = 'NPC attachment' if npc_attachment else 'villager'
+    label = 'NPC outfit' if garment else 'NPC attachment' if npc_attachment else 'villager'
     print(f'live {label} decoded {name} shape={ordinal} material={part.material} albedo={color} '
           f'archive={texture_archive}', flush=True)
     return path, (scene, bindings), -1 if bindings else attachment

@@ -42,8 +42,9 @@ inline void save_design(uint64_t job, uint64_t resource, bool scaled) {
 }
 
 inline void observe_completed(uint64_t job, uint64_t resource) {
-    if (!resource || !native_furniture_source::enabled() || nx::ld<uint32_t>(job + 0x4054) != 5 ||
-        nx::ld<uint32_t>(job + 0x4040) != 2) return;
+    if (!resource || !native_furniture_source::enabled() || nx::ld<uint32_t>(job + 0x4054) != 5) return;
+    const auto mode = nx::ld<uint32_t>(job + 0x4040);
+    if (mode != 1 && mode != 2) return;
     save_design(job, resource, false);
 }
 
@@ -56,11 +57,12 @@ inline std::optional<uint32_t> reference(const Texture& texture, native_scene::a
     using namespace native_scene::asset_channel;
     if (!texture[0] || !texture[1]) return {};
     std::scoped_lock guard(designs_lock, native_furniture_source::lock);
-    const bool scaled = request.kind == Kind::island_flag;
-    const auto found = completed.find(scaled ? Texture{texture[0], 0} : texture);
+    const Texture scaled{texture[0], 0};
+    auto found = request.kind == Kind::island_flag ? completed.end() : completed.find(texture);
+    if (found == completed.end()) found = completed.find(scaled);
     if (found == completed.end()) return {};
     auto& design = found->second;
-    if (scaled) {
+    if (design.scaled_descriptor) {
         // The upload writes to the resource before the render view is renewed.
         SIZE_T copied{};
         Texture current{};
@@ -98,6 +100,17 @@ inline std::optional<uint32_t> flag_reference(const Texture& texture, uint32_t b
     Asset::assign(request.model, island_flag_shape);
     request.bone_count = bones;
     request.kind = Kind::island_flag;
+    return reference(texture, request);
+}
+
+inline std::optional<uint32_t> easel_reference(const Texture& texture, uint32_t visible_shapes) {
+    using namespace native_scene::asset_channel;
+    Asset request;
+    Asset::assign(request.archive, design_easel);
+    Asset::assign(request.model, design_easel);
+    request.bone_count = 1;
+    request.item_id = visible_shapes;
+    request.kind = Kind::design_easel;
     return reference(texture, request);
 }
 

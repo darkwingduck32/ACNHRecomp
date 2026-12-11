@@ -109,7 +109,7 @@ struct Frame {
     std::map<U, Pose> poses;
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
-    std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs;
+    std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
     std::map<U, RoomShellPose> room_shells;
     std::map<U, VillagerPose> villagers;
 #endif
@@ -268,6 +268,24 @@ inline std::optional<AssetPose> find_island_flag(const native_models::EvaluatedM
         return pose;
     }
     return {};
+}
+
+inline std::optional<AssetPose> find_design_easel(const native_models::EvaluatedModel& model, U wrapper) {
+    if (model.bone_count != 1 || !native_furniture_source::enabled()) return {};
+    uint16_t count{};
+    U table{};
+    if (!read(count, model.resource + 106) || count != 2 || !read(table, model.resource + 40) || !table) return {};
+    const auto visibility = read_visibility(wrapper, model.resource, count);
+    if (!visibility || !visibility->visible(1)) return {};
+    uint16_t material{};
+    if (!read(material, table + 96 + 82)) return {};
+    const auto texture = native_furniture_source::active_design(wrapper, model.resource, material,
+                                                                "mReFabric", "mReFabric_Alb");
+    const auto reference = native_design_source::easel_reference(texture, visibility->shapes[0]);
+    AssetPose pose{};
+    if (!reference || !read_asset_world(model, pose.transform, pose.palette, false)) return {};
+    pose.mesh = *reference;
+    return pose;
 }
 
 inline std::optional<RoomShellPose> find_room_shell(const native_models::EvaluatedModel& model, U wrapper) {
@@ -443,6 +461,13 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
 #ifdef NX_LIVE_FURNITURE
     std::optional<AssetPose> furniture, facility_asset;
     auto flag = field_enabled() ? find_island_flag(*evaluated, wrapper) : std::nullopt;
+    const bool design_easel = evaluated->name() == native_scene::asset_channel::design_easel;
+    auto easel = design_easel && scene_owner && scene_owner(wrapper, component, assembly, base)
+        ? find_design_easel(*evaluated, wrapper) : std::nullopt;
+    if (easel) {
+        room.reset();
+        field.reset();
+    }
     const bool room_shell_model = !room && enabled() && native_furniture_source::stream_rooms() &&
                                   native_scene::asset_channel::room_shell_model(evaluated->name());
     auto room_shell = room_shell_model ? find_room_shell(*evaluated, wrapper) : std::nullopt;
@@ -473,9 +498,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (villager) villager->scene_heap = scene_heap;
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
-    if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
+    if (field_asset || (!design_easel && !room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture && !villager && !facility_asset && !room_shell && !flag && streamed_shell.empty())
+    if (!furniture && !villager && !facility_asset && !room_shell && !flag && !easel && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -498,6 +523,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.field_assets.clear();
         frame.facility_assets.clear();
         frame.field_designs.clear();
+        frame.placed_designs.clear();
         frame.room_shells.clear();
         frame.villagers.clear();
 #endif
@@ -514,6 +540,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     }
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (flag) frame.field_designs.insert_or_assign(wrapper, std::move(*flag));
+    if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
     if (!streamed_shell.empty()) {
         frame.set_facility(streamed_shell, scene_heap);
@@ -652,7 +679,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
         return true;
     };
-    if (!append_assets(dynamic) || (!view && !append_assets(frame.field_designs))) return restore();
+    if (!append_assets(dynamic) || (!view && !append_assets(frame.field_designs)) ||
+        ((!view || frame.floor) && !append_assets(frame.placed_designs))) return restore();
 #endif
     for (const auto& [wrapper, pose] : *poses) {
         const auto& [model, resource, transform, palette] = pose;

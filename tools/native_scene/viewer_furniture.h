@@ -291,11 +291,12 @@ private:
         const auto& asset = request.asset;
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
         const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
+        const bool easel = asset.kind == asset_channel::Kind::design_easel;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt || island_flag) {
+        if (custom_shirt || island_flag || easel) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -304,6 +305,7 @@ private:
                 throw std::runtime_error("could not pass the live design to the decoder");
             path(L"--design", cleanup.sources);
         }
+        if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);

@@ -99,3 +99,5 @@ With the live field grid installed, set `NX_NATIVE_SCENE_LIVE_FENCES=1` on the s
 Generate a bootstrap with `--stream-field-props` and launch with `--asset-untiler` for on-demand outdoor structures. The source discovers models in opened archives and publishes their evaluated transforms and bone palettes. The viewer loads the authored geometry, materials and bindings, including rigid sections attached to moving bones. Use `--live-field-props` with an existing player that already has the field observers to stream additional structures alongside its catalog entries.
 
 The Resident Services island flag uses the design pixels bound to its cloth and the flag bones evaluated for the current frame. Its cloth mesh loads independently from the authored building archive, alongside either streamed or catalog-backed outdoor structures.
+
+Standing easels placed from Basic Custom Designs use the game actor's placement and the design bound to each canvas. The viewer loads the wooden frame and canvas meshes from the original easel archive. Each distinct design and visible shape selection gets its own cache entry, so multiple easels with different designs can share the scene.

@@ -30,6 +30,7 @@ IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
 WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
 ISLAND_FLAG = ('StrcOfficeA01', 'FlagMain__mMyDesign', 12)
+DESIGN_EASEL = 'FtrMydesignEasel'
 
 
 def write_pose(path, bindings, attachment):
@@ -337,6 +338,33 @@ def decode_island_flag(romfs, untiler, cache, archive, shape, bones, design):
     return scene_path
 
 
+def decode_design_easel(romfs, untiler, cache, archive, model, bones, shapes, design):
+    if ((archive, model, bones) != (DESIGN_EASEL, DESIGN_EASEL, 1) or shapes not in (2, 3) or
+            len(design) != DESIGN_SIZE**2 * 4):
+        raise ValueError('invalid placed easel design request')
+    resource = romfs / 'Model' / (archive + SUFFIX)
+    digest = sha256(b'ACNH placed easel v1\0' + bytes((shapes,)) + design)
+    with resource.open('rb') as stream:
+        digest.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    scene_path = cache / (digest.hexdigest() + '.nxs')
+    if scene_path.is_file():
+        print('live design easel disk hit', flush=True)
+        return scene_path
+    color = Texture(DESIGN_SIZE, DESIGN_SIZE, design, clamp=True)
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {model: 1}, (), romfs, untiler, (),
+                                   furniture_archive=archive, shape_mask=shapes,
+                                   color_overrides={(archive, 'mReFabric_Alb'): color})
+    entry = report['entries'].get(model, {})
+    if (len(scene.meshes) != shapes.bit_count() or color not in scene.textures or
+            any('omitted' in section for section in entry.get('sections', ()))):
+        raise ValueError(f'incomplete easel geometry or material: {report}')
+    instances = tuple(Instance(index, (1, 1, 1, 1), IDENTITY[:12]) for index in range(len(scene.meshes)))
+    write_snapshot(scene_path, replace(scene, instances=instances))
+    print(f'live design easel decoded meshes={len(scene.meshes)}', flush=True)
+    return scene_path
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--romfs', type=Path, required=True)
@@ -345,6 +373,7 @@ def main():
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
     parser.add_argument('--design', type=Path)
+    parser.add_argument('--design-shapes', type=int)
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
@@ -370,7 +399,10 @@ def main():
         if args.design is not None:
             with args.design.open('rb') as image:
                 design = image.read(DESIGN_SIZE**2 * 4 + 1)
-        if design is not None and args.item is None:
+        if design is not None and args.design_shapes is not None:
+            scene_path = decode_design_easel(args.romfs, args.untiler, args.cache, args.archive, args.model,
+                                             args.bones, args.design_shapes, design)
+        elif design is not None and args.item is None:
             scene_path = decode_island_flag(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, design)
         elif args.house is not None:
             scene_path = decode_house(args.romfs, args.untiler, args.cache, args.model, args.house, args.bones)

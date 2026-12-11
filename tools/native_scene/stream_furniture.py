@@ -544,7 +544,8 @@ def main():
         if args.reaction_particle is not None:
             if args.archive != 'Park_Static':
                 raise ValueError('unknown live reaction particle')
-            scene_path = decode_reaction(args.romfs, args.untiler, args.cache, args.model, args.reaction_particle)
+            scene_path = decode_reaction(args.romfs, args.untiler, args.cache, args.model, args.reaction_particle,
+                                         args.body_digest)
         elif args.ground_design:
             if design is None:
                 raise ValueError('expected live ground design pixels')

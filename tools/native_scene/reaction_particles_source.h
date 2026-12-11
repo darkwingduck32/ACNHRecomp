@@ -17,6 +17,8 @@ using Vector = std::array<float, 3>;
 using native_scene::reaction_particles::Emitter;
 using native_scene::reaction_particles::effects;
 using native_scene::reaction_particles::no_binding;
+using native_scene::reaction_particles::reaction_ordinal;
+using native_scene::reaction_particles::sprite_model;
 inline constexpr size_t max_particles = 128, emitter_limit = 64;
 
 struct ParticlePlacement {
@@ -42,8 +44,22 @@ inline bool read_attributes(Address emitter, size_t slot, std::span<Attribute> v
     return read(values.data(), nx::ld<Address>(emitter + slot), values.size_bytes());
 }
 
-inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t effect, uint32_t mesh,
-                             std::span<ParticlePlacement> output) {
+inline uint64_t sprite_texture(Address emitter) {
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    if (!resource || nx::ld<uint64_t>(resource + 0x8c0) != no_binding ||
+        nx::ld<uint64_t>(resource + 0xa60) != no_binding || nx::ld<uint64_t>(resource + 0xa80) != no_binding ||
+        nx::ld<uint32_t>(resource + 0xa48) != 0x0202) return 0;
+    // The standard one-map shader uses a zeroed custom material block.
+    std::array<uint8_t, 0x24> material_flags{};
+    if (!read(material_flags.data(), resource + 0xaa0, material_flags.size()) ||
+        std::ranges::any_of(material_flags, [](uint8_t flag) { return flag != 0; })) return 0;
+    const auto texture = nx::ld<uint64_t>(resource + 0xa40);
+    return texture == no_binding ? 0 : texture;
+}
+
+inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t effect,
+                             std::span<const std::optional<uint32_t>> references,
+                             std::span<ParticlePlacement> output, bool sprite = false) {
     const auto resource = nx::ld<Address>(emitter + 0xa0);
     if (!resource || nx::ld<uint64_t>(resource + 0x8c0) != binding.primitive ||
         nx::ld<uint64_t>(resource + 0xa40) != binding.primary ||
@@ -61,15 +77,28 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (!std::ranges::all_of(tint, [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; })) return 0;
     }
 
-    // These are the CPU birth streams. Each position carries its lifespan,
-    // each velocity carries the birth time, and the last three streams carry the birth transform.
+    // Each birth position carries its lifespan and each velocity carries the birth time.
     std::array<Attribute, emitter_limit> positions, velocities, scales, basis_x, basis_y, basis_z;
     if (!read_attributes(emitter, 0xc8, {positions.data(), count}) ||
         !read_attributes(emitter, 0xd0, {velocities.data(), count}) ||
-        !read_attributes(emitter, 0xe0, {scales.data(), count}) ||
-        !read_attributes(emitter, 0x108, {basis_x.data(), count}) ||
-        !read_attributes(emitter, 0x110, {basis_y.data(), count}) ||
-        !read_attributes(emitter, 0x118, {basis_z.data(), count})) return 0;
+        !read_attributes(emitter, 0xe0, {scales.data(), count})) return 0;
+    // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
+    const auto x = nx::ld<Address>(emitter + 0x108);
+    const auto y = nx::ld<Address>(emitter + 0x110);
+    const auto z = nx::ld<Address>(emitter + 0x118);
+    const auto basis_bytes = count * sizeof(Attribute);
+    const bool local = !x && !y && !z;
+    std::array<Attribute, 3> emitter_basis{};
+    if (local) {
+        std::array<Attribute, 4> columns{};
+        if (!billboard || !read(columns.data(), emitter + 0x3d0, sizeof(columns))) return 0;
+        for (size_t row = 0; row < emitter_basis.size(); ++row)
+            for (size_t column = 0; column < columns.size(); ++column)
+                emitter_basis[row][column] = columns[column][row];
+    } else if (!read(basis_x.data(), x, basis_bytes) || !read(basis_y.data(), y, basis_bytes) ||
+               !read(basis_z.data(), z, basis_bytes)) {
+        return 0;
+    }
 
     size_t accepted{};
     for (size_t i = 0; i < count; ++i) {
@@ -77,10 +106,15 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         const auto lifetime = positions[i][3];
         if (!std::isfinite(lifetime) || !(elapsed >= 0 && elapsed < lifetime)) continue;
         const auto progress = elapsed / lifetime;
+        const auto atlas_time = std::max(0.f, elapsed - float(binding.atlas_delay));
+        const auto cell = binding.atlas_frames == 1 ? 0u :
+            uint32_t(std::min(atlas_time / float(binding.ticks_per_cell), float(binding.atlas_frames - 1)));
+        const auto material = binding.material + cell;
+        if (material >= references.size() || !references[material]) continue;
         const float fade = secondary_mask ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         const float expansion = secondary_mask ? 1.f + progress : 1.f;
-        const std::array<Attribute, 3> basis{basis_x[i], basis_y[i], basis_z[i]};
-        ParticlePlacement item{mesh, effect, binding.material, tint, {},
+        const auto basis = local ? emitter_basis : std::array{basis_x[i], basis_y[i], basis_z[i]};
+        ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * expansion, scales[i][1] * expansion, scales[i][2]}, billboard};
         item.rgba[3] *= fade;
         for (size_t row = 0; row < 3; ++row) {
@@ -99,8 +133,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
 
 inline void observe(Address set) {
     if (!native_furniture_source::reaction_particles_enabled()) return;
-    const auto member = std::ranges::find(effects, nx::ld<uint32_t>(set + 0x30), &native_scene::reaction_particles::Effect::ordinal);
-    if (member == effects.end()) return;
+    const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (!reaction_ordinal(ordinal)) return;
+    const auto member = std::ranges::find(effects, ordinal, &native_scene::reaction_particles::Effect::ordinal);
     static const auto references = [] {
         std::array<std::array<std::optional<uint32_t>, 6>, effects.size()> result{};
         for (size_t i = 0; i < effects.size(); ++i)
@@ -113,10 +148,17 @@ inline void observe(Address set) {
     std::array<ParticlePlacement, max_particles> particles;
     auto emitter = nx::ld<Address>(set + 0x160);
     size_t count{};
-    for (size_t i = 0; emitter && i < member->emitter_count && count < particles.size(); ++i) {
-        const auto& binding = member->emitters[i];
-        if (const auto mesh = references[effect][binding.material])
-            count += sample_emitter(emitter, binding, effect, *mesh, std::span(particles).subspan(count));
+    for (size_t i = 0; emitter && i < 16 && count < particles.size(); ++i) {
+        auto remaining = std::span(particles).subspan(count);
+        if (member != effects.end() && i < member->emitter_count) {
+            const auto& binding = member->emitters[i];
+            count += sample_emitter(emitter, binding, effect, references[effect], remaining);
+        } else if (nx::ld<uint32_t>(emitter + 0x28)) {
+            if (const auto texture = sprite_texture(emitter)) {
+                const std::array mesh{native_furniture_source::reaction_reference(sprite_model, ordinal, texture)};
+                count += sample_emitter(emitter, {0, no_binding, texture, no_binding}, effect, mesh, remaining, true);
+            }
+        }
         emitter = nx::ld<Address>(emitter + 0x80);
     }
     if (!count) return;
@@ -151,7 +193,9 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                         right[0] * up[1] - right[1] * up[0]};
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
     size_t flower_count{};
+    size_t sprite_count{};
     std::array<size_t, 3> ripple_counts{};
+    std::array<uint32_t, effects.size()> material_masks{};
     const ParticlePlacement* first_flower{};
     for (size_t i = 0; i < count; ++i) {
         const auto& particle = observed[i];
@@ -169,8 +213,14 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         if (trace && particle.effect == 0) {
             ++flower_count;
             if (!first_flower) first_flower = &particle;
-        } else if (trace && particle.effect == 1) {
+        } else if (trace && particle.effect == 1 && particle.material != UINT32_MAX) {
             ++ripple_counts[particle.material];
+        }
+        if (trace && particle.material == UINT32_MAX) {
+            ++sprite_count;
+            if (particle.effect == 1) ++ripple_counts[2];
+        } else if (trace && particle.effect < effects.size()) {
+            material_masks[particle.effect] |= 1u << particle.material;
         }
     }
     if (first_flower && (frame & 3) == 0)
@@ -180,6 +230,13 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
     if (trace && (frame & 3) == 0 && (ripple_counts[0] || ripple_counts[1] || ripple_counts[2]))
         std::fprintf(stderr, "live reaction ripple frame=%llu glow=%zu ring=%zu sparkles=%zu\n",
                      static_cast<unsigned long long>(frame), ripple_counts[0], ripple_counts[1], ripple_counts[2]);
+    if (sprite_count && (frame & 3) == 0)
+        std::fprintf(stderr, "live reaction sprites frame=%llu count=%zu\n", static_cast<unsigned long long>(frame), sprite_count);
+    if (trace)
+        for (size_t i = 2; i < effects.size(); ++i)
+            if (material_masks[i])
+                std::fprintf(stderr, "live reaction effect %.*s frame=%llu materials=%x\n", int(effects[i].name.size()),
+                             effects[i].name.data(), static_cast<unsigned long long>(frame), material_masks[i]);
 }
 
 }  // namespace native_reaction_particles

@@ -319,7 +319,7 @@ def main():
     parser.add_argument('--live-roads', action='store_true', help='Load standard path models from live field cells')
     parser.add_argument('--live-house', action='store_true', help='Load the evaluated primary house models')
     parser.add_argument('--live-field-props', action='store_true', help='Load newly observed rigid outdoor models')
-    parser.add_argument('--reaction-particles', action='store_true', help='Enable the experimental native flower and ripple effects')
+    parser.add_argument('--reaction-particles', action='store_true', help='Enable experimental native reaction particles')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),

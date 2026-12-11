@@ -21,6 +21,11 @@ _NONE = 0xffffffff
 _TEXTURES = (0xa40, 0xa60, 0xa80)
 FLOWER_EFFECT = 'Mnp_HappyFlower'
 RIPPLE_EFFECT = 'Mnp_HappyRipple'
+SURPRISE_EFFECT = 'Mnp_Aha'
+SPRITE_MODEL = 'Mnp_Billboard'
+_NO_BINDING = 0xffffffffffffffff
+_QUAD = (((-1, 1, 0), (-1, -1, 0), (1, -1, 0), (1, 1, 0)), (0, 1, 2, 0, 2, 3),
+         ((0, 0), (0, 1), (1, 1), (1, 0)))
 
 
 @dataclass(frozen=True)
@@ -165,7 +170,7 @@ class ParticleArchive:
             slots = []
             for binding in _TEXTURES:
                 identifier, sampling = unpack_from('<Q4s', data, part.data + binding)
-                if identifier == 0xffffffffffffffff:
+                if identifier == _NO_BINDING:
                     slots.append(None)
                 elif identifier in self._texture_ids:
                     slots.append(EmitterTexture(identifier, self._texture_ids[identifier], sampling))
@@ -173,6 +178,21 @@ class ParticleArchive:
                     raise ValueError(f'unknown effect texture {identifier:x} in {effect}')
             emitters.append(tuple(slots))
         return tuple(emitters)
+
+    def sprite_bindings(self, effect):
+        """Textures for planar emitters using the standard single-map material."""
+        if not effect.startswith('Mnp_'):
+            return {}
+        result = {}
+        data = self._data
+        for part, slots in zip(self._emitters(effect), self.emitter_textures(effect), strict=True):
+            primary, *auxiliary = slots
+            if (primary and not any(auxiliary) and primary.sampling == b'\x02\x02\0\0' and
+                    unpack_from('<Q', data, part.data + 0x8c0)[0] == _NO_BINDING and
+                    part.data + 0xac4 <= part.attributes and
+                    not any(data[part.data + 0xaa0:part.data + 0xac4])):
+                result[primary.identifier] = primary.name
+        return result
 
     def emitter_primitive(self, effect):
         data = self._data
@@ -243,6 +263,63 @@ def _write_particle_scene(path, geometry, texture):
                                (Instance(0, (1, 1, 1, 1), IDENTITY),), (texture,)))
 
 
+def _billboard_texture(source, untiler):
+    from PIL import Image
+
+    if source.format != 0x1d01 or source.components != (2, 2, 2, 2):
+        return decode_particle_atlas(source, untiler)
+    mask = decode_albedo(source, untiler)
+    size = mask.width, mask.height
+    color = Image.new('RGBA', size, (255, 255, 255, 255))
+    color.putalpha(Image.frombytes('L', size, mask.rgba[::4]))
+    return Texture(*size, color.tobytes(), clamp=True)
+
+
+def _sprite_path(cache, archive_hash, ordinal, identifier):
+    digest = sha256(b'ACNH reaction sprite v1\0' + archive_hash + ordinal.to_bytes(4, 'little') +
+                    identifier.to_bytes(8, 'little')).hexdigest()
+    return cache / (digest + '.nxs')
+
+
+def _prefetch_sprites(effects, untiler, cache, archive_hash):
+    pending = {}
+    for ordinal, effect in enumerate(effects.effects):
+        for identifier, name in effects.sprite_bindings(effect).items():
+            path = _sprite_path(cache, archive_hash, ordinal, identifier)
+            if not path.is_file():
+                pending.setdefault(name, []).append(path)
+    if not pending:
+        return
+    for name, source in effects.textures(pending).items():
+        texture = _billboard_texture(source, untiler)
+        for path in pending[name]:
+            _write_particle_scene(path, _QUAD, texture)
+    print('live reaction sprite prefetch', len(pending), 'textures', flush=True)
+
+
+def decode_sprite(romfs, untiler, cache, ordinal, identifier):
+    if not 0x3a7 <= ordinal <= 0x400 or not 0 < identifier < _NO_BINDING:
+        raise ValueError('invalid live reaction sprite request')
+    archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
+    with archive.open('rb') as source:
+        archive_hash = file_digest(source, 'sha256').digest()
+    path = _sprite_path(cache, archive_hash, ordinal, identifier)
+    if path.is_file():
+        print(f'live reaction sprite disk hit effect={ordinal:x} texture={identifier:x}', flush=True)
+        return path
+    effects = ParticleArchive(archive)
+    if ordinal >= len(effects.effects):
+        raise ValueError('reaction ordinal exceeds the effect archive')
+    effect = effects.effects[ordinal]
+    name = effects.sprite_bindings(effect).get(identifier)
+    if name is None:
+        raise ValueError('active reaction sprite does not match an authored binding')
+    texture = _billboard_texture(effects.textures((name,))[name], untiler)
+    _write_particle_scene(path, _QUAD, texture)
+    print('live reaction sprite decoded', effect, name, flush=True)
+    return path
+
+
 def decode_flower(romfs, untiler, cache):
     archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
     with archive.open('rb') as source:
@@ -274,14 +351,15 @@ def decode_flower(romfs, untiler, cache):
 
 
 def decode_ripple(romfs, untiler, cache, material):
-    from PIL import Image
-
-    names = ('glow03', 'ring05', 'circle07')
+    if material == 2:
+        return decode_sprite(romfs, untiler, cache, 0x3c9, 0x6bcf3719)
+    names = ('glow03', 'ring05')
     if not 0 <= material < len(names):
         raise ValueError('unknown ripple material')
     archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
     with archive.open('rb') as source:
-        key = b'ACNH ripple reaction v1\0' + file_digest(source, 'sha256').digest()
+        archive_hash = file_digest(source, 'sha256').digest()
+        key = b'ACNH reaction masks v3\0' + RIPPLE_EFFECT.encode('ascii') + b'\0' + archive_hash
     paths = tuple(cache / (sha256(key + name.encode('ascii')).hexdigest() + '.nxs') for name in names)
     if paths[material].is_file():
         print('live reaction particle disk hit', RIPPLE_EFFECT, names[material], flush=True)
@@ -292,27 +370,55 @@ def decode_ripple(romfs, untiler, cache, material):
     if bindings != (('noiz02', 'glow03'), ('noiz02', 'ring05')) * 2 + (('circle07',),) * 2:
         raise ValueError('unexpected ripple material bindings')
     sources = effects.textures(names)
-    quad = (((-1, 1, 0), (-1, -1, 0), (1, -1, 0), (1, 1, 0)), (0, 1, 2, 0, 2, 3),
-            ((0, 0), (0, 1), (1, 1), (1, 0)))
     for name, path in zip(names, paths, strict=True):
         if path.is_file():
             continue
         source = sources[name]
         if source.format != 0x1d01 or source.components != (2, 2, 2, 2):
             raise ValueError(f'unexpected opacity format for {name}')
-        mask = decode_albedo(source, untiler)
-        size = mask.width, mask.height
-        alpha = Image.frombytes('L', size, mask.rgba[::4])
-        color = Image.new('RGBA', size, (255, 255, 255, 255))
-        color.putalpha(alpha)
-        _write_particle_scene(path, quad, Texture(*size, color.tobytes(), clamp=True))
+        _write_particle_scene(path, _QUAD, _billboard_texture(source, untiler))
         print('live reaction particle decoded', RIPPLE_EFFECT, name, flush=True)
+    _prefetch_sprites(effects, untiler, cache, archive_hash)
     return paths[material]
 
 
-def decode_reaction(romfs, untiler, cache, effect, material):
+def _decode_surprise(romfs, untiler, cache, material):
+    columns, rows, frames = 3, 2, 5
+    if not 0 <= material < frames:
+        raise ValueError('unknown Surprise atlas cell')
+    archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
+    with archive.open('rb') as source:
+        key = b'ACNH surprise atlas v1\0' + file_digest(source, 'sha256').digest()
+    paths = tuple(cache / (sha256(key + bytes((index,))).hexdigest() + '.nxs') for index in range(frames))
+    if paths[material].is_file():
+        print('live reaction particle disk hit', SURPRISE_EFFECT, material, flush=True)
+        return paths[material]
+    effects = ParticleArchive(archive)
+    bindings = effects.emitter_textures(SURPRISE_EFFECT)
+    if (len(bindings) != 1 or bindings[0][0] is None or bindings[0][0].name != 'surprisemark03' or
+            any(bindings[0][1:])):
+        raise ValueError('unexpected Surprise atlas binding')
+    source = effects.textures(('surprisemark03',))['surprisemark03']
+    if (source.width, source.height) != (512, 341):
+        raise ValueError('unexpected Surprise atlas dimensions')
+    atlas = decode_particle_atlas(source, untiler)
+    for index, path in enumerate(paths):
+        if path.is_file():
+            continue
+        row, column = divmod(index, columns)
+        uv = tuple(((column + u) / columns, (row + v) / rows) for u, v in _QUAD[2])
+        _write_particle_scene(path, (*_QUAD[:2], uv), atlas)
+    print('live reaction particle decoded', SURPRISE_EFFECT, frames, 'atlas cells', flush=True)
+    return paths[material]
+
+
+def decode_reaction(romfs, untiler, cache, effect, material, texture=0):
+    if effect == SPRITE_MODEL:
+        return decode_sprite(romfs, untiler, cache, material, texture)
     if effect == FLOWER_EFFECT and material == 0:
         return decode_flower(romfs, untiler, cache)
     if effect == RIPPLE_EFFECT:
         return decode_ripple(romfs, untiler, cache, material)
+    if effect == SURPRISE_EFFECT:
+        return _decode_surprise(romfs, untiler, cache, material)
     raise ValueError('unknown live reaction particle')

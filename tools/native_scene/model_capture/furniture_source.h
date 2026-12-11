@@ -77,11 +77,12 @@ inline bool reaction_particles_enabled() {
     return requested;
 }
 
-inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_t material) {
+inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_t material, uint64_t texture = 0) {
     Asset request;
     request.kind = native_scene::asset_channel::Kind::reaction_particle;
     request.bone_count = 1;
     request.item_id = material;
+    request.body_digest = texture;
     Asset::assign(request.archive, "Park_Static");
     Asset::assign(request.model, name);
     std::lock_guard guard(lock);

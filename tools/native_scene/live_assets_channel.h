@@ -212,9 +212,11 @@ struct Asset {
                                     (kind == Kind::face_paint && !item_id && bone_count == 1 &&
                                      name(archive) == "PlayerBody" && name(model) == face_paint_shape &&
                                      !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
-                                    (kind == Kind::reaction_particle && bone_count == 1 &&
-                                     name(archive) == "Park_Static" && item_id < reaction_particles::materials(name(model)) &&
-                                     !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
+                                    (kind == Kind::reaction_particle && bone_count == 1 && name(archive) == "Park_Static" &&
+                                     !body.front() && !fabric.front() && !fabric_digest &&
+                                     ((!body_digest && item_id < reaction_particles::materials(name(model))) ||
+                                      (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
+                                       body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&
                                      (!body.front() || localized_structure(name(body)) == name(model)) &&

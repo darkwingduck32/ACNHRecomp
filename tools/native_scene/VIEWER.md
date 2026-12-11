@@ -130,10 +130,12 @@ Supported furniture glass can use an authored constant tint and a separate opaci
 
 The particle asset reader opens the original `Park_Static` and `Park_Idr` archives. It resolves texture IDs in emitter order, preserves the packed sampling fields for each binding, and decodes the authored color and mask channels. A desktop reaction trace matched the primary texture IDs for `Mnp_HappyFlower` and `Mnp_HappyRipple` against the outdoor archive.
 
-Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` and `--asset-untiler` to use the experimental native flower and ripple effects.
+Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` and `--asset-untiler` to use the experimental native reaction particles.
 
 ```powershell
 python -m tools.native_scene.reaction_particles_overlay private/my-exclusive-player
 ```
 
-When the game opens the effect archive, the viewer loads the flower primitive and primary color texture and resolves the ripple's glow, ring, and sparkle masks. The observer checks the live emitter bindings and reads per-particle birth positions, velocities, sizes, lifetimes, and transforms. The flower uses its birth transform. The ripple uses camera-facing quads with the emitter's authored tint and opacity. Both use the depth-tested translucent pass. The stock ripple's noise-driven refraction and the flower's auxiliary material layers still need support.
+When the game opens the effect archive, the viewer loads the flower primitive and primary color texture, the ripple's glow and ring masks, and the five authored frames of the Surprise exclamation mark. The observer checks the live emitter bindings and reads per-particle birth positions, velocities, sizes, and lifetimes. World-space particles use the birth transform. Local billboards follow the emitter's current transform. Surprise advances through the sprite atlas on the 30 Hz source clock and holds the last frame until the particle fades.
+
+The same archive load resolves standard single-texture billboards and caches the qualified assets. These requests identify the emitter set and the live texture binding. Joy's sparkles exercise that shared path. The ripple's noise-driven refraction, the flower's auxiliary material layers, and Surprise's separate shock lines still need support.

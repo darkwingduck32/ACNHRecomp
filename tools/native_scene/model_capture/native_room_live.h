@@ -245,7 +245,7 @@ using native_models::read_visibility;
 #ifdef NX_LIVE_FURNITURE
 inline std::optional<AssetPose> find_island_flag(const native_models::EvaluatedModel& model, U wrapper) {
     using namespace native_scene::asset_channel;
-    if (model.name() != island_flag_model || !native_furniture_source::enabled() || model.bone_count != 12) return {};
+    if (!native_furniture_source::enabled() || model.bone_count != island_flag_bones(model.name())) return {};
     uint16_t count{};
     U table{};
     if (!read(count, model.resource + 106) || !read(table, model.resource + 40) || !table) return {};
@@ -261,13 +261,25 @@ inline std::optional<AssetPose> find_island_flag(const native_models::EvaluatedM
             !read(material, shape + 82)) continue;
         const auto texture = native_furniture_source::active_design(wrapper, model.resource, material,
                                                                     "mMyDesign", "mMyDesign_Alb");
-        const auto reference = native_design_source::flag_reference(texture, model.bone_count);
+        const auto reference = native_design_source::flag_reference(texture, model.name(), model.bone_count);
         AssetPose pose{};
         if (!reference || !read_asset_world(model, pose.transform, pose.palette, true)) return {};
         pose.mesh = *reference;
         return pose;
     }
     return {};
+}
+
+inline bool field_marker(const native_models::EvaluatedModel& model) {
+    uint16_t shapes{}, materials{}, slot{};
+    U shape_table{}, material_table{}, name{};
+    std::array<char, 64> label{};
+    return read(shapes, model.resource + 106) && shapes == 1 &&
+           read(materials, model.resource + 108) && materials == 1 &&
+           read(shape_table, model.resource + 40) && shape_table &&
+           read(slot, shape_table + 82) && slot == 0 &&
+           read(material_table, model.resource + 56) && material_table &&
+           read(name, material_table + 8) && native_furniture_source::room_texture_name(name, label) == "mDummy";
 }
 
 inline std::optional<AssetPose> find_design_easel(const native_models::EvaluatedModel& model, U wrapper) {
@@ -536,7 +548,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
     if (villager) villager->scene_heap = scene_heap;
     const bool field_asset = collect_actor && native_furniture_source::stream_field() &&
-                             native_furniture_source::field_model(evaluated->name());
+                             native_furniture_source::field_model(evaluated->name()) && !field_marker(*evaluated);
     if (field_asset || (!design_easel && !display && !room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
     if (!furniture && !villager && !facility_asset && !room_shell && !flag && !easel && !display && streamed_shell.empty())

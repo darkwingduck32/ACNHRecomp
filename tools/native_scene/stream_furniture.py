@@ -30,7 +30,7 @@ from .terrain_material.stream_road import decode_design as decode_ground_design
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
 WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
-ISLAND_FLAG = ('StrcOfficeA01', 'FlagMain__mMyDesign', 12)
+ISLAND_FLAG_SKELETONS = {'StrcOfficeA01': 12, 'StrcAirPortA00Deck': 11}
 DESIGN_EASEL = 'FtrMydesignEasel'
 
 
@@ -303,7 +303,8 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_
 
 
 def decode_island_flag(romfs, untiler, cache, archive, shape, bones, design):
-    if (archive, shape, bones) != ISLAND_FLAG or len(design) != DESIGN_SIZE**2 * 4:
+    if (ISLAND_FLAG_SKELETONS.get(archive) != bones or shape != 'FlagMain__mMyDesign' or
+            len(design) != DESIGN_SIZE**2 * 4):
         raise ValueError('invalid island flag request')
     resource = romfs / 'Model' / (archive + SUFFIX)
     digest = sha256(b'ACNH island flag v1\0' + design)
@@ -313,7 +314,7 @@ def decode_island_flag(romfs, untiler, cache, archive, shape, bones, design):
     scene_path = cache / (digest.hexdigest() + '.nxs')
     pose_path = scene_path.with_suffix('.pose')
     if scene_path.is_file() and pose_path.is_file():
-        print('live island flag disk hit', flush=True)
+        print(f'live island flag disk hit archive={archive}', flush=True)
         return scene_path
 
     asset = _Bfres(_resource_member(resource, 'output.bfres'))
@@ -335,7 +336,7 @@ def decode_island_flag(romfs, untiler, cache, archive, shape, bones, design):
     instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0)
     write_snapshot(scene_path, replace(scene, instances=(instance,), bone_palette=(IDENTITY[:12],) * len(bindings)))
     write_pose(pose_path, bindings, -1)
-    print(f'live island flag decoded joints={len(bindings)}', flush=True)
+    print(f'live island flag decoded archive={archive} joints={len(bindings)}', flush=True)
     return scene_path
 
 

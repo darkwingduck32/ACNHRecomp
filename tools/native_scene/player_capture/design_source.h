@@ -140,11 +140,11 @@ inline std::optional<uint32_t> shirt_reference(const Texture& texture, uint32_t 
     return reference(texture, request);
 }
 
-inline std::optional<uint32_t> flag_reference(const Texture& texture, uint32_t bones) {
+inline std::optional<uint32_t> flag_reference(const Texture& texture, std::string_view archive, uint32_t bones) {
     using namespace native_scene::asset_channel;
-    if (bones != 12) return {};
+    if (!bones || bones != island_flag_bones(archive)) return {};
     Asset request;
-    Asset::assign(request.archive, island_flag_model);
+    Asset::assign(request.archive, archive);
     Asset::assign(request.model, island_flag_shape);
     request.bone_count = bones;
     request.kind = Kind::island_flag;

@@ -71,6 +71,7 @@ class Texture:
         self.width, self.height, self.depth, self.layers = struct.unpack_from("<iiii", d, info + 0x24)
         self.layout, self.layout2 = u32(d, info + 0x34), u32(d, info + 0x38)
         self.image_size, self.alignment = u32(d, info + 0x50), u32(d, info + 0x54)
+        self.components = tuple(d[info + 0x58:info + 0x5C])
         self.image_dim = d[info + 0x5C]
         self.name = containers.binstr(d, base + u64(d, info + 0x60))
         mips = base + u64(d, info + 0x70)

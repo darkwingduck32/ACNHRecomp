@@ -1,4 +1,4 @@
-"""Load local BC1, BC4 and BC7 albedo texels using the existing block-linear untiler."""
+"""Load block-compressed color and mask texels using the existing block-linear untiler."""
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -35,7 +35,8 @@ def decode_albedo(texture, untiler: Path) -> Texture:
 
     name = texture.name
     width, height = texture.width, texture.height
-    formats = {0x1A01: (8, 1, 'DXT1'), 0x1A06: (8, 1, 'DXT1'), 0x1D01: (8, 4, 'BC4'),
+    formats = {0x1A01: (8, 1, 'DXT1'), 0x1A06: (8, 1, 'DXT1'), 0x1C01: (16, 3, 'DXT5'),
+               0x1C06: (16, 3, 'DXT5'), 0x1D01: (8, 4, 'BC4'), 0x1E01: (16, 5, 'BC5'),
                0x2006: (16, 7, 'BC7')}
     if (texture.format not in formats or texture.tile_mode != 0 or texture.depth != 1 or texture.layers != 1
             or not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 16 << 20
@@ -67,6 +68,6 @@ def decode_albedo(texture, untiler: Path) -> Texture:
             base = stream.read(base_bytes)
     if len(base) != base_bytes:
         raise ValueError(f'truncated linear albedo {name!r}')
-    mode = 'L' if codec == 'BC4' else 'RGBA'
+    mode = {'BC4': 'L', 'BC5': 'RGB'}.get(codec, 'RGBA')
     image = Image.frombytes(mode, (width, height), base, 'bcn', (decoder, codec)).convert('RGBA')
     return Texture(width, height, image.tobytes())

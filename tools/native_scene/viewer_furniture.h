@@ -179,11 +179,21 @@ private:
                 else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
                     villager_neutral_[requests_] = neutral->second;
             }
-            if (asset.kind == asset_channel::Kind::field &&
-                !asset_channel::facility_shell(asset_channel::Asset::name(asset.model)).empty())
-                queue_.push_front({requests_, asset, {}});
-            else
+            const auto model = asset_channel::Asset::name(asset.model);
+            const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
+            if (room_floor || (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
+                scene_queue_.push_front({requests_, asset, {}});
+            else if (asset.kind == asset_channel::Kind::room_surface)
+                scene_queue_.push_back({requests_, asset, {}});
+            else if (asset.kind == asset_channel::Kind::furniture) {
+                // Furniture registrations come from the room evaluator. Keep them ahead of exterior preloads.
+                const auto exterior = std::ranges::find_if(queue_, [](const auto& pending) {
+                    return pending.asset.kind != asset_channel::Kind::furniture;
+                });
+                queue_.insert(exterior, {requests_, asset, {}});
+            } else {
                 queue_.push_back({requests_, asset, {}});
+            }
             ++requests_;
         }
         changed_.notify_one();
@@ -298,6 +308,7 @@ private:
         }
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
+        if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::house)
             command += L" --house " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
@@ -311,8 +322,8 @@ private:
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
         if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
-            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field) &&
-             asset.bone_count > 1))
+            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field ||
+              asset.kind == asset_channel::Kind::room_surface) && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }
@@ -322,9 +333,10 @@ private:
             Result result;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return !queue_.empty(); })) return;
-                result = std::move(queue_.front());
-                queue_.pop_front();
+                if (!changed_.wait(lock, stop, [&] { return !scene_queue_.empty() || !queue_.empty(); })) return;
+                auto& pending = scene_queue_.empty() ? queue_ : scene_queue_;
+                result = std::move(pending.front());
+                pending.pop_front();
             }
             try {
                 result.scene.emplace(fetch(result, stop));
@@ -342,7 +354,7 @@ private:
     std::filesystem::path romfs_, cache_, python_, untiler_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::deque<Result> queue_, ready_;
+    std::deque<Result> scene_queue_, queue_, ready_;
     std::vector<std::string> outfit_archives_;
     uint32_t requests_{};
     std::array<Range, asset_channel::capacity> resident_{};

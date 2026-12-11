@@ -16,7 +16,7 @@ inline constexpr uint32_t capacity = 512;
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
-    villager_outfit = 11, outfit_texture = 12, npc_attachment = 13,
+    villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14,
 };
 
 inline bool valid_name(std::string_view name) {
@@ -32,6 +32,24 @@ inline std::string_view facility_shell(std::string_view name) {
     };
     const auto shell = std::ranges::find(shells, name);
     return shell == shells.end() ? std::string_view{} : *shell;
+}
+
+inline bool room_floor(std::string_view name) {
+    constexpr std::string_view prefix = "RoomMdlFloor";
+    if (!name.starts_with(prefix)) return false;
+    const auto size = name.substr(prefix.size());
+    const auto separator = size.find('x');
+    const auto dimension = [](std::string_view value) {
+        return value == "4" || value == "6" || value == "8" || value == "10";
+    };
+    return separator != size.npos && dimension(size.substr(0, separator)) && dimension(size.substr(separator + 1));
+}
+
+inline bool room_shell_model(std::string_view name) {
+    return room_floor(name) || name == "RoomMdlWall" || name == "RoomMdlArch" ||
+           (!name.ends_with("_pbc") && !name.ends_with("Cover") &&
+            (name.starts_with("RoomMdlWindow") || name.starts_with("RoomMdlCurtain") ||
+             name.starts_with("RoomMdlStairs") || name.starts_with("RoomMdlEntrance")));
 }
 
 inline bool npc_species(std::string_view name) {
@@ -141,6 +159,10 @@ struct Asset {
                                     (kind == Kind::npc_attachment && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_attachment_model(name(model)) &&
                                      !body.front() && !fabric.front() && !fabric_digest) ||
+                                    (kind == Kind::room_surface && item_id <= 0xffu && bone_count <= 256 &&
+                                     name(archive) == name(model) && room_shell_model(name(model)) &&
+                                     (!body.front() || name(body).starts_with("RoomTex")) &&
+                                     !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::hair && item_id && item_id <= 15 && bone_count <= 46 &&
                                      name(archive) == name(model) && name(model).starts_with("PlayerHair") &&
                                      name(body).size() == 24 && !fabric.front() && !body_digest && !fabric_digest) ||

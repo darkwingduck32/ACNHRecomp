@@ -127,7 +127,8 @@ def source_environment(session, logs, profile, channel, *, mute, deadlines):
     features = dict(RIVER=profile.get('river_mesh') is not None, OAKS=profile.get('oak_mesh') is not None,
                     SHORE='shoreline' in profile, HOUSE='house' in profile, GRASS=profile.get('grass_mesh') is not None,
                     GRASS_EDGE='grass_edge_texture' in profile, FOREGROUND='foreground' in profile,
-                    ROOM=profile.get('stream_facilities') or any(key in profile for key in ('room', 'facility', 'facilities')),
+                    ROOM=profile.get('stream_rooms') or profile.get('stream_facilities') or
+                    any(key in profile for key in ('room', 'facility', 'facilities')),
                     FIELD_MODELS='field_models' in profile, CLOCK='clock_texture' in profile,
                     MINIMAP='minimap_texture' in profile, DIALOGUE='dialogue' in profile,
                     ROAD_PICKER='road_picker' in profile)
@@ -136,6 +137,8 @@ def source_environment(session, logs, profile, channel, *, mute, deadlines):
         env['NX_NATIVE_SCENE_STREAM_FIELD_PROPS'] = '1'
     if profile.get('stream_facilities'):
         env['NX_NATIVE_SCENE_STREAM_FACILITIES'] = '1'
+    if profile.get('stream_rooms'):
+        env['NX_NATIVE_SCENE_STREAM_ROOMS'] = '1'
     if features['MINIMAP']:
         env['NX_NATIVE_SCENE_LIVE_MINIMAP_FINGERPRINT'] = profile['minimap_fingerprint']
     if mute:
@@ -235,7 +238,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     profile = read_profile(assets, player)
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
-    streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props', 'stream_facilities')
+    streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props',
+                 'stream_facilities', 'stream_rooms')
     if any(profile.get(flag) for flag in streaming) and furniture_untiler is None:
         raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
     terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None

@@ -39,7 +39,7 @@ def generate(game, generated, catalog, output, *, live_field_from=None):
         trees.generate_live(main, analysis, generated, output)
     if 'foreground' in meta:
         trees.generate_foreground(main, analysis, generated, output, catalog / 'live_foreground_catalog.h')
-    live_models = meta.get('stream_field_props', False) or meta.get('stream_facilities', False) or any(
+    live_models = any(meta.get(key) for key in ('stream_field_props', 'stream_facilities', 'stream_rooms')) or any(
         key in meta for key in ('room', 'field_models', 'facility', 'facilities'))
     if live_models:
         room.generate_live(main, analysis, output, catalog / 'live_room_catalog.h')

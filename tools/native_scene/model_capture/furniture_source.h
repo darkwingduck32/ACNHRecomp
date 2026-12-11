@@ -58,6 +58,14 @@ inline bool stream_facilities() {
     return requested;
 }
 
+inline bool stream_rooms() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_ROOMS");
+        return setting && std::string_view(setting) == "1" && enabled();
+    }();
+    return requested;
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
@@ -77,6 +85,7 @@ inline void opened_archive(std::string_view path) {
     }
     if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
         !(stream_facilities() && facility_model(name)) &&
+        !(stream_rooms() && native_scene::asset_channel::room_shell_model(name)) &&
         !native_scene::asset_channel::npc_body_model(name) &&
         !native_scene::asset_channel::npc_outfit_model(name) &&
         !native_scene::asset_channel::npc_attachment_model(name)) return;
@@ -140,6 +149,20 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     };
     if (!select(request.body, match->second.body, request.body_digest) ||
         !select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
+    return enroll(request);
+}
+
+inline std::optional<uint32_t> room_surface_reference(std::string_view model, uint32_t bones,
+                                                       uint16_t shape, std::string_view finish) {
+    Asset request;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model) ||
+        (!finish.empty() && !Asset::assign(request.body, finish))) return {};
+    request.kind = native_scene::asset_channel::Kind::room_surface;
+    request.bone_count = bones;
+    request.item_id = shape;
+    std::lock_guard guard(lock);
+    const auto found = opened.find(model);
+    if (found == opened.end() || !found->second.base) return {};
     return enroll(request);
 }
 

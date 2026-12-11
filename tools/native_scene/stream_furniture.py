@@ -138,6 +138,45 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     return scene_path
 
 
+def decode_room_surface(romfs, untiler, cache, model, finish, bones, shape):
+    if (not MODEL_NAME.fullmatch(model) or not model.startswith('RoomMdl') or
+            not 1 <= bones <= 256 or not 0 <= shape <= 255 or
+            (finish and (not MODEL_NAME.fullmatch(finish) or not finish.startswith('RoomTex')))):
+        raise ValueError('invalid live room surface')
+    model_dir = (romfs / 'Model').resolve()
+    digest = sha256(b'ACNH live room surface v1\0' + repr((model, finish, bones, shape)).encode('ascii'))
+    for resource in (model, 'RoomTexShareTexture', *([finish] if finish else [])):
+        path = (model_dir / (resource + SUFFIX)).resolve()
+        if path.parent != model_dir:
+            raise ValueError('room archive is outside the local Model directory')
+        with path.open('rb') as source:
+            digest.update(file_digest(source, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (digest.hexdigest() + '.nxs')
+    pose_path = path.with_suffix('.pose')
+    if path.is_file() and (bones == 1 or pose_path.is_file()):
+        print(f'live room surface disk hit {model} shape={shape} finish={finish or "-"}', flush=True)
+        return path
+
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {model: bones}, (), romfs, untiler,
+                                   {finish} if finish else set(), skin=bones > 1,
+                                   furniture_archive=model, room_shape=shape)
+    if len(scene.meshes) != 1:
+        raise ValueError(f'no supported room surface {model} shape {shape}: {report["skipped"]}')
+    entry = report['entries'][model]
+    section, = entry['sections']
+    color = section['color']
+    if finish and (not color or color[0] != finish):
+        raise ValueError(f'{finish} does not supply the authored material of room surface {model} shape {shape}')
+    bindings = entry.get('bindings', ())
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0 if bindings else None)
+    write_snapshot(path, replace(scene, instances=(instance,), bone_palette=(IDENTITY[:12],) * len(bindings)))
+    if bones > 1:
+        write_pose(pose_path, bindings, -1 if bindings else 0)
+    print(f'live room surface decoded {model} shape={shape} finish={finish or "-"}', flush=True)
+    return path
+
+
 def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits=''):
     if not MODEL_NAME.fullmatch(model) or not 0 < item <= 0xffff or not 0 < bones <= 46:
         raise ValueError('invalid live equipment model, item or joint count')
@@ -216,6 +255,7 @@ def main():
     parser.add_argument('--outfit-sources', type=Path)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
+    parser.add_argument('--room-surface', type=int)
     parser.add_argument('--field', action='store_true')
     parser.add_argument('archive')
     parser.add_argument('model')
@@ -228,6 +268,9 @@ def main():
     try:
         if args.house is not None:
             scene_path = decode_house(args.romfs, args.untiler, args.cache, args.model, args.house, args.bones)
+        elif args.room_surface is not None:
+            scene_path = decode_room_surface(args.romfs, args.untiler, args.cache, args.model,
+                                             '' if args.body == '-' else args.body, args.bones, args.room_surface)
         elif args.road is not None:
             scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.face is not None:

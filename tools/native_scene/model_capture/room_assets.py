@@ -118,7 +118,7 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                    skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False,
-                   color_overrides=None):
+                   color_overrides=None, room_shape=None):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -150,9 +150,14 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 if (directory / (candidate + SUFFIX)).is_file() and texture in asset_textures(candidate):
                     return candidate, texture
         if texture in DUMMY_ALBEDO:
-            matches = [name for name in opened if name.startswith(DUMMY_ALBEDO[texture])]
+            families = (DUMMY_ALBEDO[texture],)
+            if room_shape is not None and texture == 'mDummyLanding_Alb':
+                families += ('RoomTexWall',)
+            matches = [name for name in opened if name.startswith(families)]
             if len(matches) == 1 and matches[0] + '_Alb' in asset_textures(matches[0]):
                 return matches[0], matches[0] + '_Alb'
+        if room_shape is not None and texture in asset_textures('RoomTexShareTexture'):
+            return 'RoomTexShareTexture', texture
         remake = re.match(r'm(ReBody|ReFabric)_', texture)
         if remake:
             matches = [name for name in opened if name.startswith(model + remake[1])]
@@ -203,6 +208,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
         bindings = []
         wall_model = name.startswith(ROOM_WALL)
         for section, shape, material, _ in model_sections:
+            if room_shape is not None and shape != asset.u64(model + 40) + 96 * room_shape:
+                continue
             state = render_info(asset, material, RENDER_FIELDS)
             mode = state.get('gsys_render_state_mode')
             if section.material in ('mShadow', 'mOutside', 'mDummyCeling') or (
@@ -220,11 +227,12 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 mask_ref = next((ref for ref in refs if ref.endswith('_OP')), None)
                 color = resolve(name, color_ref) if color_ref else None
                 opacity = resolve(name, mask_ref) if mask_ref else None
-                if furniture_archive and (not color or (mode == 'mask' and not opacity)):
+                if furniture_archive and (mode == 'mask' and not opacity or not color and (
+                        room_shape is None or color_ref != 'mDummyLanding_Alb')):
                     raise GeometryError('streamed furniture requires a resolved color and mask')
                 if mask_ref and opacity is None:
                     continue
-                if blend and not (color and opacity):
+                if blend and not (color and (opacity or room_shape is not None)):
                     continue
                 influences = ()
                 skinned = asset.data[shape + 90]

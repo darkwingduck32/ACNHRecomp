@@ -83,6 +83,12 @@ struct AssetPose {
     U scene_heap{};
     U scene_parent{};
 };
+struct RoomShellPose {
+    struct Surface { uint32_t mesh; bool wall; };
+    Affine transform;
+    std::vector<NativeSceneLiveBone> palette;
+    std::vector<Surface> surfaces;
+};
 struct VillagerPose {
     std::vector<uint32_t> sections;
     Affine transform;
@@ -104,6 +110,7 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets, facility_assets;
+    std::map<U, RoomShellPose> room_shells;
     std::map<U, VillagerPose> villagers;
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
@@ -262,6 +269,42 @@ inline std::optional<Visibility> read_visibility(U wrapper, U resource, uint16_t
 }
 
 #ifdef NX_LIVE_FURNITURE
+inline std::optional<RoomShellPose> find_room_shell(const native_models::EvaluatedModel& model, U wrapper) {
+    const U resource = model.resource;
+    uint16_t shapes{}, materials{};
+    U shape_table{}, material_table{};
+    if (model.bone_count > 256 || !read(shapes, resource + 106) || !read(materials, resource + 108) ||
+        !materials || materials > 64 || !read(shape_table, resource + 40) || !shape_table ||
+        !read(material_table, wrapper + 0x120) || !material_table) return {};
+    const auto visible = read_visibility(wrapper, resource, shapes);
+    RoomShellPose pose{};
+    if (!visible || !read_asset_world(model, pose.transform, pose.palette, model.bone_count > 1)) return {};
+    const auto name = model.name();
+    const bool wall = name.starts_with("RoomMdlWall") || name.starts_with("RoomMdlWindow") ||
+                      name.starts_with("RoomMdlCurtain");
+    for (uint16_t index = 0; index < shapes; ++index) {
+        if (!visible->visible(index)) continue;
+        const U shape = shape_table + index * 96;
+        uint32_t magic{};
+        uint16_t material_index{};
+        if (!read(magic, shape) || magic != 0x50485346 ||
+            !read(material_index, shape + 82) || material_index >= materials) continue;
+        const U material = material_table + material_index * 0x80;
+        U header{}, label{};
+        if (!read(header, material) || !read(magic, header) || magic != 0x54414d46 || !read(label, header + 8))
+            continue;
+        std::array<char, 64> mat_name{}, finish_name{};
+        const auto mat = native_furniture_source::room_texture_name(label, mat_name);
+        if (mat.empty() || mat == "mOutside" || mat == "mShadow" || mat == "mDummyCeling" || mat == "mSoftMesh")
+            continue;
+        const auto finish = native_furniture_source::active_room_finish(material, header, finish_name);
+        if (!finish) continue;
+        const auto mesh = native_furniture_source::room_surface_reference(name, model.bone_count, index, *finish);
+        if (mesh) pose.surfaces.push_back({*mesh, wall || (name.starts_with("RoomMdlEntrance") && mat == "mDummyWall")});
+    }
+    return pose;
+}
+
 inline U villager_expression(U resource, U material, std::string_view prefix) {
     const U info = native_furniture_source::active_texture(material, 0);
     if (info <= resource || info - resource >= (1u << 27)) return 0;
@@ -398,6 +441,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     }
 #ifdef NX_LIVE_FURNITURE
     std::optional<AssetPose> furniture, facility_asset;
+    const bool room_shell_model = !room && enabled() && native_furniture_source::stream_rooms() &&
+                                  native_scene::asset_channel::room_shell_model(evaluated->name());
+    auto room_shell = room_shell_model ? find_room_shell(*evaluated, wrapper) : std::nullopt;
     const bool collect_actor = field_enabled() && !field;
     const bool attachment = collect_actor && attachment_owner &&
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
@@ -427,7 +473,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                              native_furniture_source::field_model(evaluated->name());
     if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture && !villager && !facility_asset && streamed_shell.empty())
+    if (!furniture && !villager && !facility_asset && !room_shell && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -449,6 +495,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.furniture.clear();
         frame.field_assets.clear();
         frame.facility_assets.clear();
+        frame.room_shells.clear();
         frame.villagers.clear();
 #endif
         for (auto& poses : frame.facility_poses) poses.clear();
@@ -458,6 +505,10 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.poses.insert_or_assign(wrapper, std::move(*room));
     }
 #ifdef NX_LIVE_FURNITURE
+    if (room_shell) {
+        frame.floor |= native_scene::asset_channel::room_floor(evaluated->name());
+        frame.room_shells.insert_or_assign(wrapper, std::move(*room_shell));
+    }
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
     if (!streamed_shell.empty()) {
@@ -500,6 +551,10 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         for (size_t col = 0; col < 3; ++col)
             for (size_t row = 0; row < 3; ++row)
                 eye[col] -= (*view)[row * 4 + col] * (*view)[row * 4 + 3];
+    const auto near_wall = [&](const Affine& transform) {
+        return transform[2] * (eye[0] - transform[3]) + transform[6] * (eye[1] - transform[7]) +
+               transform[10] * (eye[2] - transform[11]) < 0;
+    };
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
     if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
@@ -517,6 +572,31 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         poses = frame.facility == no_facility ? &frame.poses : &frame.facility_poses[frame.facility];
     }
 #ifdef NX_LIVE_FURNITURE
+    if (view && frame.floor) {
+        for (const auto& [wrapper, shell] : frame.room_shells) {
+            const bool hide_wall = near_wall(shell.transform);
+            const auto added = instances.size();
+            uint32_t palette_offset = UINT32_MAX;
+            for (const auto& surface : shell.surfaces) {
+                if (surface.wall && hide_wall) continue;
+                if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
+                if (instances.size() == added) {
+                    if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+                    if (!shell.palette.empty()) {
+                        if (shell.palette.size() > UINT32_MAX - bones.size()) return restore();
+                        palette_offset = static_cast<uint32_t>(bones.size());
+                        bones.insert(bones.end(), shell.palette.begin(), shell.palette.end());
+                    }
+                    ++count.objects;
+                }
+                NativeSceneLiveInstance instance{surface.mesh, {1, 1, 1, 1}, {}};
+                std::ranges::copy(shell.transform, instance.model);
+                instances.push_back(instance);
+                palette_offsets.push_back(palette_offset);
+                if (palette_offset != UINT32_MAX) ++count.skinned_meshes;
+            }
+        }
+    }
     for (const auto& [wrapper, villager] : frame.villagers) {
         if (view && !frame.facility_heap) continue;
         if (villager.special_outfit) {
@@ -568,9 +648,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
 #endif
     for (const auto& [wrapper, pose] : *poses) {
         const auto& [model, resource, transform, palette] = pose;
-        const float side = transform[2] * (eye[0] - transform[3]) + transform[6] * (eye[1] - transform[7])
-                         + transform[10] * (eye[2] - transform[11]);
-        const auto visible = view && side < 0 ? (model->wall ? 0 : std::min(model->count, model->wall_start)) : model->count;
+        const auto visible = view && near_wall(transform) ? (model->wall ? 0 : std::min(model->count, model->wall_start))
+                                                         : model->count;
         if (!visible) continue;
         const auto visibility = !model->visibility.empty() ? read_visibility(wrapper, resource, model->resource_shapes)
                                                            : std::nullopt;

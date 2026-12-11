@@ -50,6 +50,31 @@ inline U active_texture(U material, size_t slot) {
     return info;
 }
 
+inline std::string_view room_texture_name(U address, std::array<char, 64>& buffer) {
+    uint16_t length{};
+    if (!read(length, address) || !length || length >= buffer.size() ||
+        !read_metadata(buffer.data(), address + 2, length)) return {};
+    return {buffer.data(), length};
+}
+
+inline std::optional<std::string_view> active_room_finish(U material, U header, std::array<char, 64>& name) {
+    uint8_t count{};
+    U names{};
+    if (!read(count, header + 157) || count > 32 || !read(names, header + 48)) return {};
+    for (size_t slot = 0; slot < count; ++slot) {
+        U label{};
+        if (!read(label, names + slot * sizeof(U))) return {};
+        const auto authored = room_texture_name(label, name);
+        if (!authored.starts_with("mDummy") || !authored.ends_with("_Alb")) continue;
+        const U texture = active_texture(material, slot);
+        if (!texture || !read(label, texture + 0x60)) return {};
+        const auto bound = room_texture_name(label, name);
+        if (!bound.starts_with("RoomTex") || !bound.ends_with("_Alb")) return {};
+        return bound.substr(0, bound.size() - 4);
+    }
+    return std::string_view{};
+}
+
 struct OutfitBinding {
     std::array<U, 2> textures;
     std::array<uint64_t, 2> digests;

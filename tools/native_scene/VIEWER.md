@@ -58,6 +58,8 @@ The running game supplies the current island layout. It publishes the terrain an
 
 The 3D shoreline worker uses the exterior acre IDs to select and place authored shore and ocean sections. The minimap worker uses those same acre IDs plus the terrain and path grid to draw the island's geography. Standard paths use the selected shapes, rotations, and average albedo of the authored road surfaces. A frame can display only the minimap atlas for its own revision. An inland edit can rebuild the map while reusing the shoreline. Both workers generate their outputs on demand and cache them by their layout inputs and source archive contents.
 
+The resident pin and landmark icons use the positions and visibility from the running game's minimap layout. The viewer loads their artwork on demand from the game archives and caches it separately from the geography. The resident pin can move while the viewer keeps the same island atlas uploaded.
+
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 
 ```powershell

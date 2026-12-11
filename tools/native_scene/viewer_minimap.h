@@ -56,12 +56,29 @@ public:
     }
 
     void resolve(TypedSceneFrame& frame) {
+        const auto icon = [](const auto& sprite) {
+            return (sprite.texture & island_layout::minimap_icon_tag) == island_layout::minimap_icon_tag;
+        };
+        const bool has_map = map_revision_ && std::ranges::any_of(frame.sprites, [&](const auto& sprite) {
+            return sprite.texture == (asset_channel::dynamic_bit | map_revision_);
+        });
         std::erase_if(frame.sprites, [&](const auto& sprite) {
+            if (icon(sprite)) return !has_map || !icons_texture_ || (sprite.texture & island_layout::revision_mask) >= icons_.size();
             return (sprite.texture & asset_channel::dynamic_bit) &&
                    ((sprite.texture & ~asset_channel::dynamic_bit) != map_revision_ || !map_revision_);
         });
         for (auto& sprite : frame.sprites) {
             if (!(sprite.texture & asset_channel::dynamic_bit)) continue;
+            if (icon(sprite)) {
+                const auto& uv = icons_[sprite.texture & island_layout::revision_mask];
+                sprite.texture = *icons_texture_;
+                std::ranges::copy(uv, sprite.uv);
+                if (traced_icons_ != map_revision_) {
+                    std::cout << "live minimap markers placed revision=" << map_revision_ << " frame=" << frame.id << std::endl;
+                    traced_icons_ = map_revision_;
+                }
+                continue;
+            }
             sprite.texture = texture_;
             if (traced_map_ != map_revision_) {
                 std::cout << "live minimap placed revision=" << map_revision_ << " frame=" << frame.id << std::endl;
@@ -85,6 +102,7 @@ private:
         Acres acres;
         std::string key;
         Scene scene;
+        std::optional<Scene> icons;
     };
 
     void upload_minimap(OffscreenRenderer& renderer, const Decoded& ready) {
@@ -99,6 +117,13 @@ private:
         texture_limit_ = std::max(texture_limit_, size_t(texture_) + 1);
         map_revision_ = ready.revision;
         std::cout << "live minimap registered revision=" << map_revision_ << " texture=" << texture_ << std::endl;
+        if (!icons_texture_ && ready.icons && ready.icons->textures.size() == 1 && !ready.icons->sprites.empty() &&
+            ready.icons->sprites.size() <= 32) {
+            icons_texture_ = renderer.register_texture(ready.icons->textures.front());
+            texture_limit_ = std::max(texture_limit_, size_t(*icons_texture_) + 1);
+            for (const auto& sprite : ready.icons->sprites) icons_.push_back(sprite.uv);
+            std::cout << "live minimap icons registered count=" << icons_.size() << std::endl;
+        }
     }
 
     void upload_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, const Decoded& ready) {
@@ -192,7 +217,16 @@ private:
         if (!(response >> key) || !frame_stream::valid_digest(key))
             throw std::runtime_error("island asset decoder did not return a cache key");
         auto snapshot = load_snapshot(cache_ / ((shoreline ? "shore-" : "map-") + key + ".nxs"));
-        return {update.revision, shoreline, update.layout.acres, std::move(key), std::move(snapshot)};
+        std::optional<Scene> icons;
+        std::string icon_key;
+        if (!shoreline && response >> icon_key && frame_stream::valid_digest(icon_key)) {
+            try {
+                icons.emplace(load_snapshot(cache_ / ("map-icons-" + icon_key + ".nxs")));
+            } catch (const std::exception& error) {
+                std::cerr << "live minimap marker cache unavailable " << error.what() << std::endl;
+            }
+        }
+        return {update.revision, shoreline, update.layout.acres, std::move(key), std::move(snapshot), std::move(icons)};
     }
 
     void decode(std::stop_token stop) {
@@ -224,10 +258,12 @@ private:
     std::optional<Job> pending_;
     std::deque<Decoded> ready_;
     std::map<std::string, uint32_t> uploaded_maps_;
+    std::optional<uint32_t> icons_texture_;
+    std::vector<std::array<float, 4>> icons_;
     std::map<std::string, std::vector<NativeSceneLiveInstance>> uploaded_shores_;
     std::optional<Acres> requested_acres_, shore_acres_;
     const std::vector<NativeSceneLiveInstance>* shore_{};
-    uint32_t requested_{}, texture_{}, map_revision_{}, traced_map_{}, shore_revision_{}, traced_shore_{};
+    uint32_t requested_{}, texture_{}, map_revision_{}, traced_map_{}, traced_icons_{}, shore_revision_{}, traced_shore_{};
     size_t texture_limit_{};
     std::jthread worker_;
 };

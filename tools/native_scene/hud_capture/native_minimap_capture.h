@@ -1,0 +1,229 @@
+#pragma once
+#include "native_capture.h"
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+#include "native_minimap_live.h"
+#include <cmath>
+#endif
+
+namespace native_minimap_capture {
+using native_capture::Row;
+using native_capture::U;
+using native_capture::read_metadata;
+
+inline constexpr U page_type = 0x49e1dd8;
+inline constexpr U selector_site = 0x2e2703c;
+inline constexpr U pane_site = 0x27d6e8;
+inline constexpr const char* pane_names[] = {
+    "W_Base_00", "L_MapMini_00", "N_InOut_01", "P_Capture_00", "P_Map_00"
+};
+
+template<class T>
+inline T load(U object, U offset = 0) {
+    T value{};
+    return object && read_metadata(&value, object + offset, sizeof(value)) ? value : T{};
+}
+
+struct Selection {
+    U page{}, layout{}, object{}, controller{}, frame{};
+    uint32_t key{};
+};
+inline Selection latest;
+
+inline bool capture_enabled() {
+    const auto& sink = native_capture::sink();
+    return sink.path && *sink.path && !sink.done.load(std::memory_order_relaxed);
+}
+
+inline bool tracking_selection() {
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+    if (native_minimap_live::enabled()) return true;
+#endif
+    return capture_enabled();
+}
+
+inline bool observing(U id) {
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+    if (native_minimap_live::observing(id)) return true;
+#endif
+    return native_capture::sink().range(id);
+}
+
+inline void reset(U page) {
+    if (!tracking_selection()) return;
+    auto& sink = native_capture::sink();
+    std::lock_guard guard(sink.lock);
+    if (latest.page == page) latest = {};
+}
+
+inline U layout_object(U layout) { return load<U>(load<U>(layout, 0x3f8)); }
+
+inline void selection(U page, U controller, uint32_t bits, U base) {
+    if (!tracking_selection() || load<U>(page) != base + page_type || !controller) return;
+    auto& sink = native_capture::sink();
+    uint32_t key = 0;
+    if (bits == 0x3f800000) key = 1;
+    else if (bits == 0x40000000) key = 2;
+    else if (bits != 0) return;
+    const U frame = native_capture::frame(), layout = load<U>(page, 0x210);
+    const U object = layout_object(layout);
+    if (!object || load<U>(load<U>(object, 0x228)) != controller) return;
+    std::lock_guard guard(sink.lock);
+    latest = {page, layout, object, controller, frame, key};
+}
+
+inline void record(Row row, unsigned category) {
+    if (native_capture::frame() != row.frame) return;
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+    native_minimap_live::publish(row);
+#endif
+    auto& sink = native_capture::sink();
+    if (!sink.range(row.frame)) return;
+    std::lock_guard guard(sink.lock);
+    static std::array<std::array<unsigned, 3>, 3> counts{};
+    auto& count = counts[category][row.frame + 1 - sink.start];
+    if (count > 32) return;
+    if (count++ == 32) sink.add_locked({110, category, row.frame});
+    else sink.add_locked(row);
+}
+
+inline void page(U page, U base, uint32_t query, U site) {
+    const U frame = native_capture::frame();
+    if (!observing(frame) || load<U>(page) != base + page_type) return;
+    auto& sink = native_capture::sink();
+    const U layout = load<U>(page, 0x210), object = layout_object(layout);
+    if (!object) return;
+    const U controller = load<U>(load<U>(object, 0x228));
+    const U part = load<U>(layout, 0x570);
+    const U visibility = load<U>(object, 0x1b0);
+    Row row{108, query, frame, page, layout, object, site, part, visibility};
+    {
+        std::lock_guard guard(sink.lock);
+        if (latest.page != page || latest.layout != layout || latest.object != object ||
+            !controller || latest.controller != controller || latest.frame > frame) {
+            row.words[0] = UINT32_MAX;
+        } else {
+            row.words[0] = latest.key;
+            row.words[1] = static_cast<uint32_t>(latest.frame);
+        }
+    }
+    if (!read_metadata(row.words.data() + 2, page + 0x1b0, 4) ||
+        !read_metadata(row.words.data() + 3, layout + 0x48, 4) ||
+        !read_metadata(row.words.data() + 4, page + 0x238, 8) ||
+        load<U>(page, 0x210) != layout || layout_object(layout) != object ||
+        load<U>(page) != base + page_type) return;
+    record(row, query == 2 ? 0 : 1);
+}
+
+inline void hiding(U page, U base, U site) {
+    const U frame = native_capture::frame();
+    if (!observing(frame) || load<U>(page) != base + page_type) return;
+    record({108, 3, frame, page, load<U>(page, 0x210), 0, site}, 1);
+}
+
+inline bool named(U pane, const char* name) {
+    std::array<char, 25> text{};
+    if (!pane || !read_metadata(text.data(), pane + 0xb0, text.size())) return false;
+    const size_t length = std::strlen(name);
+    return length < text.size() && text[length] == '\0' &&
+           std::memcmp(text.data(), name, length) == 0;
+}
+
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+inline std::optional<native_minimap_live::Icon> icon_part(std::string_view name) {
+    using native_minimap_live::Icon;
+    if (name == "L_MapIconPlayer_00") return Icon::player;
+    if (name == "L_IconInfoTent_00") return Icon::information_tent;
+    if (name == "L_IconOffice_00") return Icon::office;
+    if (name == "L_IconAirport_00") return Icon::airport;
+    if (name == "L_IconMuseum_00") return Icon::museum;
+    if (name == "L_IconMarket_00") return Icon::market;
+    if (name == "L_IconCamp_00") return Icon::campsite;
+    if (name == "L_IconTailor_00") return Icon::tailor;
+    if (name == "L_IconHotel_00") return Icon::hotel;
+    if (name.starts_with("L_IconNPCHouse_0") && name.size() == 17) return Icon::villager_house;
+    if (name.starts_with("L_IconPlayerHouse_0") && name.size() == 20) return Icon::player_house;
+    return {};
+}
+
+inline void solved_marker(U frame, U pane, U draw_info, bool player_picture) {
+    using native_minimap_live::Icon;
+    const auto flags = load<uint32_t>(pane, 0x58);
+    const uint32_t alpha = (flags >> 16) & 255;
+    if (!(flags & 1) || !alpha) return;
+    std::optional<Icon> icon;
+    U outer{};
+    U parent = load<U>(pane, 0x18);
+    for (unsigned depth = 0; parent && depth < 12; ++depth, parent = load<U>(parent, 0x18)) {
+        std::array<char, 25> name{};
+        if (!read_metadata(name.data(), parent + 0xb0, 24) || !(load<uint8_t>(parent, 0x58) & 1)) return;
+        std::string_view label(name.data());
+        if (label == "L_MapMini_00") {
+            const U inner = load<U>(parent, 0x18);
+            outer = load<U>(inner, 0x18);
+            if (!named(inner, "N_InOut_00") || !named(outer, "N_InOut_01") ||
+                !named(load<U>(outer, 0x18), "RootPane")) return;
+            break;
+        }
+        if (label == "N_Capture_00" || label == "RootPane") return;
+        if (!icon) icon = icon_part(label);
+    }
+    if (!outer || !icon || player_picture != (*icon == Icon::player)) return;
+
+    const auto size = load<std::array<float, 2>>(pane, 0x50);
+    const auto position = load<std::array<float, 12>>(pane, 0x70);
+    if (position[1] != 0 || position[4] != 0 || position[0] <= 0 || position[5] <= 0) return;
+    const float width = size[0] * position[0], height = size[1] * position[5];
+    const uint32_t origin = flags >> 24;
+    // Nintendo pictures anchor at the center, edge, or corner of the local rectangle.
+    if (origin > 10 || (origin & 3) == 3) return;
+    const float dx = (origin & 3) == 1 ? 0 : (origin & 3) == 2 ? width : width / 2;
+    const float dy = (origin & 12) == 4 ? 0 : (origin & 12) == 8 ? height : height / 2;
+    const float left = 0.5f + (position[3] - dx) / 1920, right = left + width / 1920;
+    const float top = 0.5f - (position[7] + dy) / 1080, bottom = top + height / 1080;
+    if (!(0 <= left && left < right && right <= 1 && 0 <= top && top < bottom && bottom <= 1)) return;
+    native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
+        {*icon, {left, top, right, bottom}, {1, 1, 1, float(alpha) / 255}}});
+}
+#endif
+
+inline void solved(U pane, U draw_info) {
+    const U frame = native_capture::frame();
+    if (!observing(frame) || !pane || !draw_info) return;
+    std::array<char, 25> name{};
+    if (!read_metadata(name.data(), pane + 0xb0, name.size())) return;
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+    if (native_minimap_live::observing(frame)) {
+        if (std::strncmp(name.data(), "P_Player_00", name.size()) == 0) solved_marker(frame, pane, draw_info, true);
+        else if (std::strncmp(name.data(), "P_Icon_00", name.size()) == 0) solved_marker(frame, pane, draw_info, false);
+    }
+#endif
+    uint32_t role = 0;
+    while (role < std::size(pane_names) &&
+           std::strncmp(name.data(), pane_names[role], name.size()) != 0) ++role;
+    if (role == std::size(pane_names)) return;
+    const U parent = load<U>(pane, 0x18);
+    U outer = pane;
+    if (role < 2) {
+        if (!named(parent, "N_InOut_00")) return;
+        outer = load<U>(parent, 0x18);
+    } else if (role > 2) {
+        // Nested parts reach the unique L_MapMini_00, or a detached capture root.
+        if (!named(parent, role == 3 ? "N_Scissor_00" : "N_Capture_00")) return;
+        for (unsigned depth = 0; depth < 12 && outer && !named(outer, "L_MapMini_00"); ++depth)
+            outer = load<U>(outer, 0x18);
+        if (!named(outer, "L_MapMini_00")) outer = 0;
+        else {
+            outer = load<U>(outer, 0x18);
+            if (!named(outer, "N_InOut_00")) return;
+            outer = load<U>(outer, 0x18);
+        }
+    }
+    const U root = load<U>(outer, 0x18);
+    if (outer && (!named(outer, "N_InOut_01") || !named(root, "RootPane"))) return;
+    Row row{109, role, frame, pane, outer, draw_info, pane_site, parent, root};
+    if (!read_metadata(row.words.data(), pane + 0x70, 48) ||
+        !read_metadata(row.words.data() + 12, pane + 0x50, 16)) return;
+    std::memcpy(row.words.data() + 16, name.data(), name.size());
+    record(row, 2);
+}
+}

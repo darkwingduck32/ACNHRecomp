@@ -9,6 +9,7 @@ namespace native_scene::island_layout {
 inline constexpr size_t tile_words = 112 * 96 * 7;
 inline constexpr size_t acre_words = 9 * 8;
 inline constexpr uint32_t shoreline_tag = 0xc0000000u;
+inline constexpr uint32_t minimap_icon_tag = 0xc0000000u;
 inline constexpr uint32_t revision_mask = 0x3fffffffu;
 
 struct Layout {

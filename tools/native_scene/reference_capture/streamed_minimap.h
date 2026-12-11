@@ -49,4 +49,17 @@ inline void append_streamed_minimap(uint32_t revision, const std::array<float, 4
     sprites.push_back(sprite);
 }
 
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+inline void append_minimap_markers(const native_minimap_live::VisibleWindow& map,
+                                   std::vector<NativeSceneLiveSprite>& sprites) {
+    for (const auto& marker : map.markers) {
+        NativeSceneLiveSprite sprite{native_scene::island_layout::minimap_icon_tag |
+                                     static_cast<uint32_t>(marker.icon), {}, {0, 0, 1, 1}, {}};
+        std::ranges::copy(marker.rectangle, sprite.rect);
+        std::ranges::copy(marker.color, sprite.rgba);
+        sprites.push_back(sprite);
+    }
+}
+#endif
+
 }  // namespace native_capture::live

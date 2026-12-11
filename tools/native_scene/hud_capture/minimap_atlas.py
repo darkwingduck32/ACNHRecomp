@@ -24,8 +24,6 @@ FULL = (0.0, 0.0, 1.0, 1.0)
 
 
 def _authored_frame(romfs, untiler, output):
-    from PIL import Image
-
     layout, blob, arc, size = _layout(romfs, 'MapMini')
     _, start, length = next(block for block in _layout_blocks(layout) if block[0] == b'txl1')
     slots = _resource_slots(layout, start, length)
@@ -41,28 +39,37 @@ def _authored_frame(romfs, untiler, output):
     name = slots[unpack_from('<H', material, 44)[0]]
     if name != 'MiniMapBase^t' or material[:12] != b'W_Base_00LT\0':
         raise ValueError('unexpected authored minimap frame material')
-    low, high = material[36:39], material[40:43]
     offset, length = _sarc_member(blob, arc, size, 'timg/__Combined.bntx')
-    combined = blob[offset:offset + length]
+    frame = _tinted_picture(blob[offset:offset + length], name, material, untiler, output)
+    if frame.size != (190, 160):
+        raise ValueError('unexpected authored minimap frame texture size')
+    return frame
+
+
+def _tinted_picture(combined, name, material, untiler, output):
+    from PIL import Image
+
+    low, high = material[36:39], material[40:43]
     table, = unpack_from('<Q', combined, 0x28)
     (index, frame), = [(i, tex) for i, tex in enumerate(parse_bntx(combined)) if tex.name == name]
     info, = unpack_from('<Q', combined, table + index*8)
-    if (frame.format, frame.width, frame.height, frame.levels, frame.tile_mode,
-        frame.depth, frame.layers, frame.samples, frame.block_height_log2) != (0x1E01, 190, 160, 1, 0, 1, 1, 1, 2):
-        raise ValueError('unexpected authored minimap frame texture format')
-    if combined[info+0x58:info+0x5c] != b'\x02\x02\x02\x03':
-        raise ValueError('unexpected minimap frame BNTX swizzle')
+    if (frame.format, frame.levels, frame.tile_mode, frame.depth, frame.layers, frame.samples) != (0x1E01, 1, 0, 1, 1, 1):
+        raise ValueError(f'unexpected authored minimap texture format for {name}')
+    if (not 0 < frame.width <= 512 or not 0 < frame.height <= 512 or frame.block_height_log2 > 5 or
+            combined[info+0x58:info+0x5c] != b'\x02\x02\x02\x03' or (material[39], material[43]) != (0, 255)):
+        raise ValueError(f'unsupported minimap channel or color mapping for {name}')
     with TemporaryDirectory(dir=output) as temporary:
         folder = Path(temporary)
         source, metadata = folder / 'frame.tiled.bin', folder / 'frame.txt'
         source.write_bytes(frame.tiled())
-        metadata.write_text('190 160 1 1 4 4 16 4 BC5_UNORM\n0\n', encoding='ascii')
+        metadata.write_text(f'{frame.width} {frame.height} 1 1 4 4 16 {1 << frame.block_height_log2} BC5_UNORM\n0\n',
+                            encoding='ascii')
         subprocess.run([str(untiler.resolve(strict=True)), str(source), str(metadata), str(folder)],
                        check=True, capture_output=True)
         data = (folder / 'frame.linear.bin').read_bytes()
-    if len(data) != 48 * 40 * 16:
-        raise ValueError('incorrect decoded minimap frame base mip size')
-    image = Image.frombytes('RGB', (190, 160), data, 'bcn', (5, 'BC5'))
+    if len(data) != ((frame.width + 3) // 4) * ((frame.height + 3) // 4) * 16:
+        raise ValueError(f'incorrect decoded minimap texture size for {name}')
+    image = Image.frombytes('RGB', (frame.width, frame.height), data, 'bcn', (5, 'BC5'))
     gray, alpha, _ = image.split()
     rgb = [gray.point([round(a + (b-a)*value/255) for value in range(256)]) for a, b in zip(low, high)]
     return Image.merge('RGBA', (*rgb, alpha))

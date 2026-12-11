@@ -2,7 +2,10 @@
 import argparse
 from hashlib import file_digest, sha256
 from pathlib import Path
+from subprocess import CalledProcessError
+import sys
 
+from .hud_capture import minimap_icons
 from .hud_capture.minimap import HEIGHT, TILE_FORMAT, WIDTH, IslandLayout, Tile, read_unit_models
 from .hud_capture.minimap_atlas import IDENTITY, PROJECTION, WHITE, compose_layout_atlas, layout_fingerprint
 from .shoreline.selection import SAVE_ACRE_ARRAY, decode_acre_parts, pick_shoreline_acres
@@ -58,9 +61,15 @@ def main():
     args = parser.parse_args()
     try:
         path = render(args.input, args.romfs, args.untiler, args.cache)
-        args.result.write_text(path.stem.removeprefix('map-') + '\n', encoding='ascii')
     except (OSError, ValueError) as error:
         parser.exit(1, f'live minimap rejected: {error}\n')
+    keys = [path.stem.removeprefix('map-')]
+    try:
+        icons = minimap_icons.render(args.romfs, args.untiler, args.cache)
+        keys.append(icons.stem.removeprefix('map-icons-'))
+    except (OSError, ValueError, CalledProcessError) as error:
+        print(f'live minimap icons unavailable: {error}', file=sys.stderr, flush=True)
+    args.result.write_text('\n'.join(keys) + '\n', encoding='ascii')
 
 
 if __name__ == '__main__':

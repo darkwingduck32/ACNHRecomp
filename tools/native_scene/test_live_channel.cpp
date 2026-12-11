@@ -76,6 +76,28 @@ void check_design(const std::wstring& name) {
     require(!garment.valid(), "regular clothing was accepted without an equipped item");
 }
 
+void check_face_archive_hint(const std::wstring& name) {
+    using namespace asset_channel;
+    Registry registry(name, true);
+    Asset face;
+    face.kind = Kind::face;
+    face.bone_count = 30;
+    face.body_digest = 1;
+    face.fabric_digest = 2;
+    require(face.assign(face.archive, "PlayerBody") && face.assign(face.model, "mEye_5"),
+            "facial expression identifier was rejected");
+    require(face.assign(face.body, "PlayerEye16") && registry.enroll(face) == dynamic_bit,
+            "facial expression archive hint was rejected");
+    require(face.assign(face.body, "PlayerEyeBite00") && registry.enroll(face) == dynamic_bit,
+            "another eye archive changed the active expression ID");
+    require(face.assign(face.body, "PlayerMouth03") && !registry.enroll(face),
+            "an eye expression accepted a mouth archive hint");
+    face.body = {};
+    require(registry.enroll(face) == dynamic_bit, "an expression with no archive hint changed ID");
+    face.fabric_digest = 3;
+    require(registry.enroll(face) == (dynamic_bit | 1u), "a different Mix binding retained the expression ID");
+}
+
 void check_input(const std::wstring& name) {
     namespace input = viewer_input;
     input::Reader reader(name);
@@ -142,6 +164,7 @@ int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
     check_island_layout(name);
     check_design(name);
+    check_face_archive_hint(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

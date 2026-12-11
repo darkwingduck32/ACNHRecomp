@@ -43,12 +43,16 @@ def _cap_albedo(archive, untiler):
 
 
 def load_bc7_albedo(archive, untiler, name, extent, *, format_code=0x2006, levels=9):
-    from PIL import Image
-
     matches = [texture for texture in find_textures(str(archive)) if texture.name == name]
     if len(matches) != 1:
         raise ValueError(f'expected one authored {name} texture')
-    tex = matches[0]
+    return decode_bc7_albedo(matches[0], untiler, extent, format_code=format_code, levels=levels)
+
+
+def decode_bc7_albedo(tex, untiler, extent, *, format_code, levels):
+    from PIL import Image
+
+    name = tex.name
     width, height = extent
     if (tex.format, tex.width, tex.height, tex.levels, tex.tile_mode, tex.layers, tex.depth, tex.samples) != (
         format_code, width, height, levels, 0, 1, 1, 1

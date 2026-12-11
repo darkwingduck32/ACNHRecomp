@@ -565,7 +565,7 @@ def main():
             scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.face is not None:
             scene_path = decode_face(args.romfs, args.untiler, args.cache, args.model, args.face,
-                                     args.body_digest, args.fabric_digest)
+                                     args.body_digest, args.fabric_digest, opened_archive='' if args.body == '-' else args.body)
         elif args.hair is not None:
             scene_path, bindings, attachment = decode_hair(args.romfs, args.untiler, args.cache,
                                                           args.model, args.bones, args.hair, args.body,

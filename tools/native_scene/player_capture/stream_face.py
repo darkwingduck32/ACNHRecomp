@@ -5,17 +5,17 @@ from struct import unpack_from
 
 from tools.maxwell.bntx import find_textures
 
-from ..albedo import load_albedo
+from ..albedo import decode_albedo, load_albedo
 from ..bfres_geometry import _Bfres, _resource_member
 from ..model_capture.skin import IDENTITY, matrix_bindings, vertex_influences
 from ..snapshot import Instance, Mesh, Scene, Texture, write_snapshot
 from ..tree_capture.canopy import _assignments, render_info
 from .body import write_resident_section
-from .cap import load_bc7_albedo
-from .expression import _EYE, _MOUTH, _matching_textures
+from .cap import decode_bc7_albedo
+from .expression import _EYE, _MOUTH, _fingerprint, _matching_textures
 from .eye_base import authored_iris_rgb, bake_eye_texture
 from .face import authored_skin_channels
-from .face_variants import authored_pairs
+from .face_variants import _face_mip
 from .mouth_base import bake_mouth_texture
 from .skin_base import bake_skin_base
 from .stream_hair import hair_alpha_cutoff, linear_hair_color
@@ -159,7 +159,28 @@ def decode_skin(romfs, untiler, cache, selector):
     return path
 
 
-def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_digest):
+def _expression_pair(archive, names, spec, digests, *, source=None):
+    _, _, format_code, width, levels = spec
+    albedo = [source] if source is not None else []
+    mix = []
+    for texture in find_textures(str(archive)):
+        if texture.name == names[0] and source is None:
+            albedo.append(texture)
+        elif texture.name == names[1]:
+            mix.append(texture)
+    if len(albedo) != 1 or len(mix) != 1:
+        return None
+    try:
+        albedo_bytes = _face_mip(albedo[0], format_code, width, levels, width * (128 if width == 256 else 64))
+        mix_bytes = _face_mip(mix[0], 0x2001, width, levels, width * 128)
+    except ValueError:
+        return None
+    if (_fingerprint(albedo_bytes), _fingerprint(mix_bytes)) != digests:
+        return None
+    return albedo[0], mix[0]
+
+
+def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_digest, *, opened_archive=''):
     match = re.fullmatch(r'(mEye|mMouth)_([0-9]{1,2})', expression)
     if not match or not 0 <= selectors <= 0xffff or not albedo_digest or not mix_digest:
         raise ValueError('invalid evaluated facial expression')
@@ -168,12 +189,22 @@ def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_dige
     spec = _EYE if eye else _MOUTH
     albedo_name, mix_name = (f'{material}_{role}.{suffix}' for role in ('Alb', 'Mix'))
     model_dir = (romfs / 'Model').resolve()
-    matches = tuple(archive for archive, _, _ in _matching_textures(model_dir, spec, albedo_name, albedo_digest)
-                    if dict(authored_pairs(find_textures(str(archive)), material)).get(suffix)
-                    == (albedo_digest, mix_digest))
-    if not matches:
+    hint_pattern = r'PlayerEye(?:Bite)?[0-9]{2}' if eye else r'PlayerMouth[0-9]{2}'
+    candidate = model_dir / (opened_archive + '.Nin_NX_NVN.zs')
+    names, digests = (albedo_name, mix_name), (albedo_digest, mix_digest)
+    pair = _expression_pair(candidate, names, spec, digests) if (
+        re.fullmatch(hint_pattern, opened_archive) and candidate.is_file()) else None
+    archive = candidate
+    if pair is None:
+        for fallback, texture, _ in _matching_textures(model_dir, spec, albedo_name, albedo_digest):
+            if fallback == candidate:
+                continue
+            pair = _expression_pair(fallback, names, spec, digests, source=texture)
+            if pair is not None:
+                archive = fallback
+                break
+    if pair is None:
         raise ValueError('active face textures do not match an authored pair')
-    archive = matches[0]
     body = model_dir / 'PlayerBody.Nin_NX_NVN.zs'
     skin = romfs / 'Bcsv/CharaMakeSkinColorParam.bcsv'
     iris = romfs / 'Bcsv/CharaMakeEyeColorParam.bcsv'
@@ -188,15 +219,13 @@ def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_dige
         return path
     skin_channels = authored_skin_channels(romfs, selectors & 0xff)
     skin_color = (skin_channels[8], skin_channels[7], skin_channels[6], 1.0)
-    extent, levels = ((256, 128), 9) if eye else ((128, 128), 8)
-    mix = load_bc7_albedo(archive, untiler, mix_name, extent, format_code=0x2001, levels=levels)
+    albedo = decode_albedo(pair[0], untiler)
+    mix = decode_bc7_albedo(pair[1], untiler, (albedo.width, albedo.height),
+                            format_code=0x2001, levels=spec[4]).getchannel('R').tobytes()
     if eye:
-        image = load_bc7_albedo(archive, untiler, albedo_name, extent, levels=levels)
-        texture = bake_eye_texture(Texture(*extent, image.tobytes()), mix.getchannel('R').tobytes(),
-                                   skin_color, authored_iris_rgb(romfs, selectors >> 8))
+        texture = bake_eye_texture(albedo, mix, skin_color, authored_iris_rgb(romfs, selectors >> 8))
     else:
-        texture = bake_mouth_texture(load_albedo(archive, albedo_name, untiler),
-                                     mix.getchannel('R').tobytes(), skin_color)
+        texture = bake_mouth_texture(albedo, mix, skin_color)
     write_resident_section(path, body, material, texture)
     print(f'live face decoded {expression} archive={archive.stem}', flush=True)
     return path

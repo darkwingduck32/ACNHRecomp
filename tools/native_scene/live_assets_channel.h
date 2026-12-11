@@ -31,6 +31,13 @@ inline constexpr bool resident_nose(std::string_view model) {
     return model == "Nose00__mNose" || model == "Nose01__mNose" || model == "Nose02__mNose";
 }
 
+inline constexpr bool face_texture_archive(std::string_view name, bool eye) {
+    const auto prefix = eye ? (name.starts_with("PlayerEyeBite") ? "PlayerEyeBite" : "PlayerEye") : "PlayerMouth";
+    if (!name.starts_with(prefix)) return false;
+    const auto ordinal = name.substr(std::string_view(prefix).size());
+    return ordinal.size() == 2 && std::ranges::all_of(ordinal, [](char c) { return c >= '0' && c <= '9'; });
+}
+
 inline constexpr uint32_t island_flag_bones(std::string_view archive) {
     if (archive == "StrcOfficeA01") return 12;
     if (archive == "StrcAirPortA00Deck") return 11;
@@ -212,7 +219,10 @@ struct Asset {
                                      !body.front() && !fabric.front() && body_digest &&
                                      bool(fabric_digest) == !display->opacity.empty()) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&
-                                     !body.front() && !fabric.front() && body_digest && fabric_digest) ||
+                                     name(archive) == "PlayerBody" &&
+                                     (name(model).starts_with("mEye_") || name(model).starts_with("mMouth_")) &&
+                                     (!body.front() || face_texture_archive(name(body), name(model).starts_with("mEye_"))) &&
+                                     !fabric.front() && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&
                                      name(archive) == "PlayerBody" && name(model) == "Body__mSocks" &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
@@ -254,6 +264,14 @@ struct Asset {
                (!body.front() || valid_name(name(body))) && (!fabric.front() || valid_name(name(fabric)));
     }
     bool operator==(const Asset&) const = default;
+
+    bool same_registration(const Asset& other) const {
+        // For a face, the archive hint only affects the decoder's search order.
+        if (kind == Kind::face && other.kind == Kind::face)
+            return model == other.model && item_id == other.item_id &&
+                   body_digest == other.body_digest && fabric_digest == other.fabric_digest;
+        return *this == other;
+    }
 };
 
 struct Shared {
@@ -284,7 +302,7 @@ public:
         if (!publisher_ || !asset.valid()) return {};
         const auto count = size();
         for (uint32_t i = 0; i < count; ++i)
-            if (shared_->assets[i] == asset) return dynamic_bit | i;
+            if (shared_->assets[i].same_registration(asset)) return dynamic_bit | i;
         if (count == capacity) return {};
         shared_->assets[count] = asset;
         InterlockedExchange(&shared_->count, static_cast<LONG>(count + 1));

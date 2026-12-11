@@ -52,13 +52,15 @@ The live hair slot reports the evaluated hair model, bone transforms, base color
 
 Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers. Use `--asset-untiler` when launching this profile.
 
+During reactions, the worker tries the eye or mouth archive most recently opened by the game. Both active texture fingerprints must match. If the archive is missing or either fingerprint differs, the worker searches the corresponding facial archive family. Active expressions take priority over queued scene assets.
+
 The same profile loads the resident's cheek, ear, and nose meshes from `PlayerBody` as they become visible. Cheeks use the current cheek preset and the game's live color constants. Ears and the selected nose use the evaluated head transform and live skin or nose tint.
 
 Basic Custom Designs worn as face paint use the design pixels bound to the resident's paint material. The viewer applies them to the authored head mesh with its alpha cutoff. Changing or removing the design follows the game's current material binding, and the decoded asset is cached by the design pixels and the body archive.
 
 ## Live island layout
 
-The running game supplies the current island layout. It publishes the terrain and path grid together with the exterior acre IDs, and advances the layout revision when any of those inputs change.
+The running game reads the current island layout from its active field data. It publishes the terrain and path grid together with the exterior acre IDs, and advances the layout revision when any of those inputs change. Live shoreline and minimap generation can start with an empty cache and needs no copied layout file.
 
 The 3D shoreline worker uses the exterior acre IDs to select and place authored shore and ocean sections. The minimap worker uses those same acre IDs plus the terrain and path grid to draw the island's geography. Standard paths use the selected shapes, rotations, and average albedo of the authored road surfaces. A frame can display only the minimap atlas for its own revision. An inland edit can rebuild the map while reusing the shoreline. Both workers generate their outputs on demand and cache them by their layout inputs and source archive contents.
 

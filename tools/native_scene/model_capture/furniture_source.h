@@ -67,12 +67,20 @@ inline bool stream_rooms() {
     return requested;
 }
 
+inline std::array<std::array<char, 64>, 2> opened_face_textures;
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    const bool eye = native_scene::asset_channel::face_texture_archive(name, true);
+    if (eye || native_scene::asset_channel::face_texture_archive(name, false)) {
+        std::lock_guard guard(lock);
+        Asset::assign(opened_face_textures[eye ? 0 : 1], name);
+        return;
+    }
     const auto localized = native_scene::asset_channel::localized_structure(name);
     if (!localized.empty()) {
         std::lock_guard guard(lock);
@@ -263,6 +271,7 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
     request.body_digest = albedo;
     request.fabric_digest = mix;
     std::lock_guard guard(lock);
+    request.body = opened_face_textures[expression.starts_with("mEye_") ? 0 : 1];
     return enroll(request);
 }
 

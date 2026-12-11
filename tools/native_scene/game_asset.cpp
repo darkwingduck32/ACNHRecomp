@@ -1,4 +1,5 @@
 #include "game_asset.h"
+#include "game_material.h"
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
 
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -198,35 +200,47 @@ AlbedoFormat albedo_format(uint32_t format) {
     throw std::invalid_argument("unsupported BNTX color format");
 }
 
-Texture decode_color(const TextureRecord& texture) {
+Bytes texture_payload(const TextureRecord& texture) {
+    const auto& [file, info, name] = texture;
+    const auto mips = file.u64(info + 0x70);
+    file.bytes(mips, 8);
+    return file.bytes(file.u64(mips), file.u32(info + 0x50));
+}
+
+Texture decode_color(const TextureRecord& texture, bool mask) {
     const auto& [file, info, name] = texture;
     const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
     const auto levels = file.u16(info + 0x16);
     const auto block_height = file.u32(info + 0x34) & 7;
-    const auto image_size = file.u32(info + 0x50);
     const uint64_t pixels = uint64_t{width} * height;
     if (file.u16(info + 0x12) != 0 || !width || !height || width > 8192 || height > 8192 ||
         pixels > (16ull << 20) || file.u32(info + 0x2c) != 1 || file.u32(info + 0x30) != 1 ||
         !levels || levels > 15 || block_height > 5)
         throw std::invalid_argument("unsupported BNTX color layout " + std::string(name));
-    const auto format = albedo_format(file.u32(info + 0x1c));
+    const auto encoding = file.u32(info + 0x1c);
+    if (mask && (file.u16(info + 0x18) != 1 || (encoding != 0x1d01 && encoding != 0x0b06)))
+        throw std::invalid_argument("unsupported BNTX opacity layout " + std::string(name));
+    const bool rgba = encoding == 0x0b06;
+    const auto format = rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
+    const auto block = rgba ? 1u : 4u;
     const auto mips = file.u64(info + 0x70);
     file.bytes(mips, uint64_t{levels} * 8);
     const auto start = file.u64(mips);
-    const auto tiled = file.bytes(start, image_size);
-    const auto bw = (width + 3) / 4, bh = (height + 3) / 4;
+    const auto tiled = texture_payload(texture);
+    const auto bw = (width + block - 1) / block, bh = (height + block - 1) / block;
     const auto gob_height = nx::nvn::mip_block_height_gobs(bh, 1u << block_height);
     const auto base_size = nx::nvn::block_linear_size(bw, bh, 1, format.bytes, gob_height, 1);
     if (base_size > tiled.size()) throw std::invalid_argument("truncated BNTX color data");
     auto previous = start;
     for (uint64_t i = 1; i < levels; ++i) {
         const auto offset = file.u64(mips + 8 * i);
-        if (offset <= previous || offset >= start + image_size || (i == 1 && offset < start + base_size))
+        if (offset <= previous || offset >= start + tiled.size() || (i == 1 && offset < start + base_size))
             throw std::invalid_argument("invalid BNTX mip offsets");
         previous = offset;
     }
     std::vector<uint8_t> linear(uint64_t{bw} * bh * format.bytes);
     nx::nvn::deswizzle_block_linear(tiled.data(), linear.data(), bw, bh, 1, format.bytes, gob_height, 1);
+    if (rgba) return Texture{width, height, std::move(linear)};
     Texture result{width, height, std::vector<uint8_t>(pixels * 4)};
     const auto channels = nx::nvn::bc_decoded_bytes(format.nvn);
     if (channels == 4) {
@@ -252,6 +266,7 @@ Texture decode_color(const TextureRecord& texture) {
 enum class VertexFormat : uint16_t {
     float3 = 0x0518, half4 = 0x0515, half2 = 0x0512, float2 = 0x0517,
     unorm8x2 = 0x0109, snorm8x2 = 0x0209, unorm16x2 = 0x0112, snorm16x2 = 0x0212,
+    uint8 = 0x0302, uint8x2 = 0x0309, uint8x4 = 0x030b, unorm8x4 = 0x010b,
 };
 
 uint32_t vertex_width(VertexFormat format) {
@@ -261,9 +276,13 @@ uint32_t vertex_width(VertexFormat format) {
         case VertexFormat::float2: return 8;
         case VertexFormat::half2:
         case VertexFormat::unorm16x2:
-        case VertexFormat::snorm16x2: return 4;
+        case VertexFormat::snorm16x2:
+        case VertexFormat::uint8x4:
+        case VertexFormat::unorm8x4: return 4;
         case VertexFormat::unorm8x2:
-        case VertexFormat::snorm8x2: return 2;
+        case VertexFormat::snorm8x2:
+        case VertexFormat::uint8x2: return 2;
+        case VertexFormat::uint8: return 1;
     }
     throw std::invalid_argument("unsupported BFRES vertex format");
 }
@@ -289,6 +308,7 @@ float component(const BinaryView& file, VertexFormat format, uint64_t offset, ui
             return std::max(-1.0f, std::bit_cast<int8_t>(file.u8(offset + channel)) / 127.0f);
         case VertexFormat::snorm16x2:
             return std::max(-1.0f, std::bit_cast<int16_t>(file.u16(offset + 2 * channel)) / 32767.0f);
+        default: break;
     }
     throw std::invalid_argument("unsupported BFRES vertex format");
 }
@@ -307,10 +327,16 @@ struct VertexStream {
     uint32_t stride, count;
 };
 
-struct RigidSection {
+struct ModelSection {
+    uint64_t shape{};
     std::string_view name;
     std::string_view color;
+    std::string_view opacity;
+    std::optional<float> alpha_cutoff;
+    bool front_faces_only{};
 };
+
+constexpr BoneMatrix identity_bind{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 class ModelFile {
 public:
@@ -333,8 +359,12 @@ public:
     }
 
     Mesh mesh(std::string_view model_name, std::string_view shape_name, bool texcoords) const {
-        const auto model = named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", model_name);
+        const auto model = model_record(model_name);
         const auto shape = named_record(file_.u64(model + 40), file_.u16(model + 106), 96, "FSHP", shape_name);
+        return geometry(shape, texcoords);
+    }
+
+    Mesh geometry(uint64_t shape, bool texcoords) const {
         const auto mesh_record = file_.u64(shape + 24);
         const auto mesh_count = file_.u8(shape + 91);
         if (!mesh_count) throw std::invalid_argument("empty BFRES shape");
@@ -347,37 +377,82 @@ public:
         return result;
     }
 
-    std::vector<std::optional<RigidSection>> rigid_sections(std::string_view name) const {
-        const auto model = named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
-        if (!has_rigid_root(model)) return {};
+    uint64_t model_record(std::string_view name) const {
+        return named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
+    }
+
+    std::optional<uint64_t> skeleton(uint64_t model, uint32_t bones) const {
+        const auto skeleton = file_.u64(model + 24);
+        file_.bytes(skeleton, 64);
+        if (!bones || bones > 256 || !file_.is(skeleton, "FSKL") || file_.u16(skeleton + 56) != bones)
+            return std::nullopt;
+        const auto bone = file_.u64(skeleton + 16);
+        file_.bytes(bone, 96);
+        constexpr std::array<float, 10> identity{1, 1, 1, 0, 0, 0, 1, 0, 0, 0};
+        if (file_.u16(bone + 48) != 0xffff || !std::ranges::all_of(
+            std::views::iota(size_t{0}, identity.size()), [&](size_t i) {
+                return file_.f32(bone + 56 + 4 * i) == identity[i];
+            }))
+            return std::nullopt;
+        return skeleton;
+    }
+
+    std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated) const {
         const auto count = file_.u16(model + 106);
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
-        std::vector<std::optional<RigidSection>> sections;
+        std::vector<std::optional<ModelSection>> sections;
         sections.reserve(count);
-        for (uint64_t i = 0; i < count; ++i) sections.push_back(rigid_section(model, shapes + i * 96));
+        for (uint64_t i = 0; i < count; ++i) sections.push_back(section(model, shapes + i * 96, animated));
         return sections;
     }
 
-    std::optional<RigidSection> room_section(std::string_view name, uint32_t ordinal) const {
-        const auto model = named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
+    std::optional<ModelSection> room_section(uint64_t model, uint32_t ordinal, bool animated) const {
         const auto count = file_.u16(model + 106);
-        if (ordinal >= count || !has_rigid_root(model)) return std::nullopt;
+        if (ordinal >= count) return std::nullopt;
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
-        return rigid_section(model, shapes + uint64_t{ordinal} * 96);
+        return section(model, shapes + uint64_t{ordinal} * 96, animated);
+    }
+
+    void attach_skin(Mesh& mesh, uint64_t shape, uint64_t skeleton, std::vector<GameSkinBinding>& bindings,
+                     size_t& authored_bindings) const {
+        const auto active = file_.u8(shape + 90);
+        const auto bone = file_.u16(shape + 84);
+        if (!active && !bone) return;
+        const auto bones = file_.u16(skeleton + 56);
+        if (bone >= bones) throw std::invalid_argument("BFRES attachment bone exceeds the skeleton");
+        if (bindings.empty()) {
+            bindings = matrix_bindings(skeleton, bones);
+            authored_bindings = bindings.size();
+        }
+        if (active) {
+            if (!authored_bindings || active > 4) throw std::invalid_argument("unsupported BFRES vertex skin");
+            mesh.skin = vertex_influences(file_.u64(shape + 16), active, authored_bindings);
+            if (mesh.positions.size() != mesh.skin.size()) throw std::invalid_argument("BFRES skin vertex count differs");
+            return;
+        }
+        auto bind = std::ranges::find_if(bindings, [&](const auto& candidate) {
+            return candidate.bone == bone && candidate.inverse == identity_bind;
+        });
+        const auto slot = static_cast<size_t>(bind - bindings.begin());
+        if (bind == bindings.end()) {
+            if (bindings.size() >= 256) throw std::invalid_argument("too many BFRES attachment bones");
+            bindings.push_back({bone, identity_bind});
+        }
+        mesh.skin.assign(mesh.positions.size(), SkinInfluence{{static_cast<uint8_t>(slot), 0, 0, 0}, {255, 0, 0, 0}});
     }
 
 private:
     // A missing result requires the general decoder. An empty section is
     // filtered by both the native and the reference paths.
-    std::optional<RigidSection> rigid_section(uint64_t model, uint64_t shape) const {
+    std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated) const {
         if (!file_.is(shape, "FSHP")) return std::nullopt;
-        if (file_.u16(shape + 84) || file_.u8(shape + 90) || !file_.u8(shape + 91))
-            return RigidSection{};
+        if ((!animated && (file_.u16(shape + 84) || file_.u8(shape + 90))) || !file_.u8(shape + 91))
+            return ModelSection{};
         const auto mesh = file_.u64(shape + 24);
         file_.bytes(mesh, 56);
-        if (!file_.u32(mesh + 44)) return RigidSection{};
+        if (!file_.u32(mesh + 44)) return ModelSection{};
         const auto material_id = file_.u16(shape + 82), materials = file_.u16(model + 108);
         const auto table = file_.u64(model + 56);
         file_.bytes(table, uint64_t{materials} * 168);
@@ -386,27 +461,38 @@ private:
         if (!file_.is(material, "FMAT")) return std::nullopt;
         const auto material_name = file_.name(file_.u64(material + 8));
         if (material_name == "mShadow" || material_name == "mOutside" || material_name == "mDummyCeling")
-            return RigidSection{};
+            return ModelSection{};
         const auto assignment = file_.u64(material + 32);
         file_.bytes(assignment, 64);
-        if (!assignment || !file_.u64(assignment + 40) || !file_.u64(assignment + 56)) return RigidSection{};
-        if (render_string(material, "gsys_render_state_mode") != "opaque") return std::nullopt;
-
-        if (render_string(material, "gsys_render_state_display_face") == "front" &&
+        if (!assignment || !file_.u64(assignment + 40) || !file_.u64(assignment + 56)) return ModelSection{};
+        const auto mode = render_string(material, "gsys_render_state_mode");
+        if (mode != "opaque" && mode != "mask") return std::nullopt;
+        const bool front_only = mode == "opaque" && render_string(material, "gsys_render_state_display_face") == "front" &&
             file_.name(file_.u64(assignment)) == "Park_UBER" &&
-            shader_alias(assignment, "_a0") == "_albgry0")
-            return std::nullopt;
+            shader_alias(assignment, "_a0") == "_albgry0";
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{texture_count} * 8);
-        std::string_view color;
+        std::string_view color, opacity;
         for (uint64_t i = 0; i < texture_count; ++i) {
             const auto ref = file_.name(file_.u64(textures + i * 8));
-            if (ref.ends_with("_OP")) return std::nullopt;
+            if (opacity.empty() && ref.ends_with("_OP")) opacity = ref;
             if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry"))) color = ref;
         }
         if (color.empty()) return std::nullopt;
-        return RigidSection{file_.name(file_.u64(shape + 8)), color};
+        std::optional<float> cutoff;
+        if (mode == "mask") {
+            const auto value = render_value(material, "gsys_alpha_test_value", 1);
+            if (!value || opacity.empty() || render_string(material, "gsys_alpha_test_func") != "gequal")
+                return std::nullopt;
+            cutoff = file_.f32(*value);
+            if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
+        } else if (front_only) {
+            cutoff = 0.0f;
+        } else if (!opacity.empty()) {
+            cutoff = 0.5f;
+        }
+        return ModelSection{shape, file_.name(file_.u64(shape + 8)), color, opacity, cutoff, front_only};
     }
 
     std::string_view shader_alias(uint64_t assignment, std::string_view key) const {
@@ -423,30 +509,22 @@ private:
         return {};
     }
 
-    bool has_rigid_root(uint64_t model) const {
-        const auto skeleton = file_.u64(model + 24);
-        file_.bytes(skeleton, 64);
-        if (!file_.is(skeleton, "FSKL") || file_.u16(skeleton + 56) != 1) return false;
-        const auto bone = file_.u64(skeleton + 16);
-        file_.bytes(bone, 96);
-        constexpr std::array<float, 10> identity{1, 1, 1, 0, 0, 0, 1, 0, 0, 0};
-        return file_.u16(bone + 48) == 0xffff && std::ranges::all_of(
-            std::views::iota(size_t{0}, identity.size()), [&](size_t i) {
-                return file_.f32(bone + 56 + 4 * i) == identity[i];
-            });
+    std::string_view render_string(uint64_t material, std::string_view key) const {
+        const auto value = render_value(material, key, 2);
+        return value ? file_.name(file_.u64(*value)) : std::string_view{};
     }
 
-    std::string_view render_string(uint64_t material, std::string_view key) const {
+    std::optional<uint64_t> render_value(uint64_t material, std::string_view key, uint8_t kind) const {
         const auto records = file_.u64(material + 16);
         const auto count = file_.u16(material + 154);
         file_.bytes(records, uint64_t{count} * 24);
-        std::string_view value;
+        std::optional<uint64_t> value;
         for (uint64_t i = 0; i < count; ++i) {
             const auto info = records + 24 * i;
             if (file_.name(file_.u64(info)) != key) continue;
-            if (file_.u16(info + 16) != 1 || file_.u8(info + 18) != 2 || !value.empty())
+            if (file_.u16(info + 16) != 1 || file_.u8(info + 18) != kind || value)
                 throw std::invalid_argument("invalid BFRES material render info");
-            value = file_.name(file_.u64(file_.u64(info + 8)));
+            value = file_.u64(info + 8);
         }
         return value;
     }
@@ -473,7 +551,7 @@ private:
         return *found;
     }
 
-    VertexStream vertex_stream(uint64_t vertex, std::string_view semantic, bool position) const {
+    VertexStream vertex_stream(uint64_t vertex, std::string_view semantic) const {
         file_.bytes(vertex, 88);
         if (!file_.is(vertex, "FVTX")) throw std::invalid_argument("invalid BFRES vertex record");
         const auto attrs = file_.u64(vertex + 8), sizes = file_.u64(vertex + 48), strides = file_.u64(vertex + 56);
@@ -493,8 +571,6 @@ private:
         const auto entry = *attribute;
         const auto format = static_cast<VertexFormat>((file_.u8(entry + 8) << 8) | file_.u8(entry + 9));
         const auto width = vertex_width(format);
-        if (position != (format == VertexFormat::float3 || format == VertexFormat::half4))
-            throw std::invalid_argument("BFRES vertex format does not match its semantic");
         const auto field = file_.u16(entry + 12), stream = file_.u16(entry + 14);
         if (stream >= stream_count) throw std::invalid_argument("BFRES vertex stream index is out of range");
         uint64_t cursor = indices_.begin + file_.u32(vertex + 72), start = 0;
@@ -514,7 +590,14 @@ private:
 
     template <size_t Channels>
     std::vector<std::array<float, Channels>> attributes(uint64_t vertex, std::string_view semantic) const {
-        const auto stream = vertex_stream(vertex, semantic, Channels == 3);
+        const auto stream = vertex_stream(vertex, semantic);
+        const auto format = stream.format;
+        const bool position_format = format == VertexFormat::float3 || format == VertexFormat::half4;
+        const bool uv_format = format == VertexFormat::half2 || format == VertexFormat::float2 ||
+            format == VertexFormat::unorm8x2 || format == VertexFormat::snorm8x2 ||
+            format == VertexFormat::unorm16x2 || format == VertexFormat::snorm16x2;
+        if (!(Channels == 3 ? position_format : uv_format))
+            throw std::invalid_argument("BFRES vertex format does not match its semantic");
         std::vector<std::array<float, Channels>> values(stream.count);
         auto offset = stream.offset;
         for (auto& value : values) {
@@ -525,6 +608,54 @@ private:
             offset += stream.stride;
         }
         return values;
+    }
+
+    std::vector<GameSkinBinding> matrix_bindings(uint64_t skeleton, uint32_t bones) const {
+        const auto smooth = file_.u16(skeleton + 58), rigid = file_.u16(skeleton + 60);
+        const uint32_t count = smooth + rigid;
+        if (!count) return {};
+        const auto remap = file_.u64(skeleton + 24), inverse = file_.u64(skeleton + 32);
+        if (count > 256 || !remap || (smooth && !inverse)) throw std::invalid_argument("invalid BFRES skin remap");
+        file_.bytes(remap, uint64_t{count} * 2);
+        file_.bytes(inverse, uint64_t{smooth} * sizeof(BoneMatrix));
+        std::vector<GameSkinBinding> binds;
+        binds.reserve(count);
+        for (uint64_t i = 0; i < count; ++i) {
+            GameSkinBinding bind{file_.u16(remap + 2 * i), identity_bind};
+            if (i < smooth) {
+                for (size_t j = 0; j < bind.inverse.size(); ++j)
+                    bind.inverse[j] = file_.f32(inverse + i * sizeof(BoneMatrix) + j * sizeof(float));
+            }
+            if (bind.bone >= bones || !std::ranges::all_of(bind.inverse, [](float value) { return std::isfinite(value); }))
+                throw std::invalid_argument("invalid BFRES skin binding");
+            binds.push_back(bind);
+        }
+        return binds;
+    }
+
+    std::vector<SkinInfluence> vertex_influences(uint64_t vertex, uint32_t active, size_t count) const {
+        const auto joints = vertex_stream(vertex, "_i0");
+        if ((joints.format != VertexFormat::uint8 && joints.format != VertexFormat::uint8x2 &&
+             joints.format != VertexFormat::uint8x4) || vertex_width(joints.format) < active)
+            throw std::invalid_argument("unsupported BFRES skin index format");
+        std::optional<VertexStream> weights;
+        if (active > 1) {
+            weights = vertex_stream(vertex, "_w0");
+            if ((weights->format != VertexFormat::unorm8x2 && weights->format != VertexFormat::unorm8x4) ||
+                vertex_width(weights->format) < active || weights->count != joints.count)
+                throw std::invalid_argument("unsupported BFRES skin weight format");
+        }
+        std::vector<SkinInfluence> result(joints.count);
+        for (uint64_t i = 0; i < joints.count; ++i) {
+            auto& influence = result[i];
+            for (uint32_t j = 0; j < active; ++j) {
+                influence.weights[j] = weights ? file_.u8(weights->offset + i * weights->stride + j) : 255;
+                if (influence.weights[j]) influence.joints[j] = file_.u8(joints.offset + i * joints.stride + j);
+            }
+            if (!valid_influence(influence, static_cast<uint32_t>(count)))
+                throw std::invalid_argument("invalid BFRES skin weights or matrix index");
+        }
+        return result;
     }
 
     std::vector<uint32_t> triangles(uint64_t record, size_t vertex_count) const {
@@ -556,11 +687,30 @@ private:
 }  // namespace
 
 struct GameAssetArchive::Archive {
-    Archive(const std::filesystem::path& romfs, std::string_view archive)
-        : bytes(load_archive(romfs, archive)), members(archive_members(bytes)) {}
+    Archive(const std::filesystem::path& root, std::string_view archive)
+        : romfs(root), name(archive), bytes(load_archive(romfs, archive)), members(archive_members(bytes)) {}
 
+    const TextureRecord* texture(std::string_view name) const {
+        std::call_once(index_textures, [&] {
+            std::vector<TextureRecord> records;
+            for (const auto& member : members) scan_textures(member.data, records);
+            textures = std::move(records);
+        });
+        const TextureRecord* found = nullptr;
+        for (const auto& record : textures) {
+            if (record.name != name) continue;
+            if (found) throw std::invalid_argument("duplicate BNTX texture " + std::string(name));
+            found = &record;
+        }
+        return found;
+    }
+
+    const std::filesystem::path romfs;
+    const std::string name;
     const std::vector<uint8_t> bytes;
     const std::vector<ArchiveMember> members;
+    mutable std::once_flag index_textures;
+    mutable std::vector<TextureRecord> textures;
 };
 
 GameAssetArchive::GameAssetArchive(const std::filesystem::path& romfs, std::string_view archive)
@@ -570,26 +720,35 @@ Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
 }
 
-std::optional<Texture> GameAssetArchive::texture(std::string_view name) const {
-    std::vector<TextureRecord> records;
-    for (const auto& member : archive_->members) scan_textures(member.data, records);
-    const TextureRecord* found = nullptr;
-    for (const auto& record : records) {
-        if (record.name != name) continue;
-        if (found) throw std::invalid_argument("duplicate BNTX texture " + std::string(name));
-        found = &record;
-    }
-    if (!found) return std::nullopt;
-    return decode_color(*found);
+std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {
+    const auto* found = archive_->texture(name);
+    return found ? std::optional{decode_color(*found, mask)} : std::nullopt;
 }
 
-std::optional<Scene> GameAssetArchive::room_surface(std::string_view model, uint32_t shape, std::string_view finish,
-                                                  const std::filesystem::path& romfs) const {
+bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerprint) const {
+    const auto* found = archive_->texture(name);
+    if (!found) return false;
+    uint64_t hash = 14695981039346656037ull;
+    for (const auto byte : texture_payload(*found)) hash = (hash ^ byte) * 1099511628211ull;
+    return hash == fingerprint;
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,
+                                                             std::string_view finish) const {
     if (!model.starts_with("RoomMdl") || (!finish.empty() && !finish.starts_with("RoomTex")))
         return std::nullopt;
     const ModelFile file(model_member(archive_->members));
-    const auto section = file.room_section(model, shape);
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones);
+    if (!skeleton) return std::nullopt;
+    const auto section = file.room_section(record, shape, bones > 1);
     if (!section || section->name.empty()) return std::nullopt;
+    std::optional<GameAssetArchive> shared;
+    const auto room_texture = [&](std::string_view name, bool mask) {
+        if (auto found = texture(name, mask)) return found;
+        if (!shared) shared.emplace(archive_->romfs, "RoomTexShareTexture");
+        return shared->texture(name, mask);
+    };
     auto color = texture(section->color);
     if (color && !finish.empty()) return std::nullopt;
     if (!color && !finish.empty()) {
@@ -602,64 +761,115 @@ std::optional<Scene> GameAssetArchive::room_surface(std::string_view model, uint
         if (!std::ranges::any_of(finishes, [&](const auto& entry) {
             return entry.first == section->color && finish.starts_with(entry.second);
         })) return std::nullopt;
-        color = GameAssetArchive(romfs, finish).texture(std::string(finish) + "_Alb");
+        color = GameAssetArchive(archive_->romfs, finish).texture(std::string(finish) + "_Alb");
     }
-    if (!color && finish.empty()) color = GameAssetArchive(romfs, "RoomTexShareTexture").texture(section->color);
+    if (!color && finish.empty()) color = room_texture(section->color, false);
     if (!color) return std::nullopt;
-    auto mesh = file.mesh(model, section->name, true);
+    if (!section->opacity.empty()) {
+        const auto opacity = room_texture(section->opacity, true);
+        if (!opacity) return std::nullopt;
+        color = apply_opacity(std::move(*color), *opacity);
+    }
+    DecodedGameModel result{};
+    auto mesh = file.geometry(section->shape, true);
+    size_t authored_bindings = 0;
+    file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+    mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
     mesh.texture = 0;
-    Scene scene{};
-    scene.meshes.push_back(std::move(mesh));
-    scene.textures.push_back(std::move(*color));
-    return scene;
+    mesh.alpha_cutoff = section->alpha_cutoff;
+    mesh.front_faces_only = section->front_faces_only;
+    if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+    result.scene.meshes.push_back(std::move(mesh));
+    result.scene.textures.push_back(std::move(*color));
+    return result;
 }
 
-std::optional<Scene> GameAssetArchive::rigid_furniture(std::string_view model, std::string_view body,
-                                                      std::string_view fabric,
-                                                      const std::filesystem::path& romfs) const {
-    const auto valid_variant = [&](std::string_view variant, std::string_view tag) {
-        if (variant.empty()) return true;
-        if (!variant.starts_with(model)) return false;
-        variant.remove_prefix(model.size());
-        if (!variant.starts_with(tag)) return false;
-        variant.remove_prefix(tag.size());
-        return !variant.empty() && variant.find_first_not_of("0123456789") == std::string_view::npos;
-    };
-    if (!model.starts_with("Ftr") || !valid_variant(body, "ReBody") || !valid_variant(fabric, "ReFabric"))
-        return std::nullopt;
-
+std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,
+                                                           GameMaterialVariant body, GameMaterialVariant fabric) const {
+    if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
     const ModelFile file(model_member(archive_->members));
-    const auto sections = file.rigid_sections(model);
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones);
+    if (!skeleton) return std::nullopt;
+    const auto sections = file.sections(record, bones > 1);
     if (std::ranges::any_of(sections, [](const auto& section) { return !section; })) return std::nullopt;
+
+    const auto select = [&](GameMaterialVariant request, std::string_view tag) -> std::optional<GameAssetArchive> {
+        const auto prefix = archive_->name + std::string(tag);
+        const auto valid_variant = [&](std::string_view name) {
+            if (!name.starts_with(prefix)) return false;
+            name.remove_prefix(prefix.size());
+            return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
+        };
+        const auto albedo = "m" + std::string(tag) + "_Alb";
+        if (!request.archive.empty()) {
+            if (!valid_variant(request.archive)) throw std::invalid_argument("furniture remake archive differs from the model");
+            GameAssetArchive witnessed(archive_->romfs, request.archive);
+            if (!request.fingerprint || witnessed.matches_texture(albedo, request.fingerprint)) return witnessed;
+        }
+        if (!request.fingerprint || matches_texture(albedo, request.fingerprint)) return std::nullopt;
+        constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+        std::optional<GameAssetArchive> selected;
+        for (const auto& entry : std::filesystem::directory_iterator(archive_->romfs / "Model")) {
+            const auto filename = entry.path().filename().string();
+            if (!filename.ends_with(suffix)) continue;
+            const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+            if (!valid_variant(name)) continue;
+            GameAssetArchive candidate(archive_->romfs, name);
+            if (!candidate.matches_texture(albedo, request.fingerprint)) continue;
+            if (selected) throw std::invalid_argument("ambiguous furniture remake fingerprint");
+            selected = std::move(candidate);
+        }
+        if (!selected) throw std::invalid_argument("missing furniture remake fingerprint");
+        return selected;
+    };
+
+    const auto body_archive = select(body, "ReBody");
+    const auto fabric_archive = select(fabric, "ReFabric");
     bool used_body = false, used_fabric = false;
-    std::optional<GameAssetArchive> body_archive, fabric_archive;
-    std::map<std::string_view, uint32_t> materials;
-    Scene scene{};
+    const auto resolve = [&](std::string_view name, bool mask) {
+        if (body_archive && name.starts_with("mReBody_")) {
+            used_body = true;
+            return body_archive->texture(name, mask);
+        }
+        if (fabric_archive && name.starts_with("mReFabric_")) {
+            used_fabric = true;
+            return fabric_archive->texture(name, mask);
+        }
+        return texture(name, mask);
+    };
+    std::map<std::pair<std::string_view, std::string_view>, uint32_t> materials;
+    DecodedGameModel result{};
+    size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
-        const auto [material, added] = materials.try_emplace(section->color, static_cast<uint32_t>(materials.size()));
+        const auto [material, added] = materials.try_emplace(
+            std::pair{section->color, section->opacity}, static_cast<uint32_t>(materials.size()));
         if (added) {
-            std::optional<Texture> color;
-            if (section->color.starts_with("mReBody_") && !body.empty()) {
-                if (!body_archive) body_archive.emplace(romfs, body);
-                color = body_archive->texture(section->color);
-                used_body = color.has_value();
-            } else if (section->color.starts_with("mReFabric_") && !fabric.empty()) {
-                if (!fabric_archive) fabric_archive.emplace(romfs, fabric);
-                color = fabric_archive->texture(section->color);
-                used_fabric = color.has_value();
-            } else {
-                color = texture(section->color);
-            }
+            auto color = resolve(section->color, false);
             if (!color) return std::nullopt;
-            scene.textures.push_back(std::move(*color));
+            if (!section->opacity.empty()) {
+                const auto opacity = resolve(section->opacity, true);
+                if (!opacity) return std::nullopt;
+                color = apply_opacity(std::move(*color), *opacity);
+            }
+            result.scene.textures.push_back(std::move(*color));
         }
-        auto mesh = file.mesh(model, section->name, true);
+        auto mesh = file.geometry(section->shape, true);
+        file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
         mesh.texture = material->second;
-        scene.meshes.push_back(std::move(mesh));
+        mesh.alpha_cutoff = section->alpha_cutoff;
+        mesh.front_faces_only = section->front_faces_only;
+        if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+        result.scene.meshes.push_back(std::move(mesh));
     }
-    if (scene.meshes.empty() || (!body.empty() && !used_body) || (!fabric.empty() && !used_fabric)) return std::nullopt;
-    return scene;
+    if (result.scene.meshes.empty() || (body_archive && !used_body) || (fabric_archive && !used_fabric))
+        return std::nullopt;
+    for (auto& mesh : result.scene.meshes)
+        if (!mesh.skin.empty()) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+    if (body_archive) result.variants[0] = body_archive->archive_->name;
+    if (fabric_archive) result.variants[1] = fabric_archive->archive_->name;
+    return result;
 }
 
 }  // namespace native_scene

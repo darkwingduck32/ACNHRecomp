@@ -1,0 +1,110 @@
+#include "game_material.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace native_scene {
+namespace {
+
+using Pixel = std::array<uint8_t, 4>;
+constexpr int coefficient_bits = 22;
+constexpr int coefficient_scale = 1 << coefficient_bits;
+
+struct Filter {
+    uint32_t first;
+    std::vector<int> coefficients;
+};
+
+std::vector<Filter> bilinear_filters(uint32_t input, uint32_t output) {
+    const double scale = double(input) / output;
+    const double support = std::max(1.0, scale);
+    std::vector<Filter> filters;
+    filters.reserve(output);
+    for (uint32_t i = 0; i < output; ++i) {
+        const double center = (i + 0.5) * scale;
+        const int first = std::max(0, static_cast<int>(center - support + 0.5));
+        const int end = std::min(static_cast<int>(input), static_cast<int>(center + support + 0.5));
+        std::vector<double> weights;
+        double total = 0;
+        for (int sample = first; sample < end; ++sample) {
+            const double weight = std::max(0.0, 1.0 - std::abs((sample - center + 0.5) / support));
+            weights.push_back(weight);
+            total += weight;
+        }
+        Filter filter{static_cast<uint32_t>(first), {}};
+        for (const auto weight : weights)
+            filter.coefficients.push_back(static_cast<int>(weight / total * coefficient_scale + 0.5));
+        filters.push_back(std::move(filter));
+    }
+    return filters;
+}
+
+std::vector<Pixel> resample(std::span<const Pixel> input, uint32_t width, uint32_t height, uint32_t output_size,
+                            bool horizontal) {
+    const auto source_size = horizontal ? width : height;
+    const auto filters = bilinear_filters(source_size, output_size);
+    const auto output_width = horizontal ? output_size : width;
+    const auto output_height = horizontal ? height : output_size;
+    const auto stride = horizontal ? 1u : width;
+    std::vector<Pixel> output(size_t{output_width} * output_height);
+    for (uint32_t y = 0; y < output_height; ++y) {
+        for (uint32_t x = 0; x < output_width; ++x) {
+            const auto& filter = filters[horizontal ? x : y];
+            const size_t start = horizontal ? size_t{y} * width + filter.first
+                                            : size_t{filter.first} * width + x;
+            std::array<int, 4> accumulators{};
+            accumulators.fill(coefficient_scale / 2);
+            for (size_t i = 0; i < filter.coefficients.size(); ++i) {
+                for (size_t c = 0; c < 4; ++c)
+                    accumulators[c] += input[start + i * stride][c] * filter.coefficients[i];
+            }
+            auto& pixel = output[size_t{y} * output_width + x];
+            for (size_t c = 0; c < 4; ++c)
+                pixel[c] = static_cast<uint8_t>(std::min(255, accumulators[c] >> coefficient_bits));
+        }
+    }
+    return output;
+}
+
+void resize_albedo(Texture& color, uint32_t width, uint32_t height) {
+    if (color.width == width && color.height == height) return;
+    // Filter premultiplied color and alpha together before replacing alpha
+    // with the authored mask. This keeps transparent texels at cutout edges
+    // from contributing their RGB to the bilinear samples.
+    std::vector<Pixel> source(size_t{color.width} * color.height);
+    for (size_t i = 0; i < source.size(); ++i) {
+        const auto* rgba = color.rgba.data() + i * 4;
+        auto& pixel = source[i];
+        pixel[3] = rgba[3];
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const int product = rgba[channel] * pixel[3] + 128;
+            pixel[channel] = static_cast<uint8_t>(((product >> 8) + product) >> 8);
+        }
+    }
+    auto rows = color.width == width ? std::move(source) : resample(source, color.width, color.height, width, true);
+    auto pixels = color.height == height ? std::move(rows) : resample(rows, width, color.height, height, false);
+    color.width = width;
+    color.height = height;
+    color.rgba.resize(pixels.size() * 4);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        const auto& pixel = pixels[i];
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const int value = pixel[3] ? std::min(255, 255 * pixel[channel] / pixel[3]) : pixel[channel];
+            color.rgba[i * 4 + channel] = static_cast<uint8_t>(value);
+        }
+    }
+}
+
+}  // namespace
+
+Texture apply_opacity(Texture color, const Texture& opacity) {
+    resize_albedo(color, opacity.width, opacity.height);
+    for (size_t i = 0; i < opacity.rgba.size(); i += 4) {
+        const auto* mask = opacity.rgba.data() + i;
+        const int luminance = (mask[0] * 19595 + mask[1] * 38470 + mask[2] * 7471 + 32768) >> 16;
+        color.rgba[i + 3] = static_cast<uint8_t>(luminance);
+    }
+    return color;
+}
+
+}  // namespace native_scene

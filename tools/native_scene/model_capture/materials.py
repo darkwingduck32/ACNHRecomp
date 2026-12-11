@@ -19,5 +19,13 @@ _ALPHA_BLEND = {
 }
 
 
+def alpha_blend_faces(asset, material):
+    state = render_info(asset, material, _ALPHA_BLEND)
+    faces = state.get('gsys_render_state_display_face')
+    state['gsys_render_state_display_face'] = 'front'
+    if faces in ('front', 'back', 'both') and state == _ALPHA_BLEND:
+        return faces
+
+
 def is_alpha_blend(asset, material):
-    return render_info(asset, material, _ALPHA_BLEND) == _ALPHA_BLEND
+    return alpha_blend_faces(asset, material) == 'front'

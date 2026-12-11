@@ -5,14 +5,16 @@ import re
 from tools.maxwell.bntx import find_textures, parse_bntx
 
 from ..bfres_geometry import _Bfres, _resource_member
-from ..tree_capture.canopy import render_info
+from ..tree_capture.canopy import _assignments, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
-from .materials import is_alpha_blend
+from .materials import alpha_blend_faces
 from .skin import matrix_bindings
 from .stream_world_assets import decode as decode_section
 
 
 VILLAGER = re.compile(r'NpcNml[A-Z][a-z]{2}[0-9]{2}')
+SPECIAL_NPC = re.compile(r'NpcSp[A-Z][a-z]{2}[A-Z]?')
+NPC_BODY = re.compile(f'(?:{VILLAGER.pattern}|{SPECIAL_NPC.pattern})')
 VILLAGER_OUTFIT = re.compile(r'NpcNmlTops[A-Z][a-z]{2}(?:Onepiece|Tshirts)[HLN]')
 NPC_ATTACHMENT = re.compile(r'(?:Tool[A-Za-z0-9_]+|Cap[A-Za-z0-9_]{2,}|Accessory[A-Za-z0-9_]+)')
 OUTFIT_ARCHIVE = re.compile(r'TopsTex[A-Za-z0-9_]{1,56}')
@@ -85,7 +87,8 @@ def attachment_remake(directory, name, material, color, fingerprint):
 
 def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit=(), opened=(),
             npc_attachment=False, remake=0):
-    model_pattern, schema = VILLAGER, b'ACNH villager section v1\0'
+    special = SPECIAL_NPC.fullmatch(name) is not None
+    model_pattern, schema = NPC_BODY, b'ACNH villager section v1\0'
     if outfit:
         model_pattern, schema = VILLAGER_OUTFIT, b'ACNH villager outfit v1\0'
     if npc_attachment:
@@ -120,12 +123,18 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     material = asset.u64(model + 56) + 168 * asset.u16(shape + 82)
     state = render_info(asset, material, RENDER_FIELDS)
     mode = state.get('gsys_render_state_mode')
-    blend = mode == 'translucent' and is_alpha_blend(asset, material)
+    faces = alpha_blend_faces(asset, material) if mode == 'translucent' else None
+    blend = faces == 'front' or (special and faces is not None)
     refs = asset.material_textures(model, shape, part.material)
     color = next((ref for ref in refs if re.search(r'_Alb(?:\.[0-9]+)?$', ref)), None)
     opacity = next((ref for ref in refs if re.search(r'_OP(?:\.[0-9]+)?$', ref)), None)
+    albedo_alpha = False
+    if special and faces == 'back' and part.material == 'mSoftmesh' and refs == (color,):
+        assign = asset.u64(material + 32)
+        choices = _assignments(asset, asset.u64(assign + 48), asset.u64(assign + 56)) if assign else {}
+        albedo_alpha = choices.get('material_alpha') == '1000' and choices.get('material_alpha_channel') == '3'
     cutoff = state.get('gsys_alpha_test_value') if mode == 'mask' else None
-    if (mode not in ('opaque', 'mask') and not blend or not color or blend and not opacity or
+    if (mode not in ('opaque', 'mask') and not blend or not color or blend and not (opacity or albedo_alpha) or
             mode == 'mask' and (not opacity or not isinstance(cutoff, (int, float)) or not 0 <= cutoff <= 1
                                 or state.get('gsys_alpha_test_func') != 'gequal')):
         raise ValueError(f'unsupported villager material {part.material}')
@@ -155,6 +164,7 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     bindings = matrix_bindings(asset, skeleton) if asset.data[shape + 90] else ()
     recipe = dict(archive=name, model=name, shape=part.name, color=(texture_archive, color),
                   opacity=(opacity_archive, opacity) if opacity else None, cutoff=cutoff, blend=blend,
+                  blend_faces=faces,
                   joints=len(bindings), bindings=bindings)
     scene = decode_section(recipe, directory, untiler, {archive: asset}, texture_maps, {})
     label = 'NPC attachment' if npc_attachment else 'villager'

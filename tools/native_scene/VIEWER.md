@@ -78,6 +78,8 @@ Generate the bootstrap with `--stream-world-models` alongside the room, facility
 
 Outdoor villagers with `NpcNml` body archives load without catalog entries. The source sends the admitted sections, evaluated bones and active eye or mouth albedo. The viewer verifies each expression against the villager's embedded textures and uses the authored base expression while loading a new one. The game can also select between distinct beak meshes through its evaluated shape visibility.
 
+Outdoor special characters with `NpcSp` body archives use the same on-demand path, including alternate authored body variants. Their supported translucent sections also use the authored face direction and opacity map or embedded albedo alpha.
+
 Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
 
 Tools, hats, and accessories with their own model archives can follow outdoor NPCs. The source verifies the evaluated actor assembly and publishes its admitted sections. The worker uses each section's authored bone attachment, skin bindings, and supported material state. For recolored sections it matches the live texture fingerprint to the authored variant. Resident equipment uses the held and worn item slots.

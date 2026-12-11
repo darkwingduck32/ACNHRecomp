@@ -26,10 +26,23 @@ inline bool valid_name(std::string_view name) {
     });
 }
 
+inline bool npc_species(std::string_view name) {
+    return name.size() >= 3 && name[0] >= 'A' && name[0] <= 'Z' &&
+           name[1] >= 'a' && name[1] <= 'z' && name[2] >= 'a' && name[2] <= 'z';
+}
+
+inline bool special_npc_model(std::string_view name) {
+    return (name.size() == 8 || (name.size() == 9 && name[8] >= 'A' && name[8] <= 'Z')) &&
+           name.starts_with("NpcSp") && npc_species(name.substr(5));
+}
+
 inline bool villager_model(std::string_view name) {
-    return name.size() == 11 && name.starts_with("NpcNml") && name[6] >= 'A' && name[6] <= 'Z' &&
-           name[7] >= 'a' && name[7] <= 'z' && name[8] >= 'a' && name[8] <= 'z' &&
+    return name.size() == 11 && name.starts_with("NpcNml") && npc_species(name.substr(6)) &&
            name[9] >= '0' && name[9] <= '9' && name[10] >= '0' && name[10] <= '9';
+}
+
+inline bool npc_body_model(std::string_view name) {
+    return villager_model(name) || special_npc_model(name);
 }
 
 inline bool villager_outfit_model(std::string_view name) {
@@ -37,8 +50,7 @@ inline bool villager_outfit_model(std::string_view name) {
     if (name.size() <= prefix.size() + 3 || !name.starts_with(prefix)) return false;
     const auto species = name.substr(prefix.size(), 3);
     const auto style = name.substr(prefix.size() + 3);
-    return species[0] >= 'A' && species[0] <= 'Z' && species[1] >= 'a' && species[1] <= 'z' &&
-           species[2] >= 'a' && species[2] <= 'z' && (style.back() == 'H' || style.back() == 'L' || style.back() == 'N') &&
+    return npc_species(species) && (style.back() == 'H' || style.back() == 'L' || style.back() == 'N') &&
            (style.substr(0, style.size() - 1) == "Tshirts" || style.substr(0, style.size() - 1) == "Onepiece");
 }
 
@@ -79,7 +91,7 @@ struct Asset {
                                      name(archive) == "PlayerBody" && name(model) == "Body__mSkin" &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
-                                     name(archive) == name(model) && villager_model(name(model)) &&
+                                     name(archive) == name(model) && npc_body_model(name(model)) &&
                                      !body.front() && !fabric.front() && body_digest < (1u << 27) && !fabric_digest) ||
                                     (kind == Kind::villager_outfit && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && villager_outfit_model(name(model)) &&

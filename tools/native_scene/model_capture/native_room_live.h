@@ -244,7 +244,7 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
                                                       bool attachment) {
     const bool outfit = native_scene::asset_channel::villager_outfit_model(model.name());
     if (!native_furniture_source::enabled() || model.bone_count > 256 ||
-        !(attachment || outfit || native_scene::asset_channel::villager_model(model.name()))) return {};
+        !(attachment || outfit || native_scene::asset_channel::npc_body_model(model.name()))) return {};
     const U resource = model.resource;
     uint16_t shapes = 0, materials = 0;
     U shapes_table = 0, materials_table = 0;

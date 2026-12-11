@@ -64,7 +64,7 @@ inline void opened_archive(std::string_view path) {
         return;
     }
     if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
-        !native_scene::asset_channel::villager_model(name) &&
+        !native_scene::asset_channel::npc_body_model(name) &&
         !native_scene::asset_channel::villager_outfit_model(name) &&
         !native_scene::asset_channel::npc_attachment_model(name)) return;
     size_t digits = name.size();

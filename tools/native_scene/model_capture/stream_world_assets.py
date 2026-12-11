@@ -116,7 +116,16 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
             if slot is None:
                 raise ValueError('streamed model rigid attachment differs from its authored matrix slot')
             skin = (SkinInfluence((slot, 0, 0, 0), (255, 0, 0, 0)),) * len(geometry.positions)
-    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0 if textures and not foliage else None,
+    indices = geometry.indices
+    faces = recipe.get('blend_faces')
+    if faces in ('back', 'both'):
+        # The straight-alpha pipeline culls back faces. Preserve authored triangle order for either side.
+        triangles = zip(indices[::3], indices[1::3], indices[2::3], strict=True)
+        if faces == 'back':
+            indices = tuple(index for a, b, c in triangles for index in (a, c, b))
+        else:
+            indices = tuple(index for a, b, c in triangles for index in (a, b, c, a, c, b))
+    mesh = Mesh(geometry.positions, indices, geometry.texcoords, 0 if textures and not foliage else None,
                 recipe['cutoff'], skin=skin, joint_count=joints, foliage=foliage, alpha_blend=recipe['blend'])
     instance = Instance(0, (1, 1, 1, 1), IDENTITY, 0 if joints else None, 0.5 if foliage else None)
     camera = (*IDENTITY, 0, 0, 0, 1)

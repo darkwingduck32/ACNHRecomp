@@ -206,7 +206,7 @@ def decode_held_tool(romfs, untiler, cache, resource, model, bones, item, mask, 
 
     asset = _Bfres(_resource_member(archive, 'output.bfres'))
     names = set(asset.model_names())
-    if (model != resource or names != {resource}) and (model not in ('Main', 'Sub') or names != {'Main', 'Sub'}):
+    if names not in ({resource}, {'Main'}, {'Main', 'Sub'}) or model not in names:
         raise ValueError('held tool model does not match its live item')
     parts = asset.sections(model)
     if shapes >> len(parts):

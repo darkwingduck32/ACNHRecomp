@@ -43,8 +43,8 @@ def load_held_tool_asset(romfs, untiler, item_id):
     names = set(asset.model_names())
     if names == {resource}:
         name = resource
-    elif names == {'Main', 'Sub'}:
-        # Sub is a separate bobber or projectile. Main is the held body in both cases.
+    elif names in ({'Main'}, {'Main', 'Sub'}):
+        # Main is the held body. A separate Sub model can be owned by a child actor.
         name = 'Main'
     else:
         raise GeometryError('unsupported held tool model assembly')

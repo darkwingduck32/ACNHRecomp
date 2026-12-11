@@ -441,7 +441,7 @@ inline void observe_streamed_equipment(U frame, U model, U base, std::string_vie
     lane.pose = fresh;
 }
 
-inline constexpr U bobber_type = 0x48c1040, pellet_type = 0x48c1bf0;
+inline constexpr U paired_tool_type = 0x48bfea8, bobber_type = 0x48c1040, pellet_type = 0x48c1bf0;
 
 struct ToolSubPose {
     EquipmentPose pose;
@@ -461,16 +461,38 @@ inline PartSpec held_tool_spec(std::string_view name, uint32_t item, uint16_t va
     return {.name = name, .slot = held_tool_slot, .item_id = item, .held_variant = variant};
 }
 
+inline std::optional<size_t> tool_sub_slot(const Owner& owner, const PartSpec& spec, U actor, U type,
+                                         uint32_t handle, U base) {
+    if (type == paired_tool_type) {
+        // The other hand's tool belongs to the resident and carries the same item as Main.
+        std::array<uint32_t, 2> words{};
+        if (actor == owner.actor || value_at<U>(owner.actor) != base + type ||
+            value_at<uint32_t>(actor, 0x234) != owner.resident_handle ||
+            !read_metadata(words.data(), value_at<U>(actor, 0x228), sizeof(words)) ||
+            words[0] != spec.item_id || static_cast<uint16_t>(words[1]) != spec.held_variant) return {};
+        return 0;
+    }
+    if (value_at<uint32_t>(actor, 0x234) != owner.actor_handle) return {};
+    // The rod owns one bobber. The slingshot owns a pool of three pellets.
+    std::array<uint32_t, 3> children{};
+    const size_t child_count = type == pellet_type ? children.size() : 1;
+    if (!read_metadata(children.data(), owner.actor + 0x3a4, child_count * sizeof(children.front()))) return {};
+    const auto list = std::span(children).first(child_count);
+    const auto slot = std::ranges::find(list, handle);
+    if (slot == list.end()) return {};
+    return static_cast<size_t>(slot - list.begin());
+}
+
 inline void observe_tool_sub(U frame, U model, U component, U assembly, U base) {
     if (!streamed(equipped_slots.front())) return;
     const U child = evaluated_actor(model, component, assembly);
     const U type = value_at<U>(child) - base;
-    if (type != bobber_type && type != pellet_type) return;
+    if (type != paired_tool_type && type != bobber_type && type != pellet_type) return;
     const auto held = equipped_item(base, equipped_slots.front());
     if (!held.id) return;
     const auto spec = held_tool_spec("Main", held.id, held.held_variant);
     const auto owner = owner_for(base, spec);
-    if (!owner.actor || value_at<uint32_t>(child, 0x234) != owner.actor_handle) return;
+    if (!owner.actor) return;
     const U table = native_player_capture::actor_table(base);
     const auto handle = value_at<uint32_t>(child, 0x230);
     if (!table || live_actor(table, handle) != child) return;
@@ -478,12 +500,8 @@ inline void observe_tool_sub(U frame, U model, U component, U assembly, U base) 
     const U main_resource = value_at<U>(main, 0xd8);
     // These archives place the Main and Sub FMDL records next to each other.
     if (!main_resource || value_at<U>(model, 0xd8) != main_resource + 0x78) return;
-    // The rod owns one bobber. The slingshot owns a pool of three pellets.
-    std::array<uint32_t, 3> children{};
-    const size_t child_count = type == pellet_type ? children.size() : 1;
-    if (!read_metadata(children.data(), owner.actor + 0x3a4, child_count * sizeof(children.front()))) return;
-    const auto slot = std::ranges::find(children, handle);
-    if (slot == children.end()) return;
+    const auto slot = tool_sub_slot(owner, spec, child, type, handle, base);
+    if (!slot) return;
 
     ToolSubPose fresh{};
     fresh.actor = child;
@@ -497,7 +515,7 @@ inline void observe_tool_sub(U frame, U model, U component, U assembly, U base) 
     if (!read_equipment_bones(fresh.pose, model) || native_capture::frame() != frame || owner_for(base, spec) != owner)
         return;
     std::lock_guard guard(poses_lock);
-    auto& lane = held_tool_subs[frame % held_tool_subs.size()][slot - children.begin()];
+    auto& lane = held_tool_subs[frame % held_tool_subs.size()][*slot];
     if (lane.object.pose.frame > frame) return;
     if (lane.object.pose.frame == frame && lane.object != fresh) {
         lane.conflict = frame;
@@ -558,17 +576,24 @@ inline std::optional<std::array<float, 4>> headwear_color(U model) {
     return result;
 }
 
-inline std::optional<uint32_t> held_tool_reference(const EquipmentPose& pose, std::string_view name) {
+inline std::optional<uint32_t> held_tool_reference(const EquipmentPose& pose, std::string_view name,
+                                                   bool* visible = nullptr) {
     const U resource = value_at<U>(pose.model, 0xd8);
     const auto shapes = value_at<uint16_t>(resource, 106);
     if (!shapes || shapes > 16) return {};
     const auto visibility = native_models::read_visibility(pose.model, resource, shapes);
-    if (!visibility || !visibility->shapes.front()) return {};
+    if (!visibility) return {};
+    auto mask = static_cast<uint16_t>(visibility->shapes.front());
+    if (visible) {
+        *visible = mask != 0;
+        // Single-section secondary models can be loaded while hidden.
+        if (!mask && shapes == 1) mask = 1;
+    }
+    if (!mask) return {};
     uint32_t expected = 0;
     const auto remakes = native_furniture_source::active_remakes(pose.model, resource, &expected);
     if (((expected & 1) && !remakes[0]) || ((expected & 2) && !remakes[1])) return {};
-    return native_furniture_source::held_tool_reference(name, pose.item, pose.count,
-                                                       static_cast<uint16_t>(visibility->shapes.front()), remakes);
+    return native_furniture_source::held_tool_reference(name, pose.item, pose.count, mask, remakes);
 }
 
 inline bool append_equipment_instance(const EquipmentPose& pose, uint32_t mesh,
@@ -587,15 +612,20 @@ inline bool append_equipment_instance(const EquipmentPose& pose, uint32_t mesh,
 inline void append_tool_subs(U frame, U base, const std::array<ToolSubLane, 3>& lanes,
                              std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& palette_offsets,
                              std::vector<NativeSceneLiveBone>& bones) {
-    for (const auto& [conflict, object] : lanes) {
+    const U table = native_player_capture::actor_table(base);
+    if (!table) return;
+    for (size_t slot = 0; slot < lanes.size(); ++slot) {
+        const auto& [conflict, object] = lanes[slot];
         const auto& [pose, actor, handle] = object;
         if (pose.frame != frame || conflict == frame || !pose.item) continue;
         const auto spec = held_tool_spec("Main", pose.item, pose.held_variant);
-        if (owner_for(base, spec) != pose.owner || live_actor(native_player_capture::actor_table(base), handle) != actor ||
-            value_at<uint32_t>(actor, 0x234) != pose.owner.actor_handle) continue;
-        // Register pooled pellets while the tool is equipped so the first shot has a mesh ready.
-        const auto reference = held_tool_reference(pose, "Sub");
-        if (!reference || (pose.type == pellet_type && value_at<uint8_t>(actor, 0x28c) != 1)) continue;
+        if (owner_for(base, spec) != pose.owner || live_actor(table, handle) != actor ||
+            value_at<U>(actor) != base + pose.type || tool_sub_slot(pose.owner, spec, actor, pose.type, handle, base) != slot)
+            continue;
+        // Register the second hand's tool and pooled projectiles before they become visible.
+        bool visible = false;
+        const auto reference = held_tool_reference(pose, "Sub", &visible);
+        if (!reference || !visible || (pose.type == pellet_type && value_at<uint8_t>(actor, 0x28c) != 1)) continue;
         append_equipment_instance(pose, *reference, instances, palette_offsets, bones);
     }
 }

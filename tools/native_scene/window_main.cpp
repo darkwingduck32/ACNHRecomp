@@ -720,6 +720,23 @@ int wmain(int argc, wchar_t** argv) {
         uint64_t scene_received = 0;
         bool channel_closed = false;
         std::optional<scene_status::Phase> visible_status;
+        std::optional<bool> indoors;
+        bool preparing_view = true, held_first_view = false;
+        uint64_t last_loading{};
+        const auto show_status = [&](scene_status::Phase phase, uint64_t frame) {
+            const auto card = std::ranges::find(status_cards, phase);
+            if (card == status_cards.end() || visible_status == phase ||
+                !presenter.frame(renderer, status_inputs[size_t(card - status_cards.begin())], window.resized)) return;
+            visible_status = phase;
+            switch (phase) {
+            case scene_status::Phase::waiting: std::cout << "live_status=waiting" << std::endl; break;
+            case scene_status::Phase::starting: std::cout << "live_status=starting" << std::endl; break;
+            case scene_status::Phase::title: std::cout << "live_status=title source=" << frame << std::endl; break;
+            case scene_status::Phase::loading: std::cout << "live_status=loading source=" << frame << std::endl; break;
+            case scene_status::Phase::saved: std::cout << "live_status=saved source=" << frame << std::endl; break;
+            case scene_status::Phase::gameplay: break;
+            }
+        };
         try {
             while (frames < limit) {
                 window.pump();
@@ -749,31 +766,44 @@ int wmain(int argc, wchar_t** argv) {
                     if (terrain) terrain->poll(renderer, live_meshes);
                     if (world_models) world_models->poll(renderer, live_meshes);
                     const auto progress = status->sample();
+                    if (progress.phase == scene_status::Phase::loading && progress.frame > last_loading) {
+                        last_loading = progress.frame;
+                        preparing_view = true;
+                    }
                     const auto next = follow->next(live_frame);
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
                     if (!next.frame) {
                         if (channel_closed) break;
-                        const auto card = std::ranges::find(status_cards, progress.phase);
                         const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
                         const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
-                        if (card != status_cards.end() && (!frames || loading || interactive) && visible_status != *card &&
-                            presenter.frame(renderer, status_inputs[size_t(card - status_cards.begin())], window.resized)) {
-                            visible_status = *card;
-                            switch (*card) {
-                            case scene_status::Phase::waiting: std::cout << "live_status=waiting" << std::endl; break;
-                            case scene_status::Phase::starting: std::cout << "live_status=starting" << std::endl; break;
-                            case scene_status::Phase::title: std::cout << "live_status=title source=" << progress.frame << std::endl; break;
-                            case scene_status::Phase::loading: std::cout << "live_status=loading source=" << progress.frame << std::endl; break;
-                            case scene_status::Phase::saved: std::cout << "live_status=saved source=" << progress.frame << std::endl; break;
-                            case scene_status::Phase::gameplay: break;
-                            }
-                        }
+                        if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
                         wait_for_channel(*follow);
                         continue;
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
+                    live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
+                    if (furniture && !live_title) {
+                        const bool scene_indoors = furniture->indoors(live_frame);
+                        preparing_view |= indoors.has_value() && *indoors != scene_indoors;
+                        if (preparing_view) {
+                            const auto waiting = furniture->prepare_first_view(live_frame);
+                            if (waiting) {
+                                if (!held_first_view)
+                                    std::cout << "live first view waiting frame=" << live_frame.id
+                                              << " assets=" << waiting << " indoors=" << scene_indoors << std::endl;
+                                held_first_view = true;
+                                show_status(scene_status::Phase::loading, live_frame.id);
+                                continue;
+                            }
+                            if (held_first_view)
+                                std::cout << "live first view ready frame=" << live_frame.id
+                                          << " indoors=" << scene_indoors << std::endl;
+                            preparing_view = held_first_view = false;
+                        }
+                        indoors = scene_indoors;
+                    }
                     if (deadline_path) scene_received = performance_counter_ns();
                     if (terrain) terrain->resolve(live_frame);
                     if (world_models) world_models->resolve(live_frame);
@@ -781,7 +811,6 @@ int wmain(int argc, wchar_t** argv) {
                     if (furniture) furniture->resolve(live_frame, live_meshes);
                     const auto texture_limit = island_layout ? std::max(catalog_textures, island_layout->texture_limit()) : catalog_textures;
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
-                    live_title = progress.phase == scene_status::Phase::title && live_input.id >= progress.frame;
                     if (live_title) {
                         title_source_frame = progress.frame;
                         live_input.sprites.push_back(viewer_status_sprite(uint32_t(catalog_textures), progress.phase));

@@ -3,9 +3,22 @@
 #include "frame_stream.h"
 #include "live_probe/frame_input.h"
 
+#include <cmath>
 #include <string>
 
 namespace native_scene {
+
+inline bool near_view(const std::array<float, 16>& camera, const NativeSceneLiveInstance& instance) {
+    const auto project = [&](size_t row) {
+        const auto* plane = camera.data() + 4 * row;
+        return plane[0] * instance.model[3] + plane[1] * instance.model[7] +
+               plane[2] * instance.model[11] + plane[3];
+    };
+    const float w = project(3);
+    // The origin stands in for bounds until the mesh has been decoded.
+    return w > 0 && std::abs(project(0)) <= 1.25f * w && std::abs(project(1)) <= 1.25f * w &&
+           project(2) >= -.25f * w && project(2) <= 1.25f * w;
+}
 
 inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& frame,
                               std::span<const MeshUse> meshes, std::size_t texture_count) {

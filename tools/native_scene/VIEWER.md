@@ -96,6 +96,8 @@ Basic Custom Designs displayed on the ground use a separate layer in the live is
 
 Use `--stream-rooms` and omit `--room-from` to load house interiors as you visit them. Launch with `--asset-untiler`. The source sends the evaluated shell shapes and the flooring, wallpaper, stair, curtain, and trim textures bound to each surface. The viewer reads the original archives, applies the evaluated curtain bones, and keeps the camera-facing wall cutaway. Furniture in these rooms uses the same on-demand path as before.
 
+The viewer keeps the loading card up on startup and at scene changes while it finishes the room shell, the resident's visible appearance, and furnishings near the entrance view. It gives those requests priority using the first live camera and resumes ordinary background loading when the first view is ready.
+
 Generate the bootstrap with `--stream-world-models` alongside the room, facility or field metadata you want to use. This retains section, material and skeleton identifiers. Evaluated models request the needed sections, including NPC expression changes. The viewer loads their geometry, color and opacity from the game archives. It retains them in Vulkan memory during play and reuses decoded sections on later launches when the source archives match.
 
 Outdoor villagers with `NpcNml` body archives load without catalog entries. The source sends the admitted sections, evaluated bones and active eye or mouth albedo. The viewer verifies each expression against the villager's embedded textures and uses the authored base expression while loading a new one. The game can also select between distinct beak meshes through its evaluated shape visibility.

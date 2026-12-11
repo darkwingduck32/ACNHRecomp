@@ -37,8 +37,10 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (ready_.empty()) return;
-            result = std::move(ready_.front());
-            ready_.pop_front();
+            auto next = std::ranges::find_if(ready_, [&](const Result& asset) { return first_view_[asset.index]; });
+            if (next == ready_.end()) next = ready_.begin();
+            result = std::move(*next);
+            ready_.erase(next);
             changed_.notify_one();
         }
         resident_[result.index].finished = true;
@@ -61,6 +63,34 @@ public:
                                    (kind == asset_channel::Kind::resident_detail && result.asset.bone_count == 30), true};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
+    }
+
+    bool indoors(const TypedSceneFrame& frame) {
+        collect_requests();
+        return std::ranges::any_of(frame.instances, [&](const auto& instance) {
+            if (!(instance.mesh & asset_channel::dynamic_bit)) return false;
+            const auto id = instance.mesh & ~asset_channel::dynamic_bit;
+            return id < requests_ && view_roles_[id] == ViewRole::room_shell;
+        });
+    }
+
+    size_t prepare_first_view(const TypedSceneFrame& frame) {
+        decltype(first_view_) required{};
+        size_t waiting{};
+        for (const auto& instance : frame.instances) {
+            if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
+            const auto id = instance.mesh & ~asset_channel::dynamic_bit;
+            if (id >= requests_ || required[id] || resident_[id].finished) continue;
+            const auto role = view_roles_[id];
+            if (role == ViewRole::room_shell || role == ViewRole::resident ||
+                (role == ViewRole::furnishing && near_view(frame.camera, instance))) {
+                required[id] = true;
+                ++waiting;
+            }
+        }
+        std::lock_guard lock(mutex_);
+        first_view_ = required;
+        return waiting;
     }
 
     void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
@@ -153,6 +183,7 @@ public:
     }
 
 private:
+    enum class ViewRole : uint8_t { background, room_shell, resident, furnishing };
     enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, cheeks_slot,
                                   left_ear_slot, right_ear_slot, nose_slot, resident_slot_count };
     using ResidentParts = std::array<uint32_t, resident_slot_count>;
@@ -177,6 +208,20 @@ private:
         return no_resident_slot;
     }
 
+    static ViewRole view_role(const asset_channel::Asset& asset, ResidentSlot slot) {
+        using asset_channel::Kind;
+        if (asset.kind == Kind::room_surface ||
+            (asset.kind == Kind::field && !asset_channel::facility_shell(asset_channel::Asset::name(asset.model)).empty()))
+            return ViewRole::room_shell;
+        if (slot != no_resident_slot || asset.kind == Kind::hair || asset.kind == Kind::clothing ||
+            (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
+            return ViewRole::resident;
+        if (asset.kind == Kind::furniture || asset.kind == Kind::field || asset.kind == Kind::house ||
+            asset.kind == Kind::custom_shirt)
+            return ViewRole::furnishing;
+        return ViewRole::background;
+    }
+
     void collect_requests() {
         const auto count = registry_.size();
         if (requests_ >= count) return;
@@ -189,6 +234,7 @@ private:
                 continue;
             }
             resident_slots_[requests_] = resident_slot(asset);
+            view_roles_[requests_] = view_role(asset, resident_slots_[requests_]);
             if (asset.kind == asset_channel::Kind::villager) {
                 const auto key = std::pair{asset.archive, asset.item_id};
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, requests_);
@@ -416,9 +462,20 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] { return !scene_queue_.empty() || !queue_.empty(); })) return;
-                auto& pending = scene_queue_.empty() ? queue_ : scene_queue_;
-                result = std::move(pending.front());
-                pending.pop_front();
+                const auto urgent = [&](const Result& asset) { return first_view_[asset.index]; };
+                const auto scene_next = std::ranges::find_if(scene_queue_, urgent);
+                const auto background_next = std::ranges::find_if(queue_, urgent);
+                if (scene_next != scene_queue_.end()) {
+                    result = std::move(*scene_next);
+                    scene_queue_.erase(scene_next);
+                } else if (background_next != queue_.end()) {
+                    result = std::move(*background_next);
+                    queue_.erase(background_next);
+                } else {
+                    auto& pending = scene_queue_.empty() ? queue_ : scene_queue_;
+                    result = std::move(pending.front());
+                    pending.pop_front();
+                }
             }
             try {
                 result.scene.emplace(fetch(result, stop));
@@ -439,9 +496,11 @@ private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;
+    std::array<bool, asset_channel::capacity> first_view_{};
     std::vector<std::string> outfit_archives_;
     uint32_t requests_{};
     std::array<Range, asset_channel::capacity> resident_{};
+    std::array<ViewRole, asset_channel::capacity> view_roles_{};
     std::array<ResidentSlot, asset_channel::capacity> resident_slots_{};
     std::array<uint32_t, asset_channel::capacity> villager_neutral_{};
     std::map<std::pair<std::array<char, 64>, uint32_t>, uint32_t> villager_sections_;

@@ -1,16 +1,20 @@
 #pragma once
 
 #include "asset_decoder_process.h"
+#include "game_asset.h"
 #include "render.h"
 #include "viewer_playback.h"
 
 #include <condition_variable>
+#include <atomic>
 #include <deque>
 #include <sstream>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
+#include <syncstream>
 #include <thread>
 
 namespace native_scene {
@@ -19,7 +23,7 @@ class LiveTerrain {
 public:
     LiveTerrain(const std::array<std::filesystem::path, 4>& paths, std::filesystem::path manifest, size_t bootstrap_meshes, bool world = false)
         : romfs_(paths[0]), cache_(paths[1]), python_(paths[2]), manifest_(std::move(manifest)), untiler_(paths[3]),
-          selected_(read_slots(manifest_, bootstrap_meshes)), resident_(selected_.size(), UINT32_MAX),
+          selected_(read_sources(manifest_, bootstrap_meshes, world)), resident_(selected_.size(), UINT32_MAX),
           requested_(resident_.size()), world_(world),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
@@ -126,29 +130,86 @@ private:
         std::vector<Texture> textures;
     };
 
+    struct Source {
+        std::string archive, model, shape;
+        bool uv{};
+    };
+
     std::string_view label() const { return world_ ? "world models" : "terrain"; }
 
-    static std::vector<bool> read_slots(const std::filesystem::path& manifest, size_t bootstrap_meshes) {
+    static std::vector<std::optional<Source>> read_sources(const std::filesystem::path& manifest,
+                                                         size_t bootstrap_meshes, bool world) {
         std::ifstream input(manifest);
         std::string row;
-        std::vector<bool> slots(bootstrap_meshes);
+        std::vector<std::optional<Source>> slots(bootstrap_meshes);
         size_t count = 0;
         while (std::getline(input, row)) {
             uint32_t slot{};
             std::istringstream record(row);
             if (!(record >> slot) || record.peek() != '\t' || slot >= slots.size() || slots[slot])
                 throw std::invalid_argument("invalid streamed model manifest");
-            slots[slot] = true;
+            Source source;
+            if (!world) {
+                char uv;
+                std::string extra;
+                if (!(record >> source.archive >> source.model >> source.shape >> uv) ||
+                    (uv != '0' && uv != '1') || (record >> extra))
+                    throw std::invalid_argument("invalid streamed terrain source");
+                source.uv = uv == '1';
+            }
+            slots[slot] = std::move(source);
             ++count;
         }
         if (!count) throw std::invalid_argument("missing streamed model manifest");
         return slots;
     }
 
-    std::vector<Decoded> fetch(std::vector<uint32_t> ids, std::stop_token stop) const {
+    std::vector<Decoded> fetch_terrain(const std::vector<uint32_t>& ids, std::stop_token stop) const {
+        std::map<std::string_view, std::vector<uint32_t>> archives;
+        for (auto id : ids) archives[selected_[id]->archive].push_back(id);
+        using Group = decltype(archives)::value_type;
+        std::vector<const Group*> groups;
+        for (const auto& group : archives) groups.push_back(&group);
+        std::vector<std::vector<Decoded>> results(groups.size());
+        std::atomic<size_t> next{};
+        const auto run = [&] {
+            while (!stop.stop_requested()) {
+                const auto index = next.fetch_add(1, std::memory_order_relaxed);
+                if (index >= groups.size()) return;
+                const auto& [archive, slots] = *groups[index];
+                try {
+                    const GameAssetArchive asset(romfs_, archive);
+                    for (const auto id : slots) {
+                        if (stop.stop_requested()) return;
+                        const auto& source = *selected_[id];
+                        try {
+                            results[index].push_back({id, asset.mesh(source.model, source.shape, source.uv), {}});
+                        } catch (const std::exception& error) {
+                            std::osyncstream(std::cerr) << "live terrain unavailable slot " << id << ' '
+                                                        << error.what() << '\n';
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    std::osyncstream(std::cerr) << "live terrain unavailable " << archive << ' ' << error.what() << '\n';
+                }
+            }
+        };
+        {
+            std::vector<std::jthread> workers;
+            for (size_t i = 1; i < std::min<size_t>(3, groups.size()); ++i) workers.emplace_back(run);
+            run();
+        }
+        std::vector<Decoded> ready;
+        for (auto& group : results)
+            ready.insert(ready.end(), std::make_move_iterator(group.begin()), std::make_move_iterator(group.end()));
+        std::cout << "live terrain decoded " << ready.size() << " requested sections in C++" << std::endl;
+        return ready;
+    }
+
+    std::vector<Decoded> fetch_world(std::vector<uint32_t> ids, std::stop_token stop) const {
         namespace fs = std::filesystem;
         fs::create_directories(cache_);
-        const auto job = cache_ / ((world_ ? L"world-job-" : L"terrain-job-") + std::to_wstring(GetCurrentProcessId()));
+        const auto job = cache_ / (L"world-job-" + std::to_wstring(GetCurrentProcessId()));
         const auto request = fs::path(job).replace_extension(L".request");
         const auto result = fs::path(job).replace_extension(L".result");
         struct Cleanup {
@@ -174,7 +235,7 @@ private:
         path(L"--cache", cache_);
         path(L"--request", request);
         path(L"--result", result);
-        if (world_) path(L"--world-untiler", untiler_);
+        path(L"--world-untiler", untiler_);
         run_asset_decoder(python_, std::move(command), stop);
         std::ifstream response(result);
         std::vector<Decoded> ready;
@@ -183,14 +244,12 @@ private:
             std::string digest;
             if (!(response >> received >> digest) || received != id)
                 throw std::runtime_error("mesh decoder returned the wrong slot");
-            if (world_ && digest == "-") continue;
+            if (digest == "-") continue;
             if (!frame_stream::valid_digest(digest)) throw std::runtime_error("mesh decoder returned an invalid key");
-            auto snapshot = load_snapshot(cache_ / ((world_ ? "world-" : "terrain-") + digest + ".nxs"));
-            if (snapshot.meshes.size() != 1 || snapshot.textures.size() > (world_ ? 3 : 1))
+            auto snapshot = load_snapshot(cache_ / ("world-" + digest + ".nxs"));
+            if (snapshot.meshes.size() != 1 || snapshot.textures.size() > 3)
                 throw std::invalid_argument("invalid cached model geometry");
-            Decoded decoded{id, std::move(snapshot.meshes.front()), {}};
-            if (world_) decoded.textures = std::move(snapshot.textures);
-            ready.push_back(std::move(decoded));
+            ready.push_back({id, std::move(snapshot.meshes.front()), std::move(snapshot.textures)});
         }
         return ready;
     }
@@ -204,7 +263,7 @@ private:
                 pending_.swap(ids);
             }
             try {
-                auto ready = fetch(std::move(ids), stop);
+                auto ready = world_ ? fetch_world(std::move(ids), stop) : fetch_terrain(ids, stop);
                 std::lock_guard lock(mutex_);
                 ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
             } catch (const std::exception& error) {
@@ -214,7 +273,7 @@ private:
     }
 
     std::filesystem::path romfs_, cache_, python_, manifest_, untiler_;
-    std::vector<bool> selected_;
+    std::vector<std::optional<Source>> selected_;
     std::vector<uint32_t> resident_;
     std::vector<bool> requested_;
     bool world_, reported_{}, reported_foliage_{};

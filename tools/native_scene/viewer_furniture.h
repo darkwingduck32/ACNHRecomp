@@ -2,6 +2,7 @@
 
 #include "asset_decoder_process.h"
 #include "design_channel.h"
+#include "game_asset.h"
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
@@ -331,6 +332,38 @@ private:
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::room_surface && asset.bone_count == 1) {
+            const auto model = Asset::name(asset.model);
+            const auto finish = Asset::name(asset.body);
+            try {
+                const GameAssetArchive archive(romfs_, Asset::name(asset.archive));
+                if (auto scene = archive.room_surface(model, asset.item_id, finish, romfs_)) {
+                    std::cout << "live room surface decoded " << model << " shape=" << asset.item_id
+                              << " finish=" << (finish.empty() ? "-" : finish) << " in C++" << std::endl;
+                    return std::move(*scene);
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "live native room decoder " << model << " shape=" << asset.item_id
+                          << ' ' << error.what() << std::endl;
+            }
+        }
+        if (asset.kind == asset_channel::Kind::furniture && asset.bone_count == 1 &&
+            !asset.body_digest && !asset.fabric_digest) {
+            const auto model = Asset::name(asset.model);
+            const auto body = Asset::name(asset.body);
+            const auto fabric = Asset::name(asset.fabric);
+            try {
+                const GameAssetArchive archive(romfs_, Asset::name(asset.archive));
+                if (auto scene = archive.rigid_furniture(model, body, fabric, romfs_)) {
+                    std::cout << "live asset decoded " << model << " body=" << (body.empty() ? "-" : body)
+                              << " fabric=" << (fabric.empty() ? "-" : fabric) << " meshes=" << scene->meshes.size()
+                              << " in C++" << std::endl;
+                    return std::move(*scene);
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "live native furniture decoder " << model << ' ' << error.what() << std::endl;
+            }
+        }
         if (asset.kind == asset_channel::Kind::reaction_particle) {
             if (!reaction_archive_digest_) {
                 catalog_digest::LockedFile file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs");

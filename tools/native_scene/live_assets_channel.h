@@ -18,12 +18,13 @@ inline constexpr std::string_view island_flag_shape = "FlagMain__mMyDesign";
 inline constexpr std::string_view design_easel = "FtrMydesignEasel";
 inline constexpr std::string_view ground_design_archive = "FldUnitRoadMyDesign";
 inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
+inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
-    resident_detail = 21,
+    resident_detail = 21, face_paint = 22,
 };
 
 inline constexpr bool resident_nose(std::string_view model) {
@@ -199,6 +200,9 @@ struct Asset {
                                      !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::ground_design && !item_id && bone_count == 1 &&
                                      name(archive) == ground_design_archive && name(model) == ground_design_model &&
+                                     !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
+                                    (kind == Kind::face_paint && !item_id && bone_count == 1 &&
+                                     name(archive) == "PlayerBody" && name(model) == face_paint_shape &&
                                      !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&

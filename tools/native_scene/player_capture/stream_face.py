@@ -9,6 +9,7 @@ from ..albedo import load_albedo
 from ..bfres_geometry import _Bfres, _resource_member
 from ..model_capture.skin import IDENTITY, matrix_bindings, vertex_influences
 from ..snapshot import Instance, Mesh, Scene, Texture, write_snapshot
+from ..tree_capture.canopy import _assignments, render_info
 from .body import write_resident_section
 from .cap import load_bc7_albedo
 from .expression import _EYE, _MOUTH, _matching_textures
@@ -17,7 +18,7 @@ from .face import authored_skin_channels
 from .face_variants import authored_pairs
 from .mouth_base import bake_mouth_texture
 from .skin_base import bake_skin_base
-from .stream_hair import linear_hair_color
+from .stream_hair import hair_alpha_cutoff, linear_hair_color
 
 
 DETAILS = {
@@ -26,6 +27,53 @@ DETAILS = {
 }
 
 CHEEK_PARAMETERS = 'Bcsv/CharaMakeCheekTypeParam.bcsv'
+PAINT_SHAPE = 'Paint__mPaint'
+
+
+def rigid_head_geometry(asset, model, shape, bone):
+    entry = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', shape)
+    bindings = matrix_bindings(asset, asset.u64(model + 24))
+    if (asset.u16(entry + 84) != bone or asset.data[entry + 90:entry + 92] != b'\x01\x01' or
+            len(bindings) != 31 or bindings[30] != (31, IDENTITY) or
+            any(influence.joints[0] != 30 for influence in vertex_influences(asset, entry, len(bindings)))):
+        raise ValueError('unexpected authored attachment for resident face section')
+    geometry = asset.decode('PlayerBody', shape, 0, with_texcoords=True)
+    if geometry.material != shape.split('__')[1] or not geometry.texcoords:
+        raise ValueError('unexpected authored material for resident face section')
+    return geometry, entry
+
+
+def decode_face_paint(romfs, cache, archive, shape, bones, design):
+    if (archive, shape, bones) != ('PlayerBody', PAINT_SHAPE, 1) or len(design) != 32 * 32 * 4:
+        raise ValueError('invalid resident face paint request')
+    body = romfs / 'Model/PlayerBody.Nin_NX_NVN.zs'
+    digest = sha256(b'ACNH resident face paint v1\0' + design)
+    with body.open('rb') as source:
+        digest.update(file_digest(source, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (digest.hexdigest() + '.nxs')
+    if path.is_file():
+        print('live face paint disk hit', flush=True)
+        return path
+
+    asset = _Bfres(_resource_member(body, 'output.bfres'))
+    model = asset.model('PlayerBody')
+    geometry, entry = rigid_head_geometry(asset, model, shape, 0)
+    material = asset.u64(model + 56) + 168 * asset.u16(entry + 82)
+    state = {'gsys_render_state_mode': 'mask', 'gsys_render_state_display_face': 'both'}
+    assignment = asset.u64(material + 32)
+    options = _assignments(asset, asset.u64(assignment + 48), asset.u64(assignment + 56))
+    expected = {'material_alpha': '0', 'material_alpha_channel': '3', 'albed_texcoord': '0', 'tex_coord0_uv': '0'}
+    if (asset.material_textures(model, entry, 'mPaint') != ('mPaint_Alb',) or
+            render_info(asset, material, state) != state or any(options.get(k) != v for k, v in expected.items())):
+        raise ValueError('unsupported authored face paint material')
+    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0,
+                alpha_cutoff=hair_alpha_cutoff(asset, material))
+    texture = Texture(32, 32, design, clamp=True)
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY)
+    write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,), (instance,), (texture,)))
+    print('live face paint decoded', flush=True)
+    return path
 
 
 def cheek_albedo(data, selector):
@@ -81,15 +129,7 @@ def decode_detail(romfs, untiler, cache, shape, selector, base_color, cheek_colo
     else:
         asset = _Bfres(_resource_member(body, 'output.bfres'))
         model = asset.model('PlayerBody')
-        entry = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', shape)
-        bindings = matrix_bindings(asset, asset.u64(model + 24))
-        if (asset.u16(entry + 84) != bone or asset.data[entry + 90:entry + 92] != b'\x01\x01' or
-                len(bindings) != 31 or bindings[30] != (31, IDENTITY) or
-                any(influence.joints[0] != 30 for influence in vertex_influences(asset, entry, len(bindings)))):
-            raise ValueError('unexpected authored attachment for resident face section')
-        geometry = asset.decode('PlayerBody', shape, 0, with_texcoords=True)
-        if geometry.material != shape.split('__')[1] or not geometry.texcoords:
-            raise ValueError('unexpected authored material for resident face section')
+        geometry, _ = rigid_head_geometry(asset, model, shape, bone)
         instance = Instance(0, (1, 1, 1, 1), IDENTITY)
         mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0)
         write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,), (instance,), (texture,)))

@@ -54,6 +54,8 @@ Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand.
 
 The same profile loads the resident's cheek, ear, and nose meshes from `PlayerBody` as they become visible. Cheeks use the current cheek preset and the game's live color constants. Ears and the selected nose use the evaluated head transform and live skin or nose tint.
 
+Basic Custom Designs worn as face paint use the design pixels bound to the resident's paint material. The viewer applies them to the authored head mesh with its alpha cutoff. Changing or removing the design follows the game's current material binding, and the decoded asset is cached by the design pixels and the body archive.
+
 ## Live island layout
 
 The running game supplies the current island layout. It publishes the terrain and path grid together with the exterior acre IDs, and advances the layout revision when any of those inputs change.

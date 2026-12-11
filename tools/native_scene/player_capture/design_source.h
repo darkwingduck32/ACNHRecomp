@@ -140,6 +140,16 @@ inline std::optional<uint32_t> shirt_reference(const Texture& texture, uint32_t 
     return reference(texture, request);
 }
 
+inline std::optional<uint32_t> face_paint_reference(const Texture& texture) {
+    using namespace native_scene::asset_channel;
+    Asset request;
+    Asset::assign(request.archive, "PlayerBody");
+    Asset::assign(request.model, face_paint_shape);
+    request.bone_count = 1;
+    request.kind = Kind::face_paint;
+    return reference(texture, request);
+}
+
 inline std::optional<uint32_t> flag_reference(const Texture& texture, std::string_view archive, uint32_t bones) {
     using namespace native_scene::asset_channel;
     if (!bones || bones != island_flag_bones(archive)) return {};

@@ -891,6 +891,11 @@ inline void append_face_details(const Pose& body, uint32_t palette,
         instances.push_back(instance);
         offsets.push_back(offset);
     };
+    if (visible->visible(5)) {
+        const auto texture = native_furniture_source::active_design(body.model, resource, 4, "mPaint", "mPaint_Alb");
+        if (const auto reference = native_design_source::face_paint_reference(texture))
+            append(*reference, body.face_transform, rigid);
+    }
     if (visible->visible(0)) {
         uint8_t selector{};
         const auto skin = face_color(body.model, 0, "mCheek");

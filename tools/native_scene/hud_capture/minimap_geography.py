@@ -5,7 +5,9 @@ from math import ceil, floor, isfinite
 
 from ..bfres_geometry import decode_geometry, model_sections
 from ..shoreline.selection import ACRE_SPACING
-from .minimap import HEIGHT, WIDTH
+from ..snapshot import Scene
+from ..terrain_material.road_assets import append_roads, selected_roads
+from .minimap import HEIGHT, WIDTH, read_unit_models
 
 WATER = (137, 195, 174)
 ROCK = (104, 115, 124)
@@ -17,6 +19,8 @@ PALETTE = {
 MATERIAL_PRIORITY = {name: index for index, name in enumerate(PALETTE, 1)}
 TILES_PER_ACRE = 16
 SHORE_JOIN_TILES = 3
+TILE_SIZE = ACRE_SPACING / TILES_PER_ACRE
+QUARTER_TURNS = ((1, 0), (0, 1), (-1, 0), (0, -1))
 
 
 def _shore_join(x, z):
@@ -62,7 +66,59 @@ def _rasterize(depth, priorities, pixels, extent, vertices, color, priority):
     return drawn
 
 
-def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_tile):
+def load_road_surfaces(island, romfs, untiler, projection):
+    """Decode the road variants present on this island and their map colors."""
+    from PIL import Image, ImageStat
+
+    models = read_unit_models((romfs / 'Bcsv/FieldLandMakingUnitModelParam.bcsv').read_bytes())
+    selected = selected_roads(island.tiles, models)
+    if not selected:
+        return {}
+    scene, report = append_roads(Scene(1, 1, projection, (), ()), romfs, untiler, selected=selected)
+    # Each map tile is only a few pixels wide. Use the authored texture's mean RGB.
+    colors = [bytes(round(value) for value in ImageStat.Stat(
+              Image.frombytes('RGBA', (texture.width, texture.height), texture.rgba)).mean[:3])
+              for texture in scene.textures]
+    meshes = {key: scene.meshes[entry['mesh']] for key, entry in report['entries'].items()}
+    return {key: (mesh, colors[mesh.texture]) for key, mesh in meshes.items()}
+
+
+def _draw_roads(pixels, extent, field_top_left, pixels_per_tile, tiles, surfaces, acre_parts):
+    if not surfaces:
+        return 0
+    depth = array('f', [-float('inf')]) * (extent[0] * extent[1])
+    priorities = bytearray(len(depth))
+    scale = pixels_per_tile / TILE_SIZE
+    count = 0
+    for index, tile in enumerate(tiles):
+        key = tile.road_model << 16 | tile.road_variation
+        if key not in surfaces:
+            continue
+        x, z = divmod(index, HEIGHT)
+        if not _draw_land_cell(x, z, acre_parts):
+            continue
+        mesh, color = surfaces[key]
+        cosine, sine = QUARTER_TURNS[tile.road_rotation]
+        cx = field_top_left[0] + (x + 0.5) * pixels_per_tile
+        cz = field_top_left[1] + (z + 0.5) * pixels_per_tile
+        vertices = tuple((cx + (cosine * vx + sine * vz) * scale,
+                          cz + (cosine * vz - sine * vx) * scale, vy)
+                         for vx, vy, vz in mesh.positions)
+        indices = iter(mesh.indices)
+        drawn = False
+        for a, b, c in zip(indices, indices, indices):
+            if _rasterize(depth, priorities, pixels, extent, (vertices[a], vertices[b], vertices[c]), color, 1):
+                drawn = True
+        count += drawn
+    return count
+
+
+def _draw_land_cell(x, z, acre_parts):
+    part = acre_parts.get((x // TILES_PER_ACRE + 1, z // TILES_PER_ACRE + 1))
+    return not part or (not part.startswith('FldOutSea') and _shore_join(x, z))
+
+
+def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_tile, *, tiles, road_surfaces):
     """Return a map capture image and coverage of authored exterior contributions.
 
     The grid starts one authored 160-unit acre inside the saved 9 ? 8 field.
@@ -85,10 +141,9 @@ def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_
     joins = 0
     for z in range(HEIGHT):
         for x in range(WIDTH):
-            acre = (x // TILES_PER_ACRE + 1, z // TILES_PER_ACRE + 1)
-            if part := acre_parts.get(acre):
-                if part.startswith('FldOutSea') or not _shore_join(x, z):
-                    continue
+            if not _draw_land_cell(x, z, acre_parts):
+                continue
+            if (x // TILES_PER_ACRE + 1, z // TILES_PER_ACRE + 1) in acre_parts:
                 joins += 1
             color = terrain_pixels[x, z]
             start_x, start_y = px + x*pixels_per_tile, py + z*pixels_per_tile
@@ -97,6 +152,7 @@ def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_
                     out[xi, yi] = color
 
     pixels = bytearray(image.tobytes())
+    road_tiles = _draw_roads(pixels, extent, field_top_left, pixels_per_tile, tiles, road_surfaces, acre_parts)
     depth = array('f', [-float('inf')]) * (width * height)
     priorities = bytearray(width * height)
     cache = {}
@@ -116,7 +172,7 @@ def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_
             cache[name] = entries
         tx = acre['column']*ACRE_SPACING + ACRE_SPACING/2
         tz = acre['row']*ACRE_SPACING + ACRE_SPACING/2
-        scale = pixels_per_tile / 10
+        scale = pixels_per_tile / TILE_SIZE
         for material, geometry in cache[name]:
             translated = tuple((px + (x + tx - ACRE_SPACING)*scale, py + (z + tz - ACRE_SPACING)*scale, y)
                                for x, y, z in geometry.positions)
@@ -131,9 +187,10 @@ def render_geography(report, terrain, romfs, extent, field_top_left, pixels_per_
                               bytes(PALETTE[material]), MATERIAL_PRIORITY[material]):
                     contributing_triangles[material] += 1
     raster = Image.frombytes('RGB', extent, bytes(pixels))
-    coverage = dict(world_origin_xz=[ACRE_SPACING, ACRE_SPACING], world_units_per_tile=10,
+    coverage = dict(world_origin_xz=[ACRE_SPACING, ACRE_SPACING], world_units_per_tile=TILE_SIZE,
                     design_pixels_per_tile=pixels_per_tile, unique_meshes=mesh_count,
                     estimated_shore_join_tiles=joins,
+                    authored_road_tiles=road_tiles,
                     placed_meshes=instances, authored_triangles=triangles,
                     triangles_that_wrote_pixels=contributing_triangles,
                     retained_exterior_pixels={name: priorities.count(priority)

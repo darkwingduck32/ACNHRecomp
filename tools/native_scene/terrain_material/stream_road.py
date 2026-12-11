@@ -4,7 +4,7 @@ from hashlib import file_digest, sha256
 
 from ..hud_capture.minimap import read_unit_models
 from ..snapshot import Instance, Scene, write_snapshot
-from .road_assets import FAMILIES, append_roads
+from .road_assets import append_roads, road_family
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0)
 PROJECTION = (*IDENTITY, 0, 0, 0, 1)
@@ -15,7 +15,7 @@ def decode(romfs, untiler, cache, key):
         raise ValueError('invalid live road key')
     parameter = romfs / 'Bcsv/FieldLandMakingUnitModelParam.bcsv'
     name = read_unit_models(parameter.read_bytes()).get(key >> 16, '')
-    family = next((family for family in FAMILIES if name.startswith('Road'+family)), None)
+    family = road_family(name)
     if family is None:
         raise ValueError('the selected road is outside the standard path families')
     digest = sha256(b'ACNH authored road v1\0' + key.to_bytes(4, 'little'))

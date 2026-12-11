@@ -48,7 +48,7 @@ Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand.
 
 ## Live island layout
 
-The source publishes a new island layout revision when the current field grid or exterior acre IDs change. The viewer composes the minimap atlas from the current terrain tiles, exterior acre IDs, and local game assets. A frame can display only the atlas for its own revision. The shoreline worker uses the exterior acre IDs to select and place the authored shore and ocean sections. Its result can serve later revisions with the same exterior acre IDs. Both workers cache results by their layout inputs and source archive contents.
+The source publishes a new island layout revision when the current field grid or exterior acre IDs change. The viewer composes the minimap atlas from the current terrain tiles, exterior acre IDs, and local game assets. Standard paths use the selected shapes, rotations, and average albedo of the authored road surfaces. A frame can display only the atlas for its own revision. The shoreline worker uses the exterior acre IDs to select and place the authored shore and ocean sections. Its result can serve later revisions with the same exterior acre IDs. Both workers cache results by their layout inputs and source archive contents.
 
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 

@@ -3,10 +3,11 @@ import argparse
 from hashlib import file_digest, sha256
 from pathlib import Path
 
-from .hud_capture.minimap import HEIGHT, TILE_FORMAT, WIDTH, IslandLayout, Tile
+from .hud_capture.minimap import HEIGHT, TILE_FORMAT, WIDTH, IslandLayout, Tile, read_unit_models
 from .hud_capture.minimap_atlas import IDENTITY, PROJECTION, WHITE, compose_layout_atlas, layout_fingerprint
 from .shoreline.selection import SAVE_ACRE_ARRAY, decode_acre_parts, pick_shoreline_acres
 from .snapshot import Instance, Mesh, Scene, Texture, write_snapshot
+from .terrain_material.road_assets import selected_roads
 
 
 def decode_layout(source):
@@ -22,12 +23,17 @@ def decode_layout(source):
 
 def render(source, romfs, untiler, cache):
     layout = decode_layout(source)
-    digest = sha256(b'ACNH minimap v1\0' + layout_fingerprint(layout).encode('ascii'))
+    digest = sha256(b'ACNH minimap v2\0' + layout_fingerprint(layout).encode('ascii'))
     selector_path = romfs / 'Bcsv/FieldOutsideParts.bcsv'
     acres = pick_shoreline_acres(layout.outside_acres, decode_acre_parts(selector_path.read_bytes()))
-    archives = sorted({f'Model/{acre.archive}.Nin_NX_NVN.zs' for acre in acres})
-    for name in ('Bcsv/FieldLandMakingUnitModelParam.bcsv', 'Bcsv/FieldOutsideParts.bcsv',
-                 'Layout/MapMini.Nin_NX_NVN.zs', 'Layout/LMapMini.Nin_NX_NVN.zs', *archives):
+    archives = {f'Model/{acre.archive}.Nin_NX_NVN.zs' for acre in acres}
+    road_parameters = 'Bcsv/FieldLandMakingUnitModelParam.bcsv'
+    roads = selected_roads(layout.tiles, read_unit_models((romfs / road_parameters).read_bytes()))
+    if roads:
+        archives.add('Model/FldUnit.Nin_NX_NVN.zs')
+        archives.update(f'Model/FldUnitRoad{family}.Nin_NX_NVN.zs' for family in roads.values())
+    for name in (road_parameters, 'Bcsv/FieldOutsideParts.bcsv',
+                 'Layout/MapMini.Nin_NX_NVN.zs', 'Layout/LMapMini.Nin_NX_NVN.zs', *sorted(archives)):
         with (romfs / name).open('rb') as stream:
             digest.update(file_digest(stream, 'sha256').digest())
     cache.mkdir(parents=True, exist_ok=True)

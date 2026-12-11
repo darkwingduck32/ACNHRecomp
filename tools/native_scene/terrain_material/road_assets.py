@@ -14,6 +14,16 @@ from ..tree_capture.canopy import _untile_base
 FAMILIES = ('Brick', 'DarkSoil', 'FanPattern', 'Sand', 'Soil', 'Stone', 'Tile', 'Wood')
 
 
+def road_family(name):
+    return next((family for family in FAMILIES if name.startswith('Road' + family)), None)
+
+
+def selected_roads(tiles, models):
+    selectors = {(tile.road_model, tile.road_variation) for tile in tiles if tile.road_model}
+    return {selector << 16 | variation: family for selector, variation in selectors
+            if (family := road_family(models.get(selector, ''))) is not None}
+
+
 def append_roads(scene, romfs, untiler, *, selected=None):
     from PIL import Image
 
@@ -69,7 +79,7 @@ def append_roads(scene, romfs, untiler, *, selected=None):
                 raise ValueError(f'duplicate authored path selector {key:#x}')
             entries[key] = dict(mesh=len(meshes), name=name, family=family, texture=texture_names, shape=shape)
             meshes.append(Mesh(geometry.positions, geometry.indices, geometry.texcoords, texture_slot))
-    if not entries:
+    if not entries and selected is None:
         raise ValueError('no standard path models resolved')
     return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), dict(
         first_mesh=len(scene.meshes), mesh_count=len(entries), entries=entries,

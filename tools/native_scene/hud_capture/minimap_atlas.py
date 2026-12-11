@@ -74,7 +74,7 @@ def _tracks(layout, clip, pane, property):
     return track['keys']
 
 
-def _atlas(report, frame, terrain, *, geographic_romfs=None):
+def _atlas(report, frame, terrain, *, geographic_romfs=None, tiles=(), road_surfaces=None):
     from PIL import Image, ImageDraw
 
     page = report['layout']['MapMini']
@@ -113,7 +113,8 @@ def _atlas(report, frame, terrain, *, geographic_romfs=None):
 
         clip_l, clip_t = -clip_w / 2, clip_h / 2
         raster, coverage = render_geography(report, terrain, geographic_romfs, (int(clip_w), int(clip_h)),
-                                            (int(left - clip_l), int(clip_t - top)), scale)
+                                            (int(left - clip_l), int(clip_t - top)), scale,
+                                            tiles=tiles, road_surfaces=road_surfaces)
         atlas.alpha_composite(raster.convert('RGBA'),
                               (int(clip_l - relative_left), int(relative_top - clip_t)))
     # A diagnostic grid at the exact authored separator coordinates.
@@ -159,25 +160,30 @@ def add_minimap_sprite(scene, device_save, romfs, untiler, output, *, show=False
                                      show=show, geography=geography)
 
 
-def _compose_layout_atlas(report, pixels, romfs, untiler, scratch, geography):
+def _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography):
     """Compose live map pixels without a catalog, generated header or saved raster."""
     from PIL import Image
 
     terrain = Image.frombytes('RGB', (WIDTH, HEIGHT), bytes(pixels))
+    roads = None
+    if geography:
+        from .minimap_geography import load_road_surfaces
+
+        roads = load_road_surfaces(island, romfs, untiler, PROJECTION)
     return _atlas(report, _authored_frame(romfs, untiler, scratch), terrain,
-                  geographic_romfs=romfs if geography else None)
+                  geographic_romfs=romfs if geography else None, tiles=island.tiles, road_surfaces=roads)
 
 
 def compose_layout_atlas(island, romfs, untiler, scratch, *, geography=False):
     report, pixels = rasterize_layout(island, romfs)
-    return _compose_layout_atlas(report, pixels, romfs, untiler, scratch, geography)
+    return _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography)
 
 
 def add_layout_minimap_sprite(scene, island, romfs, untiler, output, *, show=False, geography=False):
     """Append the minimap for an owned island layout snapshot."""
     report, pixels = rasterize_layout(island, romfs)
     write_layout_fixture(report, pixels, output)
-    atlas, rect, coast = _compose_layout_atlas(report, pixels, romfs, untiler, output, geography)
+    atlas, rect, coast = _compose_layout_atlas(island, report, pixels, romfs, untiler, output, geography)
     atlas.save(output / 'minimap-atlas.png')
     fingerprint = layout_fingerprint(island)
     slot = len(scene.textures)
@@ -201,7 +207,9 @@ def add_layout_minimap_sprite(scene, island, romfs, untiler, output, *, show=Fal
         coverage['missing'].append('authored shoreline')
     else:
         coverage['geography'] = coast
-        coverage['exact'].append('saved exterior placement and authored solid shoreline triangles')
+        coverage['exact'].extend(('saved exterior placement and authored solid shoreline triangles',
+                                  'standard path footprints and rotation'))
+        coverage['preview'].append('mean authored path albedo')
         coverage['preview'].extend(('flat shoreline, ocean and channel colors',
                                     'three-tile terrain join at the measured inward grass seam'))
         coverage['missing'].extend(('translucent shoreline materials', 'stock terrain compositor'))

@@ -134,6 +134,49 @@ inline std::optional<size_t> cell_at(float x, float z, float center) {
     return size_t(col) * height + row;
 }
 
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+struct GroundDesignCache {
+    native_field_grid::GroundDesigns observed{}, placed{};
+    std::vector<size_t> cells;
+    bool loaded{};
+
+    bool update(U frame) {
+        if (!native_field_grid::read_ground_designs(frame, observed)) return false;
+        if (loaded && placed == observed) return true;
+        placed = observed;
+        loaded = true;
+        cells.clear();
+        for (size_t i = 0; i < placed.size(); ++i)
+            if (placed[i] < native_design_source::basic_slots) cells.push_back(i);
+        return true;
+    }
+};
+
+inline size_t append_ground_designs(U frame, const Cache& terrain, const Land& transitioning,
+                                    std::vector<NativeSceneLiveInstance>& instances) {
+    if (!native_furniture_source::enabled()) return 0;
+    thread_local GroundDesignCache layout;
+    if (!layout.update(frame)) return 0;
+    std::array<std::optional<uint32_t>, native_design_source::basic_slots> meshes{};
+    std::bitset<native_design_source::basic_slots> resolved;
+    const auto before = instances.size();
+    for (const auto i : layout.cells) {
+        if (!terrain.decoded_land[i] || transitioning[i]) continue;
+        const auto slot = layout.placed[i];
+        if (!resolved[slot]) {
+            meshes[slot] = native_design_source::ground_reference(slot);
+            resolved.set(slot);
+        }
+        if (!meshes[slot]) continue;
+        if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) break;
+        const auto& transform = terrain.cells[i].transform;
+        instances.push_back({*meshes[slot], {1, 1, 1, 1},
+            {1, 0, 0, transform[3], 0, 1, 0, transform[7] + 2 * path_lift, 0, 0, 1, transform[11]}});
+    }
+    return instances.size() - before;
+}
+#endif
+
 #ifdef NX_LIVE_FENCE_CATALOG
 inline bool fences_enabled() {
     static const bool enabled = [] {
@@ -245,7 +288,7 @@ inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSce
 #endif
 
 struct Result {
-    size_t covered{}, added{}, water{}, roads{}, transitioning{}, fences{};
+    size_t covered{}, added{}, water{}, roads{}, transitioning{}, fences{}, ground_designs{};
 };
 
 inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh,
@@ -319,6 +362,9 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
         instances.push_back(road.instance);
         ++result.roads;
     }
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    result.ground_designs = append_ground_designs(frame, cache, transitioning, instances);
+#endif
 #ifdef NX_LIVE_FENCE_CATALOG
     if (foliage && fences_enabled()) result.fences = append_fences(frame, cache, instances, *foliage);
 #endif

@@ -123,6 +123,8 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROO
         install_design_hook('code_449.cpp', '01496728', 'native_design_source::observe_completed', checkout)
     install_design_hook('code_450.cpp', '014A2270', 'native_design_source::observe_scaled', lambda body: insert(
         body, '// bl #0x14a4250', '    native_design_source::observe_scaled(x20, x19);', after=True))
+    install_design_hook('code_450.cpp', '014A1D30', 'native_design_source::observe_ground_pixels', lambda body: insert(
+        body, 'L_14A2180:;', '    native_design_source::observe_ground_pixels(x22);', after=True))
     mappings.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
     rebuild_file.write_text(json.dumps(sorted(rebuild), indent=2)+'\n', encoding='utf-8')
 

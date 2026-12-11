@@ -76,6 +76,8 @@ Use `--stream-terrain` to generate a bootstrap with lightweight terrain identifi
 
 For standard Island Designer paths, omit `--roads` from the bootstrap and launch with `--live-roads`. The native scene uses the model selector, variation, rotation and elevation of each evaluated land cell. Only path variants present in those cells are requested.
 
+Basic Custom Designs displayed on the ground use a separate layer in the live island layout. With the live field grid and on-demand assets enabled, the source pairs each placed tile with the game's 32×32 palette-expanded design. The viewer loads the authored ground mesh from `FldUnitRoadMyDesign` and uses the design's alpha to show the surface underneath.
+
 ## Room, facility, and outdoor models
 
 Use `--stream-rooms` and omit `--room-from` to load house interiors as you visit them. Launch with `--asset-untiler`. The source sends the evaluated shell shapes and the flooring, wallpaper, stair, curtain, and trim textures bound to each surface. The viewer reads the original archives, applies the evaluated curtain bones, and keeps the camera-facing wall cutaway. Furniture in these rooms uses the same on-demand path as before.

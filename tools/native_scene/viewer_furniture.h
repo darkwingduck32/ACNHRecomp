@@ -184,6 +184,7 @@ private:
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
             if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
+                asset.kind == asset_channel::Kind::ground_design ||
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::hair ||
@@ -292,11 +293,12 @@ private:
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
         const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
         const bool easel = asset.kind == asset_channel::Kind::design_easel;
+        const bool ground_design = asset.kind == asset_channel::Kind::ground_design;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt || island_flag || easel) {
+        if (custom_shirt || island_flag || easel || ground_design) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -306,6 +308,7 @@ private:
             path(L"--design", cleanup.sources);
         }
         if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
+        if (ground_design) command += L" --ground-design";
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);

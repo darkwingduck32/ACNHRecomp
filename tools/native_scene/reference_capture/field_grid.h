@@ -27,6 +27,7 @@ static_assert(sizeof(Tile) == 14);
 using Tiles = std::array<Tile, cell_count>;
 using Acres = std::array<uint16_t, 9 * 8>;
 using Land = std::bitset<cell_count>;
+using GroundDesigns = std::array<uint16_t, cell_count>;
 
 struct FieldItem {
     uint16_t id;
@@ -146,6 +147,16 @@ inline bool read_items(U id, FieldItems& items) {
     const auto grid = current_grid(id);
     return grid && grid->data >= land_map_offset && data_pointer(grid->accessor, grid->base) == grid->data &&
            read_metadata(items.data(), grid->data - land_map_offset + item_offset, sizeof(items)) &&
+           data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
+}
+
+inline bool read_ground_designs(U id, GroundDesigns& designs) {
+    // This column-major save layer spans nine acres east to west and six
+    // north to south. The terrain grid starts one acre in from its west edge.
+    constexpr U design_offset = 0x32fb48 + 16 * height * sizeof(uint16_t);
+    const auto grid = current_grid(id);
+    return grid && data_pointer(grid->accessor, grid->base) == grid->data &&
+           read_metadata(designs.data(), grid->data + (design_offset - land_map_offset), sizeof(designs)) &&
            data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
 }
 

@@ -19,26 +19,39 @@ struct CompletedDesign {
 inline std::mutex designs_lock;
 inline std::map<Texture, CompletedDesign> completed;
 inline uint64_t sequence{};
+inline constexpr size_t basic_slots = 100;
+
+struct GroundDesign {
+    Pixels pixels;
+    std::optional<uint32_t> mesh;
+};
+inline std::array<std::optional<GroundDesign>, basic_slots> ground_designs;
+
+inline std::optional<Pixels> read_pixels(uint64_t job) {
+    if (nx::ld<uint32_t>(job + 0x4038) != native_scene::design_channel::side ||
+        nx::ld<uint32_t>(job + 0x403c) != native_scene::design_channel::side) return {};
+    Pixels pixels;
+    SIZE_T copied{};
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(job + 0x10),
+                           pixels.data(), pixels.size(), &copied) || copied != pixels.size()) return {};
+    return pixels;
+}
 
 inline void save_design(uint64_t job, uint64_t resource, bool scaled) {
-    if (nx::ld<uint32_t>(job + 0x4038) != native_scene::design_channel::side ||
-        nx::ld<uint32_t>(job + 0x403c) != native_scene::design_channel::side) return;
+    // The checkout clears the linear palette-expanded pixels after returning the texture resource.
+    const auto pixels = read_pixels(job);
+    if (!pixels) return;
     const auto descriptor = nx::ld<uint64_t>(resource + 0x380);
     if (!descriptor) return;
     const Texture texture{nx::ld<uint64_t>(descriptor + 0x88), scaled ? 0 : nx::ld<uint64_t>(descriptor + 0x90)};
     if (!texture[0] || (!scaled && !texture[1])) return;
 
-    // The checkout clears the linear palette-expanded pixels after returning the texture resource.
-    Pixels pixels;
-    SIZE_T copied{};
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(job + 0x10),
-                           pixels.data(), pixels.size(), &copied) || copied != pixels.size()) return;
     std::lock_guard guard(designs_lock);
     if (completed.size() >= native_scene::asset_channel::capacity && !completed.contains(texture)) {
         const auto oldest = std::ranges::min_element(completed, {}, [](const auto& entry) { return entry.second.order; });
         completed.erase(oldest);
     }
-    completed.insert_or_assign(texture, CompletedDesign{pixels, 0, ++sequence, scaled ? descriptor : 0});
+    completed.insert_or_assign(texture, CompletedDesign{*pixels, 0, ++sequence, scaled ? descriptor : 0});
 }
 
 inline void observe_completed(uint64_t job, uint64_t resource) {
@@ -51,6 +64,42 @@ inline void observe_completed(uint64_t job, uint64_t resource) {
 inline void observe_scaled(uint64_t job, uint64_t resource) {
     if (!resource || !native_furniture_source::enabled() || nx::ld<uint32_t>(job + 0x4040) != 1) return;
     save_design(job, resource, true);
+}
+
+inline void observe_ground_pixels(uint64_t job) {
+    if (!native_furniture_source::enabled() || nx::ld<uint32_t>(job + 0x4040) != 1) return;
+    const auto slot = nx::ld<uint16_t>(job + 0x4018);
+    if (slot >= ground_designs.size()) return;
+    const auto pixels = read_pixels(job);
+    if (!pixels) return;
+    std::lock_guard guard(designs_lock);
+    auto& design = ground_designs[slot];
+    if (!design || design->pixels != *pixels) design = GroundDesign{*pixels, {}};
+}
+
+// Both callers hold the design and registry locks.
+inline uint64_t publish(const Pixels& pixels) {
+    static native_scene::design_channel::Publisher publisher(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"));
+    return publisher.publish(pixels);
+}
+
+inline std::optional<uint32_t> ground_reference(uint16_t slot) {
+    using namespace native_scene::asset_channel;
+    if (slot >= ground_designs.size()) return {};
+    std::scoped_lock guard(designs_lock, native_furniture_source::lock);
+    auto& design = ground_designs[slot];
+    if (!design) return {};
+    if (design->mesh) return design->mesh;
+    const auto digest = publish(design->pixels);
+    if (!digest) return {};
+    Asset request;
+    Asset::assign(request.archive, ground_design_archive);
+    Asset::assign(request.model, ground_design_model);
+    request.bone_count = 1;
+    request.kind = Kind::ground_design;
+    request.body_digest = digest;
+    design->mesh = native_furniture_source::enroll(request);
+    return design->mesh;
 }
 
 inline std::optional<uint32_t> reference(const Texture& texture, native_scene::asset_channel::Asset request) {
@@ -71,8 +120,7 @@ inline std::optional<uint32_t> reference(const Texture& texture, native_scene::a
             return {};
     }
     if (!design.published) {
-        static native_scene::design_channel::Publisher publisher(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"));
-        design.published = publisher.publish(design.pixels);
+        design.published = publish(design.pixels);
         if (!design.published) return {};
     }
     design.order = ++sequence;

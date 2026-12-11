@@ -25,6 +25,7 @@ from .player_capture.stream_socks import decode as decode_socks
 from .player_capture.stream_face import decode_skin
 from .snapshot import Instance, Scene, Texture, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
+from .terrain_material.stream_road import decode_design as decode_ground_design
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
@@ -374,6 +375,7 @@ def main():
     parser.add_argument('--item', type=int)
     parser.add_argument('--design', type=Path)
     parser.add_argument('--design-shapes', type=int)
+    parser.add_argument('--ground-design', action='store_true')
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
@@ -399,7 +401,11 @@ def main():
         if args.design is not None:
             with args.design.open('rb') as image:
                 design = image.read(DESIGN_SIZE**2 * 4 + 1)
-        if design is not None and args.design_shapes is not None:
+        if args.ground_design:
+            if design is None:
+                raise ValueError('expected live ground design pixels')
+            scene_path = decode_ground_design(args.romfs, args.cache, args.archive, args.model, args.bones, design)
+        elif design is not None and args.design_shapes is not None:
             scene_path = decode_design_easel(args.romfs, args.untiler, args.cache, args.archive, args.model,
                                              args.bones, args.design_shapes, design)
         elif design is not None and args.item is None:

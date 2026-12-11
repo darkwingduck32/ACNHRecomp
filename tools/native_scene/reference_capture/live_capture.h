@@ -1353,6 +1353,9 @@ struct FramePublication {
         if (field.roads && status == NATIVE_SCENE_LIVE_OK)
             std::fprintf(stderr, "native scene live paths: frame %llu instances %zu\n",
                          static_cast<unsigned long long>(frame_id), field.roads);
+        if (field.ground_designs && status == NATIVE_SCENE_LIVE_OK)
+            std::fprintf(stderr, "native scene live ground designs: frame %llu instances %zu\n",
+                         static_cast<unsigned long long>(frame_id), field.ground_designs);
 #endif
         std::fprintf(stderr, "native scene live: frame %llu instances %zu status %d "
                      "producer_calls %u producer_ms %.3f camera_calls %u camera_ms %.3f "

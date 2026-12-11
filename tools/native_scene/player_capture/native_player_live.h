@@ -548,6 +548,7 @@ inline void append_socks(U frame, U base, const Pose& body, uint8_t skin,
 struct HairPose {
     EquipmentPose equipment;
     std::array<float, 4> color{};
+    std::optional<std::array<std::array<float, 4>, 2>> scalp_colors;
     uint32_t coverage{};
     bool operator==(const HairPose&) const = default;
 };
@@ -559,7 +560,8 @@ struct HairFrame {
 
 inline std::array<HairFrame, 3> hair_frames;
 
-inline bool hair_parameter(U model, U selector, std::string_view expected, std::array<float, 4>& result) {
+inline bool hair_parameter(U model, U selector, std::string_view material_name, std::string_view expected,
+                           std::array<float, 4>& result) {
     using native_face_binding_probe::header_name;
     using native_face_binding_probe::name;
     const auto material_index = uint16_t(selector >> 16), parameter_index = uint16_t(selector >> 32);
@@ -567,12 +569,27 @@ inline bool hair_parameter(U model, U selector, std::string_view expected, std::
     const U material = value_at<U>(model, 0x120) + U(material_index) * 0x80;
     U header = 0;
     std::array<char, 32> label{};
-    if (!header_name(label, material, header) || std::string_view(label.data()) != "mHair") return false;
+    if (!header_name(label, material, header) || std::string_view(label.data()) != material_name) return false;
     const U dictionary = value_at<U>(header, 0x58);
     if (parameter_index >= value_at<uint32_t>(dictionary, 4) ||
         !name(label, value_at<U>(dictionary, 32 + U(parameter_index) * 16)) ||
         std::string_view(label.data()) != expected) return false;
     return material_vector(material, header, parameter_index, result);
+}
+
+inline bool valid_hair_color(const std::array<float, 4>& color) {
+    return color[3] == 1 && std::ranges::all_of(color, [](float value) { return value >= 0 && value <= 1; });
+}
+
+inline std::optional<uint32_t> hair_coverage(U model, U selector, std::string_view material) {
+    std::array<float, 4> mask{};
+    if (!hair_parameter(model, selector, material, "material_normal_scale_mask", mask)) return {};
+    uint32_t bits = 0;
+    for (size_t i = 0; i < mask.size(); ++i) {
+        if (mask[i] != 0 && mask[i] != 1) return {};
+        if (mask[i] == 1) bits |= 1u << i;
+    }
+    return bits;
 }
 
 inline void observe_hair_root(U frame, U component, U body, U assembly, U base) {
@@ -586,10 +603,12 @@ inline void observe_hair_root(U frame, U component, U body, U assembly, U base) 
         value_at<U>(component, 0x1150) != assembly) return;
 
     const U slots = value_at<U>(component, 0x1180);
-    const U color = value_at<U>(slots), coverage = value_at<U>(slots, 5 * sizeof(U));
-    const uint16_t leaf = static_cast<uint16_t>(color);
+    if (!slots) return;
+    const U color = value_at<U>(slots), scalp = value_at<U>(slots, 2 * sizeof(U));
+    const auto hair_leaf = static_cast<uint16_t>(color), scalp_leaf = static_cast<uint16_t>(scalp);
     const auto count = value_at<int32_t>(assembly, 0x30);
-    if (leaf != static_cast<uint16_t>(coverage) || count <= leaf || count > 32) return;
+    const auto leaf = hair_leaf < count ? hair_leaf : scalp_leaf;
+    if (count <= leaf || count > 32) return;
     const U model = value_at<U>(value_at<U>(value_at<U>(assembly, 0x38), U(leaf) * sizeof(U)));
     const auto model_label = model_name(model);
     if (!model_label.view().starts_with("PlayerHair")) return;
@@ -597,15 +616,23 @@ inline void observe_hair_root(U frame, U component, U body, U assembly, U base) 
     fresh.equipment.frame = frame;
     fresh.equipment.model = model;
     fresh.equipment.owner = {resident, actor, component, body, assembly, handle, equipped};
-    std::array<float, 4> mask{};
-    if (!hair_parameter(model, color, "const_color0", fresh.color) ||
-        !hair_parameter(model, coverage, "material_normal_scale_mask", mask) ||
-        !std::ranges::all_of(fresh.color, [](float value) { return value >= 0 && value <= 1; }) ||
-        fresh.color[3] != 1 || !read_equipment_bones(fresh.equipment, model)) return;
-    for (size_t i = 0; i < mask.size(); ++i) {
-        if (mask[i] != 0 && mask[i] != 1) return;
-        if (mask[i] == 1) fresh.coverage |= 1u << i;
+    if (hair_leaf == leaf && hair_parameter(model, color, "mHair", "const_color0", fresh.color)) {
+        const U selector = value_at<U>(slots, 5 * sizeof(U));
+        const auto coverage = hair_coverage(model, selector, "mHair");
+        if (static_cast<uint16_t>(selector) != leaf || !valid_hair_color(fresh.color) || !coverage) return;
+        fresh.coverage = *coverage;
     }
+    std::array<std::array<float, 4>, 2> scalp_colors{};
+    if (scalp_leaf == leaf && hair_parameter(model, scalp, "mHairSkin", "const_color0", scalp_colors[0])) {
+        const U secondary = value_at<U>(slots, 4 * sizeof(U)), selector = value_at<U>(slots, 6 * sizeof(U));
+        const auto coverage = hair_coverage(model, selector, "mHairSkin");
+        if (static_cast<uint16_t>(secondary) != leaf || static_cast<uint16_t>(selector) != leaf || !coverage ||
+            !hair_parameter(model, secondary, "mHairSkin", "const_color2", scalp_colors[1]) ||
+            !std::ranges::all_of(scalp_colors, valid_hair_color)) return;
+        fresh.scalp_colors = scalp_colors;
+        fresh.coverage |= *coverage << 4;
+    }
+    if (!fresh.coverage || !read_equipment_bones(fresh.equipment, model)) return;
     if (native_capture::frame() != frame || equipment_handle(player, hair_slot) != equipped) return;
     std::lock_guard guard(poses_lock);
     auto& lane = hair_frames[frame % hair_frames.size()];
@@ -625,7 +652,7 @@ inline void append_hair(U frame, U base, const Owner& resident, std::vector<Nati
         std::lock_guard guard(poses_lock);
         lane = hair_frames[frame % hair_frames.size()];
     }
-    const auto& [pose, color, coverage] = lane.pose;
+    const auto& [pose, color, scalp_colors, coverage] = lane.pose;
     if (pose.frame != frame || lane.conflict == frame || !coverage || pose.count > UINT32_MAX - bones.size() ||
         pose.owner.resident != resident.resident || pose.owner.resident_handle != resident.resident_handle) return;
     const auto [table, current, handle] = resident_zero(base);
@@ -634,7 +661,7 @@ inline void append_hair(U frame, U base, const Owner& resident, std::vector<Nati
         live_actor(table, pose.owner.actor_handle) != pose.owner.actor) return;
     const auto name = model_name(pose.model);
     if (select_model(pose.owner.assembly, name.view()) != pose.model) return;
-    const auto reference = native_furniture_source::hair_reference(name.view(), pose.count, coverage, color);
+    const auto reference = native_furniture_source::hair_reference(name.view(), pose.count, coverage, color, scalp_colors);
     if (!reference) return;
     NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
     std::ranges::copy(identity, instance.model);

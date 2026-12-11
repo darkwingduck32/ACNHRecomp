@@ -166,14 +166,14 @@ inline std::optional<uint32_t> room_surface_reference(std::string_view model, ui
     return enroll(request);
 }
 
-inline void encode_base_color(Asset& request, const std::array<float, 4>& color) {
+inline void encode_base_color(char* field, const std::array<float, 4>& color) {
     // Preserve the live linear RGB values in the registry without a text-to-float round trip.
     constexpr std::string_view hex{"0123456789abcdef"};
     for (size_t channel = 0; channel < 3; ++channel) {
         uint32_t bits;
         std::memcpy(&bits, &color[channel], sizeof(bits));
         for (unsigned digit = 0; digit != 8; ++digit)
-            request.body[8 * channel + digit] = hex[(bits >> (28 - 4 * digit)) & 15];
+            field[8 * channel + digit] = hex[(bits >> (28 - 4 * digit)) & 15];
     }
 }
 
@@ -186,7 +186,7 @@ inline std::optional<uint32_t> equipped_reference(native_scene::asset_channel::K
     request.kind = kind;
     request.item_id = item_id;
     request.bone_count = bones;
-    if (color) encode_base_color(request, *color);
+    if (color) encode_base_color(request.body.data(), *color);
     std::lock_guard guard(lock);
     return enroll(request);
 }
@@ -207,11 +207,16 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
 }
 
 inline std::optional<uint32_t> hair_reference(std::string_view model, uint32_t bones, uint32_t coverage,
-                                              const std::array<float, 4>& color) {
+                                              const std::array<float, 4>& color,
+                                              const std::optional<std::array<std::array<float, 4>, 2>>& scalp_colors) {
     if (!enabled()) return {};
     Asset request;
     if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
-    encode_base_color(request, color);
+    encode_base_color(request.body.data(), color);
+    if (scalp_colors) {
+        encode_base_color(request.fabric.data(), (*scalp_colors)[0]);
+        encode_base_color(request.fabric.data() + 24, (*scalp_colors)[1]);
+    }
     request.kind = native_scene::asset_channel::Kind::hair;
     request.bone_count = bones;
     request.item_id = coverage;

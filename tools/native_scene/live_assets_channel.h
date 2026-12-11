@@ -163,9 +163,10 @@ struct Asset {
                                      name(archive) == name(model) && room_shell_model(name(model)) &&
                                      (!body.front() || name(body).starts_with("RoomTex")) &&
                                      !fabric.front() && !body_digest && !fabric_digest) ||
-                                    (kind == Kind::hair && item_id && item_id <= 15 && bone_count <= 46 &&
+                                    (kind == Kind::hair && item_id && item_id <= 255 && bone_count <= 46 &&
                                      name(archive) == name(model) && name(model).starts_with("PlayerHair") &&
-                                     name(body).size() == 24 && !fabric.front() && !body_digest && !fabric_digest) ||
+                                     name(body).size() == 24 && !body_digest && !fabric_digest &&
+                                     (name(fabric).size() == 48 || (!fabric.front() && item_id <= 15))) ||
                                     (kind == Kind::road && item_id && bone_count == 1 &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::house && item_id < bone_count && bone_count <= 3 &&

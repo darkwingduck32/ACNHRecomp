@@ -278,7 +278,8 @@ def main():
                                      args.body_digest, args.fabric_digest)
         elif args.hair is not None:
             scene_path, bindings, attachment = decode_hair(args.romfs, args.untiler, args.cache,
-                                                          args.model, args.bones, args.hair, args.body)
+                                                          args.model, args.bones, args.hair, args.body,
+                                                          '' if args.fabric == '-' else args.fabric)
             if bindings is not None:
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.socks is not None:

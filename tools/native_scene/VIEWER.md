@@ -42,7 +42,7 @@ Headwear uses the equipped model's evaluated bone transforms. The native passes 
 
 The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.
 
-The live hair slot reports the evaluated hair model, bone transforms, base color and hat coverage mask. The worker loads the matching hairstyle from the game archives. The viewer interpolates its authored vertex coverage on the animated mesh and applies the same front-face cutout in color and shadows. Styles with a separate scalp material still need support.
+The live hair slot reports the evaluated hair model, bone transforms, base color and hat coverage for each material. The worker loads the matching hairstyle from the game archives. Scalp materials use their own live hair and skin tints and the authored color blend. The viewer interpolates vertex coverage on the animated mesh and applies the same front-face cutout in color and shadows.
 
 Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers. Use `--asset-untiler` when launching this profile.
 

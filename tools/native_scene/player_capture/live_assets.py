@@ -18,7 +18,7 @@ from ..reference_capture.live_assets import (base_ground_slot, catalog_fingerpri
                                              with_terrain_albedo)
 from ..reference_capture.overlay import ROOT
 from ..shoreline.selection import append_shoreline, outside_fingerprint
-from ..snapshot import write_snapshot
+from ..snapshot import Mesh, write_snapshot
 from ..terrain_material import add_certified_grass_assets, add_grass_assets, certified_grass_slots
 from ..terrain_material.assets import add_grass_edge_assets, add_grass_normal
 from ..terrain_material.road_assets import append_roads
@@ -52,13 +52,13 @@ def write_bindings(header, index, bindings):
     return name
 
 
-def player_assets(capture, romfs, untiler, *, skin_base=False, stream_clothing=False):
+def player_assets(capture, romfs, untiler, *, skin_base=False, stream_clothing=False, stream_skin=False):
     """Build four verified authored meshes and their exact pose from one frame."""
     palette = []
     mesh, instance, maps, report = load_player_body(
-        capture, romfs, untiler=untiler, bone_palette=palette, skin_base=skin_base,
+        capture, romfs, untiler=None if stream_skin else untiler, bone_palette=palette, skin_base=skin_base,
     )
-    body = (mesh, instance, maps[0], report)
+    body = (mesh, instance, maps[0] if maps else None, report)
     if stream_clothing:
         return (body,), tuple(palette)
     parts = (
@@ -88,8 +88,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              waterfalls=False, field_from=None, field_open_log=None, roads=False, equipment_from=(), held_tools=(),
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
              expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False, stream_faces=False, stream_terrain=False, stream_world=False):
-    if stream_faces and (not skin_base or mouth_from is not None or eye_from is not None or expression_families):
-        raise ValueError('streamed expressions use live bindings and require the resident skin profile')
+    if stream_faces and (mouth_from is not None or eye_from is not None or expression_families):
+        raise ValueError('choose --stream-faces or a recorded expression profile')
     if stream_clothing and equipment_from:
         raise ValueError('streamed clothing uses the live equipment item instead of recorded outfit variants')
     if (mouth_from is not None or eye_from is not None) and not skin_base:
@@ -130,7 +130,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
             ('PlayerBottomsPantsNormal', 'Body__mBottoms', 0x49849C8, 0xBDF0, 4186, (15, 13, 0),
              equipment['bottoms'].assembly.parts[0]),
         )
-    parts, palette = player_assets(capture, romfs, untiler, skin_base=skin_base, stream_clothing=stream_clothing)
+    parts, palette = player_assets(capture, romfs, untiler, skin_base=skin_base and not stream_faces,
+                                   stream_clothing=stream_clothing, stream_skin=stream_faces)
     catalog = terrain_catalog(romfs, river_bed=river_bed, field_grass=field_grass, waterfalls=waterfalls)
     terrain = catalog_snapshot(catalog)
     if terrain_albedo:
@@ -156,8 +157,12 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
             bindings = tuple(zip(remap, inverses, strict=True))
         bind_ref = write_bindings(header, i, bindings)
         entries.append(f'    {{{json.dumps(model)}, {actor:#x}, {slot:#x}, {item_id}, {layout[0]}, {bind_ref}}},')
-        meshes.append(replace(mesh, texture=len(textures)))
-        textures.append(texture)
+        if i == 0 and stream_faces:
+            # Reserve the resident slot used by the catalog's actor indices.
+            meshes.append(Mesh(((0, 0, 0),) * 3, (0, 1, 2)))
+        else:
+            meshes.append(replace(mesh, texture=len(textures)))
+            textures.append(texture)
 
     variants = []
     enrolled = {(name, actor, slot, (item, 0)) for name, _, actor, slot, item, _, _ in specs}
@@ -196,14 +201,15 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         textures.append(tool.texture)
     header.extend(('inline constexpr PartSpec actor_parts[] = {', *entries, '};'))
     skin_metadata = {}
-    if skin_base:
+    if skin_base and not stream_faces:
         body_report = parts[0][3]
         skin_metadata = {key: body_report[key] for key in ('skin_base', 'skin_selector', 'skin_const_color0')}
         header.append(f'#define NX_PLAYER_CATALOG_SKIN_SELECTOR {skin_metadata["skin_selector"]}')
     face_metadata = {}
     if stream_faces:
         header.append('#define NX_PLAYER_CATALOG_STREAM_FACES 1')
-        face_metadata['stream_faces'] = True
+        header.append('#define NX_PLAYER_CATALOG_STREAM_SKIN 1')
+        face_metadata.update(stream_faces=True, stream_skin=True)
     for role, raw_face, face_frame, loader, define in (
         ('mouth', mouth_from, None, load_mouth_base, cpp_mouth_profile),
         ('eye', eye_from, eye_frame, load_eye_base, cpp_eye_profile),
@@ -431,7 +437,7 @@ def main():
                         help='Include a held tool body by its authored item ID')
     parser.add_argument('--stream-world-models', action='store_true', help='Load room, facility and field models during play')
     parser.add_argument('--stream-terrain', action='store_true', help='Load authored ground geometry from the game during play')
-    parser.add_argument('--stream-faces', action='store_true', help='Load the live resident eye and mouth expressions')
+    parser.add_argument('--stream-faces', action='store_true', help='Load resident skin and live eye and mouth expressions on demand')
     parser.add_argument('--stream-clothing', action='store_true', help='Load worn meshes during play')
     parser.add_argument('--standard-held-tools', action='store_true',
                         help='Include common fishing, gathering and traversal tools')

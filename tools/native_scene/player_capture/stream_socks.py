@@ -3,10 +3,8 @@ from dataclasses import replace
 from hashlib import file_digest, sha256
 
 from ..albedo import load_albedo
-from ..bfres_geometry import _Bfres, _resource_member
-from ..snapshot import Instance, Mesh, Scene, SkinInfluence, write_snapshot
 from ..terrain_material.ground import linear_to_srgb, srgb_to_linear
-from .body import _IDENTITY, _read_smooth_mesh
+from .body import write_resident_section
 from .face import authored_skin_channels
 from .item_asset import item_asset_name
 from .skin_base import bake_skin_base
@@ -53,13 +51,6 @@ def decode(romfs, untiler, cache, selectors):
     channels = authored_skin_channels(romfs, skin)
     bare = bake_skin_base(load_albedo(body, 'mSocks_AlbOry', untiler), (channels[8], channels[7], channels[6], 1))
     texture = sock_albedo(bare, load_albedo(archive, 'mSocks_Alb', untiler)) if archive else bare
-    bfres = _Bfres(_resource_member(body, 'output.bfres'))
-    geometry, indices, weights, remap, _ = _read_smooth_mesh(bfres, 'PlayerBody', 'Body__mSocks', (46, 30, 1))
-    influences = tuple(SkinInfluence(tuple(joint if joint < len(remap) else 0 for joint in joints), tuple(values))
-                       for joints, values in zip(indices, weights, strict=True))
-    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0, skin=influences, joint_count=len(remap))
-    instance = Instance(0, (1, 1, 1, 1), _IDENTITY, 0)
-    write_snapshot(path, Scene(1, 1, (*_IDENTITY, 0, 0, 0, 1), (mesh,), (instance,), (texture,),
-                               bone_palette=(_IDENTITY,) * len(remap)))
+    write_resident_section(path, body, 'mSocks', texture)
     print(f'live socks decoded item={item} archive={resource or "PlayerBody"}', flush=True)
     return path

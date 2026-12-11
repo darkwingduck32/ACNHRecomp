@@ -17,6 +17,7 @@ from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .player_capture.stream_hair import decode as decode_hair
 from .player_capture.stream_socks import decode as decode_socks
+from .player_capture.stream_face import decode_skin
 from .snapshot import Instance, Scene, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
 
@@ -204,6 +205,7 @@ def main():
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
+    parser.add_argument('--skin', type=int)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
     parser.add_argument('--field', action='store_true')
@@ -230,6 +232,8 @@ def main():
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.socks is not None:
             scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
+        elif args.skin is not None:
+            scene_path = decode_skin(args.romfs, args.untiler, args.cache, args.skin)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
                                           args.item, '' if args.body == '-' else args.body)

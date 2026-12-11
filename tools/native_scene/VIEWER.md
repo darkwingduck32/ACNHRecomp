@@ -44,6 +44,8 @@ The resident's leg mesh shares the body skeleton. The worker resolves the active
 
 The live hair slot reports the evaluated hair model, bone transforms, base color and hat coverage mask. The worker loads the matching hairstyle from the game archives. The viewer interpolates its authored vertex coverage on the animated mesh and applies the same front-face cutout in color and shadows. Styles with a separate scalp material still need support.
 
+Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers. Use `--asset-untiler` when launching this profile.
+
 ## Live island layout
 
 The source publishes a new island layout revision when the evaluated field grid or exterior acre IDs change. The viewer composes the minimap atlas from that revision and the local game assets on its worker, then caches it by layout and source contents. A frame can display only the atlas for its own revision. The shoreline decoder receives the exterior acre IDs. A shoreline that finishes decoding after an inland edit can load for the newer revision when those acre IDs still match.
@@ -55,8 +57,6 @@ python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclu
 ```
 
 On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
-
-Use `--stream-faces` with the resident skin profile to leave eye and mouth meshes out of the bootstrap. The source sends the active albedo and Mix fingerprints with skin and iris selectors. The worker matches the pair against the authored facial archive. The new expression uses the resident body's palette from that same scene frame.
 
 To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore.
 

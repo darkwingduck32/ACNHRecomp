@@ -5,7 +5,7 @@ from struct import Struct
 
 from ..albedo import load_albedo
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
-from ..snapshot import Instance, Mesh
+from ..snapshot import Instance, Mesh, Scene, SkinInfluence, write_snapshot
 from .selection import select_player
 
 
@@ -93,6 +93,18 @@ def read_smooth_section(asset, model_name, name, world_bones, layout):
     return geometry, skin_positions(geometry.positions, indices, weights, remap, inverse, world_bones)
 
 
+def write_resident_section(path, archive, material, texture):
+    """Cache a PlayerBody section that uses the resident's composed live palette."""
+    asset = _Bfres(_resource_member(archive, 'output.bfres'))
+    geometry, indices, weights, remap, _ = _read_smooth_mesh(asset, 'PlayerBody', 'Body__' + material, (46, 30, 1))
+    influences = tuple(SkinInfluence(tuple(joint if joint < len(remap) else 0 for joint in joints), tuple(values))
+                       for joints, values in zip(indices, weights, strict=True))
+    mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0, skin=influences, joint_count=len(remap))
+    instance = Instance(0, (1, 1, 1, 1), _IDENTITY, 0)
+    write_snapshot(path, Scene(1, 1, (*_IDENTITY, 0, 0, 0, 1), (mesh,), (instance,), (texture,),
+                               bone_palette=(_IDENTITY,) * len(remap)))
+
+
 def _smooth_part(asset, model_name, name, world_bones, layout, *, textured, bone_palette,
                  alpha_cutoff=None, rgba=(1, 1, 1, 1)):
     if bone_palette is None:
@@ -101,8 +113,6 @@ def _smooth_part(asset, model_name, name, world_bones, layout, *, textured, bone
                 Mesh(positions, geometry.indices, geometry.texcoords if textured else (),
                      0 if textured else None, alpha_cutoff),
                 Instance(0, rgba, _IDENTITY))
-
-    from ..snapshot import SkinInfluence
 
     geometry, indices, weights, remap, inverse = _read_smooth_source(
         asset, model_name, name, world_bones, layout,

@@ -5,17 +5,37 @@ import re
 from tools.maxwell.bntx import find_textures
 
 from ..albedo import load_albedo
-from ..bfres_geometry import _Bfres, _resource_member
-from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snapshot
-from .body import _IDENTITY, _read_smooth_mesh
+from ..snapshot import Texture
+from .body import write_resident_section
 from .cap import load_bc7_albedo
 from .expression import _EYE, _MOUTH, _matching_textures
 from .eye_base import authored_iris_rgb, bake_eye_texture
 from .face import authored_skin_channels
 from .face_variants import authored_pairs
 from .mouth_base import bake_mouth_texture
+from .skin_base import bake_skin_base
 
-PROJECTION = (*_IDENTITY, 0, 0, 0, 1)
+
+def decode_skin(romfs, untiler, cache, selector):
+    if not 0 <= selector <= 0xff:
+        raise ValueError('invalid resident skin selector')
+    body = romfs / 'Model/PlayerBody.Nin_NX_NVN.zs'
+    presets = romfs / 'Bcsv/CharaMakeSkinColorParam.bcsv'
+    key = sha256(b'ACNH resident skin v1\0' + bytes((selector,)))
+    for source in (body, presets):
+        with source.open('rb') as stream:
+            key.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (key.hexdigest() + '.nxs')
+    if path.is_file():
+        print(f'live resident skin disk hit selector={selector}', flush=True)
+        return path
+    channels = authored_skin_channels(romfs, selector)
+    color = (channels[8], channels[7], channels[6], 1.0)
+    texture = bake_skin_base(load_albedo(body, 'mSkin_Alb', untiler), color)
+    write_resident_section(path, body, 'mSkin', texture)
+    print(f'live resident skin decoded selector={selector}', flush=True)
+    return path
 
 
 def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_digest):
@@ -56,13 +76,6 @@ def decode(romfs, untiler, cache, expression, selectors, albedo_digest, mix_dige
     else:
         texture = bake_mouth_texture(load_albedo(archive, albedo_name, untiler),
                                      mix.getchannel('R').tobytes(), skin_color)
-    bfres = _Bfres(_resource_member(body, 'output.bfres'))
-    geom, indices, weights, remap, _ = _read_smooth_mesh(bfres, 'PlayerBody', 'Body__'+material, (46, 30, 1))
-    influences = tuple(SkinInfluence(tuple(joint if joint < len(remap) else 0 for joint in joints), tuple(values))
-                       for joints, values in zip(indices, weights, strict=True))
-    mesh = Mesh(geom.positions, geom.indices, geom.texcoords, 0, skin=influences, joint_count=len(remap))
-    instance = Instance(0, (1, 1, 1, 1), _IDENTITY, 0)
-    write_snapshot(path, Scene(1, 1, PROJECTION, (mesh,), (instance,), (texture,),
-                               bone_palette=(_IDENTITY,)*len(remap)))
+    write_resident_section(path, body, material, texture)
     print(f'live face decoded {expression} archive={archive.stem}', flush=True)
     return path

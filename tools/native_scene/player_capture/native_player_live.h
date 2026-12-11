@@ -481,7 +481,8 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
     }
 }
 
-inline void append_socks(U frame, U base, const Pose& body, const NativeSceneLiveInstance& instance, uint32_t palette,
+inline void append_socks(U frame, U base, const Pose& body, uint8_t skin,
+                         const NativeSceneLiveInstance& instance, uint32_t palette,
                          std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
     constexpr U slot = 0xbdf8, actor_type = 0x4984f58;
     if (!clothing_enabled() || palette == rigid || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES ||
@@ -497,9 +498,7 @@ inline void append_socks(U frame, U base, const Pose& body, const NativeSceneLiv
         if (item == 0xfffeu) item = 0;
         if (item >= 0xfffdu) return;
     }
-    uint8_t skin = 0;
-    if (!read_metadata(&skin, body.owner.component + 0xc1b0, sizeof(skin)) ||
-        equipment_handle(body.owner.component, slot) != equipped || native_capture::frame() != frame) return;
+    if (equipment_handle(body.owner.component, slot) != equipped || native_capture::frame() != frame) return;
     const auto reference = native_furniture_source::socks_reference(static_cast<uint16_t>(item), skin);
     if (!reference) return;
     auto part = instance;
@@ -631,10 +630,9 @@ inline void observe_equipment(U model, U base) {
 }
 
 #if defined(NX_LIVE_EQUIPMENT_ASSETS) && defined(NX_PLAYER_CATALOG_STREAM_FACES)
-inline void append_faces(const Pose& body, const NativeSceneLiveInstance& instance, uint32_t palette,
+inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveInstance& instance, uint32_t palette,
                          std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
     if (!native_furniture_source::enabled() || palette == rigid) return;
-    const auto skin = value_at<uint8_t>(body.owner.component, 0xc1b0);
     const auto iris = native_iris_probe::current(body.owner.actor, body.owner.actor_handle, body.owner.component);
     for (unsigned kind = 0; kind < 2 && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES; ++kind) {
         if (kind == 0 && (!iris.actor || iris.selector > 255)) continue;
@@ -708,26 +706,42 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
         for (size_t b = 0; b < spec.bind.size(); ++b, ++next)
             std::copy(pose.palette[b].begin(), pose.palette[b].end(), palette[next].model);
     }
-#ifdef NX_PLAYER_CATALOG_SKIN_SELECTOR
+#if defined(NX_PLAYER_CATALOG_SKIN_SELECTOR) || defined(NX_LIVE_EQUIPMENT_ASSETS)
     const auto resident = owner_for(base, actor_parts[0]);
     uint8_t selector = 0;
-    if (resident != copied.parts[0].owner ||
-        !read_metadata(&selector, resident.component + 0xc1b0, sizeof(selector)) ||
-        selector != NX_PLAYER_CATALOG_SKIN_SELECTOR) return false;
+    const bool skin_current = resident == copied.parts[0].owner &&
+                              read_metadata(&selector, resident.component + 0xc1b0, sizeof(selector));
+#endif
+#ifdef NX_PLAYER_CATALOG_SKIN_SELECTOR
+    if (!skin_current || selector != NX_PLAYER_CATALOG_SKIN_SELECTOR) return false;
 #endif
     if (native_capture::frame() != frame_id) return false;
+    size_t first = 0;
+#ifdef NX_PLAYER_CATALOG_STREAM_SKIN
+    first = 1;
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+    if (skin_current) {
+        if (const auto mesh = native_furniture_source::resident_skin_reference(selector)) {
+            prepared[0].mesh = *mesh;
+            first = 0;
+        }
+    }
+#endif
+#endif
     instances.reserve(instances.size() + count);
     palette_offsets.reserve(palette_offsets.size() + count);
     bones.reserve(bones.size() + next);
-    instances.insert(instances.end(), prepared.begin(), prepared.begin() + count);
-    palette_offsets.insert(palette_offsets.end(), offsets.begin(), offsets.begin() + count);
+    instances.insert(instances.end(), prepared.begin() + first, prepared.begin() + count);
+    palette_offsets.insert(palette_offsets.end(), offsets.begin() + first, offsets.begin() + count);
     bones.insert(bones.end(), palette.begin(), palette.begin() + next);
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     append_equipment(frame_id, base, instances, palette_offsets, bones);
-    append_socks(frame_id, base, copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
+    if (skin_current)
+        append_socks(frame_id, base, copied.parts[0], selector, prepared[0], offsets[0], instances, palette_offsets);
     append_hair(frame_id, base, copied.parts[0].owner, instances, palette_offsets, bones);
 #ifdef NX_PLAYER_CATALOG_STREAM_FACES
-    append_faces(copied.parts[0], prepared[0], offsets[0], instances, palette_offsets);
+    if (skin_current)
+        append_faces(copied.parts[0], selector, prepared[0], offsets[0], instances, palette_offsets);
 #endif
 #endif
 #ifdef NX_PLAYER_CATALOG_MOUTH_MESH

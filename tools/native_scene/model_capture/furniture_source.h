@@ -177,6 +177,18 @@ inline std::optional<uint32_t> socks_reference(uint16_t item, uint8_t skin) {
     return enroll(request);
 }
 
+inline std::optional<uint32_t> resident_skin_reference(uint8_t skin) {
+    if (!enabled()) return {};
+    Asset request;
+    Asset::assign(request.archive, "PlayerBody");
+    Asset::assign(request.model, "Body__mSkin");
+    request.kind = native_scene::asset_channel::Kind::resident_skin;
+    request.bone_count = 30;
+    request.item_id = skin;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline bool stream_roads() {
     static const bool requested = [] {
         const auto* setting = std::getenv("NX_NATIVE_SCENE_STREAM_ROADS");

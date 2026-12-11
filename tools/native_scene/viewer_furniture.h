@@ -24,16 +24,7 @@ public:
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
-        const auto count = registry_.size();
-        if (requests_ < count) {
-            std::lock_guard lock(mutex_);
-            while (requests_ < count) {
-                const auto request = registry_.at(requests_);
-                queue_.push_back({requests_, request, {}});
-                ++requests_;
-            }
-            changed_.notify_one();
-        }
+        collect_requests();
         Result result;
         {
             std::lock_guard lock(mutex_);
@@ -42,6 +33,7 @@ public:
             ready_.pop_front();
             changed_.notify_one();
         }
+        resident_[result.index].finished = true;
         if (!result.scene) return;
         uint32_t first = 0;
         try {
@@ -56,16 +48,25 @@ public:
         meshes.insert(meshes.end(), uses.begin(), uses.end());
         const auto kind = result.asset.kind;
         resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
-                                   kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks};
+                                   kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
+                                   kind == asset_channel::Kind::resident_skin, true};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
 
     void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
-        const auto references = std::ranges::count_if(frame.instances, [](const auto& item) {
-            return item.mesh & asset_channel::dynamic_bit;
+        ResidentParts requested = empty_resident;
+        const auto references = std::ranges::count_if(frame.instances, [&](const auto& item) {
+            if (!(item.mesh & asset_channel::dynamic_bit)) return false;
+            const auto id = item.mesh & ~asset_channel::dynamic_bit;
+            if (id >= requests_ && id < resident_slots_.size()) collect_requests();
+            if (id < resident_slots_.size() && resident_slots_[id] != no_resident_slot)
+                requested[resident_slots_[id]] = id;
+            return true;
         });
         if (!references) return;
+        const bool live_skin = requested[skin_slot] != missing_asset;
+        const auto appearance = live_skin ? resident_appearance(requested) : requested;
         size_t remaining = NATIVE_SCENE_LIVE_MAX_INSTANCES - (frame.instances.size() - references);
         instances_.clear();
         palettes_.clear();
@@ -80,13 +81,17 @@ public:
                 foliage_.push_back(foliage);
                 continue;
             }
-            const auto id = item.mesh & ~asset_channel::dynamic_bit;
+            auto id = item.mesh & ~asset_channel::dynamic_bit;
             if (id >= asset_channel::capacity || foliage != no_foliage)
                 throw std::invalid_argument("invalid live asset instance");
-            const auto& [first, count, pose, shared_palette] = resident_[id];
-            if (!count || count > remaining) continue;
+            if (live_skin && resident_slots_[id] != no_resident_slot) {
+                id = appearance[resident_slots_[id]];
+                if (id == missing_asset) continue;
+            }
+            const auto& range = resident_[id];
+            if (!range.count || range.count > remaining) continue;
             uint32_t palette_start = UINT32_MAX;
-            if (pose) {
+            if (const auto& pose = range.pose) {
                 if (palette >= frame.bone_palette.size() || pose->source_bones > frame.bone_palette.size() - palette)
                     throw std::invalid_argument("invalid live asset pose");
                 if (pose->attachment >= 0) {
@@ -106,22 +111,22 @@ public:
                             }
                     }
                 }
-            } else if (shared_palette) {
+            } else if (range.shared_palette) {
                 if (!valid_palette_offset(palette, 30, frame.bone_palette.size()))
                     throw std::invalid_argument("invalid live resident expression palette");
                 palette_start = palette;
             } else if (palette != UINT32_MAX) {
                 throw std::invalid_argument("rigid live furniture supplied a bone palette");
             }
-            remaining -= count;
+            remaining -= range.count;
             if (!last_placement_[id] || frame.id > last_placement_[id] + 30) {
                 std::cout << "live asset " << (last_placement_[id] ? "reused" : "placed") << " id=" << id
                           << " frame=" << frame.id << std::endl;
             }
             last_placement_[id] = frame.id;
-            for (uint32_t offset = 0; offset < count; ++offset) {
+            for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
-                section.mesh = first + offset;
+                section.mesh = range.first + offset;
                 const bool skinned = meshes[section.mesh].joints != 0;
                 if (skinned) {
                     constexpr std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -138,6 +143,47 @@ public:
     }
 
 private:
+    enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, resident_slot_count };
+    using ResidentParts = std::array<uint32_t, resident_slot_count>;
+    static constexpr auto missing_asset = UINT32_MAX;
+    static constexpr ResidentParts empty_resident{missing_asset, missing_asset, missing_asset, missing_asset, missing_asset};
+
+    static ResidentSlot resident_slot(const asset_channel::Asset& asset) {
+        using asset_channel::Kind;
+        if (asset.kind == Kind::resident_skin) return skin_slot;
+        if (asset.kind == Kind::socks) return socks_slot;
+        if (asset.kind == Kind::face)
+            return asset_channel::Asset::name(asset.model).starts_with("mEye_") ? eyes_slot : mouth_slot;
+        return no_resident_slot;
+    }
+
+    void collect_requests() {
+        const auto count = registry_.size();
+        if (requests_ >= count) return;
+        std::lock_guard lock(mutex_);
+        while (requests_ < count) {
+            const auto asset = registry_.at(requests_);
+            resident_slots_[requests_] = resident_slot(asset);
+            queue_.push_back({requests_, asset, {}});
+            ++requests_;
+        }
+        changed_.notify_one();
+    }
+
+    ResidentParts resident_appearance(const ResidentParts& requested) {
+        const auto loaded = [&](uint32_t id) { return id != missing_asset && resident_[id].count != 0; };
+        const auto current_skin = previous_resident_[skin_slot];
+        if (current_skin != missing_asset && current_skin != requested[skin_slot]) {
+            if (!loaded(requested[skin_slot]) || !std::ranges::all_of(requested, [&](uint32_t id) {
+                    return id == missing_asset || resident_[id].finished;
+                })) return previous_resident_;
+            previous_resident_ = empty_resident;
+        }
+        for (size_t slot = skin_slot; slot < requested.size(); ++slot)
+            if (loaded(requested[slot])) previous_resident_[slot] = requested[slot];
+        return previous_resident_;
+    }
+
     struct Bind {
         uint32_t bone;
         BoneMatrix inverse;
@@ -157,6 +203,7 @@ private:
         uint32_t first{}, count{};
         std::optional<Pose> pose;
         bool shared_palette{};
+        bool finished{};
     };
 
     static Pose read_asset_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
@@ -209,6 +256,7 @@ private:
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::house)
@@ -256,6 +304,8 @@ private:
     std::deque<Result> queue_, ready_;
     uint32_t requests_{};
     std::array<Range, asset_channel::capacity> resident_{};
+    std::array<ResidentSlot, asset_channel::capacity> resident_slots_{};
+    ResidentParts previous_resident_ = empty_resident;
     std::array<uint64_t, asset_channel::capacity> last_placement_{};
     std::vector<NativeSceneLiveInstance> instances_;
     std::vector<uint32_t> palettes_;

@@ -53,13 +53,16 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
         owner_context = 'native_room_live::publisher.component, native_room_live::publisher.assembly'
     elif 'native_tree_capture::static_root' in evaluator:
         owner_context = 'native_tree_capture::publisher.component, native_tree_capture::publisher.root'
-    if player_headers and owner_context and 'native_player_live::field_attachment' not in evaluator:
-        marker = 'native_room_live::observe(x19);'
-        if evaluator.count(marker) != 1:
-            raise ValueError('could not identify the composed attachment evaluator')
-        evaluator = evaluator.replace(marker, f'native_room_live::observe(x19, {owner_context}, NXB,\n'
-                                      '                              native_player_live::field_attachment,\n'
-                                      '                              native_player_live::evaluated_scene_heap);')
+    if player_headers and owner_context:
+        if 'native_player_live::field_attachment' not in evaluator:
+            marker = 'native_room_live::observe(x19);'
+            if evaluator.count(marker) != 1:
+                raise ValueError('could not identify the composed attachment evaluator')
+            evaluator = evaluator.replace(marker, f'native_room_live::observe(x19, {owner_context}, NXB,\n'
+                                          '                              native_player_live::field_attachment,\n'
+                                          '                              native_player_live::evaluated_scene_heap);')
+        evaluator = evaluator.replace('native_player_live::observe_equipment(x19,NXB);',
+                                      f'native_player_live::observe_equipment(x19,NXB,{owner_context});')
         evaluator_file.write_text(evaluator, encoding='utf-8')
     target = source / 'hle_fs.cpp'
     base = Path(mapping.get('hle_fs.cpp', filesystem))

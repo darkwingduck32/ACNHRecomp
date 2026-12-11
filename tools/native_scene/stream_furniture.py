@@ -206,8 +206,8 @@ def decode_held_tool(romfs, untiler, cache, resource, model, bones, item, mask, 
 
     asset = _Bfres(_resource_member(archive, 'output.bfres'))
     names = set(asset.model_names())
-    if (model != resource or names != {resource}) and (model != 'Main' or names != {'Main', 'Sub'}):
-        raise ValueError('held tool body does not match its live item')
+    if (model != resource or names != {resource}) and (model not in ('Main', 'Sub') or names != {'Main', 'Sub'}):
+        raise ValueError('held tool model does not match its live item')
     parts = asset.sections(model)
     if shapes >> len(parts):
         raise ValueError('evaluated tool shape mask exceeds its archive')

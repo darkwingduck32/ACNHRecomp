@@ -441,6 +441,71 @@ inline void observe_streamed_equipment(U frame, U model, U base, std::string_vie
     lane.pose = fresh;
 }
 
+inline constexpr U bobber_type = 0x48c1040, pellet_type = 0x48c1bf0;
+
+struct ToolSubPose {
+    EquipmentPose pose;
+    U actor{};
+    uint32_t handle{};
+    bool operator==(const ToolSubPose&) const = default;
+};
+
+struct ToolSubLane {
+    U conflict = UINT64_MAX;
+    ToolSubPose object{};
+};
+
+inline std::array<std::array<ToolSubLane, 3>, 3> held_tool_subs;
+
+inline PartSpec held_tool_spec(std::string_view name, uint32_t item, uint16_t variant) {
+    return {.name = name, .slot = held_tool_slot, .item_id = item, .held_variant = variant};
+}
+
+inline void observe_tool_sub(U frame, U model, U component, U assembly, U base) {
+    if (!streamed(equipped_slots.front())) return;
+    const U child = evaluated_actor(model, component, assembly);
+    const U type = value_at<U>(child) - base;
+    if (type != bobber_type && type != pellet_type) return;
+    const auto held = equipped_item(base, equipped_slots.front());
+    if (!held.id) return;
+    const auto spec = held_tool_spec("Main", held.id, held.held_variant);
+    const auto owner = owner_for(base, spec);
+    if (!owner.actor || value_at<uint32_t>(child, 0x234) != owner.actor_handle) return;
+    const U table = native_player_capture::actor_table(base);
+    const auto handle = value_at<uint32_t>(child, 0x230);
+    if (!table || live_actor(table, handle) != child) return;
+    const U main = select_model(owner.assembly, "Main");
+    const U main_resource = value_at<U>(main, 0xd8);
+    // These archives place the Main and Sub FMDL records next to each other.
+    if (!main_resource || value_at<U>(model, 0xd8) != main_resource + 0x78) return;
+    // The rod owns one bobber. The slingshot owns a pool of three pellets.
+    std::array<uint32_t, 3> children{};
+    const size_t child_count = type == pellet_type ? children.size() : 1;
+    if (!read_metadata(children.data(), owner.actor + 0x3a4, child_count * sizeof(children.front()))) return;
+    const auto slot = std::ranges::find(children, handle);
+    if (slot == children.end()) return;
+
+    ToolSubPose fresh{};
+    fresh.actor = child;
+    fresh.handle = handle;
+    fresh.pose.frame = frame;
+    fresh.pose.model = model;
+    fresh.pose.type = type;
+    fresh.pose.item = held.id;
+    fresh.pose.held_variant = held.held_variant;
+    fresh.pose.owner = owner;
+    if (!read_equipment_bones(fresh.pose, model) || native_capture::frame() != frame || owner_for(base, spec) != owner)
+        return;
+    std::lock_guard guard(poses_lock);
+    auto& lane = held_tool_subs[frame % held_tool_subs.size()][slot - children.begin()];
+    if (lane.object.pose.frame > frame) return;
+    if (lane.object.pose.frame == frame && lane.object != fresh) {
+        lane.conflict = frame;
+        return;
+    }
+    lane.object = fresh;
+}
+
 inline void observe_clothing_root(U frame, U assembly, U base, U type) {
     for (size_t index = 1; index < equipped_slots.size(); ++index) {
         const auto& slot = equipped_slots[index];
@@ -506,12 +571,43 @@ inline std::optional<uint32_t> held_tool_reference(const EquipmentPose& pose, st
                                                        static_cast<uint16_t>(visibility->shapes.front()), remakes);
 }
 
+inline bool append_equipment_instance(const EquipmentPose& pose, uint32_t mesh,
+                                      std::vector<NativeSceneLiveInstance>& instances,
+                                      std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
+    if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES || pose.count > UINT32_MAX - bones.size()) return false;
+    NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+    std::ranges::copy(identity, instance.model);
+    instances.push_back(instance);
+    palette_offsets.push_back(static_cast<uint32_t>(bones.size()));
+    for (size_t i = 0; i < pose.count; ++i)
+        std::ranges::copy(pose.world[i], bones.emplace_back().model);
+    return true;
+}
+
+inline void append_tool_subs(U frame, U base, const std::array<ToolSubLane, 3>& lanes,
+                             std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& palette_offsets,
+                             std::vector<NativeSceneLiveBone>& bones) {
+    for (const auto& [conflict, object] : lanes) {
+        const auto& [pose, actor, handle] = object;
+        if (pose.frame != frame || conflict == frame || !pose.item) continue;
+        const auto spec = held_tool_spec("Main", pose.item, pose.held_variant);
+        if (owner_for(base, spec) != pose.owner || live_actor(native_player_capture::actor_table(base), handle) != actor ||
+            value_at<uint32_t>(actor, 0x234) != pose.owner.actor_handle) continue;
+        // Register pooled pellets while the tool is equipped so the first shot has a mesh ready.
+        const auto reference = held_tool_reference(pose, "Sub");
+        if (!reference || (pose.type == pellet_type && value_at<uint8_t>(actor, 0x28c) != 1)) continue;
+        append_equipment_instance(pose, *reference, instances, palette_offsets, bones);
+    }
+}
+
 inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
                              std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
     std::array<EquipmentLane, equipped_slots.size()> lanes;
+    std::array<ToolSubLane, 3> sub_lanes;
     {
         std::lock_guard guard(poses_lock);
         lanes = equipped_poses[frame % equipped_poses.size()];
+        sub_lanes = held_tool_subs[frame % held_tool_subs.size()];
     }
     for (size_t index = 0; index < equipped_slots.size(); ++index) {
         const auto& slot = equipped_slots[index];
@@ -526,13 +622,7 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
         const auto color = slot.category == "cap" ? headwear_color(pose.model) : std::nullopt;
         const auto reference = slot.kind == AssetKind::held_tool ? held_tool_reference(pose, name.view()) :
             native_furniture_source::equipped_reference(slot.kind, slot.category, name.view(), pose.item, pose.count, color);
-        if (!reference || pose.count > UINT32_MAX - bones.size()) continue;
-        NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
-        std::ranges::copy(identity, instance.model);
-        instances.push_back(instance);
-        palette_offsets.push_back(static_cast<uint32_t>(bones.size()));
-        for (size_t i = 0; i < pose.count; ++i)
-            std::ranges::copy(pose.world[i], bones.emplace_back().model);
+        if (!reference || !append_equipment_instance(pose, *reference, instances, palette_offsets, bones)) continue;
         static const bool trace = std::getenv("NX_NATIVE_SCENE_TOOL_STREAM_TRACE") != nullptr;
         if (trace && slot.kind == AssetKind::held_tool) {
             const auto& root = pose.world[0];
@@ -542,6 +632,7 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
                          root[3], root[7], root[11], tip[3], tip[7], tip[11]);
         }
     }
+    append_tool_subs(frame, base, sub_lanes, instances, palette_offsets, bones);
 }
 
 inline void append_socks(U frame, U base, const Pose& body, uint8_t skin,
@@ -697,13 +788,14 @@ inline void append_hair(U frame, U base, const Owner& resident, std::vector<Nati
 }
 #endif
 
-inline void observe_equipment(U model, U base) {
+inline void observe_equipment(U model, U base, U component = 0, U assembly = 0) {
     if (!enabled() || !model) return;
     const U frame = native_capture::frame();
     if (!native_capture::live::frame_window().contains(frame)) return;
     const auto name = model_name(model);
     if (!name.size) return;
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
+    if (name.view() == "Sub") observe_tool_sub(frame, model, component, assembly, base);
     for (size_t index = 0; index < equipped_slots.size(); ++index)
         if (!equipped_slots[index].rigid_root)
             observe_streamed_equipment(frame, model, base, name.view(), index);

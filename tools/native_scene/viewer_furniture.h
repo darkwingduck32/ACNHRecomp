@@ -181,7 +181,9 @@ private:
             }
             const auto model = asset_channel::Asset::name(asset.model);
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
-            if (room_floor || (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
+            const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
+            if (room_floor || tool_part ||
+                (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::hair ||
                      asset.kind == asset_channel::Kind::held_tool ||

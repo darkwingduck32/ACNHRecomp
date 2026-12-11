@@ -69,10 +69,33 @@ inline bool stream_rooms() {
 
 inline std::array<std::array<char, 64>, 2> opened_face_textures;
 
+inline bool reaction_particles_enabled() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_REACTION_PARTICLES");
+        return setting && std::string_view(setting) == "1" && enabled();
+    }();
+    return requested;
+}
+
+inline std::optional<uint32_t> flower_reference() {
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::reaction_particle;
+    request.bone_count = 1;
+    Asset::assign(request.archive, "Park_Static");
+    Asset::assign(request.model, native_scene::asset_channel::flower_reaction);
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
-    if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
+    if (!enabled()) return;
+    if (reaction_particles_enabled() && path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
+        flower_reference();
+        return;
+    }
+    if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
     const bool eye = native_scene::asset_channel::face_texture_archive(name, true);

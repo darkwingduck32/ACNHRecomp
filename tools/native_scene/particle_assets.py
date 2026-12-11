@@ -1,5 +1,7 @@
 """Resolve authored emitter textures in the game's effect archives."""
 from dataclasses import dataclass
+from hashlib import file_digest, sha256
+from math import isfinite
 from pathlib import Path
 import re
 from struct import Struct, unpack_from
@@ -8,7 +10,8 @@ from tools.maxwell.bntx import parse_bntx
 from tools.maxwell.containers import read_file, sarc_files
 
 from .albedo import decode_albedo
-from .snapshot import Texture
+from .model_capture.skin import IDENTITY
+from .snapshot import Instance, Mesh, Scene, Texture, write_snapshot
 
 
 _ARCHIVES = ('Park_Static', 'Park_Idr')
@@ -16,14 +19,14 @@ _PARTICLE_MEMBER = 'Particle.Nin_NX_NVN.ptcl'
 _SECTION = Struct('<4s6IH2x')
 _NONE = 0xffffffff
 _TEXTURES = (0xa40, 0xa60, 0xa80)
+FLOWER_EFFECT = 'Mnp_HappyFlower'
 
 
 @dataclass(frozen=True)
 class EmitterTexture:
     identifier: int
     name: str
-    columns: int
-    rows: int
+    sampling: bytes
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,7 @@ class ParticleArchive:
                 raise ValueError(f'duplicate emitter set {name}')
             self._sets[name] = group
         self._texture_ids = self._read_texture_ids(texture_library)
+        self._primitives = sections.get(b'PRMA')
         self._bntx = texture_library.data
         if not texture_library.offset + _SECTION.size <= self._bntx < texture_library.end:
             raise ValueError('invalid effect BNTX offset')
@@ -141,28 +145,72 @@ class ParticleArchive:
             raise ValueError('incomplete effect texture-name table')
         return names
 
-    def emitter_textures(self, effect: str) -> tuple[tuple[EmitterTexture | None, ...], ...]:
-        """Texture binding slots in the order stored for each emitter."""
+    def _emitters(self, effect):
         group = self._sets.get(effect)
         if group is None:
             raise ValueError(f'unknown emitter set {effect}')
         data = self._data
-        emitters = []
         for part in _sections(data, group.offset + group.child, group.end, count=group.count):
             if (part.kind != b'EMTR' or part.data < part.offset + _SECTION.size or
-                    not part.data + _TEXTURES[-1] + 10 <= part.attributes <= part.end):
+                    not part.data + _TEXTURES[-1] + 12 <= part.attributes <= part.end):
                 raise ValueError(f'unsupported emitter section in {effect}')
+            yield part
+
+    def emitter_textures(self, effect: str) -> tuple[tuple[EmitterTexture | None, ...], ...]:
+        """Texture binding slots in the order stored for each emitter."""
+        data = self._data
+        emitters = []
+        for part in self._emitters(effect):
             slots = []
             for binding in _TEXTURES:
-                identifier, columns, rows = unpack_from('<QBB', data, part.data + binding)
+                identifier, sampling = unpack_from('<Q4s', data, part.data + binding)
                 if identifier == 0xffffffffffffffff:
                     slots.append(None)
                 elif identifier in self._texture_ids:
-                    slots.append(EmitterTexture(identifier, self._texture_ids[identifier], columns, rows))
+                    slots.append(EmitterTexture(identifier, self._texture_ids[identifier], sampling))
                 else:
                     raise ValueError(f'unknown effect texture {identifier:x} in {effect}')
             emitters.append(tuple(slots))
         return tuple(emitters)
+
+    def emitter_primitive(self, effect):
+        data = self._data
+        identifiers = {unpack_from('<Q', data, part.data + 0x8c0)[0] for part in self._emitters(effect)}
+        library = self._primitives
+        if len(identifiers) != 1 or library is None or not library.count:
+            raise ValueError(f'no shared authored primitive for {effect}')
+        identifier, = identifiers
+        # Primitive section sizes, including the PRMA library, describe their payloads.
+        limit = library.end + _SECTION.size
+        if limit > len(data):
+            raise ValueError('invalid particle primitive library extent')
+        for part in _sections(data, library.offset + library.child, limit, count=library.count):
+            if (part.kind != b'PRIM' or part.data != part.offset + _SECTION.size or
+                    not part.data + 0x54 <= part.end + _SECTION.size <= limit or
+                    (part.following != _NONE and part.end + _SECTION.size > part.offset + part.following)):
+                raise ValueError('malformed particle primitive')
+            if unpack_from('<Q', data, part.data)[0] == identifier:
+                return self._read_primitive(part)
+        raise ValueError(f'unknown particle primitive {identifier:x}')
+
+    def _read_primitive(self, part):
+        data, origin = self._data, part.data
+        vertices, position_words = unpack_from('<II', data, origin + 8)
+        texcoords, uv_words = unpack_from('<II', data, origin + 0x28)
+        indices, positions_at = unpack_from('<II', data, origin + 0x38)
+        uvs_at, indices_at = unpack_from('<II', data, origin + 0x4c)
+        if not (3 <= vertices <= 4096 and vertices == texcoords and position_words == 3 and uv_words == 2 and
+                3 <= indices <= 6 * vertices and indices % 3 == 0 and
+                0x54 <= positions_at <= uvs_at - 16 * vertices and
+                uvs_at <= indices_at - 16 * vertices and
+                origin + indices_at + 4 * indices <= part.end + _SECTION.size):
+            raise ValueError('unsupported particle primitive buffers')
+        positions = tuple(unpack_from('<3f', data, origin + positions_at + i * 16) for i in range(vertices))
+        uv = tuple(unpack_from('<2f', data, origin + uvs_at + i * 16) for i in range(vertices))
+        triangles = unpack_from(f'<{indices}I', data, origin + indices_at)
+        if max(triangles) >= vertices or not all(isfinite(value) for item in (*positions, *uv) for value in item):
+            raise ValueError('invalid particle primitive geometry')
+        return positions, triangles, uv
 
     def textures(self, names):
         requested = set(names)
@@ -184,3 +232,36 @@ def decode_particle_atlas(source, untiler):
     channels = (Image.new('L', size, 0), Image.new('L', size, 255), *pixels.split())
     mapped = Image.merge('RGBA', tuple(channels[index] for index in source.components))
     return Texture(*size, mapped.tobytes(), srgb=(source.format & 0xff) == 6, clamp=True)
+
+
+def decode_flower(romfs, untiler, cache):
+    archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
+    with archive.open('rb') as source:
+        digest = sha256(b'ACNH flower reaction v2\0' + file_digest(source, 'sha256').digest()).hexdigest()
+    path = cache / (digest + '.nxs')
+    if path.is_file():
+        print('live reaction particle disk hit', FLOWER_EFFECT, flush=True)
+        return path
+    effects = ParticleArchive(archive)
+    textures = {slots[0].name for slots in effects.emitter_textures(FLOWER_EFFECT) if slots[0]}
+    if textures != {'flower02_petal'}:
+        raise ValueError('unexpected primary material for flower particles')
+    source, = effects.textures(textures).values()
+    texture = decode_particle_atlas(source, untiler)
+    positions, indices, uv = effects.emitter_primitive(FLOWER_EFFECT)
+    if any(z != 0 for _, _, z in positions):
+        raise ValueError('expected a planar flower primitive')
+    # The authored primitive uses both windings. Keep its triangles visible on
+    # the native translucent pass, which culls back faces for solid objects.
+    front = []
+    for a, b, c in zip(indices[::3], indices[1::3], indices[2::3], strict=True):
+        x, y, _ = positions[a]
+        bx, by, _ = positions[b]
+        cx, cy, _ = positions[c]
+        front.extend((a, b, c) if (bx - x) * (cy - y) >= (by - y) * (cx - x) else (a, c, b))
+    mesh = Mesh(positions, tuple(front), uv, 0, alpha_blend=True)
+    cache.mkdir(parents=True, exist_ok=True)
+    write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,),
+                               (Instance(0, (1, 1, 1, 1), IDENTITY),), (texture,)))
+    print('live reaction particle decoded', FLOWER_EFFECT, flush=True)
+    return path

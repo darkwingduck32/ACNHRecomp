@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from tools.maxwell.bntx import find_textures
 
 from .albedo import load_albedo
+from .particle_assets import FLOWER_EFFECT, decode_flower
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.materials import LOCALIZED_SIGN_ALBEDOS
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
@@ -511,6 +512,7 @@ def main():
     parser.add_argument('--design-shapes', type=int)
     parser.add_argument('--ground-design', action='store_true')
     parser.add_argument('--face-paint', action='store_true')
+    parser.add_argument('--reaction-particle', action='store_true')
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
@@ -539,7 +541,11 @@ def main():
         if args.design is not None:
             with args.design.open('rb') as image:
                 design = image.read(DESIGN_SIZE**2 * 4 + 1)
-        if args.ground_design:
+        if args.reaction_particle:
+            if args.archive != 'Park_Static' or args.model != FLOWER_EFFECT:
+                raise ValueError('unknown live reaction particle')
+            scene_path = decode_flower(args.romfs, args.untiler, args.cache)
+        elif args.ground_design:
             if design is None:
                 raise ValueError('expected live ground design pixels')
             scene_path = decode_ground_design(args.romfs, args.cache, args.archive, args.model, args.bones, design)

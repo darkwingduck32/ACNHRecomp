@@ -196,6 +196,7 @@ private:
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
             if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
                 asset.kind == asset_channel::Kind::face ||
+                asset.kind == asset_channel::Kind::reaction_particle ||
                 asset.kind == asset_channel::Kind::ground_design || asset.kind == asset_channel::Kind::clothing_display ||
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
@@ -325,6 +326,7 @@ private:
         if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
         if (ground_design) command += L" --ground-design";
         if (face_paint) command += L" --face-paint";
+        if (asset.kind == asset_channel::Kind::reaction_particle) command += L" --reaction-particle";
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);

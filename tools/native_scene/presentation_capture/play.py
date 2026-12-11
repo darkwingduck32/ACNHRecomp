@@ -220,7 +220,9 @@ def supervise(player, command, env, logs, channel):
             raise RuntimeError(f'The game source stopped with status {source.returncode}')
 
 
-def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False, furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False, live_house=False, live_field_props=False):
+def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False,
+         furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False,
+         live_house=False, live_field_props=False, reaction_particles=False):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
     if session.is_relative_to(game) or game.is_relative_to(session):
@@ -228,8 +230,9 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     if any(not (game / folder).is_dir() for folder in GAME_DIRECTORIES) or any(
             not (game / name).is_file() for name in ('game.ini', 'users.txt')):
         raise ValueError('Choose a prepared game directory with local assets and an account')
-    if (live_minimap or live_shoreline or live_roads or live_house or live_field_props) and furniture_untiler is None:
-        raise ValueError('Use --asset-untiler for streamed island assets')
+    if (live_minimap or live_shoreline or live_roads or live_house or live_field_props or
+            reaction_particles) and furniture_untiler is None:
+        raise ValueError('Use --asset-untiler for streamed island and reaction assets')
     if furniture_untiler is not None and (not furniture_untiler.is_file() or not (game / 'romfs/Model').is_dir()):
         raise ValueError('Live furniture requires loose Model archives and the local texture untiler')
     if not viewer.is_file():
@@ -294,6 +297,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
             command.extend(('--live-world-models', str(world_manifest)))
         if live_field_props:
             env['NX_NATIVE_SCENE_STREAM_FIELD_PROPS'] = '1'
+        if reaction_particles:
+            env['NX_NATIVE_SCENE_REACTION_PARTICLES'] = '1'
         print(f'Native session logs are in {logs}', flush=True)
         supervise(player, command, env, logs, channel)
     print('Native session closed.', flush=True)
@@ -314,13 +319,15 @@ def main():
     parser.add_argument('--live-roads', action='store_true', help='Load standard path models from live field cells')
     parser.add_argument('--live-house', action='store_true', help='Load the evaluated primary house models')
     parser.add_argument('--live-field-props', action='store_true', help='Load newly observed rigid outdoor models')
+    parser.add_argument('--reaction-particles', action='store_true', help='Enable the experimental native flower reaction')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
              args.player.resolve(), args.viewer.resolve(), args.assets.resolve(),
              clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
              furniture_untiler=args.furniture_untiler.resolve() if args.furniture_untiler else None,
-             live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_roads=args.live_roads, live_house=args.live_house, live_field_props=args.live_field_props)
+             live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_roads=args.live_roads,
+             live_house=args.live_house, live_field_props=args.live_field_props, reaction_particles=args.reaction_particles)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
     except KeyboardInterrupt:

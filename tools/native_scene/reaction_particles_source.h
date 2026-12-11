@@ -26,6 +26,7 @@ struct ParticlePlacement {
     Attribute rgba;
     std::array<float, 12> model;
     Vector billboard_scale;
+    float roll;
     bool billboard;
 };
 
@@ -63,18 +64,21 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto resource = nx::ld<Address>(emitter + 0xa0);
     if (!resource || nx::ld<uint64_t>(resource + 0x8c0) != binding.primitive ||
         nx::ld<uint64_t>(resource + 0xa40) != binding.primary ||
-        nx::ld<uint64_t>(resource + 0xa60) != binding.secondary) return 0;
+        nx::ld<uint64_t>(resource + 0xa60) != binding.secondary ||
+        nx::ld<uint64_t>(resource + 0xa80) != binding.tertiary) return 0;
     const auto count = std::min({size_t(nx::ld<uint32_t>(emitter + 0x28)), output.size(), emitter_limit});
     const auto age = nx::ld<float>(emitter + 0x44);
     if (!count || !std::isfinite(age)) return 0;
 
     const bool billboard = binding.primitive == no_binding;
-    const bool secondary_mask = billboard && binding.secondary != no_binding;
+    const bool layered = billboard && binding.tertiary != no_binding;
+    const bool ripple = billboard && binding.secondary != no_binding && !layered;
     Attribute tint{1, 1, 1, 1};
     if (billboard) {
         if (!read(tint.data(), resource + 0x9f0, sizeof(tint))) return 0;
-        if (secondary_mask) tint[3] *= nx::ld<float>(resource + 0xa0c);
+        if (binding.secondary != no_binding) tint[3] *= nx::ld<float>(resource + 0xa0c);
         if (!std::ranges::all_of(tint, [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; })) return 0;
+        if (layered) std::fill_n(tint.begin(), 3, 1.f); // The layered texture already contains the authored colors.
     }
 
     // Each birth position carries its lifespan and each velocity carries the birth time.
@@ -82,6 +86,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (!read_attributes(emitter, 0xc8, {positions.data(), count}) ||
         !read_attributes(emitter, 0xd0, {velocities.data(), count}) ||
         !read_attributes(emitter, 0xe0, {scales.data(), count})) return 0;
+    // The layered shock sprites share an anchor and spread using the birth rotation stream.
+    std::array<Attribute, emitter_limit> rotations;
+    if (layered && !read_attributes(emitter, 0xf0, {rotations.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
     const auto y = nx::ld<Address>(emitter + 0x110);
@@ -111,11 +118,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             uint32_t(std::min(atlas_time / float(binding.ticks_per_cell), float(binding.atlas_frames - 1)));
         const auto material = binding.material + cell;
         if (material >= references.size() || !references[material]) continue;
-        const float fade = secondary_mask ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
-        const float expansion = secondary_mask ? 1.f + progress : 1.f;
+        const float roll = layered ? rotations[i][2] : 0.f;
+        if (!std::isfinite(roll)) continue;
+        const float fade = ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
+        const float expansion = ripple ? 1.f + progress : 1.f;
         const auto basis = local ? emitter_basis : std::array{basis_x[i], basis_y[i], basis_z[i]};
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
-                               {scales[i][0] * expansion, scales[i][1] * expansion, scales[i][2]}, billboard};
+                               {scales[i][0] * expansion, scales[i][1] * expansion, scales[i][2]}, roll, billboard};
         item.rgba[3] *= fade;
         for (size_t row = 0; row < 3; ++row) {
             auto position = basis[row][3];
@@ -204,9 +213,11 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         std::ranges::copy(particle.rgba, instance.rgba);
         std::ranges::copy(particle.model, instance.model);
         if (particle.billboard) {
+            const float cosine = particle.roll ? std::cos(particle.roll) : 1.f;
+            const float sine = particle.roll ? std::sin(particle.roll) : 0.f;
             for (size_t row = 0; row < 3; ++row) {
-                instance.model[4 * row] = right[row] * particle.billboard_scale[0];
-                instance.model[4 * row + 1] = up[row] * particle.billboard_scale[1];
+                instance.model[4 * row] = (right[row] * cosine + up[row] * sine) * particle.billboard_scale[0];
+                instance.model[4 * row + 1] = (up[row] * cosine - right[row] * sine) * particle.billboard_scale[1];
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
             }
         }

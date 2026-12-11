@@ -22,6 +22,7 @@ _TEXTURES = (0xa40, 0xa60, 0xa80)
 FLOWER_EFFECT = 'Mnp_HappyFlower'
 RIPPLE_EFFECT = 'Mnp_HappyRipple'
 SURPRISE_EFFECT = 'Mnp_Aha'
+SHOCK_EFFECTS = ('Mnp_ShockedL', 'Mnp_ShockedR')
 SPRITE_MODEL = 'Mnp_Billboard'
 _NO_BINDING = 0xffffffffffffffff
 _QUAD = (((-1, 1, 0), (-1, -1, 0), (1, -1, 0), (1, 1, 0)), (0, 1, 2, 0, 2, 3),
@@ -412,6 +413,59 @@ def _decode_surprise(romfs, untiler, cache, material):
     return paths[material]
 
 
+def _decode_shock_lines(romfs, untiler, cache, effect):
+    from PIL import Image, ImageChops
+
+    archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
+    with archive.open('rb') as source:
+        key = b'ACNH layered shock lines v2\0' + file_digest(source, 'sha256').digest()
+    path = cache / (sha256(key).hexdigest() + '.nxs')
+    if path.is_file():
+        print('live reaction particle disk hit', effect, flush=True)
+        return path
+    effects = ParticleArchive(archive)
+    names = ('line01', 'tex_watercolor', 'gradation00')
+    sampling = (b'\x02\x02\0\0', b'\x01\x01\0\0', b'\x01\x01\0\0')
+    bindings = tuple(zip(names, sampling, strict=True))
+    placements = set()
+    for name in SHOCK_EFFECTS:
+        emitters = effects.emitter_textures(name)
+        if len(emitters) != 3 or any(tuple((slot.name, slot.sampling) for slot in emitter if slot) != bindings
+                                    for emitter in emitters):
+            raise ValueError(f'unexpected layered material for {name}')
+        for emitter in effects._emitters(name):
+            placements.add((unpack_from('<2f', effects._data, emitter.data + 0xd0),
+                            unpack_from('<3f', effects._data, emitter.data + 0x9f0),
+                            unpack_from('<3f', effects._data, emitter.data + 0xa00)))
+    if len(placements) != 1:
+        raise ValueError('shock line emitters do not share a sprite origin and palette')
+    (x_offset, y_offset), base, highlight = placements.pop()
+    if not all(isfinite(value) for value in (x_offset, y_offset)) or any(
+            not 0 <= value <= 1 for value in (*base, *highlight)):
+        raise ValueError('invalid shock line sprite origin or palette')
+    sources = effects.textures(names)
+    alphas = []
+    for name in names:
+        source = sources[name]
+        if source.format != 0x1d01 or source.components != (2, 2, 2, 2):
+            raise ValueError(f'unexpected shock mask format for {name}')
+        texture = decode_albedo(source, untiler)
+        alphas.append(Image.frombytes('L', (texture.width, texture.height), texture.rgba[::4]))
+
+    # The silhouette defines coverage. The watercolor and vertical falloff vary the two yellows.
+    silhouette, watercolor, falloff = alphas
+    size = silhouette.size
+    variation = ImageChops.multiply(watercolor.resize(size, Image.Resampling.BILINEAR),
+                                    falloff.resize(size, Image.Resampling.BILINEAR))
+    first, second = (tuple(round(channel * 255) for channel in rgb) for rgb in (base, highlight))
+    color = Image.composite(Image.new('RGB', size, second), Image.new('RGB', size, first), variation)
+    color.putalpha(silhouette)
+    positions = tuple((x + x_offset, y + y_offset, z) for x, y, z in _QUAD[0])
+    _write_particle_scene(path, (positions, *_QUAD[1:]), Texture(*size, color.tobytes(), clamp=True))
+    print('live reaction particle decoded', effect, 'layered masks', flush=True)
+    return path
+
+
 def decode_reaction(romfs, untiler, cache, effect, material, texture=0):
     if effect == SPRITE_MODEL:
         return decode_sprite(romfs, untiler, cache, material, texture)
@@ -421,4 +475,6 @@ def decode_reaction(romfs, untiler, cache, effect, material, texture=0):
         return decode_ripple(romfs, untiler, cache, material)
     if effect == SURPRISE_EFFECT:
         return _decode_surprise(romfs, untiler, cache, material)
+    if effect in SHOCK_EFFECTS and material == 0:
+        return _decode_shock_lines(romfs, untiler, cache, effect)
     raise ValueError('unknown live reaction particle')

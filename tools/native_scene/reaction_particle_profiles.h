@@ -17,6 +17,7 @@ struct Emitter {
     uint32_t material;
     uint64_t primitive, primary, secondary;
     uint32_t atlas_frames{1}, ticks_per_cell{1}, atlas_delay{};
+    uint64_t tertiary{no_binding};
 };
 
 struct Effect {
@@ -25,12 +26,17 @@ struct Effect {
     std::array<Emitter, 6> emitters;
 };
 
+inline constexpr Emitter shock_line{.material = 0, .primitive = no_binding, .primary = 0xb408baaf,
+                                    .secondary = 0x06ec2a36, .tertiary = 0xdf70f86d};
+
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
 // Multiple emitters can share the same uploaded material.
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
-        {0, 0x5f6dcea5, 0x46d2fa70, 0x2761784f},
-        {0, 0x5f6dcea5, 0x46d2fa70, 0x2761784f},
+        {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
+         .tertiary = 0x32f803e8},
+        {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
+         .tertiary = 0x32f803e8},
     }}},
     Effect{"Mnp_HappyRipple", 0x3c9, 2, 4, {{
         {0, no_binding, 0x2041f8bc, 0x776da03e},
@@ -41,6 +47,8 @@ inline constexpr std::array effects{
     Effect{"Mnp_Aha", 0x3a9, 5, 1, {{
         {0, no_binding, 0x91c290f3, no_binding, 5, 2, 2},
     }}},
+    Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
+    Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},
 };
 
 inline constexpr uint32_t materials(std::string_view name) {

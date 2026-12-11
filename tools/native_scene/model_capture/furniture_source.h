@@ -77,12 +77,13 @@ inline bool reaction_particles_enabled() {
     return requested;
 }
 
-inline std::optional<uint32_t> flower_reference() {
+inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_t material) {
     Asset request;
     request.kind = native_scene::asset_channel::Kind::reaction_particle;
     request.bone_count = 1;
+    request.item_id = material;
     Asset::assign(request.archive, "Park_Static");
-    Asset::assign(request.model, native_scene::asset_channel::flower_reaction);
+    Asset::assign(request.model, name);
     std::lock_guard guard(lock);
     return enroll(request);
 }
@@ -92,7 +93,9 @@ inline void opened_archive(std::string_view path) {
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled()) return;
     if (reaction_particles_enabled() && path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
-        flower_reference();
+        for (const auto& effect : native_scene::reaction_particles::effects)
+            for (uint32_t material = 0; material < effect.material_count; ++material)
+                reaction_reference(effect.name, material);
         return;
     }
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;

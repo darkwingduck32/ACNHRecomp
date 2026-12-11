@@ -130,10 +130,10 @@ Supported furniture glass can use an authored constant tint and a separate opaci
 
 The particle asset reader opens the original `Park_Static` and `Park_Idr` archives. It resolves texture IDs in emitter order, preserves the packed sampling fields for each binding, and decodes the authored color and mask channels. A desktop reaction trace matched the primary texture IDs for `Mnp_HappyFlower` and `Mnp_HappyRipple` against the outdoor archive.
 
-Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` and `--asset-untiler` to use the experimental native flower effect.
+Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` and `--asset-untiler` to use the experimental native flower and ripple effects.
 
 ```powershell
 python -m tools.native_scene.reaction_particles_overlay private/my-exclusive-player
 ```
 
-The viewer loads the authored flower primitive and primary color texture when the game opens the effect archive. The observer reads per-particle birth positions, velocities, sizes, lifetimes, and transforms. The native path uses linear motion and a lifetime fade with the existing depth-tested translucent pass. Authored auxiliary maps, the full particle shader and the ripple effect still need support.
+When the game opens the effect archive, the viewer loads the flower primitive and primary color texture and resolves the ripple's glow, ring, and sparkle masks. The observer checks the live emitter bindings and reads per-particle birth positions, velocities, sizes, lifetimes, and transforms. The flower uses its birth transform. The ripple uses camera-facing quads with the emitter's authored tint and opacity. Both use the depth-tested translucent pass. The stock ripple's noise-driven refraction and the flower's auxiliary material layers still need support.

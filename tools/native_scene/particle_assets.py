@@ -20,6 +20,7 @@ _SECTION = Struct('<4s6IH2x')
 _NONE = 0xffffffff
 _TEXTURES = (0xa40, 0xa60, 0xa80)
 FLOWER_EFFECT = 'Mnp_HappyFlower'
+RIPPLE_EFFECT = 'Mnp_HappyRipple'
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,14 @@ def decode_particle_atlas(source, untiler):
     return Texture(*size, mapped.tobytes(), srgb=(source.format & 0xff) == 6, clamp=True)
 
 
+def _write_particle_scene(path, geometry, texture):
+    positions, indices, uv = geometry
+    mesh = Mesh(positions, indices, uv, 0, alpha_blend=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,),
+                               (Instance(0, (1, 1, 1, 1), IDENTITY),), (texture,)))
+
+
 def decode_flower(romfs, untiler, cache):
     archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
     with archive.open('rb') as source:
@@ -259,9 +268,51 @@ def decode_flower(romfs, untiler, cache):
         bx, by, _ = positions[b]
         cx, cy, _ = positions[c]
         front.extend((a, b, c) if (bx - x) * (cy - y) >= (by - y) * (cx - x) else (a, c, b))
-    mesh = Mesh(positions, tuple(front), uv, 0, alpha_blend=True)
-    cache.mkdir(parents=True, exist_ok=True)
-    write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,),
-                               (Instance(0, (1, 1, 1, 1), IDENTITY),), (texture,)))
+    _write_particle_scene(path, (positions, tuple(front), uv), texture)
     print('live reaction particle decoded', FLOWER_EFFECT, flush=True)
     return path
+
+
+def decode_ripple(romfs, untiler, cache, material):
+    from PIL import Image
+
+    names = ('glow03', 'ring05', 'circle07')
+    if not 0 <= material < len(names):
+        raise ValueError('unknown ripple material')
+    archive = romfs / 'Effect/Park_Static.Nin_NX_NVN.szs'
+    with archive.open('rb') as source:
+        key = b'ACNH ripple reaction v1\0' + file_digest(source, 'sha256').digest()
+    paths = tuple(cache / (sha256(key + name.encode('ascii')).hexdigest() + '.nxs') for name in names)
+    if paths[material].is_file():
+        print('live reaction particle disk hit', RIPPLE_EFFECT, names[material], flush=True)
+        return paths[material]
+
+    effects = ParticleArchive(archive)
+    bindings = tuple(tuple(slot.name for slot in emitter if slot) for emitter in effects.emitter_textures(RIPPLE_EFFECT))
+    if bindings != (('noiz02', 'glow03'), ('noiz02', 'ring05')) * 2 + (('circle07',),) * 2:
+        raise ValueError('unexpected ripple material bindings')
+    sources = effects.textures(names)
+    quad = (((-1, 1, 0), (-1, -1, 0), (1, -1, 0), (1, 1, 0)), (0, 1, 2, 0, 2, 3),
+            ((0, 0), (0, 1), (1, 1), (1, 0)))
+    for name, path in zip(names, paths, strict=True):
+        if path.is_file():
+            continue
+        source = sources[name]
+        if source.format != 0x1d01 or source.components != (2, 2, 2, 2):
+            raise ValueError(f'unexpected opacity format for {name}')
+        mask = decode_albedo(source, untiler)
+        size = mask.width, mask.height
+        alpha = Image.frombytes('L', size, mask.rgba[::4])
+        color = Image.new('RGBA', size, (255, 255, 255, 255))
+        color.putalpha(alpha)
+        _write_particle_scene(path, quad, Texture(*size, color.tobytes(), clamp=True))
+        print('live reaction particle decoded', RIPPLE_EFFECT, name, flush=True)
+    return paths[material]
+
+
+def decode_reaction(romfs, untiler, cache, effect, material):
+    if effect == FLOWER_EFFECT and material == 0:
+        return decode_flower(romfs, untiler, cache)
+    if effect == RIPPLE_EFFECT:
+        return decode_ripple(romfs, untiler, cache, material)
+    raise ValueError('unknown live reaction particle')

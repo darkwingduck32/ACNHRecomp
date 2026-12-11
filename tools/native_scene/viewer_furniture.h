@@ -326,7 +326,8 @@ private:
         if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
         if (ground_design) command += L" --ground-design";
         if (face_paint) command += L" --face-paint";
-        if (asset.kind == asset_channel::Kind::reaction_particle) command += L" --reaction-particle";
+        if (asset.kind == asset_channel::Kind::reaction_particle)
+            command += L" --reaction-particle " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);

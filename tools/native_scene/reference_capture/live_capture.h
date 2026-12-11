@@ -1322,7 +1322,7 @@ struct FramePublication {
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-        native_reaction_particles::append(frame_id, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);
+        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);
         if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
 #endif
         if (!foliage_v.empty()) foliage_v.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);

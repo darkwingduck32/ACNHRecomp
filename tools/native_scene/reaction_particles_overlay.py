@@ -36,7 +36,9 @@ def install(source, game, generated):
         include = f'#include "{header}"'
         if include not in text:
             text = insert(text, '#pragma once', '#define NX_COMPILED_NATIVE_REACTION_PARTICLES 1\n' + include, after=True)
-        call = '        native_reaction_particles::append(frame_id, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);'
+        call = '        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);'
+        previous = '        native_reaction_particles::append(frame_id, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);'
+        text = text.replace(previous, call)
         if call not in text:
             text = insert(text, '        if (!foliage_v.empty()) foliage_v.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);',
                           call + '\n        if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);')

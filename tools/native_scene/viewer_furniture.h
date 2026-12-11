@@ -290,11 +290,12 @@ private:
         path(L"--result", result);
         const auto& asset = request.asset;
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
+        const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt) {
+        if (custom_shirt || island_flag) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -336,7 +337,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
+        if (equipment || island_flag || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
             ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field ||
               asset.kind == asset_channel::Kind::room_surface) && asset.bone_count > 1))

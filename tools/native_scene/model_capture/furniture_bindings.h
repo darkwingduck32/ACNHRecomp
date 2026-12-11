@@ -95,22 +95,28 @@ inline bool texture_name(U address, std::string_view expected) {
            read_metadata(name.data(), address + 2, length) && std::string_view(name.data(), length) == expected;
 }
 
-inline std::array<U, 2> active_shirt_design(U model, U resource) {
+inline std::array<U, 2> active_design(U model, U resource, uint16_t index, std::string_view material_label,
+                                     std::string_view texture_label) {
     U materials{};
     uint16_t count{};
-    if (!read(materials, model + 0x120) || !materials || !read(count, resource + 0x6c) || count != 1) return {};
+    if (!read(materials, model + 0x120) || !materials || !read(count, resource + 0x6c) || index >= count) return {};
+    const U material = materials + index * 0x80;
     U header{}, material_name{}, names{};
     uint32_t tag{};
     uint8_t slots{};
-    if (!read(header, materials) || !read(tag, header) || tag != 0x54414d46 ||
-        !read(material_name, header + 8) || !texture_name(material_name, "mTops") ||
+    if (!read(header, material) || !read(tag, header) || tag != 0x54414d46 ||
+        !read(material_name, header + 8) || !texture_name(material_name, material_label) ||
         !read(slots, header + 157) || slots > 32 || !read(names, header + 48) || !names) return {};
     for (size_t slot = 0; slot < slots; ++slot) {
         U label{};
         if (!read(label, names + slot * sizeof(U))) return {};
-        if (texture_name(label, "mTops_Alb")) return texture_objects(materials, slot);
+        if (texture_name(label, texture_label)) return texture_objects(material, slot);
     }
     return {};
+}
+
+inline std::array<U, 2> active_shirt_design(U model, U resource) {
+    return active_design(model, resource, 0, "mTops", "mTops_Alb");
 }
 
 inline std::array<uint64_t, 2> active_outfit(U material, U header,

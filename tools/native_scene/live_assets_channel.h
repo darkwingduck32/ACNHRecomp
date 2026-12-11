@@ -14,10 +14,13 @@ namespace native_scene::asset_channel {
 inline constexpr uint32_t dynamic_bit = 0x80000000u;
 inline constexpr uint32_t capacity = 512;
 inline constexpr std::string_view custom_shirt = "PlayerTopsTopYshirtsmydesignN";
+inline constexpr std::string_view island_flag_model = "StrcOfficeA01";
+inline constexpr std::string_view island_flag_shape = "FlagMain__mMyDesign";
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
+    island_flag = 16,
 };
 
 inline bool valid_name(std::string_view name) {
@@ -145,6 +148,9 @@ struct Asset {
                                     (kind == Kind::custom_shirt && item_id && item_id <= 0xffffu && bone_count == 18 &&
                                      name(archive) == "tops" && name(model) == custom_shirt && !body.front() &&
                                      !fabric.front() && body_digest && !fabric_digest) ||
+                                    (kind == Kind::island_flag && !item_id && bone_count == 12 &&
+                                     name(archive) == island_flag_model && name(model) == island_flag_shape &&
+                                     !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&
                                      !body.front() && !fabric.front() && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&

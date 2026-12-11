@@ -135,6 +135,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
 
     def resolve(model, texture):
         owner = furniture_archive or model
+        if (owner, texture) in color_overrides:
+            return owner, texture
         # A witnessed remake overrides the base texture in the furniture archive.
         remake = re.match(r'm(ReBody|ReFabric)_', texture)
         if furniture_archive and remake:

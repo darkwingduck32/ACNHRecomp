@@ -35,7 +35,10 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROO
         text = room.read_text(encoding='utf-8')
         if '#define NX_LIVE_FURNITURE' not in text:
             text = insert(text, '#include "native_capture.h"', f'#include "{bindings}"', after=True)
-            room.write_text('#define NX_LIVE_FURNITURE 1\n' + text, encoding='utf-8')
+            text = '#define NX_LIVE_FURNITURE 1\n' + text
+        if f'#include "{design}"' not in text:
+            text = insert(text, '#include "native_capture.h"', f'#include "{design}"', after=True)
+        room.write_text(text, encoding='utf-8')
     player_headers = re.findall(r'#include "([^"\n]*native_player_live\.h)"', evaluator)
     adapters = set(source.glob('*/native_player_live.h')) | {Path(path) for path in player_headers}
     for player in sorted(adapters):
@@ -98,25 +101,28 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROO
             '    native_furniture_source::observe_texture(x22, x0, uint32_t(x23));', after=True))
         bind_source.write_text(bind_code, encoding='utf-8')
     rebuild.update(('code_467.cpp', 'code_1241.cpp'))
-    if adapters:
-        unit = 'code_449.cpp'
+
+    def install_design_hook(unit, address, observer, transform):
         base = Path(mapping.get(unit, generated / unit))
         code = rebase_includes(base.read_text(encoding='utf-8-sig'), base.parent)
-        if 'native_design_source::observe_completed' not in code:
-            code = f'#include "{design}"\n' + code
-
-            def checkout(body):
-                for label in ('L_1496788:;', 'L_1496874:;'):
-                    body = insert(body, label,
-                                  '    native_design_source::observe_completed(x21, nx::ld<uint64_t>(x21 + 0x4048));',
-                                  after=True)
-                return body
-
-            code = in_function(code, '01496728', checkout)
+        if observer not in code:
+            code = f'#include "{design}"\n' + in_function(code, address, transform)
         target = source / unit
         target.write_text(code, encoding='utf-8')
         mapping[unit] = str(target)
         rebuild.add(unit)
+
+    if adapters:
+        def checkout(body):
+            for label in ('L_1496788:;', 'L_1496874:;'):
+                body = insert(body, label,
+                              '    native_design_source::observe_completed(x21, nx::ld<uint64_t>(x21 + 0x4048));',
+                              after=True)
+            return body
+
+        install_design_hook('code_449.cpp', '01496728', 'native_design_source::observe_completed', checkout)
+    install_design_hook('code_450.cpp', '014A2270', 'native_design_source::observe_scaled', lambda body: insert(
+        body, '// bl #0x14a4250', '    native_design_source::observe_scaled(x20, x19);', after=True))
     mappings.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
     rebuild_file.write_text(json.dumps(sorted(rebuild), indent=2)+'\n', encoding='utf-8')
 

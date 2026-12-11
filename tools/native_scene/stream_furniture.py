@@ -23,12 +23,13 @@ from .player_capture.stream_face import decode as decode_face
 from .player_capture.stream_hair import decode as decode_hair
 from .player_capture.stream_socks import decode as decode_socks
 from .player_capture.stream_face import decode_skin
-from .snapshot import Instance, Scene, write_snapshot
+from .snapshot import Instance, Scene, Texture, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
 WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
+ISLAND_FLAG = ('StrcOfficeA01', 'FlagMain__mMyDesign', 12)
 
 
 def write_pose(path, bindings, attachment):
@@ -299,6 +300,43 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_
     return scene_path
 
 
+def decode_island_flag(romfs, untiler, cache, archive, shape, bones, design):
+    if (archive, shape, bones) != ISLAND_FLAG or len(design) != DESIGN_SIZE**2 * 4:
+        raise ValueError('invalid island flag request')
+    resource = romfs / 'Model' / (archive + SUFFIX)
+    digest = sha256(b'ACNH island flag v1\0' + design)
+    with resource.open('rb') as stream:
+        digest.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    scene_path = cache / (digest.hexdigest() + '.nxs')
+    pose_path = scene_path.with_suffix('.pose')
+    if scene_path.is_file() and pose_path.is_file():
+        print('live island flag disk hit', flush=True)
+        return scene_path
+
+    asset = _Bfres(_resource_member(resource, 'output.bfres'))
+    model = asset.model(archive)
+    shapes = asset.u64(model + 40)
+    shape_address = asset.named_record(shapes, asset.u16(model + 106), 96, b'FSHP', shape)
+    material = asset.u64(model + 56) + 168 * asset.u16(shape_address + 82)
+    if asset.name(asset.u64(material + 8)) != 'mMyDesign' or not asset.data[shape_address + 90]:
+        raise ValueError('expected the skinned flag material')
+    color = Texture(DESIGN_SIZE, DESIGN_SIZE, design, clamp=True)
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {archive: bones}, (), romfs, untiler, (),
+                                   furniture_archive=archive, field=True, skin=True,
+                                   shape_mask=1 << ((shape_address - shapes) // 96),
+                                   color_overrides={(archive, 'mMyDesign_Alb'): color})
+    entry = report['entries'].get(archive, {})
+    bindings = entry.get('bindings', ())
+    if len(scene.meshes) != 1 or not bindings or scene.meshes[0].joint_count != len(bindings):
+        raise ValueError(f'incomplete flag geometry, material, or skin bindings: {report}')
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0)
+    write_snapshot(scene_path, replace(scene, instances=(instance,), bone_palette=(IDENTITY[:12],) * len(bindings)))
+    write_pose(pose_path, bindings, -1)
+    print(f'live island flag decoded joints={len(bindings)}', flush=True)
+    return scene_path
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--romfs', type=Path, required=True)
@@ -328,7 +366,13 @@ def main():
     parser.add_argument('fabric_digest', type=int)
     args = parser.parse_args()
     try:
-        if args.house is not None:
+        design = None
+        if args.design is not None:
+            with args.design.open('rb') as image:
+                design = image.read(DESIGN_SIZE**2 * 4 + 1)
+        if design is not None and args.item is None:
+            scene_path = decode_island_flag(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, design)
+        elif args.house is not None:
             scene_path = decode_house(args.romfs, args.untiler, args.cache, args.model, args.house, args.bones)
         elif args.room_surface is not None:
             scene_path = decode_room_surface(args.romfs, args.untiler, args.cache, args.model,
@@ -371,10 +415,6 @@ def main():
                 write_snapshot(scene_path, scene)
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.item:
-            design = None
-            if args.design is not None:
-                with args.design.open('rb') as image:
-                    design = image.read(DESIGN_SIZE**2 * 4 + 1)
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
                                           args.item, '' if args.body == '-' else args.body,
                                           (args.body_digest, args.fabric_digest), design=design)

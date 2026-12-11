@@ -188,7 +188,7 @@ private:
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::hair ||
-                     asset.kind == asset_channel::Kind::held_tool ||
+                     asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing ||
                      resident_slots_[requests_] != no_resident_slot)
                 scene_queue_.push_back({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::furniture) {

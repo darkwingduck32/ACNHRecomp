@@ -1,5 +1,5 @@
 """Compile authored equipment matched to a resident's observed model and item."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from tools.maxwell.bntx import find_textures
 
@@ -7,10 +7,11 @@ from ..albedo import load_albedo
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..house_capture.shell import _rigid_geometry
 from ..model_capture.room_assets import _append_models
-from ..model_capture.skin import matrix_bindings, vertex_influences
-from ..snapshot import Mesh, Texture
+from ..model_capture.skin import IDENTITY, matrix_bindings, vertex_influences
+from ..snapshot import Mesh, SkinInfluence, Texture
 from ..tree_capture.canopy import _assignments, _dictionary_names, _render_state, _untile_base, render_info
 from .item_asset import item_asset_name
+from .stream_hair import linear_hair_color, tint_hair_albedo
 from .tops import pack_opacity
 
 
@@ -97,23 +98,61 @@ def load_equipment_asset(equipment, romfs, untiler):
     return load_worn_model(romfs, untiler, equipment.kind, part.name, item_id, part.bone_count)
 
 
-def append_worn_resource(scene, romfs, untiler, name, bone_count):
+def headwear_albedos(asset, archive, name, sections, untiler, color_bits):
+    if any(section.material == 'mCapHairSkin' for section in sections):
+        raise GeometryError('unsupported headwear scalp material')
+    shaded = {section.material for section in sections if section.material in ('mCapHair', 'mCap1')}
+    if not shaded:
+        return {}
+    textures = {texture.name: texture for texture in find_textures(str(archive))}
+    color = linear_hair_color(color_bits)
+    model = asset.model(name)
+    overrides = {}
+    for section in sections:
+        if section.material not in shaded:
+            continue
+        shape = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', section.name)
+        material = asset.u64(model + 56) + 168 * asset.u16(shape + 82)
+        assignment = asset.u64(material + 32)
+        aliases = _assignments(asset, asset.u64(assignment + 32), asset.u64(assignment + 40))
+        options = _assignments(asset, asset.u64(assignment + 48), asset.u64(assignment + 56))
+        refs = dict(zip(_dictionary_names(asset, asset.u64(material + 72)),
+                        asset.material_textures(model, shape, section.material), strict=True))
+        albedo = refs.get(aliases.get('_a0'))
+        if (albedo != section.material + '_AlbGry' or albedo not in textures or
+                options.get('material_diffuse_color') != '201' or options.get('albed_texcoord') != '0'):
+            raise GeometryError(f'unsupported headwear hair shader for {section.material}')
+        if (name, albedo) not in overrides:
+            overrides[name, albedo] = tint_hair_albedo(textures[albedo], untiler, color)
+    return overrides
+
+
+def append_worn_resource(scene, romfs, untiler, name, bone_count, *, headwear=False, color_bits=''):
     """Load the sections and skin bindings of an item with its own model archive."""
     archive = romfs / 'Model' / f'{name}.Nin_NX_NVN.zs'
     asset = _Bfres(_resource_member(archive, 'output.bfres'))
     shapes = asset.sections(name)
     if not shapes or any(section.mesh_count != 1 for section in shapes):
         raise GeometryError(f'expected one mesh per section of {name}')
+    overrides = headwear_albedos(asset, archive, name, shapes, untiler, color_bits) if headwear else None
     first = len(scene.meshes)
     scene, report = _append_models(scene, {name: bone_count}, (), romfs, untiler, (),
-                                   furniture_archive=name, skin=bone_count > 1)
+                                   furniture_archive=name, skin=bone_count > 1, color_overrides=overrides)
     entry = report['entries'].get(name, {})
     sections = {section['shape'] for section in entry.get('sections', ()) if 'omitted' not in section}
     if sections != {shape.name for shape in shapes}:
         raise GeometryError(f'incomplete worn materials or geometry for {name}')
-    bindings = entry.get('bindings', ())
+    bindings = tuple(entry.get('bindings', ()))
     if bindings and any(not mesh.joint_count for mesh in scene.meshes[first:]):
-        raise GeometryError(f'unsupported mix of root and skinned sections for {name}')
+        root = (0, IDENTITY)
+        if root not in bindings:
+            if len(bindings) >= 256:
+                raise GeometryError('no remaining matrix slot for a root-attached wearable section')
+            bindings += (root,)
+        rigid = SkinInfluence((bindings.index(root), 0, 0, 0), (255, 0, 0, 0))
+        sections = tuple(replace(mesh, skin=mesh.skin or (rigid,) * len(mesh.positions), joint_count=len(bindings))
+                         for mesh in scene.meshes[first:])
+        scene = replace(scene, meshes=scene.meshes[:first] + sections)
     return scene, bindings
 
 

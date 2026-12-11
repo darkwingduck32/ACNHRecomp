@@ -22,7 +22,7 @@ from .terrain_material.stream_road import decode as decode_road
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
-WORN_RESOURCE_PREFIXES = {'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
+WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
 
 
 def write_pose(path, bindings, attachment):
@@ -133,7 +133,7 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     return scene_path
 
 
-def decode_equipment(romfs, untiler, cache, category, model, bones, item):
+def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits=''):
     if not MODEL_NAME.fullmatch(model) or not 0 < item <= 0xffff or not 0 < bones <= 46:
         raise ValueError('invalid live equipment model, item or joint count')
     resource = item_asset_name(romfs, item)
@@ -151,7 +151,10 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
     else:
         raise ValueError('unsupported live equipment category')
     directory = (romfs / 'Model').resolve()
-    digest = sha256(b'ACNH equipment v2\0' + repr((resource, model, bones, item, category)).encode('ascii'))
+    if category == 'cap':
+        digest = sha256(b'ACNH headwear v1\0' + repr((resource, model, bones, item, color_bits)).encode('ascii'))
+    else:
+        digest = sha256(b'ACNH equipment v2\0' + repr((resource, model, bones, item, category)).encode('ascii'))
     for name in dict.fromkeys(names):
         path = (directory / (name + SUFFIX)).resolve()
         if path.parent != directory:
@@ -168,7 +171,8 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item):
         return scene_path
     scene = Scene(1, 1, IDENTITY, (), (), ())
     if category in WORN_RESOURCE_PREFIXES:
-        scene, bindings = append_worn_resource(scene, romfs, untiler, model, bones)
+        scene, bindings = append_worn_resource(scene, romfs, untiler, model, bones,
+                                               headwear=category == 'cap', color_bits=color_bits)
         attachment = -1 if bindings else 0
     else:
         if category == 'Tool':
@@ -227,7 +231,8 @@ def main():
         elif args.socks is not None:
             scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
         elif args.item:
-            scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones, args.item)
+            scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
+                                          args.item, '' if args.body == '-' else args.body)
         else:
             scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
                                 args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '',

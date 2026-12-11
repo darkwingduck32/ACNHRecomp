@@ -407,6 +407,43 @@ inline void observe_clothing_root(U frame, U assembly, U base, U type) {
     }
 }
 
+inline bool material_vector(U material, U header, U index, std::array<float, 4>& value) {
+    const U parameter = value_at<U>(header, 0x50) + index * 32;
+    if (value_at<uint8_t>(parameter, 16) != 0x0f || value_at<uint8_t>(parameter, 17) != sizeof(value)) return false;
+    const U data = value_at<U>(material, 0x48);
+    return data && read_metadata(value.data(), data + value_at<uint16_t>(parameter, 18), sizeof(value));
+}
+
+inline std::optional<std::array<float, 4>> headwear_color(U model) {
+    const U materials = value_at<U>(model, 0x120);
+    const auto count = value_at<uint16_t>(value_at<U>(model, 0xd8), 108);
+    if (!materials || count > 32) return {};
+    std::optional<std::array<float, 4>> result;
+    for (uint16_t i = 0; i < count; ++i) {
+        const U material = materials + 0x80 * i;
+        U header = 0;
+        std::array<char, 32> label{};
+        if (!native_face_binding_probe::header_name(label, material, header)) continue;
+        const std::string_view name(label.data());
+        if (name != "mCapHair" && name != "mCap1") continue;
+        const U dictionary = value_at<U>(header, 0x58);
+        const auto parameters = value_at<uint32_t>(dictionary, 4);
+        if (!parameters || parameters > 256) return {};
+        std::array<float, 4> color{};
+        bool found = false;
+        for (uint32_t parameter = 0; parameter < parameters; ++parameter) {
+            if (!native_face_binding_probe::name(label, value_at<U>(dictionary, 32 + 16 * parameter)) ||
+                std::string_view(label.data()) != "const_color0") continue;
+            found = material_vector(material, header, parameter, color);
+            break;
+        }
+        if (!found || color[3] != 1 || (result && *result != color) ||
+            !std::ranges::all_of(color, [](float value) { return value >= 0 && value <= 1; })) return {};
+        result = color;
+    }
+    return result;
+}
+
 inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstance>& instances,
                              std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
     std::array<EquipmentLane, equipped_slots.size()> lanes;
@@ -423,8 +460,9 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
         const PartSpec spec{.name = name.view(), .type = pose.type, .slot = slot.offset, .item_id = pose.item};
         if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
             continue;
+        const auto color = slot.category == "cap" ? headwear_color(pose.model) : std::nullopt;
         const auto reference = native_furniture_source::equipped_reference(slot.kind, slot.category,
-                                                                          name.view(), pose.item, pose.count);
+                                                                          name.view(), pose.item, pose.count, color);
         if (!reference || pose.count > UINT32_MAX - bones.size()) continue;
         NativeSceneLiveInstance instance{*reference, {1, 1, 1, 1}, {}};
         std::ranges::copy(identity, instance.model);
@@ -493,15 +531,11 @@ inline bool hair_parameter(U model, U selector, std::string_view expected, std::
     U header = 0;
     std::array<char, 32> label{};
     if (!header_name(label, material, header) || std::string_view(label.data()) != "mHair") return false;
-    const U dictionary = value_at<U>(header, 0x58), parameters = value_at<U>(header, 0x50);
+    const U dictionary = value_at<U>(header, 0x58);
     if (parameter_index >= value_at<uint32_t>(dictionary, 4) ||
         !name(label, value_at<U>(dictionary, 32 + U(parameter_index) * 16)) ||
         std::string_view(label.data()) != expected) return false;
-    const U parameter = parameters + U(parameter_index) * 32;
-    if (value_at<uint8_t>(parameter, 16) != 0x0f || value_at<uint8_t>(parameter, 17) != sizeof(result)) return false;
-    const U data = value_at<U>(material, 0x48);
-    const uint16_t offset = value_at<uint16_t>(parameter, 18);
-    return data && read_metadata(result.data(), data + offset, sizeof(result));
+    return material_vector(material, header, parameter_index, result);
 }
 
 inline void observe_hair_root(U frame, U component, U body, U assembly, U base) {

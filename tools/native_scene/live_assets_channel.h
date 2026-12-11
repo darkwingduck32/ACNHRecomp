@@ -41,9 +41,10 @@ struct Asset {
     }
 
     bool valid() const {
+        const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const bool supported_kind = ((kind == Kind::furniture || kind == Kind::field) && !item_id) ||
                                     ((kind == Kind::held_tool || kind == Kind::clothing) && item_id && item_id <= 0xffffu &&
-                                     !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
+                                     (!body.front() || headwear_color) && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&
                                      !body.front() && !fabric.front() && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&

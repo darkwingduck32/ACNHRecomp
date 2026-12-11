@@ -38,13 +38,31 @@ def hair_alpha_cutoff(asset, material):
     return cutoff
 
 
-def decode(romfs, untiler, cache, name, bones, mask, color_bits):
-    if (not re.fullmatch(r'PlayerHair[A-Za-z0-9_]{1,53}', name) or not 0 < bones <= 46 or
-            not 0 < mask <= 15 or not re.fullmatch(r'[0-9a-f]{24}', color_bits)):
-        raise ValueError('invalid live hair model, skeleton or material')
+def linear_hair_color(color_bits):
+    if not re.fullmatch(r'[0-9a-f]{24}', color_bits):
+        raise ValueError('invalid live hair base color encoding')
     color = unpack('>3f', bytes.fromhex(color_bits))
     if not all(isfinite(value) and 0 <= value <= 1 for value in color):
         raise ValueError('invalid hair base color')
+    return color
+
+
+def tint_hair_albedo(source, untiler, color):
+    if source.format != 0x1d01:
+        raise GeometryError('expected a linear BC4 hair albedo')
+    gray = _untile_base(source, untiler).convert('L')
+    pixels = bytearray()
+    colors = tuple(bytes(round(255 * linear_to_srgb(value * channel / 255)) for value in range(256))
+                   for channel in color)
+    for value in gray.tobytes():
+        pixels.extend((colors[0][value], colors[1][value], colors[2][value], 255))
+    return Texture(gray.width, gray.height, bytes(pixels))
+
+
+def decode(romfs, untiler, cache, name, bones, mask, color_bits):
+    if not re.fullmatch(r'PlayerHair[A-Za-z0-9_]{1,53}', name) or not 0 < bones <= 46 or not 0 < mask <= 15:
+        raise ValueError('invalid live hair model, skeleton or material')
+    color = linear_hair_color(color_bits)
     archive = romfs / 'Model' / f'{name}.Nin_NX_NVN.zs'
     key = sha256(b'ACNH resident hair v1\0' + repr((name, bones, mask, color_bits)).encode('ascii'))
     with archive.open('rb') as stream:
@@ -65,13 +83,7 @@ def decode(romfs, untiler, cache, name, bones, mask, color_bits):
         raise GeometryError('unsupported hair section or companion scalp material')
     source, = (texture for texture in find_textures(str(archive))
                if texture.name == 'mHair_AlbGry' and texture.format == 0x1d01)
-    gray = _untile_base(source, untiler).convert('L')
-    pixels = bytearray()
-    colors = tuple(bytes(round(255 * linear_to_srgb(value * channel / 255)) for value in range(256))
-                   for channel in color)
-    for value in gray.tobytes():
-        pixels.extend((colors[0][value], colors[1][value], colors[2][value], 255))
-    texture = Texture(gray.width, gray.height, bytes(pixels))
+    texture = tint_hair_albedo(source, untiler, color)
     meshes = []
     bindings = ()
     vertex_region, formats = asset.gpu_sections()

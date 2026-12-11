@@ -112,14 +112,27 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     return enroll(request);
 }
 
+inline void encode_base_color(Asset& request, const std::array<float, 4>& color) {
+    // Preserve the live linear RGB values in the registry without a text-to-float round trip.
+    constexpr std::string_view hex{"0123456789abcdef"};
+    for (size_t channel = 0; channel < 3; ++channel) {
+        uint32_t bits;
+        std::memcpy(&bits, &color[channel], sizeof(bits));
+        for (unsigned digit = 0; digit != 8; ++digit)
+            request.body[8 * channel + digit] = hex[(bits >> (28 - 4 * digit)) & 15];
+    }
+}
+
 inline std::optional<uint32_t> equipped_reference(native_scene::asset_channel::Kind kind, std::string_view category,
-                                                  std::string_view model, uint32_t item_id, uint32_t bones) {
+                                                  std::string_view model, uint32_t item_id, uint32_t bones,
+                                                  const std::optional<std::array<float, 4>>& color = {}) {
     if (!enabled()) return {};
     Asset request;
     if (!Asset::assign(request.archive, category) || !Asset::assign(request.model, model)) return {};
     request.kind = kind;
     request.item_id = item_id;
     request.bone_count = bones;
+    if (color) encode_base_color(request, *color);
     std::lock_guard guard(lock);
     return enroll(request);
 }
@@ -144,14 +157,7 @@ inline std::optional<uint32_t> hair_reference(std::string_view model, uint32_t b
     if (!enabled()) return {};
     Asset request;
     if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
-    // Preserve the live linear RGB values in the registry without a text-to-float round trip.
-    constexpr std::string_view hex{"0123456789abcdef"};
-    for (size_t channel = 0; channel < 3; ++channel) {
-        uint32_t bits;
-        std::memcpy(&bits, &color[channel], sizeof(bits));
-        for (unsigned digit = 0; digit != 8; ++digit)
-            request.body[8 * channel + digit] = hex[(bits >> (28 - 4 * digit)) & 15];
-    }
+    encode_base_color(request, color);
     request.kind = native_scene::asset_channel::Kind::hair;
     request.bone_count = bones;
     request.item_id = coverage;

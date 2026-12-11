@@ -116,7 +116,8 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 
 
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
-                   skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False):
+                   skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False,
+                   color_overrides=None):
     from PIL import Image
 
     directory = romfs / 'Model'
@@ -124,6 +125,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
     textures = list(scene.textures)
     meshes = list(scene.meshes)
     slots, sources = {}, {}
+    color_overrides = color_overrides or {}
 
     def asset_textures(archive):
         if archive not in sources:
@@ -158,7 +160,9 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
     def add(color, opacity):
         if (color, opacity) not in slots:
             archive, name = color
-            decoded = PLACEHOLDER_TEXTURE if stream else load_albedo(directory / (archive + SUFFIX), name, untiler)
+            decoded = PLACEHOLDER_TEXTURE if stream else color_overrides.get(color)
+            if decoded is None:
+                decoded = load_albedo(directory / (archive + SUFFIX), name, untiler)
             if opacity and not stream:
                 mask_archive, mask_name = opacity
                 mask = _untile_base(asset_textures(mask_archive)[mask_name], untiler).convert('L')
@@ -205,7 +209,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 if mode not in ('opaque', 'mask') and not blend:
                     continue
                 refs = asset.material_textures(model, shape, section.material)
-                color_ref = next((ref for ref in refs if ref.endswith('_Alb')), None)
+                color_ref = next((ref for ref in refs if ref.endswith('_Alb') or
+                                  (furniture_archive or name, ref) in color_overrides), None)
                 mask_ref = next((ref for ref in refs if ref.endswith('_OP')), None)
                 color = resolve(name, color_ref) if color_ref else None
                 opacity = resolve(name, mask_ref) if mask_ref else None

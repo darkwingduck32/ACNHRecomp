@@ -48,8 +48,10 @@ inline bool read_attributes(Address emitter, size_t slot, std::span<Attribute> v
 inline uint64_t sprite_texture(Address emitter) {
     const auto resource = nx::ld<Address>(emitter + 0xa0);
     if (!resource || nx::ld<uint64_t>(resource + 0x8c0) != no_binding ||
-        nx::ld<uint64_t>(resource + 0xa60) != no_binding || nx::ld<uint64_t>(resource + 0xa80) != no_binding ||
-        nx::ld<uint32_t>(resource + 0xa48) != 0x0202) return 0;
+        nx::ld<uint64_t>(resource + 0xa60) != no_binding || nx::ld<uint64_t>(resource + 0xa80) != no_binding) return 0;
+    const auto sampling = nx::ld<uint32_t>(resource + 0xa48);
+    if ((sampling != 0 && sampling != 0x0101 && sampling != 0x0202) ||
+        nx::ld<uint64_t>(resource + 0xa50) || nx::ld<uint64_t>(resource + 0xa58)) return 0;
     // The standard one-map shader uses a zeroed custom material block.
     std::array<uint8_t, 0x24> material_flags{};
     if (!read(material_flags.data(), resource + 0xaa0, material_flags.size()) ||
@@ -86,9 +88,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (!read_attributes(emitter, 0xc8, {positions.data(), count}) ||
         !read_attributes(emitter, 0xd0, {velocities.data(), count}) ||
         !read_attributes(emitter, 0xe0, {scales.data(), count})) return 0;
-    // The layered shock sprites share an anchor and spread using the birth rotation stream.
+    const bool has_roll = layered || (sprite && nx::ld<Address>(emitter + 0xf0));
     std::array<Attribute, emitter_limit> rotations;
-    if (layered && !read_attributes(emitter, 0xf0, {rotations.data(), count})) return 0;
+    if (has_roll && !read_attributes(emitter, 0xf0, {rotations.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
     const auto y = nx::ld<Address>(emitter + 0x110);
@@ -118,7 +120,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             uint32_t(std::min(atlas_time / float(binding.ticks_per_cell), float(binding.atlas_frames - 1)));
         const auto material = binding.material + cell;
         if (material >= references.size() || !references[material]) continue;
-        const float roll = layered ? rotations[i][2] : 0.f;
+        const float roll = has_roll ? rotations[i][2] : 0.f;
         if (!std::isfinite(roll)) continue;
         const float fade = ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         const float expansion = ripple ? 1.f + progress : 1.f;

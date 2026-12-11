@@ -5,14 +5,18 @@
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
+#include "windows_catalog.h"
 
+#include <bit>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 namespace native_scene {
@@ -280,6 +284,24 @@ private:
     Scene fetch(Result& request, std::stop_token stop) {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
+        const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::reaction_particle) {
+            if (!reaction_archive_digest_) {
+                catalog_digest::LockedFile file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs");
+                reaction_archive_digest_ = file.sha256();
+            }
+            if (Asset::name(asset.model) == reaction_particles::sprite_model) {
+                const auto cached = sprite_snapshot(asset);
+                if (fs::is_regular_file(cached)) {
+                    auto scene = load_snapshot(cached);
+                    std::ostringstream trace;
+                    trace << "live reaction sprite disk hit effect=" << std::hex << asset.item_id
+                          << " texture=" << asset.body_digest << '\n';
+                    std::cout << trace.str() << std::flush;
+                    return scene;
+                }
+            }
+        }
         fs::create_directories(cache_);
         const auto result = cache_ / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                                       std::to_wstring(request.index) + L".txt");
@@ -303,7 +325,6 @@ private:
         path(L"--untiler", untiler_);
         path(L"--cache", cache_);
         path(L"--result", result);
-        const auto& asset = request.asset;
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
         const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
         const bool easel = asset.kind == asset_channel::Kind::design_easel;
@@ -373,6 +394,22 @@ private:
         return scene;
     }
 
+    std::filesystem::path sprite_snapshot(const asset_channel::Asset& asset) const {
+        static_assert(std::endian::native == std::endian::little);
+        constexpr char prefix[] = "ACNH reaction sprite v2"; // Includes the NUL used by the Python decoder.
+        std::array<UCHAR, sizeof(prefix) + sizeof(catalog_digest::Digest) + sizeof(asset.item_id) +
+                          sizeof(asset.body_digest)> key;
+        auto* cursor = key.data();
+        std::memcpy(cursor, prefix, sizeof(prefix));
+        cursor += sizeof(prefix);
+        cursor = std::ranges::copy(*reaction_archive_digest_, cursor).out;
+        std::memcpy(cursor, &asset.item_id, sizeof(asset.item_id));
+        std::memcpy(cursor + sizeof(asset.item_id), &asset.body_digest, sizeof(asset.body_digest));
+        catalog_digest::Sha256 digest;
+        digest.update(key);
+        return cache_ / (catalog_digest::digest_hex(digest.finish()) + ".nxs");
+    }
+
     void decode(std::stop_token stop) {
         while (!stop.stop_requested()) {
             Result result;
@@ -398,6 +435,7 @@ private:
     asset_channel::Registry registry_;
     std::wstring channel_;
     std::filesystem::path romfs_, cache_, python_, untiler_;
+    std::optional<catalog_digest::Digest> reaction_archive_digest_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;

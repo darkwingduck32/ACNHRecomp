@@ -19,6 +19,8 @@ _PARTICLE_MEMBER = 'Particle.Nin_NX_NVN.ptcl'
 _SECTION = Struct('<4s6IH2x')
 _NONE = 0xffffffff
 _TEXTURES = (0xa40, 0xa60, 0xa80)
+_SPRITE_SAMPLING = (b'\0\0\0\0', b'\x01\x01\0\0', b'\x02\x02\0\0')
+_SPRITE_CACHE_TAG = b'ACNH reaction sprite v2\0'  # Shared with the viewer's cache lookup.
 FLOWER_EFFECT = 'Mnp_HappyFlower'
 RIPPLE_EFFECT = 'Mnp_HappyRipple'
 SURPRISE_EFFECT = 'Mnp_Aha'
@@ -34,6 +36,13 @@ class EmitterTexture:
     identifier: int
     name: str
     sampling: bytes
+
+
+@dataclass(frozen=True)
+class SpriteBinding:
+    name: str
+    sampling: bytes
+    offset: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -188,11 +197,17 @@ class ParticleArchive:
         data = self._data
         for part, slots in zip(self._emitters(effect), self.emitter_textures(effect), strict=True):
             primary, *auxiliary = slots
-            if (primary and not any(auxiliary) and primary.sampling == b'\x02\x02\0\0' and
+            if (primary and not any(auxiliary) and primary.sampling in _SPRITE_SAMPLING and
                     unpack_from('<Q', data, part.data + 0x8c0)[0] == _NO_BINDING and
                     part.data + 0xac4 <= part.attributes and
+                    not any(data[part.data + 0xa50:part.data + 0xa60]) and
                     not any(data[part.data + 0xaa0:part.data + 0xac4])):
-                result[primary.identifier] = primary.name
+                offset = unpack_from('<2f', data, part.data + 0xd0)
+                binding = SpriteBinding(primary.name, primary.sampling, offset)
+                if not all(isfinite(value) for value in offset) or (
+                        primary.identifier in result and result[primary.identifier] != binding):
+                    raise ValueError(f'ambiguous sprite binding for {effect}')
+                result[primary.identifier] = binding
         return result
 
     def emitter_primitive(self, effect):
@@ -277,25 +292,47 @@ def _billboard_texture(source, untiler):
 
 
 def _sprite_path(cache, archive_hash, ordinal, identifier):
-    digest = sha256(b'ACNH reaction sprite v1\0' + archive_hash + ordinal.to_bytes(4, 'little') +
+    digest = sha256(_SPRITE_CACHE_TAG + archive_hash + ordinal.to_bytes(4, 'little') +
                     identifier.to_bytes(8, 'little')).hexdigest()
     return cache / (digest + '.nxs')
+
+
+def _sprite_edge_supported(texture, sampling):
+    from PIL import Image
+
+    if sampling == b'\x02\x02\0\0':
+        return True
+    # Fixed unit UVs reach sampler boundaries only within half a texel.
+    # The alternate modes can share the clamped sampler at transparent edges.
+    w, h = texture.width, texture.height
+    alpha = Image.frombytes('L', (w, h), texture.rgba[3::4])
+    borders = ((0, 0, w, 1), (0, h - 1, w, h), (0, 0, 1, h), (w - 1, 0, w, h))
+    return all(alpha.crop(border).getextrema()[1] <= 1 for border in borders)
+
+
+def _write_sprite(path, texture, binding):
+    x_offset, y_offset = binding.offset
+    positions = tuple((x + x_offset, y + y_offset, z) for x, y, z in _QUAD[0])
+    _write_particle_scene(path, (positions, *_QUAD[1:]), texture)
 
 
 def _prefetch_sprites(effects, untiler, cache, archive_hash):
     pending = {}
     for ordinal, effect in enumerate(effects.effects):
-        for identifier, name in effects.sprite_bindings(effect).items():
+        for identifier, binding in effects.sprite_bindings(effect).items():
             path = _sprite_path(cache, archive_hash, ordinal, identifier)
             if not path.is_file():
-                pending.setdefault(name, []).append(path)
+                pending.setdefault(binding.name, []).append((path, binding))
     if not pending:
         return
+    written = set()
     for name, source in effects.textures(pending).items():
         texture = _billboard_texture(source, untiler)
-        for path in pending[name]:
-            _write_particle_scene(path, _QUAD, texture)
-    print('live reaction sprite prefetch', len(pending), 'textures', flush=True)
+        for path, binding in pending[name]:
+            if _sprite_edge_supported(texture, binding.sampling):
+                _write_sprite(path, texture, binding)
+                written.add(name)
+    print('live reaction sprite prefetch', len(written), 'textures', flush=True)
 
 
 def decode_sprite(romfs, untiler, cache, ordinal, identifier):
@@ -312,12 +349,14 @@ def decode_sprite(romfs, untiler, cache, ordinal, identifier):
     if ordinal >= len(effects.effects):
         raise ValueError('reaction ordinal exceeds the effect archive')
     effect = effects.effects[ordinal]
-    name = effects.sprite_bindings(effect).get(identifier)
-    if name is None:
+    binding = effects.sprite_bindings(effect).get(identifier)
+    if binding is None:
         raise ValueError('active reaction sprite does not match an authored binding')
-    texture = _billboard_texture(effects.textures((name,))[name], untiler)
-    _write_particle_scene(path, _QUAD, texture)
-    print('live reaction sprite decoded', effect, name, flush=True)
+    texture = _billboard_texture(effects.textures((binding.name,))[binding.name], untiler)
+    if not _sprite_edge_supported(texture, binding.sampling):
+        raise ValueError(f'unsupported sprite addressing at the visible edge of {binding.name}')
+    _write_sprite(path, texture, binding)
+    print('live reaction sprite decoded', effect, binding.name, flush=True)
     return path
 
 
@@ -362,24 +401,27 @@ def decode_ripple(romfs, untiler, cache, material):
         archive_hash = file_digest(source, 'sha256').digest()
         key = b'ACNH reaction masks v3\0' + RIPPLE_EFFECT.encode('ascii') + b'\0' + archive_hash
     paths = tuple(cache / (sha256(key + name.encode('ascii')).hexdigest() + '.nxs') for name in names)
+    prefetch_stamp = cache / ('sprites-' + sha256(_SPRITE_CACHE_TAG + archive_hash).hexdigest() + '.ready')
     if paths[material].is_file():
         print('live reaction particle disk hit', RIPPLE_EFFECT, names[material], flush=True)
-        return paths[material]
+        if prefetch_stamp.is_file():
+            return paths[material]
 
     effects = ParticleArchive(archive)
-    bindings = tuple(tuple(slot.name for slot in emitter if slot) for emitter in effects.emitter_textures(RIPPLE_EFFECT))
-    if bindings != (('noiz02', 'glow03'), ('noiz02', 'ring05')) * 2 + (('circle07',),) * 2:
-        raise ValueError('unexpected ripple material bindings')
-    sources = effects.textures(names)
-    for name, path in zip(names, paths, strict=True):
-        if path.is_file():
-            continue
-        source = sources[name]
+    missing = {name: path for name, path in zip(names, paths, strict=True) if not path.is_file()}
+    if missing:
+        bindings = tuple(tuple(slot.name for slot in emitter if slot)
+                         for emitter in effects.emitter_textures(RIPPLE_EFFECT))
+        if bindings != (('noiz02', 'glow03'), ('noiz02', 'ring05')) * 2 + (('circle07',),) * 2:
+            raise ValueError('unexpected ripple material bindings')
+    for name, source in (effects.textures(missing) if missing else {}).items():
         if source.format != 0x1d01 or source.components != (2, 2, 2, 2):
             raise ValueError(f'unexpected opacity format for {name}')
-        _write_particle_scene(path, _QUAD, _billboard_texture(source, untiler))
+        _write_particle_scene(missing[name], _QUAD, _billboard_texture(source, untiler))
         print('live reaction particle decoded', RIPPLE_EFFECT, name, flush=True)
-    _prefetch_sprites(effects, untiler, cache, archive_hash)
+    if not prefetch_stamp.is_file():
+        _prefetch_sprites(effects, untiler, cache, archive_hash)
+        prefetch_stamp.touch()
     return paths[material]
 
 

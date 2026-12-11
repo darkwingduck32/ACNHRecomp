@@ -17,7 +17,7 @@ from ..water_capture import overlay as river
 from . import overlay as presentation
 
 
-def generate(game, generated, catalog, output, *, live_field_from=None):
+def generate(game, generated, catalog, output, *, live_field=False, live_field_from=None):
     private = terrain.ROOT / 'private'
     catalog, output = catalog.resolve(), output.resolve()
     if not catalog.is_relative_to(private) or not output.is_relative_to(private) or output.exists():
@@ -62,7 +62,8 @@ def generate(game, generated, catalog, output, *, live_field_from=None):
                           live_house='house' in meta, live_clock='clock_texture' in meta,
                           live_minimap='minimap_texture' in meta, live_foreground='foreground' in meta,
                           live_room=live_models, live_road_picker='road_picker' in meta, live_dialogue='dialogue' in meta)
-    if live_field_from is not None:
+    stream_field = meta.get('stream_terrain') and 'shoreline_fingerprint' not in meta
+    if live_field or live_field_from is not None or stream_field:
         field_map_overlay.install(main, analysis, generated, output, game / 'romfs', live_field_from, meta)
 
 
@@ -72,10 +73,13 @@ def main():
     parser.add_argument('--generated-main', type=Path, default=terrain.ROOT / 'private/handoff-camera/gen/main')
     parser.add_argument('--catalog', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--live-field-from', type=Path, help='Build live terrain support for the catalog’s copied island save')
+    parser.add_argument('--live-field', action='store_true', help='Read terrain and exterior acres from the running game')
+    parser.add_argument('--live-field-from', type=Path,
+                        help='Enable the live grid and validate a prebuilt shoreline against this copied save')
     args = parser.parse_args()
     try:
-        generate(args.game, args.generated_main, args.catalog, args.output, live_field_from=args.live_field_from)
+        generate(args.game, args.generated_main, args.catalog, args.output,
+                 live_field=args.live_field, live_field_from=args.live_field_from)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

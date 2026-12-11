@@ -68,7 +68,7 @@ The resident pin and landmark icons use the positions and visibility from the ru
 
 The running game also supplies the plaza, bridge, and incline placements for the map's geography layer. The worker loads their artwork from the game archives, applies the evaluated positions and rotations, and preserves the authored end caps as bridges change length. Infrastructure edits invalidate the minimap while the loaded shoreline remains keyed to the exterior acres.
 
-To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
+To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. A `--stream-terrain` bootstrap with live shoreline includes the live field grid automatically. To enable that grid explicitly, pass `--live-field` to the scene overlay. Install the live minimap observers before relinking.
 
 ```powershell
 python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclusive-player
@@ -76,7 +76,7 @@ python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclu
 
 On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
 
-To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore.
+To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore. The live terrain, shoreline, and minimap can use the same build across islands. A catalog with a prebuilt shoreline still uses `--live-field-from` to verify the copied layout.
 
 To stream the primary house, leave `--house-from` out of the bootstrap and install the house observers on the composed scene before generating the exclusive player.
 

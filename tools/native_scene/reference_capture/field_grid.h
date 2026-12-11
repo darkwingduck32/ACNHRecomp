@@ -134,10 +134,10 @@ inline bool copy_layout(const Grid& grid, Acres& acres, Tiles& tiles) {
            data_pointer(grid.accessor, grid.base) == grid.data && native_capture::frame() == grid.frame;
 }
 
-inline bool read(U id, const Acres& expected_acres, Tiles& tiles, Land& land) {
+inline bool read(U id, const std::optional<Acres>& expected_acres, Tiles& tiles, Land& land) {
     const auto grid = current_grid(id);
     Acres acres{};
-    return grid && copy_layout(*grid, acres, tiles) && acres == expected_acres &&
+    return grid && copy_layout(*grid, acres, tiles) && (!expected_acres || acres == *expected_acres) &&
            read_land(grid->map, grid->base, land) &&
            data_pointer(grid->accessor, grid->base) == grid->data && native_capture::frame() == id;
 }

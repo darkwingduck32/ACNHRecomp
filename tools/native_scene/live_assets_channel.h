@@ -23,7 +23,12 @@ enum class Kind : uint32_t {
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
+    resident_detail = 21,
 };
+
+inline constexpr bool resident_nose(std::string_view model) {
+    return model == "Nose00__mNose" || model == "Nose01__mNose" || model == "Nose02__mNose";
+}
 
 inline constexpr uint32_t island_flag_bones(std::string_view archive) {
     if (archive == "StrcOfficeA01") return 12;
@@ -210,6 +215,13 @@ struct Asset {
                                     (kind == Kind::resident_skin && item_id <= 0xffu && bone_count == 30 &&
                                      name(archive) == "PlayerBody" && name(model) == "Body__mSkin" &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
+                                    (kind == Kind::resident_detail && name(archive) == "PlayerBody" &&
+                                     !body_digest && !fabric_digest &&
+                                     ((name(model) == "Body__mCheek" && item_id <= 2 && bone_count == 30 &&
+                                       name(body).size() == 24 && name(fabric).size() == 24) ||
+                                      ((resident_nose(name(model)) || name(model) == "EarL__mSkin" ||
+                                        name(model) == "EarR__mSkin") && !item_id && bone_count == 1 &&
+                                       name(body).size() == 24 && !fabric.front()))) ||
                                     (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_body_model(name(model)) &&
                                      !body.front() && !fabric.front() && body_digest < (1u << 27) && !fabric_digest) ||

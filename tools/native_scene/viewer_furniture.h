@@ -53,7 +53,8 @@ public:
         const auto kind = result.asset.kind;
         resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
                                    kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
-                                   kind == asset_channel::Kind::resident_skin, true};
+                                   kind == asset_channel::Kind::resident_skin ||
+                                   (kind == asset_channel::Kind::resident_detail && result.asset.bone_count == 30), true};
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -148,10 +149,13 @@ public:
     }
 
 private:
-    enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, resident_slot_count };
+    enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, cheeks_slot,
+                                  left_ear_slot, right_ear_slot, nose_slot, resident_slot_count };
     using ResidentParts = std::array<uint32_t, resident_slot_count>;
     static constexpr auto missing_asset = UINT32_MAX;
-    static constexpr ResidentParts empty_resident{missing_asset, missing_asset, missing_asset, missing_asset, missing_asset};
+    static constexpr ResidentParts empty_resident{
+        missing_asset, missing_asset, missing_asset, missing_asset, missing_asset,
+        missing_asset, missing_asset, missing_asset, missing_asset};
 
     static ResidentSlot resident_slot(const asset_channel::Asset& asset) {
         using asset_channel::Kind;
@@ -159,6 +163,13 @@ private:
         if (asset.kind == Kind::socks) return socks_slot;
         if (asset.kind == Kind::face)
             return asset_channel::Asset::name(asset.model).starts_with("mEye_") ? eyes_slot : mouth_slot;
+        if (asset.kind == Kind::resident_detail) {
+            const auto shape = asset_channel::Asset::name(asset.model);
+            if (shape == "Body__mCheek") return cheeks_slot;
+            if (shape == "EarL__mSkin") return left_ear_slot;
+            if (shape == "EarR__mSkin") return right_ear_slot;
+            return nose_slot;
+        }
         return no_resident_slot;
     }
 
@@ -314,6 +325,7 @@ private:
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::resident_detail) command += L" --resident-detail " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::npc_attachment) command += L" --npc-attachment " + std::to_wstring(asset.item_id);
         if (display) command += L" --clothing-display " + std::to_wstring(asset.item_id);

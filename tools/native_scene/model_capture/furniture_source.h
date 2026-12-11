@@ -308,6 +308,22 @@ inline std::optional<uint32_t> resident_skin_reference(uint8_t skin) {
     return enroll(request);
 }
 
+inline std::optional<uint32_t> resident_detail_reference(std::string_view shape,
+        const std::array<float, 4>& base_color, const std::array<float, 4>* cheek_color = nullptr,
+        uint32_t cheek_texture = 0) {
+    if (!enabled()) return {};
+    Asset request;
+    Asset::assign(request.archive, "PlayerBody");
+    if (!Asset::assign(request.model, shape)) return {};
+    request.kind = native_scene::asset_channel::Kind::resident_detail;
+    request.bone_count = cheek_color ? 30 : 1;
+    request.item_id = cheek_texture;
+    encode_base_color(request.body.data(), base_color);
+    if (cheek_color) encode_base_color(request.fabric.data(), *cheek_color);
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
                                                   uint64_t color, uint64_t opacity = 0) {
     Asset request;

@@ -24,7 +24,7 @@ from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .player_capture.stream_hair import decode as decode_hair
 from .player_capture.stream_socks import decode as decode_socks
-from .player_capture.stream_face import decode_skin
+from .player_capture.stream_face import decode_detail, decode_skin
 from .snapshot import Instance, Scene, Texture, write_snapshot
 from .terrain_material.stream_road import decode as decode_road
 from .terrain_material.stream_road import decode_design as decode_ground_design
@@ -515,6 +515,7 @@ def main():
     parser.add_argument('--socks', type=int)
     parser.add_argument('--clothing-display', type=int)
     parser.add_argument('--skin', type=int)
+    parser.add_argument('--resident-detail', type=int)
     parser.add_argument('--villager', type=int)
     parser.add_argument('--villager-outfit', type=int)
     parser.add_argument('--npc-attachment', type=int)
@@ -575,6 +576,9 @@ def main():
                                                  (args.body_digest, args.fabric_digest), opened)
         elif args.skin is not None:
             scene_path = decode_skin(args.romfs, args.untiler, args.cache, args.skin)
+        elif args.resident_detail is not None:
+            scene_path = decode_detail(args.romfs, args.untiler, args.cache, args.model, args.resident_detail,
+                                       args.body, '' if args.fabric == '-' else args.fabric)
         elif args.villager is not None or args.villager_outfit is not None or args.npc_attachment is not None:
             outfit = ()
             opened = ()

@@ -1,11 +1,14 @@
 """Decode the active resident expression from its evaluated texture bindings."""
 from hashlib import file_digest, sha256
 import re
+from struct import unpack_from
 
 from tools.maxwell.bntx import find_textures
 
 from ..albedo import load_albedo
-from ..snapshot import Texture
+from ..bfres_geometry import _Bfres, _resource_member
+from ..model_capture.skin import IDENTITY, matrix_bindings, vertex_influences
+from ..snapshot import Instance, Mesh, Scene, Texture, write_snapshot
 from .body import write_resident_section
 from .cap import load_bc7_albedo
 from .expression import _EYE, _MOUTH, _matching_textures
@@ -14,6 +17,84 @@ from .face import authored_skin_channels
 from .face_variants import authored_pairs
 from .mouth_base import bake_mouth_texture
 from .skin_base import bake_skin_base
+from .stream_hair import linear_hair_color
+
+
+DETAILS = {
+    'EarL__mSkin': (2, 'mSkin_Alb'), 'EarR__mSkin': (3, 'mSkin_Alb'),
+    'Nose00__mNose': (4, 'mNose_Alb'), 'Nose01__mNose': (5, 'mNose_Alb'), 'Nose02__mNose': (6, 'mNose_Alb'),
+}
+
+CHEEK_PARAMETERS = 'Bcsv/CharaMakeCheekTypeParam.bcsv'
+
+
+def cheek_albedo(data, selector):
+    if len(data) < 28:
+        raise ValueError('truncated resident cheek parameter table')
+    count, stride, columns, endian, version, magic = unpack_from('<IIHBB4s', data)
+    start = 28 + columns * 8
+    if ((endian, version, magic) != (1, 1, b'VSCB') or not 0 <= selector < count or
+            len(data) != start + count * stride):
+        raise ValueError('invalid resident cheek parameter table')
+    fields = dict(unpack_from('<II', data, 28 + i * 8) for i in range(columns))
+    ordinal = fields.get(0x54706054, stride)
+    name = fields.get(0xc05200e1, stride)
+    row = start + selector * stride
+    if ordinal + 2 > stride or name + 32 > stride or unpack_from('<H', data, row + ordinal)[0] != selector:
+        raise ValueError('invalid resident cheek parameter row')
+    texture, end, _ = data[row + name:row + name + 32].partition(b'\0')
+    if not end or not re.fullmatch(rb'mCheek_Alb\.[0-2]', texture):
+        raise ValueError('invalid resident cheek texture name')
+    return texture.decode('ascii')
+
+
+def decode_detail(romfs, untiler, cache, shape, selector, base_color, cheek_color):
+    skin = (*linear_hair_color(base_color), 1)
+    cheek = shape == 'Body__mCheek'
+    if cheek:
+        if selector not in (0, 1, 2):
+            raise ValueError('invalid resident cheek texture')
+        color_offset = linear_hair_color(cheek_color)
+        preset = (romfs / CHEEK_PARAMETERS).read_bytes()
+        albedo = cheek_albedo(preset, selector)
+    else:
+        if shape not in DETAILS or selector or cheek_color:
+            raise ValueError('invalid rigid resident face section')
+        bone, albedo = DETAILS[shape]
+        color_offset = (0, 0, 0)
+
+    body = romfs / 'Model/PlayerBody.Nin_NX_NVN.zs'
+    key = sha256(b'ACNH resident detail v2\0' + repr((shape, selector, base_color, cheek_color)).encode('ascii'))
+    with body.open('rb') as source:
+        key.update(file_digest(source, 'sha256').digest())
+    if cheek:
+        key.update(sha256(preset).digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (key.hexdigest() + '.nxs')
+    if path.is_file():
+        print(f'live resident detail disk hit {shape} selector={selector}', flush=True)
+        return path
+
+    texture = bake_skin_base(load_albedo(body, albedo, untiler), skin, additive=color_offset)
+    if cheek:
+        write_resident_section(path, body, 'mCheek', texture)
+    else:
+        asset = _Bfres(_resource_member(body, 'output.bfres'))
+        model = asset.model('PlayerBody')
+        entry = asset.named_record(asset.u64(model + 40), asset.u16(model + 106), 96, b'FSHP', shape)
+        bindings = matrix_bindings(asset, asset.u64(model + 24))
+        if (asset.u16(entry + 84) != bone or asset.data[entry + 90:entry + 92] != b'\x01\x01' or
+                len(bindings) != 31 or bindings[30] != (31, IDENTITY) or
+                any(influence.joints[0] != 30 for influence in vertex_influences(asset, entry, len(bindings)))):
+            raise ValueError('unexpected authored attachment for resident face section')
+        geometry = asset.decode('PlayerBody', shape, 0, with_texcoords=True)
+        if geometry.material != shape.split('__')[1] or not geometry.texcoords:
+            raise ValueError('unexpected authored material for resident face section')
+        instance = Instance(0, (1, 1, 1, 1), IDENTITY)
+        mesh = Mesh(geometry.positions, geometry.indices, geometry.texcoords, 0)
+        write_snapshot(path, Scene(1, 1, (*IDENTITY, 0, 0, 0, 1), (mesh,), (instance,), (texture,)))
+    print(f'live resident detail decoded {shape} selector={selector}', flush=True)
+    return path
 
 
 def decode_skin(romfs, untiler, cache, selector):

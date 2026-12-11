@@ -184,6 +184,9 @@ struct Pose {
     U model{};
     Matrix rigid_root{};
     std::array<Matrix, 30> palette{};
+#ifdef NX_PLAYER_CATALOG_STREAM_FACES
+    Matrix face_transform{};
+#endif
     bool operator==(const Pose&) const = default;
 };
 
@@ -224,6 +227,11 @@ inline bool copy_pose(Pose& dst, const Owner& owner, U model, const PartSpec& sp
         dst.palette[i] = multiply(world, bind.inverse);
         if (!finite(dst.palette[i])) return false;
     }
+#ifdef NX_PLAYER_CATALOG_STREAM_FACES
+    // PlayerBody's one rigid matrix is Head. The separate ear and nose shape
+    // bones control visibility, while the vertices all index the rigid matrix.
+    if (spec.name == "PlayerBody" && (count <= 31 || !convert(31, dst.face_transform))) return false;
+#endif
     return true;
 }
 
@@ -551,6 +559,21 @@ inline bool material_vector(U material, U header, U index, std::array<float, 4>&
     return data && read_metadata(value.data(), data + value_at<uint16_t>(parameter, 18), sizeof(value));
 }
 
+inline std::optional<std::array<float, 4>> named_material_vector(U material, U header, std::string_view parameter) {
+    const U dictionary = value_at<U>(header, 0x58);
+    const auto parameters = value_at<uint32_t>(dictionary, 4);
+    if (!parameters || parameters > 256) return {};
+    for (uint32_t index = 0; index < parameters; ++index) {
+        std::array<char, 32> label{};
+        if (!native_face_binding_probe::name(label, value_at<U>(dictionary, 32 + 16 * index)) ||
+            std::string_view(label.data()) != parameter) continue;
+        std::array<float, 4> value{};
+        if (!material_vector(material, header, index, value)) return {};
+        return value;
+    }
+    return {};
+}
+
 inline std::optional<std::array<float, 4>> headwear_color(U model) {
     const U materials = value_at<U>(model, 0x120);
     const auto count = value_at<uint16_t>(value_at<U>(model, 0xd8), 108);
@@ -563,20 +586,10 @@ inline std::optional<std::array<float, 4>> headwear_color(U model) {
         if (!native_face_binding_probe::header_name(label, material, header)) continue;
         const std::string_view name(label.data());
         if (name != "mCapHair" && name != "mCap1") continue;
-        const U dictionary = value_at<U>(header, 0x58);
-        const auto parameters = value_at<uint32_t>(dictionary, 4);
-        if (!parameters || parameters > 256) return {};
-        std::array<float, 4> color{};
-        bool found = false;
-        for (uint32_t parameter = 0; parameter < parameters; ++parameter) {
-            if (!native_face_binding_probe::name(label, value_at<U>(dictionary, 32 + 16 * parameter)) ||
-                std::string_view(label.data()) != "const_color0") continue;
-            found = material_vector(material, header, parameter, color);
-            break;
-        }
-        if (!found || color[3] != 1 || (result && *result != color) ||
-            !std::ranges::all_of(color, [](float value) { return value >= 0 && value <= 1; })) return {};
-        result = color;
+        const auto color = named_material_vector(material, header, "const_color0");
+        if (!color || (*color)[3] != 1 || (result && *result != *color) ||
+            !std::ranges::all_of(*color, [](float value) { return value >= 0 && value <= 1; })) return {};
+        result = *color;
     }
     return result;
 }
@@ -854,6 +867,54 @@ inline void observe_equipment(U model, U base, U component = 0, U assembly = 0) 
 }
 
 #if defined(NX_LIVE_EQUIPMENT_ASSETS) && defined(NX_PLAYER_CATALOG_STREAM_FACES)
+inline std::optional<std::array<float, 4>> face_color(U model, uint32_t index, std::string_view expected,
+                                                       std::string_view parameter = "const_color0") {
+    const U table = value_at<U>(model, 0x120);
+    if (!table) return {};
+    const U material = table + 0x80 * index;
+    U header = 0;
+    std::array<char, 32> label{};
+    if (!native_face_binding_probe::header_name(label, material, header) || label.data() != expected) return {};
+    const auto color = named_material_vector(material, header, parameter);
+    return color && valid_hair_color(*color) ? color : std::nullopt;
+}
+
+inline void append_face_details(const Pose& body, uint32_t palette,
+                                std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
+    const U resource = value_at<U>(body.model, 0xd8);
+    const auto visible = native_models::read_visibility(body.model, resource, 11);
+    if (!visible || palette == rigid) return;
+    const auto append = [&](uint32_t reference, const Matrix& matrix, uint32_t offset) {
+        if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return;
+        NativeSceneLiveInstance instance{reference, {1, 1, 1, 1}, {}};
+        std::ranges::copy(matrix, instance.model);
+        instances.push_back(instance);
+        offsets.push_back(offset);
+    };
+    if (visible->visible(0)) {
+        uint8_t selector{};
+        const auto skin = face_color(body.model, 0, "mCheek");
+        const auto cheek = face_color(body.model, 0, "mCheek", "const_color2");
+        // The game's cheek setter stores the row used by CharaMakeCheekTypeParam.
+        if (skin && cheek && read_metadata(&selector, body.owner.component + 0xc1ae, 1) && selector <= 2) {
+            if (const auto reference = native_furniture_source::resident_detail_reference(
+                    "Body__mCheek", *skin, &*cheek, selector))
+                append(*reference, identity, palette);
+        }
+    }
+    constexpr std::array<std::string_view, 5> shapes{
+        "EarL__mSkin", "EarR__mSkin", "Nose00__mNose", "Nose01__mNose", "Nose02__mNose"};
+    const auto skin = face_color(body.model, 5, "mSkin");
+    const auto nose = face_color(body.model, 3, "mNose");
+    for (uint16_t i = 0; i < shapes.size(); ++i) {
+        if (!visible->visible(6 + i)) continue;
+        const auto& color = i < 2 ? skin : nose;
+        if (!color) continue;
+        if (const auto reference = native_furniture_source::resident_detail_reference(shapes[i], *color))
+            append(*reference, body.face_transform, rigid);
+    }
+}
+
 inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveInstance& instance, uint32_t palette,
                          std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
     if (!native_furniture_source::enabled() || palette == rigid) return;
@@ -880,6 +941,7 @@ inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveIn
         instances.push_back(part);
         offsets.push_back(palette);
     }
+    append_face_details(body, palette, instances, offsets);
 }
 #endif
 

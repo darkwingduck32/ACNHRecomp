@@ -52,6 +52,8 @@ The live hair slot reports the evaluated hair model, bone transforms, base color
 
 Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers. Use `--asset-untiler` when launching this profile.
 
+The same profile loads the resident's cheek, ear, and nose meshes from `PlayerBody` as they become visible. Cheeks use the current cheek preset and the game's live color constants. Ears and the selected nose use the evaluated head transform and live skin or nose tint.
+
 ## Live island layout
 
 The running game supplies the current island layout. It publishes the terrain and path grid together with the exterior acre IDs, and advances the layout revision when any of those inputs change.

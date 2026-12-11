@@ -14,7 +14,7 @@ from .materials import is_alpha_blend
 from .npc_expressions import append_expression
 from .room_assets import placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
-from .villagers import VILLAGER
+from .villagers import VILLAGER, VILLAGER_OUTFIT
 from .visibility import section_visibility
 
 
@@ -110,7 +110,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
     for pose in poses:
         if facility and pose.name == 'FtrClearModel':
             continue  # Resident Services evaluates placement markers that the primary color pass hides.
-        if stream and not facility and VILLAGER.fullmatch(pose.name):
+        if stream and not facility and (VILLAGER.fullmatch(pose.name) or VILLAGER_OUTFIT.fullmatch(pose.name)):
             continue
         if pose.name.startswith(families):
             observed.setdefault(pose.name, set()).add(pose.bone_count)

@@ -2,6 +2,7 @@
 
 #include "../live_assets_channel.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <map>
@@ -28,6 +29,8 @@ struct Archives {
 };
 inline std::mutex lock;
 inline std::map<std::string, Archives, std::less<>> opened;
+inline std::atomic<uint64_t> outfit_epoch{};
+inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
     constexpr std::array<std::string_view, 6> families{"Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp"};
@@ -47,9 +50,21 @@ inline void opened_archive(std::string_view path) {
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
-    if ((!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
-         !native_scene::asset_channel::villager_model(name)) ||
-        !native_scene::asset_channel::valid_name(name)) return;
+    if (!native_scene::asset_channel::valid_name(name)) return;
+    if (name.starts_with("TopsTex")) {
+        Asset request;
+        Asset::assign(request.archive, name);
+        Asset::assign(request.model, name);
+        request.kind = native_scene::asset_channel::Kind::outfit_texture;
+        request.bone_count = 1;
+        std::lock_guard guard(lock);
+        enroll(request);
+        outfit_epoch.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
+        !native_scene::asset_channel::villager_model(name) &&
+        !native_scene::asset_channel::villager_outfit_model(name)) return;
     size_t digits = name.size();
     while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
     const auto stem = name.substr(0, digits);
@@ -191,13 +206,15 @@ inline std::optional<uint32_t> resident_skin_reference(uint8_t skin) {
 }
 
 inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
-                                                  uint64_t texture_offset) {
+                                                  uint64_t color, uint64_t opacity = 0) {
     Asset request;
     if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
-    request.kind = native_scene::asset_channel::Kind::villager;
+    request.kind = opacity ? native_scene::asset_channel::Kind::villager_outfit
+                           : native_scene::asset_channel::Kind::villager;
     request.bone_count = bones;
     request.item_id = shape;
-    request.body_digest = texture_offset;
+    request.body_digest = color;
+    request.fabric_digest = opacity;
     std::lock_guard guard(lock);
     const auto match = opened.find(name);
     if (match == opened.end() || !match->second.base) return {};

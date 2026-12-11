@@ -225,23 +225,12 @@ inline std::optional<Visibility> read_visibility(U wrapper, U resource, uint16_t
 
 #ifdef NX_LIVE_FURNITURE
 inline U villager_expression(U resource, U material, std::string_view prefix) {
-    U textures = 0, views = 0;
-    std::array<U, 2> active{};
-    if (!read(textures, material + 0x50) || !textures || !read(views, material + 0x58) || !views ||
-        !read(active[0], textures) || !read(active[1], views) || !active[1] || active[0] < 0x1a0) return 0;
-    // The embedded BRTI owns the texture object at +0x1a0. Verify both bound objects
-    // and the relocated NX texture directory before using the model-relative offset.
-    const U info = active[0] - 0x1a0;
+    const U info = native_furniture_source::active_texture(material, 0);
     if (info <= resource || info - resource >= (1u << 27)) return 0;
     U directory = 0, label = 0;
-    uint32_t tag = 0;
     uint16_t size = 0;
-    std::array<U, 2> objects{};
     std::array<char, 16> name{};
-    if (!read(tag, info) || tag != 0x49545242 ||
-        !read(objects, info + 0x88) || objects != active ||
-        !read(directory, info + 0x68) || directory <= resource || directory >= info ||
-        !read(tag, directory) || tag != 0x2020584e ||
+    if (!read(directory, info + 0x68) || directory <= resource ||
         !read(label, info + 0x60) || !read(size, label) || size <= prefix.size() || size >= name.size() ||
         !native_capture::read_metadata(name.data(), label + 2, size)) return 0;
     const std::string_view texture(name.data(), size);
@@ -250,8 +239,9 @@ inline U villager_expression(U resource, U material, std::string_view prefix) {
 }
 
 inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper) {
+    const bool outfit = native_scene::asset_channel::villager_outfit_model(model.name());
     if (!native_furniture_source::enabled() || model.bone_count > 256 ||
-        !native_scene::asset_channel::villager_model(model.name())) return {};
+        !(outfit || native_scene::asset_channel::villager_model(model.name()))) return {};
     const U resource = model.resource;
     uint16_t shapes = 0, materials = 0;
     U shapes_table = 0, materials_table = 0;
@@ -277,6 +267,15 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
             !native_capture::read_metadata(name.data(), label + 2, length)) continue;
         const std::string_view mat(name.data(), length);
         if (mat == "mCapVis" || mat == "mOutside" || mat == "mShadow" || mat == "mWinterSnow") continue;
+        if (outfit) {
+            if (mat != "mTops") continue;
+            const auto [color, opacity] = native_furniture_source::active_outfit(material);
+            if (color && opacity)
+                if (auto request = native_furniture_source::villager_reference(model.name(), model.bone_count,
+                                                                               index, color, opacity))
+                    pose.sections.push_back(*request);
+            continue;
+        }
         const auto neutral = native_furniture_source::villager_reference(model.name(), model.bone_count, index, 0);
         if (!neutral) continue;
         U offset = 0;

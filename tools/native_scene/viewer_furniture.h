@@ -167,6 +167,11 @@ private:
         std::lock_guard lock(mutex_);
         while (requests_ < count) {
             const auto asset = registry_.at(requests_);
+            if (asset.kind == asset_channel::Kind::outfit_texture) {
+                outfit_archives_.emplace_back(asset_channel::Asset::name(asset.archive));
+                ++requests_;
+                continue;
+            }
             resident_slots_[requests_] = resident_slot(asset);
             if (asset.kind == asset_channel::Kind::villager) {
                 const auto key = std::pair{asset.archive, asset.item_id};
@@ -238,16 +243,20 @@ private:
         return result;
     }
 
-    Scene fetch(Result& request, std::stop_token stop) const {
+    Scene fetch(Result& request, std::stop_token stop) {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         fs::create_directories(cache_);
         const auto result = cache_ / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                                       std::to_wstring(request.index) + L".txt");
         struct Cleanup {
-            fs::path path;
-            ~Cleanup() { std::error_code error; fs::remove(path, error); }
-        } cleanup{result};
+            fs::path result, sources;
+            ~Cleanup() {
+                std::error_code error;
+                fs::remove(result, error);
+                if (!sources.empty()) fs::remove(sources, error);
+            }
+        } cleanup{result, {}};
         const auto text = [](const auto& field) {
             const auto name = Asset::name(field);
             return name.empty() ? std::wstring(L"-") : std::wstring(name.begin(), name.end());
@@ -262,12 +271,26 @@ private:
         path(L"--result", result);
         const auto& asset = request.asset;
         const bool equipment = asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing;
+        const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
+        if (outfit) {
+            std::vector<std::string> opened;
+            {
+                std::lock_guard lock(mutex_);
+                opened = outfit_archives_;
+            }
+            cleanup.sources = fs::path(result).replace_extension(L".sources");
+            std::ofstream list(cleanup.sources, std::ios::binary | std::ios::trunc);
+            for (const auto& name : opened) list << name << '\n';
+            if (!list.flush()) throw std::runtime_error("could not pass outfit texture archives to the decoder");
+            command += L" --villager-outfit " + std::to_wstring(asset.item_id);
+            path(L"--outfit-sources", cleanup.sources);
+        }
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::house)
@@ -281,7 +304,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
+        if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
@@ -313,6 +336,7 @@ private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> queue_, ready_;
+    std::vector<std::string> outfit_archives_;
     uint32_t requests_{};
     std::array<Range, asset_channel::capacity> resident_{};
     std::array<ResidentSlot, asset_channel::capacity> resident_slots_{};

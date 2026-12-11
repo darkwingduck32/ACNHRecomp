@@ -78,6 +78,8 @@ Generate the bootstrap with `--stream-world-models` alongside the room, facility
 
 Outdoor villagers with `NpcNml` body archives load without catalog entries. The source sends the admitted sections, evaluated bones and active eye or mouth albedo. The viewer verifies each expression against the villager's embedded textures and uses the authored base expression while loading a new one. The game can also select between distinct beak meshes through its evaluated shape visibility.
 
+Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
+
 Combine `--foreground` with `--stream-world-models` to load supported plants and stones when their item placements appear. The foreground pass uses the existing foliage atlas rows and the authored gradient and opacity maps, including the opacity test in the directional shadow pass.
 
 With the live field grid installed, set `NX_NATIVE_SCENE_LIVE_FENCES=1` on the source process to test fence streaming from the current item layers. Neighbors on the same terrain level and in the same authored fence family select the end, straight, corner, three-way, or four-way mesh. Painted variants share the model and select their color from the authored gradient. Stock placement and live pickup still need verification. The fence path uses the regular surface sections and omits the separate winter snow cap.

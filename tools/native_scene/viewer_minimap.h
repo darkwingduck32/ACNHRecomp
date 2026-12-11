@@ -25,7 +25,8 @@ public:
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         if (auto update = mailbox_.updated(requested_)) {
             requested_ = update->revision;
-            const bool changed_shore = shoreline_ && (!shore_acres_ || *shore_acres_ != update->layout.acres);
+            if (shoreline_) requested_acres_ = update->layout.acres;
+            const bool changed_shore = shoreline_ && shore_acres_ != requested_acres_;
             if (shoreline_ && !changed_shore) shore_revision_ = requested_;
             if (minimap_ || changed_shore) {
                 std::lock_guard lock(mutex_);
@@ -41,10 +42,14 @@ public:
                 ready_.pop_front();
             }
         }
-        if (!ready || ready->revision != requested_) return;
+        if (!ready) return;
         try {
-            if (ready->shoreline) upload_shoreline(renderer, meshes, *ready);
-            else upload_minimap(renderer, *ready);
+            if (ready->shoreline) {
+                if (ready->acres == requested_acres_ && shore_revision_ != requested_)
+                    upload_shoreline(renderer, meshes, *ready);
+            } else if (ready->revision == requested_) {
+                upload_minimap(renderer, *ready);
+            }
         } catch (const std::length_error& error) {
             std::cerr << "live island asset unavailable " << error.what() << std::endl;
         }
@@ -118,7 +123,7 @@ private:
             shore_ = &uploaded_shores_.emplace(ready.key, std::move(instances)).first->second;
         }
         shore_acres_ = ready.acres;
-        shore_revision_ = ready.revision;
+        shore_revision_ = requested_;
         std::cout << "live shoreline registered revision=" << shore_revision_ << " instances=" << shore_->size()
                   << std::endl;
     }
@@ -167,8 +172,8 @@ private:
         {
             std::ofstream out(source, std::ios::binary | std::ios::trunc);
             const auto& layout = update.layout;
-            if (!out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles)) ||
-                !out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres)))
+            if (!shoreline) out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles));
+            if (!out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres)))
                 throw std::runtime_error("could not pass live island data to the decoder");
         }
         std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.";
@@ -220,7 +225,7 @@ private:
     std::deque<Decoded> ready_;
     std::map<std::string, uint32_t> uploaded_maps_;
     std::map<std::string, std::vector<NativeSceneLiveInstance>> uploaded_shores_;
-    std::optional<Acres> shore_acres_;
+    std::optional<Acres> requested_acres_, shore_acres_;
     const std::vector<NativeSceneLiveInstance>* shore_{};
     uint32_t requested_{}, texture_{}, map_revision_{}, traced_map_{}, shore_revision_{}, traced_shore_{};
     size_t texture_limit_{};

@@ -4,16 +4,19 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 
 from .albedo import AlbedoCatalog
-from .shoreline.selection import decode_acre_parts, load_layout_shoreline, pick_shoreline_acres, shore_layout_fingerprint
+from .shoreline.selection import (
+    SAVE_ACRE_ARRAY, decode_acre_parts, load_layout_shoreline, pick_shoreline_acres, shore_layout_fingerprint,
+)
 from .snapshot import Scene, write_snapshot
-from .stream_minimap import decode_layout
 
 PROJECTION = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
 
 
 def render(source, romfs, untiler, cache):
-    layout = decode_layout(source)
-    outside = layout.outside_acres
+    data = source.read_bytes()
+    if len(data) != SAVE_ACRE_ARRAY.size:
+        raise ValueError('invalid live exterior acreage size')
+    outside = SAVE_ACRE_ARRAY.unpack(data)
     fingerprint = shore_layout_fingerprint(outside)
     digest = sha256(b'ACNH live shoreline v1\0' + fingerprint.encode('ascii'))
     selectors = 'Bcsv/FieldOutsideParts.bcsv'

@@ -46,7 +46,7 @@ The live hair slot reports the evaluated hair model, bone transforms, base color
 
 ## Live island layout
 
-The minimap uses the current field grid and exterior acre IDs. Changes to terrain, roads or exterior acreage get a new map revision. The viewer composes the atlas from the supplied revision and local game assets on its worker, then caches it by layout and source contents. A frame can display only its own revision. Shoreline placement uses the exterior acre IDs because tile and road edits do not change which coastal archives are placed.
+The source publishes a new island layout revision when the evaluated field grid or exterior acre IDs change. The viewer composes the minimap atlas from that revision and the local game assets on its worker, then caches it by layout and source contents. A frame can display only the atlas for its own revision. The shoreline decoder receives the exterior acre IDs. A shoreline that finishes decoding after an inland edit can load for the newer revision when those acre IDs still match.
 
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 

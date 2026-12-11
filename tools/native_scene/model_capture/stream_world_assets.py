@@ -30,6 +30,8 @@ def world_recipes(scene, room, field, facilities):
                                      blend=mesh.alpha_blend, bindings=model.get('bindings', ()))
                 if 'tint' in section:
                     recipes[slot]['tint'] = section['tint']
+                if mesh.front_faces_only:
+                    recipes[slot]['front_faces_only'] = True
             for expression in model.get('expressions', ()):
                 first = model['first_mesh'] + expression['section']
                 for variant in expression['variants']:
@@ -134,7 +136,9 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
         else:
             indices = tuple(index for a, b, c in triangles for index in (a, b, c, a, c, b))
     mesh = Mesh(geometry.positions, indices, geometry.texcoords, 0 if textures and not foliage else None,
-                recipe['cutoff'], skin=skin, joint_count=joints, foliage=foliage, alpha_blend=recipe['blend'])
+                recipe['cutoff'], skin=skin, joint_count=joints, foliage=foliage, alpha_blend=recipe['blend'],
+                vertex_coverage=(1.0,) * len(geometry.positions) if recipe.get('front_faces_only') else (),
+                front_faces_only=recipe.get('front_faces_only', False))
     instance = Instance(0, (1, 1, 1, 1), IDENTITY, 0 if joints else None, 0.5 if foliage else None)
     camera = (*IDENTITY, 0, 0, 0, 1)
     return Scene(1, 1, camera, (mesh,), (instance,), textures,

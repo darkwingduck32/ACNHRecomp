@@ -39,6 +39,18 @@ def is_alpha_blend(asset, material):
     return alpha_blend_faces(asset, material) == 'front'
 
 
+def glass_back_front_only(asset, material):
+    """Keep the authored face direction of opaque, inward-facing glass backing."""
+    state = render_info(asset, material, ('gsys_render_state_mode', 'gsys_render_state_display_face'))
+    if state != {'gsys_render_state_mode': 'opaque', 'gsys_render_state_display_face': 'front'}:
+        return False
+    assignment = asset.u64(material + 32)
+    if not assignment or asset.name(asset.u64(assignment)) != 'Park_UBER':
+        return False
+    aliases = _assignments(asset, asset.u64(assignment + 32), asset.u64(assignment + 40))
+    return aliases.get('_a0') == '_albgry0'
+
+
 def constant_glass_rgb(asset, material):
     """Return the tint when a straight-alpha glass material uses constant diffuse color and UV0 opacity."""
     assignment = asset.u64(material + 32)

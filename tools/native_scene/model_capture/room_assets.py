@@ -17,7 +17,7 @@ from ..snapshot import Instance, Mesh, Scene, SkinInfluence, write_snapshot
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, is_alpha_blend, with_opacity
+from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, glass_back_front_only, is_alpha_blend, with_opacity
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 from .visibility import section_visibility
 
@@ -271,14 +271,18 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 continue
             wall = wall_model or (name.startswith('RoomMdlEntrance') and section.material == 'mDummyWall')
             cutoff = 0.5 if opacity and color and not blend and not field else None
+            glass_back = color is not None and mode == 'opaque' and glass_back_front_only(asset, material)
+            if glass_back:
+                cutoff = 0.0
             if furniture_archive and mode == 'mask':
                 cutoff = state.get('gsys_alpha_test_value')
                 if (not isinstance(cutoff, (int, float)) or not 0 <= cutoff <= 1
                         or state.get('gsys_alpha_test_func') != 'gequal'):
                     report.append(dict(shape=section.name, omitted='unsupported authored alpha test'))
                     continue
-            mesh = Mesh(positions, indices, uv, texture, cutoff,
-                        skin=influences, joint_count=len(bindings) if influences else 0, alpha_blend=blend)
+            mesh = Mesh(positions, indices, uv, texture, cutoff, skin=influences,
+                        joint_count=len(bindings) if influences else 0, alpha_blend=blend,
+                        vertex_coverage=(1.0,) * len(positions) if glass_back else (), front_faces_only=glass_back)
             section_report = dict(shape=section.name, color=color, opacity=opacity,
                                   triangles=triangles, alpha_blend=blend)
             if tint is not None:

@@ -10,7 +10,7 @@ from ..snapshot import Mesh, SkinInfluence
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, is_alpha_blend, with_opacity
+from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, glass_back_front_only, is_alpha_blend, with_opacity
 from .npc_expressions import append_expression
 from .room_assets import FACILITY_MAP_MATERIALS, placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
@@ -155,6 +155,9 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 if mode == 'mask' and (not mask or not isinstance(cutoff, (int, float)) or
                                        not 0 <= cutoff <= 1 or state.get('gsys_alpha_test_func') != 'gequal'):
                     raise GeometryError('unsupported alpha test')
+                glass_back = color_archive is not None and mode == 'opaque' and glass_back_front_only(asset, material)
+                if glass_back:
+                    cutoff = 0.0
                 positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, True, stream)
                 skin = ()
                 joint = asset.u16(shape + 84)
@@ -189,7 +192,8 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                         color_source == (owner, f'{section.material}_Alb.0')):
                     facial_materials.append((len(parts), section.material, asset.u16(shape + 82)))
                 parts.append(Mesh(positions, indices, uv, texture, cutoff,
-                                  skin=skin, joint_count=len(bindings) if skin else 0, alpha_blend=blend))
+                                  skin=skin, joint_count=len(bindings) if skin else 0, alpha_blend=blend,
+                                  vertex_coverage=(1.0,) * len(positions) if glass_back else (), front_faces_only=glass_back))
                 sections.append(dict(shape=section.name, color=color_source, opacity=mask_source,
                                      triangles=triangles, posed=bool(skin),
                                      alpha_blend=blend))

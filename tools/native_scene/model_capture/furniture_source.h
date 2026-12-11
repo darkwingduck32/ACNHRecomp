@@ -64,7 +64,8 @@ inline void opened_archive(std::string_view path) {
     }
     if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
         !native_scene::asset_channel::villager_model(name) &&
-        !native_scene::asset_channel::villager_outfit_model(name)) return;
+        !native_scene::asset_channel::villager_outfit_model(name) &&
+        !native_scene::asset_channel::npc_attachment_model(name)) return;
     size_t digits = name.size();
     while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
     const auto stem = name.substr(0, digits);
@@ -209,8 +210,10 @@ inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_
                                                   uint64_t color, uint64_t opacity = 0) {
     Asset request;
     if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
-    request.kind = opacity ? native_scene::asset_channel::Kind::villager_outfit
-                           : native_scene::asset_channel::Kind::villager;
+    request.kind = native_scene::asset_channel::Kind::villager;
+    if (opacity) request.kind = native_scene::asset_channel::Kind::villager_outfit;
+    else if (native_scene::asset_channel::npc_attachment_model(name))
+        request.kind = native_scene::asset_channel::Kind::npc_attachment;
     request.bone_count = bones;
     request.item_id = shape;
     request.body_digest = color;

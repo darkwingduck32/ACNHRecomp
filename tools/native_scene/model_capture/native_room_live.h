@@ -238,10 +238,11 @@ inline U villager_expression(U resource, U material, std::string_view prefix) {
     return info - resource;
 }
 
-inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper) {
+inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper,
+                                                      bool attachment) {
     const bool outfit = native_scene::asset_channel::villager_outfit_model(model.name());
     if (!native_furniture_source::enabled() || model.bone_count > 256 ||
-        !(outfit || native_scene::asset_channel::villager_model(model.name()))) return {};
+        !(attachment || outfit || native_scene::asset_channel::villager_model(model.name()))) return {};
     const U resource = model.resource;
     uint16_t shapes = 0, materials = 0;
     U shapes_table = 0, materials_table = 0;
@@ -267,6 +268,17 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
             !native_capture::read_metadata(name.data(), label + 2, length)) continue;
         const std::string_view mat(name.data(), length);
         if (mat == "mCapVis" || mat == "mOutside" || mat == "mShadow" || mat == "mWinterSnow") continue;
+        if (attachment) {
+            uint64_t remake = 0;
+            if (mat == "mReBody" || mat == "mReFabric") {
+                const auto active = native_furniture_source::active_remakes(wrapper, resource);
+                remake = active[mat == "mReFabric"];
+                if (!remake) continue;
+            }
+            if (auto request = native_furniture_source::villager_reference(model.name(), model.bone_count, index, remake))
+                pose.sections.push_back(*request);
+            continue;
+        }
         if (outfit) {
             if (mat != "mTops") continue;
             const auto [color, opacity] = native_furniture_source::active_outfit(material);
@@ -319,7 +331,10 @@ inline const MaterialFrame* active_expression(U wrapper, U resource, const Mater
     return nullptr;
 }
 
-inline void observe(U wrapper) {
+using AttachmentOwner = bool (*)(U, U, U, U);
+
+inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
+                    AttachmentOwner attachment_owner = nullptr) {
     if (!enabled() && !field_enabled()) return;
     const U id = native_capture::frame();
     if (!native_capture::live::frame_window().contains(id)) return;
@@ -336,7 +351,11 @@ inline void observe(U wrapper) {
     }
 #ifdef NX_LIVE_FURNITURE
     std::optional<AssetPose> furniture;
-    auto villager = field_enabled() && !field ? find_villager_pose(*evaluated, wrapper) : std::nullopt;
+    const bool collect_actor = field_enabled() && !field;
+    const bool attachment = collect_actor && attachment_owner &&
+                            native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
+                            attachment_owner(wrapper, component, assembly, base);
+    auto villager = collect_actor ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
     const bool field_asset = field_enabled() && !field && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
     if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))

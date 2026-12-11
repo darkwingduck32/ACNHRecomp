@@ -1,4 +1,4 @@
-"""Load an admitted villager section and its evaluated expression texture."""
+"""Load outdoor actor sections and their evaluated material bindings."""
 from hashlib import file_digest, sha256
 import re
 
@@ -8,12 +8,13 @@ from ..bfres_geometry import _Bfres, _resource_member
 from ..tree_capture.canopy import render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .materials import is_alpha_blend
-from .skin import IDENTITY, matrix_bindings
+from .skin import matrix_bindings
 from .stream_world_assets import decode as decode_section
 
 
 VILLAGER = re.compile(r'NpcNml[A-Z][a-z]{2}[0-9]{2}')
 VILLAGER_OUTFIT = re.compile(r'NpcNmlTops[A-Z][a-z]{2}(?:Onepiece|Tshirts)[HLN]')
+NPC_ATTACHMENT = re.compile(r'(?:Tool[A-Za-z0-9_]+|Cap[A-Za-z0-9_]{2,}|Accessory[A-Za-z0-9_]+)')
 OUTFIT_ARCHIVE = re.compile(r'TopsTex[A-Za-z0-9_]{1,56}')
 
 
@@ -62,10 +63,36 @@ def active_albedo(asset, model, material, offset):
     raise ValueError('the live face binding is outside the authored villager expression family')
 
 
-def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit=(), opened=()):
-    model_pattern = VILLAGER_OUTFIT if outfit else VILLAGER
+def attachment_remake(directory, name, material, color, fingerprint):
+    kind = {'mReBody': 'Body', 'mReFabric': 'Fabric'}.get(material)
+    if kind is None or color != f'mRe{kind}_Alb':
+        raise ValueError('unexpected attachment remake material')
+    pattern = re.compile(re.escape(name) + f'Re{kind}[0-9]+')
+    paths = [directory / (name + SUFFIX)]
+    paths.extend(sorted(directory.glob(f'{name}Re{kind}*{SUFFIX}')))
+    for path in paths:
+        candidate = path.name.removesuffix(SUFFIX)
+        if candidate != name and not pattern.fullmatch(candidate):
+            continue
+        if path.resolve().parent != directory:
+            raise ValueError('attachment texture archive is outside the game Model directory')
+        textures = tuple(find_textures(str(path)))
+        matches = [texture for texture in textures if texture.name == color]
+        if len(matches) == 1 and packed_fingerprint(matches[0]) == fingerprint:
+            return candidate, path, textures
+    raise ValueError('no authored attachment texture matches the active remake')
+
+
+def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit=(), opened=(),
+            npc_attachment=False, remake=0):
+    model_pattern, schema = VILLAGER, b'ACNH villager section v1\0'
+    if outfit:
+        model_pattern, schema = VILLAGER_OUTFIT, b'ACNH villager outfit v1\0'
+    if npc_attachment:
+        model_pattern, schema = NPC_ATTACHMENT, b'ACNH NPC attachment v1\0'
     if (not model_pattern.fullmatch(name) or not 0 <= ordinal < 256 or not 0 < bones <= 256 or
-            (outfit and (len(outfit) != 2 or not all(outfit) or expression))):
+            (outfit and (len(outfit) != 2 or not all(outfit) or expression or npc_attachment)) or
+            (npc_attachment and expression) or (remake and not npc_attachment)):
         raise ValueError('invalid live villager model, shape or skeleton')
     directory = (romfs / 'Model').resolve()
     archive = (directory / (name + SUFFIX)).resolve()
@@ -73,11 +100,10 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
         raise ValueError('villager archive is outside the game Model directory')
     with archive.open('rb') as stream:
         source_digest = file_digest(stream, 'sha256').digest()
-    schema = b'ACNH villager outfit v1\0' if outfit else b'ACNH villager section v1\0'
     key = sha256(schema + source_digest + repr((name, ordinal, bones, outfit or expression)).encode('ascii'))
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / (key.hexdigest() + '.nxs')
-    if path.is_file() and path.with_suffix('.pose').is_file():
+    if not remake and path.is_file() and path.with_suffix('.pose').is_file():
         print(f'live villager disk hit {name} shape={ordinal} expression={expression}', flush=True)
         return path, None, 0
 
@@ -106,18 +132,32 @@ def section(romfs, untiler, cache, name, ordinal, bones, expression=0, *, outfit
     if expression:
         color = active_albedo(asset, model, part.material, expression)
     texture_archive, texture_maps = name, {}
+    opacity_archive = name
     if outfit:
         if (part.material, mode, color, opacity) != ('mTops', 'mask', 'mTops_Alb', 'mTops_OP'):
             raise ValueError('unsupported villager outfit material or texture slots')
         texture_archive, texture_maps = outfit_maps(directory, opened, color, opacity, outfit)
+        opacity_archive = texture_archive
+    if remake:
+        texture_archive, remake_path, textures = attachment_remake(directory, name, part.material, color, remake)
+        texture_maps[remake_path] = textures
+        if opacity and any(texture.name == opacity for texture in textures):
+            opacity_archive = texture_archive
+        with remake_path.open('rb') as stream:
+            key.update(file_digest(stream, 'sha256').digest())
+        path = cache / (key.hexdigest() + '.nxs')
+        if path.is_file() and path.with_suffix('.pose').is_file():
+            print(f'live NPC attachment disk hit {name} shape={ordinal} archive={texture_archive}', flush=True)
+            return path, None, 0
     attachment = asset.u16(shape + 84)
     if attachment >= bones:
         raise ValueError('invalid villager attachment bone')
     bindings = matrix_bindings(asset, skeleton) if asset.data[shape + 90] else ()
     recipe = dict(archive=name, model=name, shape=part.name, color=(texture_archive, color),
-                  opacity=(texture_archive, opacity) if opacity else None, cutoff=cutoff, blend=blend,
+                  opacity=(opacity_archive, opacity) if opacity else None, cutoff=cutoff, blend=blend,
                   joints=len(bindings), bindings=bindings)
     scene = decode_section(recipe, directory, untiler, {archive: asset}, texture_maps, {})
-    print(f'live villager decoded {name} shape={ordinal} material={part.material} albedo={color} '
+    label = 'NPC attachment' if npc_attachment else 'villager'
+    print(f'live {label} decoded {name} shape={ordinal} material={part.material} albedo={color} '
           f'archive={texture_archive}', flush=True)
     return path, (scene, bindings), -1 if bindings else attachment

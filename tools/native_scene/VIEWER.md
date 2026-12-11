@@ -48,7 +48,7 @@ Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand.
 
 ## Live island layout
 
-The source publishes a new island layout revision when the evaluated field grid or exterior acre IDs change. The viewer composes the minimap atlas from that revision and the local game assets on its worker, then caches it by layout and source contents. A frame can display only the atlas for its own revision. The shoreline decoder receives the exterior acre IDs. A shoreline that finishes decoding after an inland edit can load for the newer revision when those acre IDs still match.
+The source publishes a new island layout revision when the current field grid or exterior acre IDs change. The viewer composes the minimap atlas from the current terrain tiles, exterior acre IDs, and local game assets. A frame can display only the atlas for its own revision. The shoreline worker uses the exterior acre IDs to select and place the authored shore and ocean sections. Its result can serve later revisions with the same exterior acre IDs. Both workers cache results by their layout inputs and source archive contents.
 
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 
@@ -79,6 +79,8 @@ Generate the bootstrap with `--stream-world-models` alongside the room, facility
 Outdoor villagers with `NpcNml` body archives load without catalog entries. The source sends the admitted sections, evaluated bones and active eye or mouth albedo. The viewer verifies each expression against the villager's embedded textures and uses the authored base expression while loading a new one. The game can also select between distinct beak meshes through its evaluated shape visibility.
 
 Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
+
+Tools, hats, and accessories with their own model archives can follow outdoor NPCs. The source verifies the evaluated actor assembly and publishes its admitted sections. The worker uses each section's authored bone attachment, skin bindings, and supported material state. For recolored sections it matches the live texture fingerprint to the authored variant. Resident equipment uses the held and worn item slots.
 
 Combine `--foreground` with `--stream-world-models` to load supported plants and stones when their item placements appear. The foreground pass uses the existing foliage atlas rows and the authored gradient and opacity maps, including the opacity test in the directional shadow pass.
 

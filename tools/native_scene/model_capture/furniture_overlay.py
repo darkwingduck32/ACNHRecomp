@@ -21,7 +21,8 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
     rebuild_file = source / 'rebuild.json'
     mapping = json.loads(mappings.read_text(encoding='utf-8'))
     rebuild = set(json.loads(rebuild_file.read_text(encoding='utf-8')))
-    evaluator = Path(mapping['code_1241.cpp']).read_text(encoding='utf-8')
+    evaluator_file = Path(mapping['code_1241.cpp'])
+    evaluator = evaluator_file.read_text(encoding='utf-8')
     evaluator_headers = re.findall(r'#include "([^"\n]*native_room_live\.h)"', evaluator)
     room_headers = sorted(set(source.glob('*/native_room_live.h')) | {Path(header) for header in evaluator_headers})
     if not room_headers:
@@ -41,6 +42,14 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
         text = player.read_text(encoding='utf-8')
         if '#define NX_LIVE_EQUIPMENT_ASSETS' not in text:
             player.write_text(f'#define NX_LIVE_EQUIPMENT_ASSETS 1\n#include "{header}"\n' + text, encoding='utf-8')
+    if player_headers and 'native_tree_capture::static_root' in evaluator and 'native_player_live::field_attachment' not in evaluator:
+        marker = 'native_room_live::observe(x19);'
+        if evaluator.count(marker) != 1:
+            raise ValueError('could not identify the composed attachment evaluator')
+        evaluator = evaluator.replace(marker, 'native_room_live::observe(x19, native_tree_capture::publisher.component,\n'
+                                      '                              native_tree_capture::publisher.root, NXB,\n'
+                                      '                              native_player_live::field_attachment);')
+        evaluator_file.write_text(evaluator, encoding='utf-8')
     target = source / 'hle_fs.cpp'
     base = Path(mapping.get('hle_fs.cpp', filesystem))
     text = rebase_includes(base.read_text(encoding='utf-8'), base.parent)

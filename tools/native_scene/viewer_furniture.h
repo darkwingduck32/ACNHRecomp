@@ -278,6 +278,7 @@ private:
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::npc_attachment) command += L" --npc-attachment " + std::to_wstring(asset.item_id);
         if (outfit) {
             std::vector<std::string> opened;
             {
@@ -305,6 +306,7 @@ private:
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
         if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
+            asset.kind == asset_channel::Kind::npc_attachment ||
             (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;

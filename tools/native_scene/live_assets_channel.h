@@ -16,7 +16,7 @@ inline constexpr uint32_t capacity = 512;
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
-    villager_outfit = 11, outfit_texture = 12,
+    villager_outfit = 11, outfit_texture = 12, npc_attachment = 13,
 };
 
 inline bool valid_name(std::string_view name) {
@@ -40,6 +40,11 @@ inline bool villager_outfit_model(std::string_view name) {
     return species[0] >= 'A' && species[0] <= 'Z' && species[1] >= 'a' && species[1] <= 'z' &&
            species[2] >= 'a' && species[2] <= 'z' && (style.back() == 'H' || style.back() == 'L' || style.back() == 'N') &&
            (style.substr(0, style.size() - 1) == "Tshirts" || style.substr(0, style.size() - 1) == "Onepiece");
+}
+
+inline bool npc_attachment_model(std::string_view name) {
+    return (name.size() > 4 && (name.starts_with("Tool") || name.starts_with("Cap"))) ||
+           (name.size() > 9 && name.starts_with("Accessory"));
 }
 
 struct Asset {
@@ -82,6 +87,9 @@ struct Asset {
                                     (kind == Kind::outfit_texture && !item_id && bone_count == 1 &&
                                      name(archive) == name(model) && name(model).starts_with("TopsTex") &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
+                                    (kind == Kind::npc_attachment && item_id <= 0xffu && bone_count <= 256 &&
+                                     name(archive) == name(model) && npc_attachment_model(name(model)) &&
+                                     !body.front() && !fabric.front() && !fabric_digest) ||
                                     (kind == Kind::hair && item_id && item_id <= 15 && bone_count <= 46 &&
                                      name(archive) == name(model) && name(model).starts_with("PlayerHair") &&
                                      name(body).size() == 24 && !fabric.front() && !body_digest && !fabric_digest) ||

@@ -298,6 +298,26 @@ inline constexpr std::array equipped_slots{
     EquippedSlot{0xbe08, "bag", "Bag", AssetKind::clothing, 0x49848b8},
 };
 
+inline bool field_attachment(U model, U component, U assembly, U base) {
+    if (!component || !assembly || value_at<U>(component, 0x1150) != assembly ||
+        select_model(assembly, model_name(model).view(), model) != model) return false;
+    const U actor = value_at<U>(component, 0x48);
+    if (!actor || value_at<U>(actor, 0x60) != component) return false;
+    const auto [table, resident, handle] = resident_zero(base);
+    const auto actor_handle = value_at<uint32_t>(actor, 0x230);
+    if (!table || !resident || actor == resident || live_actor(table, actor_handle) != actor)
+        return false;
+    const U resident_component = value_at<U>(resident, 0x60);
+    if (!resident_component) return false;
+    // Both records belong to the resident during a held-tool switch.
+    const U held = value_at<U>(resident_component, held_tool_slot);
+    if (held && (value_at<uint32_t>(held, 0x28) == actor_handle || value_at<uint32_t>(held, 0x48) == actor_handle))
+        return false;
+    return std::ranges::none_of(equipped_slots, [&](const auto& slot) {
+        return equipment_handle(resident_component, slot.offset) == actor_handle;
+    });
+}
+
 inline bool clothing_enabled() {
     static const bool clothing = [] {
         const auto* value = std::getenv("NX_NATIVE_SCENE_CLOTHING");

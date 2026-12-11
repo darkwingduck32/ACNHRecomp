@@ -209,6 +209,7 @@ def main():
     parser.add_argument('--skin', type=int)
     parser.add_argument('--villager', type=int)
     parser.add_argument('--villager-outfit', type=int)
+    parser.add_argument('--npc-attachment', type=int)
     parser.add_argument('--outfit-sources', type=Path)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
@@ -238,7 +239,7 @@ def main():
             scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
         elif args.skin is not None:
             scene_path = decode_skin(args.romfs, args.untiler, args.cache, args.skin)
-        elif args.villager is not None or args.villager_outfit is not None:
+        elif args.villager is not None or args.villager_outfit is not None or args.npc_attachment is not None:
             outfit = ()
             opened = ()
             if args.villager_outfit is not None:
@@ -247,10 +248,15 @@ def main():
                 outfit = (args.body_digest, args.fabric_digest)
                 opened = args.outfit_sources.read_text(encoding='ascii').splitlines()
             ordinal = args.villager_outfit if outfit else args.villager
-            expression = 0 if outfit else args.body_digest
+            if args.npc_attachment is not None:
+                ordinal = args.npc_attachment
+            attachment_request = args.npc_attachment is not None
+            expression = 0 if outfit or attachment_request else args.body_digest
+            remake = args.body_digest if attachment_request else 0
             scene_path, decoded, attachment = decode_villager_section(args.romfs, args.untiler, args.cache, args.model,
                                                                        ordinal, args.bones, expression,
-                                                                       outfit=outfit, opened=opened)
+                                                                       outfit=outfit, opened=opened,
+                                                                       npc_attachment=attachment_request, remake=remake)
             if decoded is not None:
                 scene, bindings = decoded
                 write_snapshot(scene_path, scene)

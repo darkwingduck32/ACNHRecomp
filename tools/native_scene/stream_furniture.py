@@ -12,6 +12,7 @@ from tools.maxwell.bntx import find_textures
 
 from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
+from .model_capture.villagers import section as decode_villager_section
 from .player_capture.equipment_assets import MATERIAL, append_worn_resource, load_held_tool_asset, load_worn_model
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
@@ -206,6 +207,7 @@ def main():
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
     parser.add_argument('--skin', type=int)
+    parser.add_argument('--villager', type=int)
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
     parser.add_argument('--field', action='store_true')
@@ -234,6 +236,13 @@ def main():
             scene_path = decode_socks(args.romfs, args.untiler, args.cache, args.socks)
         elif args.skin is not None:
             scene_path = decode_skin(args.romfs, args.untiler, args.cache, args.skin)
+        elif args.villager is not None:
+            scene_path, decoded, attachment = decode_villager_section(args.romfs, args.untiler, args.cache, args.model,
+                                                                       args.villager, args.bones, args.body_digest)
+            if decoded is not None:
+                scene, bindings = decoded
+                write_snapshot(scene_path, scene)
+                write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.item:
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
                                           args.item, '' if args.body == '-' else args.body)

@@ -69,6 +69,11 @@ struct AssetPose {
     Affine transform;
     std::vector<NativeSceneLiveBone> palette;
 };
+struct VillagerPose {
+    std::vector<uint32_t> sections;
+    Affine transform;
+    std::vector<NativeSceneLiveBone> palette;
+};
 #endif
 struct Frame {
     U id = UINT64_MAX;
@@ -79,6 +84,7 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets;
+    std::map<U, VillagerPose> villagers;
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
 
@@ -117,25 +123,28 @@ inline bool world_affine(const WorldColumns& columns, Affine& matrix) {
 }
 
 #ifdef NX_LIVE_FURNITURE
+inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Affine& transform,
+                             std::vector<NativeSceneLiveBone>& palette, bool skinned) {
+    WorldColumns root{};
+    if (!skinned)
+        return native_capture::read_metadata(root.data(), evaluated.root, sizeof(root)) && world_affine(root, transform);
+    std::vector<WorldColumns> source(evaluated.bone_count);
+    if (!native_capture::read_metadata(source.data(), evaluated.root, source.size() * sizeof(WorldColumns))) return false;
+    palette.resize(source.size());
+    for (size_t i = 0; i < source.size(); ++i) {
+        Affine world{};
+        if (!world_affine(source[i], world)) return false;
+        std::ranges::copy(world, palette[i].model);
+        if (i == 0) transform = world;
+    }
+    return true;
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256 || (field && evaluated.bone_count != 1))
         return {};
-    WorldColumns root{};
     AssetPose pose{};
-    if (evaluated.bone_count == 1) {
-        if (!native_capture::read_metadata(root.data(), evaluated.root, sizeof(root)) || !world_affine(root, pose.transform))
-            return {};
-    } else {
-        std::vector<WorldColumns> source(evaluated.bone_count);
-        if (!native_capture::read_metadata(source.data(), evaluated.root, source.size() * sizeof(WorldColumns))) return {};
-        pose.palette.resize(source.size());
-        for (size_t i = 0; i < source.size(); ++i) {
-            Affine world{};
-            if (!world_affine(source[i], world)) return {};
-            std::ranges::copy(world, pose.palette[i].model);
-            if (i == 0) pose.transform = world;
-        }
-    }
+    if (!read_asset_world(evaluated, pose.transform, pose.palette, evaluated.bone_count > 1)) return {};
     const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated.resource);
     const auto reference = native_furniture_source::model_reference(evaluated.name(), evaluated.bone_count, remakes, field);
     if (!reference) return {};
@@ -194,16 +203,16 @@ struct Visibility {
     }
 };
 
-inline std::optional<Visibility> read_visibility(U wrapper, U resource, const RoomModel& model) {
+inline std::optional<Visibility> read_visibility(U wrapper, U resource, uint16_t expected_shapes) {
     Visibility result;
     std::array<U, 256> admitted{};
-    if (model.visibility.empty() || !model.resource_shapes || model.resource_shapes > admitted.size()) return {};
+    if (!expected_shapes || expected_shapes > admitted.size()) return {};
     // The bone and material callbacks at 0x38d5180 and 0x38d5240 rebuild
     // this admitted shape list. The original bounds loop reads it at 0x38d7020.
     U current_resource = 0, list = 0;
     uint16_t total = 0, count = 0;
     if (!read(current_resource, wrapper + 0xd8) || current_resource != resource ||
-        !read(total, wrapper + 0x108) || total != model.resource_shapes ||
+        !read(total, wrapper + 0x108) || total != expected_shapes ||
         !read(count, wrapper + 0xb6) || count > total || !read(list, wrapper + 8) || !list ||
         (count && !native_capture::read_metadata(admitted.data(), list, count * sizeof(U)))) return {};
     for (uint16_t i = 0; i < count; ++i) {
@@ -213,6 +222,73 @@ inline std::optional<Visibility> read_visibility(U wrapper, U resource, const Ro
     }
     return result;
 }
+
+#ifdef NX_LIVE_FURNITURE
+inline U villager_expression(U resource, U material, std::string_view prefix) {
+    U textures = 0, views = 0;
+    std::array<U, 2> active{};
+    if (!read(textures, material + 0x50) || !textures || !read(views, material + 0x58) || !views ||
+        !read(active[0], textures) || !read(active[1], views) || !active[1] || active[0] < 0x1a0) return 0;
+    // The embedded BRTI owns the texture object at +0x1a0. Verify both bound objects
+    // and the relocated NX texture directory before using the model-relative offset.
+    const U info = active[0] - 0x1a0;
+    if (info <= resource || info - resource >= (1u << 27)) return 0;
+    U directory = 0, label = 0;
+    uint32_t tag = 0;
+    uint16_t size = 0;
+    std::array<U, 2> objects{};
+    std::array<char, 16> name{};
+    if (!read(tag, info) || tag != 0x49545242 ||
+        !read(objects, info + 0x88) || objects != active ||
+        !read(directory, info + 0x68) || directory <= resource || directory >= info ||
+        !read(tag, directory) || tag != 0x2020584e ||
+        !read(label, info + 0x60) || !read(size, label) || size <= prefix.size() || size >= name.size() ||
+        !native_capture::read_metadata(name.data(), label + 2, size)) return 0;
+    const std::string_view texture(name.data(), size);
+    if (!texture.starts_with(prefix) || texture.substr(prefix.size()) == "0") return 0;
+    return info - resource;
+}
+
+inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper) {
+    if (!native_furniture_source::enabled() || model.bone_count > 256 ||
+        !native_scene::asset_channel::villager_model(model.name())) return {};
+    const U resource = model.resource;
+    uint16_t shapes = 0, materials = 0;
+    U shapes_table = 0, materials_table = 0;
+    if (!read(shapes, resource + 106) || !read(materials, resource + 108) || !materials || materials > 64 ||
+        !read(shapes_table, resource + 40) || !shapes_table ||
+        !read(materials_table, wrapper + 0x120) || !materials_table) return {};
+    const auto visible = read_visibility(wrapper, resource, shapes);
+    if (!visible) return {};
+    VillagerPose pose{};
+    if (!read_asset_world(model, pose.transform, pose.palette, true)) return {};
+    for (uint16_t index = 0; index < shapes; ++index) {
+        if (!visible->visible(index)) continue;
+        const U shape = shapes_table + index * 96;
+        uint16_t material_index = 0, length = 0;
+        uint32_t magic = 0;
+        U header = 0, label = 0;
+        std::array<char, 32> name{};
+        if (!read(magic, shape) || magic != 0x50485346 ||
+            !read(material_index, shape + 82) || material_index >= materials) continue;
+        const U material = materials_table + material_index * 0x80;
+        if (!read(header, material) || !read(magic, header) || magic != 0x54414d46 ||
+            !read(label, header + 8) || !read(length, label) || !length || length >= name.size() ||
+            !native_capture::read_metadata(name.data(), label + 2, length)) continue;
+        const std::string_view mat(name.data(), length);
+        if (mat == "mCapVis" || mat == "mOutside" || mat == "mShadow" || mat == "mWinterSnow") continue;
+        const auto neutral = native_furniture_source::villager_reference(model.name(), model.bone_count, index, 0);
+        if (!neutral) continue;
+        U offset = 0;
+        if (mat == "mEye") offset = villager_expression(resource, material, "mEye_Alb.");
+        if (mat == "mMouth") offset = villager_expression(resource, material, "mMouth_Alb.");
+        const auto active = offset ? native_furniture_source::villager_reference(model.name(), model.bone_count, index, offset)
+                                   : neutral;
+        pose.sections.push_back(active.value_or(*neutral));
+    }
+    return pose.sections.empty() ? std::nullopt : std::optional{std::move(pose)};
+}
+#endif
 
 inline const MaterialFrame* active_expression(U wrapper, U resource, const MaterialAnimation& animation) {
     U current_resource = 0, materials = 0, header = 0, label = 0, textures = 0, views = 0;
@@ -261,11 +337,12 @@ inline void observe(U wrapper) {
     }
 #ifdef NX_LIVE_FURNITURE
     std::optional<AssetPose> furniture;
+    auto villager = field_enabled() && !field ? find_villager_pose(*evaluated, wrapper) : std::nullopt;
     const bool field_asset = field_enabled() && !field && native_furniture_source::stream_field() &&
                              native_furniture_source::field_model(evaluated->name());
     if (field_asset || (!room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture)
+    if (!furniture && !villager)
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -283,6 +360,7 @@ inline void observe(U wrapper) {
 #ifdef NX_LIVE_FURNITURE
         frame.furniture.clear();
         frame.field_assets.clear();
+        frame.villagers.clear();
 #endif
         for (auto& poses : frame.facility_poses) poses.clear();
     }
@@ -292,6 +370,7 @@ inline void observe(U wrapper) {
     }
 #ifdef NX_LIVE_FURNITURE
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
+    if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
 #endif
     if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
     for (size_t i = 0; i < facilities.size(); ++i) {
@@ -342,6 +421,23 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
     }
 #ifdef NX_LIVE_FURNITURE
+    if (!view) {
+        for (const auto& [wrapper, villager] : frame.villagers) {
+            if (villager.sections.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size() ||
+                villager.palette.size() > UINT32_MAX - bones.size()) return restore();
+            if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
+            const auto offset = static_cast<uint32_t>(bones.size());
+            bones.insert(bones.end(), villager.palette.begin(), villager.palette.end());
+            for (const auto mesh : villager.sections) {
+                NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+                std::ranges::copy(villager.transform, instance.model);
+                instances.push_back(instance);
+                palette_offsets.push_back(offset);
+            }
+            ++count.objects;
+            count.skinned_meshes += villager.sections.size();
+        }
+    }
     if (!view || frame.floor) {
         const auto& dynamic = view ? frame.furniture : frame.field_assets;
         for (const auto& [wrapper, asset] : dynamic) {
@@ -364,7 +460,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                          + transform[10] * (eye[2] - transform[11]);
         const auto visible = view && side < 0 ? (model->wall ? 0 : std::min(model->count, model->wall_start)) : model->count;
         if (!visible) continue;
-        const auto visibility = read_visibility(wrapper, resource, *model);
+        const auto visibility = !model->visibility.empty() ? read_visibility(wrapper, resource, model->resource_shapes)
+                                                           : std::nullopt;
         static const bool trace_visibility = std::getenv("NX_NATIVE_SCENE_VISIBILITY_TRACE") != nullptr;
         if (trace_visibility && !model->visibility.empty() && model->name.starts_with("Npc"))
             std::fprintf(stderr, "native shape admission %llu %.*s %llx %.4f %.4f %.4f %08x %u\n",

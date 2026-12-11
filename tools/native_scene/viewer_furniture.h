@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -21,7 +22,9 @@ public:
                   std::filesystem::path python, std::filesystem::path untiler)
         : registry_(channel, false), romfs_(std::move(romfs)), cache_(std::move(cache)),
           python_(std::move(python)), untiler_(std::move(untiler)),
-          worker_([this](std::stop_token stop) { decode(stop); }) {}
+          worker_([this](std::stop_token stop) { decode(stop); }) {
+        villager_neutral_.fill(UINT32_MAX);
+    }
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         collect_requests();
@@ -88,6 +91,7 @@ public:
                 id = appearance[resident_slots_[id]];
                 if (id == missing_asset) continue;
             }
+            if (!resident_[id].count && villager_neutral_[id] != missing_asset) id = villager_neutral_[id];
             const auto& range = resident_[id];
             if (!range.count || range.count > remaining) continue;
             uint32_t palette_start = UINT32_MAX;
@@ -164,6 +168,12 @@ private:
         while (requests_ < count) {
             const auto asset = registry_.at(requests_);
             resident_slots_[requests_] = resident_slot(asset);
+            if (asset.kind == asset_channel::Kind::villager) {
+                const auto key = std::pair{asset.archive, asset.item_id};
+                if (!asset.body_digest) villager_sections_.insert_or_assign(key, requests_);
+                else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
+                    villager_neutral_[requests_] = neutral->second;
+            }
             queue_.push_back({requests_, asset, {}});
             ++requests_;
         }
@@ -257,6 +267,7 @@ private:
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::house)
@@ -270,7 +281,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || asset.kind == asset_channel::Kind::hair ||
+        if (equipment || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             (asset.kind == asset_channel::Kind::furniture && asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
@@ -305,6 +316,8 @@ private:
     uint32_t requests_{};
     std::array<Range, asset_channel::capacity> resident_{};
     std::array<ResidentSlot, asset_channel::capacity> resident_slots_{};
+    std::array<uint32_t, asset_channel::capacity> villager_neutral_{};
+    std::map<std::pair<std::array<char, 64>, uint32_t>, uint32_t> villager_sections_;
     ResidentParts previous_resident_ = empty_resident;
     std::array<uint64_t, asset_channel::capacity> last_placement_{};
     std::vector<NativeSceneLiveInstance> instances_;

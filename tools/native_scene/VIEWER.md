@@ -76,6 +76,8 @@ For standard Island Designer paths, omit `--roads` from the bootstrap and launch
 
 Generate the bootstrap with `--stream-world-models` alongside the room, facility or field metadata you want to use. This retains section, material and skeleton identifiers. Evaluated models request the needed sections, including NPC expression changes. The viewer loads their geometry, color and opacity from the game archives. It retains them in Vulkan memory during play and reuses decoded sections on later launches when the source archives match.
 
+Outdoor villagers with `NpcNml` body archives load without catalog entries. The source sends the admitted sections, evaluated bones and active eye or mouth albedo. The viewer verifies each expression against the villager's embedded textures and uses the authored base expression while loading a new one. The game can also select between distinct beak meshes through its evaluated shape visibility.
+
 Combine `--foreground` with `--stream-world-models` to load supported plants and stones when their item placements appear. The foreground pass uses the existing foliage atlas rows and the authored gradient and opacity maps, including the opacity test in the directional shadow pass.
 
 With the live field grid installed, set `NX_NATIVE_SCENE_LIVE_FENCES=1` on the source process to test fence streaming from the current item layers. Neighbors on the same terrain level and in the same authored fence family select the end, straight, corner, three-way, or four-way mesh. Painted variants share the model and select their color from the authored gradient. Stock placement and live pickup still need verification. The fence path uses the regular surface sections and omits the separate winter snow cap.

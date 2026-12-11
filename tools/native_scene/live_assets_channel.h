@@ -15,7 +15,7 @@ inline constexpr uint32_t dynamic_bit = 0x80000000u;
 inline constexpr uint32_t capacity = 512;
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
-    field = 6, socks = 7, hair = 8, resident_skin = 9,
+    field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
 };
 
 inline bool valid_name(std::string_view name) {
@@ -23,6 +23,12 @@ inline bool valid_name(std::string_view name) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '_';
     });
+}
+
+inline bool villager_model(std::string_view name) {
+    return name.size() == 11 && name.starts_with("NpcNml") && name[6] >= 'A' && name[6] <= 'Z' &&
+           name[7] >= 'a' && name[7] <= 'z' && name[8] >= 'a' && name[8] <= 'z' &&
+           name[9] >= '0' && name[9] <= '9' && name[10] >= '0' && name[10] <= '9';
 }
 
 struct Asset {
@@ -56,6 +62,9 @@ struct Asset {
                                     (kind == Kind::resident_skin && item_id <= 0xffu && bone_count == 30 &&
                                      name(archive) == "PlayerBody" && name(model) == "Body__mSkin" &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
+                                    (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
+                                     name(archive) == name(model) && villager_model(name(model)) &&
+                                     !body.front() && !fabric.front() && body_digest < (1u << 27) && !fabric_digest) ||
                                     (kind == Kind::hair && item_id && item_id <= 15 && bone_count <= 46 &&
                                      name(archive) == name(model) && name(model).starts_with("PlayerHair") &&
                                      name(body).size() == 24 && !fabric.front() && !body_digest && !fabric_digest) ||

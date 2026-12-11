@@ -47,7 +47,8 @@ inline void opened_archive(std::string_view path) {
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
-    if ((!name.starts_with("Ftr") && !(stream_field() && field_model(name))) ||
+    if ((!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
+         !native_scene::asset_channel::villager_model(name)) ||
         !native_scene::asset_channel::valid_name(name)) return;
     size_t digits = name.size();
     while (digits && name[digits-1] >= '0' && name[digits-1] <= '9') --digits;
@@ -186,6 +187,20 @@ inline std::optional<uint32_t> resident_skin_reference(uint8_t skin) {
     request.bone_count = 30;
     request.item_id = skin;
     std::lock_guard guard(lock);
+    return enroll(request);
+}
+
+inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
+                                                  uint64_t texture_offset) {
+    Asset request;
+    if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
+    request.kind = native_scene::asset_channel::Kind::villager;
+    request.bone_count = bones;
+    request.item_id = shape;
+    request.body_digest = texture_offset;
+    std::lock_guard guard(lock);
+    const auto match = opened.find(name);
+    if (match == opened.end() || !match->second.base) return {};
     return enroll(request);
 }
 

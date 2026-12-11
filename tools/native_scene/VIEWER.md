@@ -107,3 +107,5 @@ Localized outdoor signs use the game's active albedo binding. The viewer matches
 The flags at Resident Services and the airport dock use the design pixels bound to their cloth and the bones evaluated for the current frame. Each cloth mesh loads independently from its authored archive, alongside either streamed or catalog-backed outdoor structures.
 
 Standing easels placed from Basic Custom Designs use the game actor's placement and the design bound to each canvas. The viewer loads the wooden frame and canvas meshes from the original easel archive. Each distinct design and visible shape selection gets its own cache entry, so multiple easels with different designs can share the scene.
+
+Supported furniture glass can use an authored constant tint and a separate opacity map. The material worker reads both directly from the archive and preserves the section's live bone transforms. The native translucent pass tests opaque depth with shadows enabled, including when the first glass mesh arrives after launch.

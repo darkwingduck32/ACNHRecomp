@@ -541,6 +541,20 @@ void test_streamed_rigid_geometry() {
     require(pixel(left, 35, 45) == blue && pixel(left, 93, 45) == green &&
             pixel(right, 35, 45) == red && pixel(right, 93, 45) == blue,
             "streamed animation did not apply the current palette across geometry batches");
+
+    asset.meshes = {triangle};
+    asset.meshes.front().indices = {0, 1, 2, 0, 2, 1};
+    asset.meshes.front().alpha_blend = true;
+    asset.textures = {Texture{1, 1, {0, 0, 255, 128}}};
+    const auto glass = renderer.register_asset(asset);
+    const auto behind = place(glass, {255, 255, 255, 255}, -.45f, .6f);
+    const auto ahead = place(glass, {255, 255, 255, 255}, -.45f, .2f);
+    const auto occluded = renderer.render(identity, std::array{original, behind});
+    const auto blended = renderer.render(identity, std::array{original, ahead});
+    require(pixel(occluded, 35, 45) == red, "streamed glass was visible through opaque geometry");
+    const auto mixed = pixel(blended, 35, 45);
+    require(mixed[0] >= 126 && mixed[0] <= 129 && mixed[2] >= 127 && mixed[2] <= 129,
+            "streamed glass did not blend against the opaque mesh");
 }
 
 void test_streamed_foliage() {

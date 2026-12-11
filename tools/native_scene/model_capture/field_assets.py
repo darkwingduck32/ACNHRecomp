@@ -6,11 +6,11 @@ from tools.maxwell.bntx import find_textures
 
 from ..albedo import load_albedo
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
-from ..snapshot import Mesh, SkinInfluence, Texture
+from ..snapshot import Mesh, SkinInfluence
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import LOCALIZED_SIGN_ALBEDOS, is_alpha_blend
+from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, is_alpha_blend, with_opacity
 from .npc_expressions import append_expression
 from .room_assets import FACILITY_MAP_MATERIALS, placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
@@ -29,8 +29,6 @@ NPC_GARMENT = re.compile(r'NpcSp(Tops|Bottoms)([A-Z][a-z]{2})([A-Za-z0-9]+)')
 
 def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=False, expression_texels=None,
                         model_visibility=False, stream=False):
-    from PIL import Image
-
     directory = romfs / 'Model'
     opened = set(ARCHIVE_OPEN.findall(open_log.read_text(encoding='utf-8', errors='replace')))
     poses = placements(capture)
@@ -90,16 +88,13 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                       if item in opened and reference in texture_maps(item)]
         return candidates[0] if len(candidates) == 1 else None
 
-    def add_texture(color, mask):
-        key = color, mask
+    def add_texture(color, mask, tint):
+        key = color, mask, tint
         if key not in slots:
-            decoded = PLACEHOLDER_TEXTURE if stream else load_albedo(archive(color[0]), color[1], untiler)
+            decoded = PLACEHOLDER_TEXTURE if stream else load_albedo(archive(color[0]), color[1], untiler) if color else None
             if mask and not stream:
-                opacity = _untile_base(texture_maps(mask[0])[mask[1]], untiler).convert('L')
-                image = Image.frombytes('RGBA', (decoded.width, decoded.height), decoded.rgba)
-                image = image.resize(opacity.size, Image.Resampling.BILINEAR)
-                image.putalpha(opacity)
-                decoded = Texture(image.width, image.height, image.tobytes())
+                opacity = _untile_base(texture_maps(mask[0])[mask[1]], untiler)
+                decoded = with_opacity(decoded, opacity, tint)
             slots[key] = len(textures)
             textures.append(decoded)
         return slots[key]
@@ -146,14 +141,15 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 if mode not in ('opaque', 'mask') and not blend:
                     continue
                 refs = asset.material_textures(model, shape, section.material)
-                color = next((ref for ref in refs if re.search(r'_Alb(?:\.\d+)?$', ref)), None)
+                color = next((ref for ref in refs if re.search(r'_Alb(?:Gry|\.\d+)?$', ref)), None)
                 mask = next((ref for ref in refs if re.search(r'_OP(?:\.\d+)?$', ref)), None)
                 color_archive = texture_source(owner, color) if color else None
                 mask_archive = texture_source(owner, mask) if mask else None
                 if (stream and owner.startswith('Strc') and color in LOCALIZED_SIGN_ALBEDOS and
                         color_archive == owner + '_USen'):
                     continue
-                if not color_archive or (mask and not mask_archive) or (blend and not mask):
+                tint = constant_glass_rgb(asset, material) if blend and mask_archive and color is None else None
+                if (not color_archive and tint is None) or (mask and not mask_archive) or (blend and not mask):
                     raise GeometryError('no unique authored color or opacity texture: ' + ', '.join(refs))
                 cutoff = state.get('gsys_alpha_test_value') if mode == 'mask' else None
                 if mode == 'mask' and (not mask or not isinstance(cutoff, (int, float)) or
@@ -185,10 +181,10 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                         bindings.append(bind)
                     weight = SkinInfluence((bindings.index(bind), 0, 0, 0), (255, 0, 0, 0))
                     skin = (weight,) * len(positions)
-                color_source = color_archive, color
+                color_source = (color_archive, color) if color_archive else None
                 mask_source = (mask_archive, mask) if mask_archive else None
                 rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
-                texture = add_texture(color_source, mask_source)
+                texture = add_texture(color_source, mask_source, tint)
                 if (expression_texels is not None and name.startswith('Npc') and not mask_source and
                         color_source == (owner, f'{section.material}_Alb.0')):
                     facial_materials.append((len(parts), section.material, asset.u16(shape + 82)))
@@ -197,6 +193,8 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 sections.append(dict(shape=section.name, color=color_source, opacity=mask_source,
                                      triangles=triangles, posed=bool(skin),
                                      alpha_blend=blend))
+                if tint is not None:
+                    sections[-1]['tint'] = tint
                 if rule is not None:
                     visibility.append(rule)
             except (OSError, ValueError) as error:

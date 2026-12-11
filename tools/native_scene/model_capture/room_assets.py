@@ -13,11 +13,11 @@ from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..camera import vulkan_view_projection
 from ..capture import read_capture
 from ..house_capture.door import world_matrix
-from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snapshot
+from ..snapshot import Instance, Mesh, Scene, SkinInfluence, write_snapshot
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import LOCALIZED_SIGN_ALBEDOS, is_alpha_blend
+from .materials import LOCALIZED_SIGN_ALBEDOS, constant_glass_rgb, is_alpha_blend, with_opacity
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 from .visibility import section_visibility
 
@@ -119,8 +119,6 @@ def append_room_assets(scene, capture, romfs, untiler, log, *, shell_family=Fals
 def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                    skin=False, model_visibility=False, furniture_archive=None, field=False, stream=False,
                    color_overrides=None, room_shape=None, shape_mask=None, require_identity_root=True):
-    from PIL import Image
-
     directory = romfs / 'Model'
     first_mesh = len(scene.meshes)
     textures = list(scene.textures)
@@ -167,22 +165,20 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             if len(matches) == 1 and texture in asset_textures(matches[0]):
                 return matches[0], texture
 
-    def add(color, opacity):
-        if (color, opacity) not in slots:
-            archive, name = color
+    def add(color, opacity, tint):
+        key = color, opacity, tint
+        if key not in slots:
             decoded = PLACEHOLDER_TEXTURE if stream else color_overrides.get(color)
-            if decoded is None:
+            if decoded is None and color:
+                archive, name = color
                 decoded = load_albedo(directory / (archive + SUFFIX), name, untiler)
             if opacity and not stream:
                 mask_archive, mask_name = opacity
-                mask = _untile_base(asset_textures(mask_archive)[mask_name], untiler).convert('L')
-                rgb = Image.frombytes('RGBA', (decoded.width, decoded.height), decoded.rgba)
-                rgb = rgb.resize(mask.size, Image.Resampling.BILINEAR)
-                rgb.putalpha(mask)
-                decoded = Texture(rgb.width, rgb.height, rgb.tobytes())
-            slots[color, opacity] = len(textures)
+                mask = _untile_base(asset_textures(mask_archive)[mask_name], untiler)
+                decoded = with_opacity(decoded, mask, tint)
+            slots[key] = len(textures)
             textures.append(decoded)
-        return slots[color, opacity]
+        return slots[key]
 
     entries, skipped = {}, {}
     for name in [*sorted(observed), *additional]:
@@ -228,23 +224,25 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                 if mode not in ('opaque', 'mask') and not blend:
                     continue
                 refs = asset.material_textures(model, shape, section.material)
-                color_ref = next((ref for ref in refs if ref.endswith('_Alb') or
+                color_ref = next((ref for ref in refs if ref.endswith(('_Alb', '_AlbGry')) or
                                   (furniture_archive or name, ref) in color_overrides), None)
                 mask_ref = next((ref for ref in refs if ref.endswith('_OP')), None)
                 color = resolve(name, color_ref) if color_ref else None
                 opacity = resolve(name, mask_ref) if mask_ref else None
-                if furniture_archive and (mode == 'mask' and not opacity or not color and (
+                tint = constant_glass_rgb(asset, material) if blend and opacity and color_ref is None else None
+                textured = color is not None or tint is not None
+                if furniture_archive and (mode == 'mask' and not opacity or not textured and (
                         room_shape is None or color_ref != 'mDummyLanding_Alb')):
                     raise GeometryError('streamed furniture requires a resolved color and mask')
                 if mask_ref and opacity is None:
                     continue
-                if blend and not (color and (opacity or room_shape is not None)):
+                if blend and not (textured and (opacity or room_shape is not None)):
                     continue
                 influences = ()
                 skinned = asset.data[shape + 90]
                 joint = asset.u16(shape + 84)
                 if skinned or joint:
-                    if color is None:
+                    if not textured:
                         raise GeometryError('skinned room section requires a resolved color map')
                     if joint >= bones:
                         raise GeometryError('invalid furniture attachment bone')
@@ -252,7 +250,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                         has_remap = asset.u16(skeleton + 58) or asset.u16(skeleton + 60)
                         source_bindings = matrix_bindings(asset, skeleton) if has_remap else ()
                         bindings.extend(source_bindings)
-                positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, color is not None,
+                positions, indices, uv, triangles = section_geometry(asset, name, section.name, shape, textured,
                                                                       stream)
                 if skinned:
                     if not source_bindings:
@@ -267,7 +265,7 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                     weight = SkinInfluence((bindings.index(bind), 0, 0, 0), (255, 0, 0, 0))
                     influences = (weight,) * len(positions)
                 rule = section_visibility(asset, model, skeleton, shape) if model_visibility else None
-                texture = add(color, opacity) if color else None
+                texture = add(color, opacity, tint) if textured else None
             except (GeometryError, ValueError) as error:
                 report.append(dict(shape=section.name, omitted=str(error)))
                 continue
@@ -283,6 +281,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
                         skin=influences, joint_count=len(bindings) if influences else 0, alpha_blend=blend)
             section_report = dict(shape=section.name, color=color, opacity=opacity,
                                   triangles=triangles, alpha_blend=blend)
+            if tint is not None:
+                section_report['tint'] = tint
             if color_ref and not color:
                 section_report['missing_albedo'] = color_ref
             parts.append((wall, mesh, section_report, rule))

@@ -1383,7 +1383,8 @@ void OffscreenRenderer::Impl::create_targets() {
     subpasses[1].pColorAttachments = &color_reference;
     subpasses[1].inputAttachmentCount = 1;
     subpasses[1].pInputAttachments = &depth_input;
-    if (has_alpha_blend_) subpasses[1].pDepthStencilAttachment = &depth_input;
+    // Streamed translucent assets can arrive after the render pass has been created.
+    subpasses[1].pDepthStencilAttachment = &depth_input;
     std::array<VkSubpassDependency, 2> dependencies{};
     uint32_t dependency_count = 0;
     if (options_.shadows) {
@@ -1391,17 +1392,12 @@ void OffscreenRenderer::Impl::create_targets() {
         dependencies[dependency_count++] = {
             0, 1,
             depth_tests | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | depth_tests,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             VK_DEPENDENCY_BY_REGION_BIT,
         };
-        if (has_alpha_blend_) {
-            dependencies[0].dstStageMask |= depth_tests;
-            dependencies[0].dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-        }
     }
     VkSubpassDependency to_transfer{};
     to_transfer.srcSubpass = options_.shadows ? 1 : 0;

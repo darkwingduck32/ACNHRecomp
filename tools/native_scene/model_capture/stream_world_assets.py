@@ -5,9 +5,10 @@ from tools.maxwell.bntx import find_textures
 
 from ..albedo import decode_albedo
 from ..bfres_geometry import _Bfres, _resource_member
-from ..snapshot import FoliageTextures, Instance, Mesh, Scene, SkinInfluence, Texture
+from ..snapshot import FoliageTextures, Instance, Mesh, Scene, SkinInfluence
 from ..tree_capture.canopy import _untile_base
 from ..tree_capture.foreground_assets import SUFFIX, decode_foreground_texture
+from .materials import with_opacity
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 
 
@@ -27,6 +28,8 @@ def world_recipes(scene, room, field, facilities):
                 recipes[slot] = dict(archive=archive, model=name, shape=section['shape'], color=section['color'],
                                      opacity=section['opacity'], joints=mesh.joint_count, cutoff=mesh.alpha_cutoff,
                                      blend=mesh.alpha_blend, bindings=model.get('bindings', ()))
+                if 'tint' in section:
+                    recipes[slot]['tint'] = section['tint']
             for expression in model.get('expressions', ()):
                 first = model['first_mesh'] + expression['section']
                 for variant in expression['variants']:
@@ -47,8 +50,6 @@ def write_world_recipes(recipes, output):
 
 
 def decode(recipe, directory, untiler, assets, texture_maps, materials):
-    from PIL import Image
-
     def path(name):
         candidate = (directory / (name + SUFFIX)).resolve()
         if candidate.parent != directory:
@@ -75,11 +76,22 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
     opacity = recipe.get('opacity')
     gradient = recipe.get('gradient')
     channel = recipe.get('channel')
-    if opacity and not color:
-        raise ValueError('a streamed model mask requires a color map')
+    tint = recipe.get('tint')
+    if tint is not None:
+        tint = tuple(tint)
+        if (color or not opacity or not recipe['blend'] or len(tint) != 3 or
+                any(type(channel) is not int or not 0 <= channel <= 255 for channel in tint)):
+            raise ValueError('invalid streamed glass tint')
+    if opacity and not color and tint is None:
+        raise ValueError('a streamed model mask requires a color map or authored tint')
     textures = ()
     foliage = None
-    if color:
+    if tint is not None:
+        key = tuple(opacity), tint
+        if key not in materials:
+            materials[key] = (with_opacity(None, _untile_base(source(opacity), untiler), tint),)
+        textures = materials[key]
+    elif color:
         material = bool(recipe.get('foreground')), tuple(color), tuple(opacity or ()), tuple(gradient or ()), channel
         if material not in materials:
             if gradient:
@@ -93,11 +105,7 @@ def decode(recipe, directory, untiler, assets, texture_maps, materials):
             else:
                 rgba = decode_albedo(source(color), untiler)
                 if opacity:
-                    image = _untile_base(source(opacity), untiler).convert('L')
-                    albedo = Image.frombytes('RGBA', (rgba.width, rgba.height), rgba.rgba)
-                    albedo = albedo.resize(image.size, Image.Resampling.BILINEAR)
-                    albedo.putalpha(image)
-                    rgba = Texture(*image.size, albedo.tobytes())
+                    rgba = with_opacity(rgba, _untile_base(source(opacity), untiler))
                 materials[material] = (rgba,)
         textures = materials[material]
         if gradient:

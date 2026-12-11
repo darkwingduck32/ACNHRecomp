@@ -30,7 +30,7 @@ from .terrain_material.stream_road import decode as decode_road
 from .terrain_material.stream_road import decode_design as decode_ground_design
 
 IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
-CACHE_SCHEMA = b'ACNH rigid furniture v3\0'
+CACHE_SCHEMA = b'ACNH rigid furniture v4\0'
 WORN_RESOURCE_PREFIXES = {'cap': 'Cap', 'accessory': 'Accessory', 'shoes': 'Shoes', 'bag': 'Bag'}
 ISLAND_FLAG_SKELETONS = {'StrcOfficeA01': 12, 'StrcAirPortA00Deck': 11}
 DESIGN_EASEL = 'FtrMydesignEasel'
@@ -100,10 +100,9 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     variants = tuple(filter(None, (body, fabric)))
     identity = (archive, model, variants, bones) + (('field',) if field else ())
     animated = bones > 1
-    schema = b'ACNH posed furniture v1\0' if animated else CACHE_SCHEMA
+    schema = b'ACNH posed furniture v2\0' if animated else CACHE_SCHEMA
     if field:
-        locale = archive.startswith('Strc') and local(archive + '_USen').is_file()
-        schema = b'ACNH live field model v2\0' if locale else b'ACNH live field model v1\0'
+        schema = b'ACNH live field model v3\0'
     digest = sha256(schema + repr(identity).encode('ascii'))
     for name in (archive, *variants):
         with local(name).open('rb') as source:

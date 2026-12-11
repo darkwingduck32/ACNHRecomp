@@ -14,7 +14,10 @@ from .house_capture.stream_house import decode as decode_house
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
 from .model_capture.villagers import attachment_remake, section as decode_villager_section
 from .bfres_geometry import _Bfres, _resource_member
-from .player_capture.equipment_assets import MATERIAL, append_worn_resource, bind_root_meshes, load_held_tool_asset, load_worn_model
+from .player_capture.equipment_assets import (
+    CUSTOM_SHIRT, CUSTOM_SHIRT_TEXTURE, DESIGN_SIZE, MATERIAL, append_worn_resource, bind_root_meshes,
+    load_held_tool_asset, load_worn_model,
+)
 from .player_capture.item_asset import item_asset_name
 from .player_capture.stream_face import decode as decode_face
 from .player_capture.stream_hair import decode as decode_hair
@@ -228,10 +231,13 @@ def decode_held_tool(romfs, untiler, cache, resource, model, bones, item, mask, 
     return path
 
 
-def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits='', remakes=(0, 0)):
+def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_bits='', remakes=(0, 0), *, design=None):
     if not MODEL_NAME.fullmatch(model) or not 0 < item <= 0xffff or not 0 < bones <= 46:
         raise ValueError('invalid live equipment model, item or joint count')
-    resource = item_asset_name(romfs, item)
+    if design is not None and ((category, model, bones) != ('tops', CUSTOM_SHIRT, 18) or
+                               len(design) != DESIGN_SIZE**2 * 4):
+        raise ValueError('invalid live custom shirt inputs')
+    resource = CUSTOM_SHIRT_TEXTURE if design is not None else item_asset_name(romfs, item)
     if category == 'Tool':
         if not resource.startswith('Tool'):
             raise ValueError('expected an authored held tool')
@@ -248,7 +254,9 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_
     else:
         raise ValueError('unsupported live equipment category')
     directory = (romfs / 'Model').resolve()
-    if category == 'cap':
+    if design is not None:
+        digest = sha256(b'ACNH custom shirt v1\0' + design)
+    elif category == 'cap':
         digest = sha256(b'ACNH headwear v1\0' + repr((resource, model, bones, item, color_bits)).encode('ascii'))
     else:
         digest = sha256(b'ACNH equipment v2\0' + repr((resource, model, bones, item, category)).encode('ascii'))
@@ -262,7 +270,7 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_
     cache.mkdir(parents=True, exist_ok=True)
     scene_path = cache / (digest.hexdigest()+'.nxs')
     pose_path = scene_path.with_suffix('.pose')
-    label = 'tool' if category == 'Tool' else 'clothing'
+    label = 'custom shirt' if design is not None else 'tool' if category == 'Tool' else 'clothing'
     if scene_path.is_file() and pose_path.is_file():
         print(f'live {label} disk hit {model} item={item}', flush=True)
         return scene_path
@@ -278,7 +286,7 @@ def decode_equipment(romfs, untiler, cache, category, model, bones, item, color_
                 raise ValueError('authored held tool differs from the evaluated model or skeleton')
             mesh, texture, bindings, attachment = tool.mesh, tool.texture, tool.bindings, tool.attachment
         else:
-            mesh, texture, bindings, _ = load_worn_model(romfs, untiler, category, model, item, bones)
+            mesh, texture, bindings, _ = load_worn_model(romfs, untiler, category, model, item, bones, design=design)
             attachment = -1 if bindings else 0
         scene = replace(scene, meshes=(mesh,), textures=(texture,))
     joints = len(bindings)
@@ -298,6 +306,7 @@ def main():
     parser.add_argument('--cache', type=Path, required=True)
     parser.add_argument('--result', type=Path, required=True)
     parser.add_argument('--item', type=int)
+    parser.add_argument('--design', type=Path)
     parser.add_argument('--face', type=int)
     parser.add_argument('--hair', type=int)
     parser.add_argument('--socks', type=int)
@@ -362,9 +371,13 @@ def main():
                 write_snapshot(scene_path, scene)
                 write_pose(scene_path.with_suffix('.pose'), bindings, attachment)
         elif args.item:
+            design = None
+            if args.design is not None:
+                with args.design.open('rb') as image:
+                    design = image.read(DESIGN_SIZE**2 * 4 + 1)
             scene_path = decode_equipment(args.romfs, args.untiler, args.cache, args.archive, args.model, args.bones,
                                           args.item, '' if args.body == '-' else args.body,
-                                          (args.body_digest, args.fabric_digest))
+                                          (args.body_digest, args.fabric_digest), design=design)
         else:
             scene_path = decode(args.romfs, args.untiler, args.cache, args.archive, args.model,
                                 args.body if args.body != '-' else '', args.fabric if args.fabric != '-' else '',

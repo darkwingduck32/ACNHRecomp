@@ -1,6 +1,7 @@
 #pragma once
 
 #include "asset_decoder_process.h"
+#include "design_channel.h"
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
@@ -20,7 +21,7 @@ class LiveFurniture {
 public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, std::filesystem::path cache,
                   std::filesystem::path python, std::filesystem::path untiler)
-        : registry_(channel, false), romfs_(std::move(romfs)), cache_(std::move(cache)),
+        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), cache_(std::move(cache)),
           python_(std::move(python)), untiler_(std::move(untiler)),
           worker_([this](std::stop_token stop) { decode(stop); }) {
         villager_neutral_.fill(UINT32_MAX);
@@ -182,7 +183,7 @@ private:
             const auto model = asset_channel::Asset::name(asset.model);
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
-            if (room_floor || tool_part ||
+            if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
             else if (asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::hair ||
@@ -288,9 +289,20 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const auto& asset = request.asset;
-        const bool equipment = asset.kind == asset_channel::Kind::held_tool || asset.kind == asset_channel::Kind::clothing;
+        const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
+        const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
+                               asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
+        if (custom_shirt) {
+            const auto pattern = design_channel::read(channel_, asset.body_digest);
+            if (!pattern) throw std::runtime_error("missing live design pixels");
+            cleanup.sources = fs::path(result).replace_extension(L".rgba");
+            std::ofstream pixels(cleanup.sources, std::ios::binary | std::ios::trunc);
+            if (!pixels.write(reinterpret_cast<const char*>(pattern->data()), pattern->size()).flush())
+                throw std::runtime_error("could not pass the live design to the decoder");
+            path(L"--design", cleanup.sources);
+        }
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
@@ -355,6 +367,7 @@ private:
     }
 
     asset_channel::Registry registry_;
+    std::wstring channel_;
     std::filesystem::path romfs_, cache_, python_, untiler_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

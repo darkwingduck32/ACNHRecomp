@@ -35,12 +35,18 @@ inline uint64_t texture_fingerprint(U texture) {
     return digest;
 }
 
-inline U active_texture(U material, size_t slot) {
+inline std::array<U, 2> texture_objects(U material, size_t slot) {
     U textures = 0, views = 0;
-    std::array<U, 2> active{}, stored{};
+    std::array<U, 2> active{};
     if (!read(textures, material + 0x50) || !textures || !read(views, material + 0x58) || !views ||
-        !read(active[0], textures + slot * sizeof(U)) || !read(active[1], views + slot * sizeof(U)) ||
-        !active[1] || active[0] < 0x1a0) return 0;
+        !read(active[0], textures + slot * sizeof(U)) || !read(active[1], views + slot * sizeof(U))) return {};
+    return active;
+}
+
+inline U active_texture(U material, size_t slot) {
+    const auto active = texture_objects(material, slot);
+    if (!active[1] || active[0] < 0x1a0) return 0;
+    std::array<U, 2> stored{};
     // Embedded BNTX places the texture object 0x1a0 bytes into its BRTI.
     const U info = active[0] - 0x1a0;
     U directory = 0;
@@ -87,6 +93,24 @@ inline bool texture_name(U address, std::string_view expected) {
     std::array<char, 16> name{};
     return read(length, address) && length == expected.size() && length < name.size() &&
            read_metadata(name.data(), address + 2, length) && std::string_view(name.data(), length) == expected;
+}
+
+inline std::array<U, 2> active_shirt_design(U model, U resource) {
+    U materials{};
+    uint16_t count{};
+    if (!read(materials, model + 0x120) || !materials || !read(count, resource + 0x6c) || count != 1) return {};
+    U header{}, material_name{}, names{};
+    uint32_t tag{};
+    uint8_t slots{};
+    if (!read(header, materials) || !read(tag, header) || tag != 0x54414d46 ||
+        !read(material_name, header + 8) || !texture_name(material_name, "mTops") ||
+        !read(slots, header + 157) || slots > 32 || !read(names, header + 48) || !names) return {};
+    for (size_t slot = 0; slot < slots; ++slot) {
+        U label{};
+        if (!read(label, names + slot * sizeof(U))) return {};
+        if (texture_name(label, "mTops_Alb")) return texture_objects(materials, slot);
+    }
+    return {};
 }
 
 inline std::array<uint64_t, 2> active_outfit(U material, U header,

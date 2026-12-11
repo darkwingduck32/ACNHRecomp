@@ -1,3 +1,4 @@
+#include "design_channel.h"
 #include "island_layout_channel.h"
 #include "live_channel.h"
 #include "reference_capture/live_window.h"
@@ -43,6 +44,24 @@ void check_island_layout(const std::wstring& name) {
     require(writer.publish(layout) == 3, "shoreline edit did not advance the layout");
     const auto latest = reader.updated(1);
     require(latest && latest->revision == 3 && latest->layout == layout, "latest island revision was not coherent");
+}
+
+void check_design(const std::wstring& name) {
+    design_channel::Pixels first{};
+    first.back() = 255;
+    auto second = first;
+    second.front() = 192;
+    const auto digest = design_channel::hash(first);
+    require(!design_channel::read(name, digest), "unpublished design had pixels");
+    {
+        design_channel::Publisher source(name);
+        require(source.publish(first) == digest, "original design was lost");
+        const auto next = source.publish(second);
+        require(next && next != digest, "replacement design reused the original entry");
+        require(source.publish(first) == digest && design_channel::read(name, digest) == first &&
+                design_channel::read(name, next) == second, "design change replaced immutable pixels");
+    }
+    require(!design_channel::read(name, digest), "design pixels outlived their source");
 }
 
 void check_input(const std::wstring& name) {
@@ -110,6 +129,7 @@ void check_status(const std::wstring& name) {
 int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
     check_island_layout(name);
+    check_design(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

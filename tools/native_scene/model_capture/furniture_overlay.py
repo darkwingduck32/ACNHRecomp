@@ -11,13 +11,14 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
 
-def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
+def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROOT / 'private/handoff-camera/gen/main'):
     if not source.resolve().is_relative_to(ROOT / 'private'):
         raise ValueError('use a private exclusive player overlay')
     source = source.resolve()
     header = (HERE / 'furniture_source.h').as_posix()
     bindings = (HERE / 'furniture_bindings.h').as_posix()
     models = (HERE / 'native_models.h').as_posix()
+    design = (HERE.parent / 'player_capture/design_source.h').as_posix()
     mappings = source / 'mapping.json'
     rebuild_file = source / 'rebuild.json'
     mapping = json.loads(mappings.read_text(encoding='utf-8'))
@@ -43,7 +44,7 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
         text = player.read_text(encoding='utf-8')
         if '#define NX_LIVE_EQUIPMENT_ASSETS' not in text:
             text = '#define NX_LIVE_EQUIPMENT_ASSETS 1\n' + text
-        dependencies = [f'#include "{path}"' for path in (bindings, models) if f'#include "{path}"' not in text]
+        dependencies = [f'#include "{path}"' for path in (bindings, models, design) if f'#include "{path}"' not in text]
         if dependencies:
             text = insert(text, '#include "native_player_capture.h"', '\n'.join(dependencies), after=True)
         player.write_text(text, encoding='utf-8')
@@ -97,6 +98,25 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
             '    native_furniture_source::observe_texture(x22, x0, uint32_t(x23));', after=True))
         bind_source.write_text(bind_code, encoding='utf-8')
     rebuild.update(('code_467.cpp', 'code_1241.cpp'))
+    if adapters:
+        unit = 'code_449.cpp'
+        base = Path(mapping.get(unit, generated / unit))
+        code = rebase_includes(base.read_text(encoding='utf-8-sig'), base.parent)
+        if 'native_design_source::observe_completed' not in code:
+            code = f'#include "{design}"\n' + code
+
+            def checkout(body):
+                for label in ('L_1496788:;', 'L_1496874:;'):
+                    body = insert(body, label,
+                                  '    native_design_source::observe_completed(x21, nx::ld<uint64_t>(x21 + 0x4048));',
+                                  after=True)
+                return body
+
+            code = in_function(code, '01496728', checkout)
+        target = source / unit
+        target.write_text(code, encoding='utf-8')
+        mapping[unit] = str(target)
+        rebuild.add(unit)
     mappings.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
     rebuild_file.write_text(json.dumps(sorted(rebuild), indent=2)+'\n', encoding='utf-8')
 
@@ -104,4 +124,6 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp'):
 if __name__ == '__main__':
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
-    install(parser.parse_args().source)
+    parser.add_argument('--generated', type=Path, default=ROOT / 'private/handoff-camera/gen/main')
+    args = parser.parse_args()
+    install(args.source, generated=args.generated)

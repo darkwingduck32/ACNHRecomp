@@ -38,6 +38,8 @@ Held tools use the live held-slot item ID, visible shapes and evaluated skeleton
 
 Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. In a session launched with `--asset-untiler`, the game reports the equipped cap, top, bottoms, face accessories, shoes and bag by slot, item ID and evaluated model. Their local geometry, color and opacity textures, and authored skin bindings load through the same registry as held tools. Eyewear and mouth accessories can appear together and follow their own evaluated attachments. Glasses can use separate opaque frames and straight-alpha lenses, and supported masks use their authored cutout threshold. Shoes and bags use their own evaluated bones for both color and shadows.
 
+Basic Custom Designs worn as a top use the design's current 32×32 colors. The source pairs the completed design with the texture and view bound to the worn shirt. The viewer loads the shirt's authored mesh and opacity mask, applies the evaluated skeleton, and caches the combined material by the design pixels and game archive contents. Reinstall the furniture discovery hooks and rebuild the source and viewer to enable this path.
+
 Headwear uses the equipped model's evaluated bone transforms. The native passes handle masked fabric, separate straight-alpha visors, and supported wigs whose grayscale hair texture takes its base color from the live material.
 
 The resident's leg mesh shares the body skeleton. The worker resolves the active sock item to its authored texture archive and composites the sock albedo over the skin-tinted leg texture using its alpha channel.

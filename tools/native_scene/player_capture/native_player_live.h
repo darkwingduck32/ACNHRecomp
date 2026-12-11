@@ -113,7 +113,12 @@ inline Owner owner_for(U base, const PartSpec& spec) {
             return {};
         // Held items store the model variant and durability use count in separate halfwords.
         const uint32_t variant = spec.slot == held_tool_slot ? words[1] & 0xffffu : words[1];
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+        // A custom garment's design variant comes from the live texture binding.
+        if (variant != spec.held_variant && spec.name != native_scene::asset_channel::custom_shirt) return {};
+#else
         if (variant != spec.held_variant) return {};
+#endif
     }
 
     const U actor_component = value_at<U>(actor, 0x60);
@@ -650,8 +655,15 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
         if (owner_for(base, spec) != pose.owner || select_model(pose.owner.assembly, name.view(), pose.model) != pose.model)
             continue;
         const auto color = slot.category == "cap" ? headwear_color(pose.model) : std::nullopt;
-        const auto reference = slot.kind == AssetKind::held_tool ? held_tool_reference(pose, name.view()) :
-            native_furniture_source::equipped_reference(slot.kind, slot.category, name.view(), pose.item, pose.count, color);
+        std::optional<uint32_t> reference;
+        if (name.view() == native_scene::asset_channel::custom_shirt) {
+            const auto active = native_furniture_source::active_shirt_design(pose.model, value_at<U>(pose.model, 0xd8));
+            reference = native_design_source::shirt_reference(active, pose.item, pose.count);
+        } else if (slot.kind == AssetKind::held_tool) {
+            reference = held_tool_reference(pose, name.view());
+        } else {
+            reference = native_furniture_source::equipped_reference(slot.kind, slot.category, name.view(), pose.item, pose.count, color);
+        }
         if (!reference || !append_equipment_instance(pose, *reference, instances, palette_offsets, bones)) continue;
         static const bool trace = std::getenv("NX_NATIVE_SCENE_TOOL_STREAM_TRACE") != nullptr;
         if (trace && slot.kind == AssetKind::held_tool) {

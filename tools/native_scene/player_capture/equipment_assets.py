@@ -1,5 +1,6 @@
 """Compile authored equipment matched to a resident's observed model and item."""
 from dataclasses import dataclass, replace
+from struct import unpack_from
 
 from tools.maxwell.bntx import find_textures
 
@@ -16,6 +17,9 @@ from .tops import pack_opacity
 
 
 MATERIAL = {'cap': 'mCap', 'tops': 'mTops', 'bottoms': 'mBottoms'}
+CUSTOM_SHIRT = 'PlayerTopsTopYshirtsmydesignN'
+CUSTOM_SHIRT_TEXTURE = 'TopsTexTopYshirtsmydesignNNormal'
+DESIGN_SIZE = 32
 STANDARD_HELD_TOOLS = (
     773, 775, 776, 777, 778, 779, 2099, 2100, 2376, 2377, 2379, 2615, 2822, 3068,
     3082, 3083, 3084, 4703, 5784, 5856,
@@ -159,11 +163,13 @@ def bind_root_meshes(scene, bindings, first):
     return scene, bindings
 
 
-def load_worn_model(romfs, untiler, kind, name, item_id, bone_count):
+def load_worn_model(romfs, untiler, kind, name, item_id, bone_count, *, design=None):
     """Decode the supported garment identified by the live model and item."""
     material = MATERIAL[kind]
     directory = romfs / 'Model'
-    resource = item_asset_name(romfs, item_id)
+    if design is not None and ((kind, name) != ('tops', CUSTOM_SHIRT) or len(design) != DESIGN_SIZE**2 * 4):
+        raise GeometryError('unsupported live design and garment combination')
+    resource = CUSTOM_SHIRT_TEXTURE if design is not None else item_asset_name(romfs, item_id)
     archive = directory / f'{name}.Nin_NX_NVN.zs'
     maps = directory / f'{resource}.Nin_NX_NVN.zs'
     color = material + '_Alb'
@@ -196,15 +202,32 @@ def load_worn_model(romfs, untiler, kind, name, item_id, bone_count):
     references = asset.material_textures(model, shape, material)
     textures = dict(zip(samplers, references, strict=True))
     opacity = material + '_OP'
+    mapping = {'albed_texcoord': '0', 'opacity_texcoord': '0', 'tex_coord0_uv': '0'}
+    if design is not None:
+        mapping.update(albed_texcoord='1', tex_coord1_uv='0', tex_coord1_mtx='1')
+        parameters, values = asset.u64(state_offset + 80), asset.u64(state_offset + 96)
+        for i in range(asset.u16(state_offset + 158)):
+            parameter = parameters + 32 * i
+            if asset.name(asset.u64(parameter + 8)) == 'tex_srt1':
+                value_type, size, offset = unpack_from('<BBH', asset.data, parameter + 16)
+                if ((value_type, size) != (30, 24) or
+                        unpack_from('<6f', asset.data, values + offset) != (0, 1, 1, 0, 0, 0)):
+                    raise GeometryError('unsupported custom shirt texture transform')
+                break
+        else:
+            raise GeometryError('missing custom shirt texture transform')
     if (textures.get(shader_samplers.get('_a0')) != color or textures.get(shader_samplers.get('_op0')) != opacity or
-            any(options.get(key) != '0' for key in ('albed_texcoord', 'opacity_texcoord', 'tex_coord0_uv')) or
+            any(options.get(key) != value for key, value in mapping.items()) or
             state['gsys_render_state_mode'] != 'mask' or state['gsys_alpha_test_func'] != 'gequal'):
         raise GeometryError('unsupported clothing material or UV assignment')
     mask, = (tex for tex in find_textures(str(maps)) if tex.name == opacity and tex.format == 0x1d01)
     from PIL import Image
 
-    base = load_albedo(maps, color, untiler)
-    rgb = Image.frombytes('RGBA', (base.width, base.height), base.rgba)
+    if design is None:
+        base = load_albedo(maps, color, untiler)
+        rgb = Image.frombytes('RGBA', (base.width, base.height), base.rgba)
+    else:
+        rgb = Image.frombytes('RGBA', (DESIGN_SIZE, DESIGN_SIZE), design)
     texture = pack_opacity(rgb, _untile_base(mask, untiler))
     geometry = asset.decode(name, section.name, 0, with_texcoords=True)
     influences = vertex_influences(asset, shape, len(bindings))

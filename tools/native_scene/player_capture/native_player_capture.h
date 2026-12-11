@@ -35,19 +35,21 @@ struct Resident {
     uint32_t handle = 0;
 };
 
+inline U actor_table(U base) {
+    const U global = nx::ld<U>(base + 0x4ab27c0);
+    const U registry = global ? nx::ld<U>(global) : 0;
+    const U records = registry ? nx::ld<U>(registry + 0x1c0) : 0;
+    return records ? nx::ld<U>(records + 8) : 0;
+}
+
 inline Resident resident_zero(U base) {
     // This isolated copied-save fixture targets resident slot zero.
     const U manager_global = nx::ld<U>(base + 0x4ab4718);
-    const U registry_global = nx::ld<U>(base + 0x4ab27c0);
-    if (!manager_global || !registry_global) return {};
-    const U manager = nx::ld<U>(manager_global);
-    const U registry = nx::ld<U>(registry_global);
-    if (!manager || !registry) return {};
+    const U manager = manager_global ? nx::ld<U>(manager_global) : 0;
+    if (!manager) return {};
     const auto handle = nx::ld<uint32_t>(manager + 0xde8);
     if (!handle) return {};
-    const U records = nx::ld<U>(registry + 0x1c0);
-    if (!records) return {};
-    const U table = nx::ld<U>(records + 8);
+    const U table = actor_table(base);
     if (!table) return {};
     const U resident = live_actor(table, handle);
     if (!resident || nx::ld<U>(resident) != base + 0x497f520) return {};

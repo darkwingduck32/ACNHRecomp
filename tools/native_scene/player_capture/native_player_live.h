@@ -298,11 +298,29 @@ inline constexpr std::array equipped_slots{
     EquippedSlot{0xbe08, "bag", "Bag", AssetKind::clothing, 0x49848b8},
 };
 
-inline bool field_attachment(U model, U component, U assembly, U base) {
+inline U evaluated_actor(U model, U component, U assembly) {
     if (!component || !assembly || value_at<U>(component, 0x1150) != assembly ||
-        select_model(assembly, model_name(model).view(), model) != model) return false;
+        select_model(assembly, model_name(model).view(), model) != model) return 0;
     const U actor = value_at<U>(component, 0x48);
-    if (!actor || value_at<U>(actor, 0x60) != component) return false;
+    return actor && value_at<U>(actor, 0x60) == component ? actor : 0;
+}
+
+inline U evaluated_scene_heap(U model, U component, U assembly, U base) {
+    const U actor = evaluated_actor(model, component, assembly);
+    if (!actor) return 0;
+    const U table = native_player_capture::actor_table(base);
+    const auto handle = value_at<uint32_t>(actor, 0x230);
+    if (!table || live_actor(table, handle) != actor) return 0;
+    // Actors have individual heaps under the scene heap. Check the allocation type and both parent links.
+    const U heap = value_at<U>(actor, 0x240);
+    if (value_at<U>(heap) != base + 0x4a64448) return 0;
+    const U parent = value_at<U>(heap, 8);
+    return parent && parent == value_at<U>(heap, 0x40) ? parent : 0;
+}
+
+inline bool field_attachment(U model, U component, U assembly, U base) {
+    const U actor = evaluated_actor(model, component, assembly);
+    if (!actor) return false;
     const auto [table, resident, handle] = resident_zero(base);
     const auto actor_handle = value_at<uint32_t>(actor, 0x230);
     if (!table || !resident || actor == resident || live_actor(table, actor_handle) != actor)

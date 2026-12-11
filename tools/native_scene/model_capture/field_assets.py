@@ -110,7 +110,7 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
     for pose in poses:
         if facility and pose.name == 'FtrClearModel':
             continue  # Resident Services evaluates placement markers that the primary color pass hides.
-        if stream and not facility and (NPC_BODY.fullmatch(pose.name) or VILLAGER_OUTFIT.fullmatch(pose.name)):
+        if stream and (NPC_BODY.fullmatch(pose.name) or VILLAGER_OUTFIT.fullmatch(pose.name)):
             continue
         if pose.name.startswith(families):
             observed.setdefault(pose.name, set()).add(pose.bone_count)

@@ -145,13 +145,26 @@ inline std::optional<native_minimap_live::Icon> icon_part(std::string_view name)
     return {};
 }
 
-inline void solved_marker(U frame, U pane, U draw_info, bool player_picture) {
+inline native_scene::minimap::Structure structure_part(std::string_view parent, std::string_view picture) {
+    using enum native_scene::minimap::Structure;
+    if (parent == "N_IconOpenSpace_00" && picture == "P_pict_00") return plaza;
+    const bool border = picture == "P_IconFrame_00";
+    if (picture == "P_Icon_00" || border) {
+        if (parent == "N_IconSlope_00") return border ? incline_frame : incline;
+        if (parent == "N_IconBridge_00") return border ? bridge_frame : bridge;
+    }
+    return empty;
+}
+
+inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture) {
     using native_minimap_live::Icon;
+    using native_scene::minimap::Structure;
     const auto flags = load<uint32_t>(pane, 0x58);
     const uint32_t alpha = (flags >> 16) & 255;
     if (!(flags & 1) || !alpha) return;
     std::optional<Icon> icon;
-    U outer{};
+    auto structure = Structure::empty;
+    U outer{}, capture{};
     U parent = load<U>(pane, 0x18);
     for (unsigned depth = 0; parent && depth < 12; ++depth, parent = load<U>(parent, 0x18)) {
         std::array<char, 25> name{};
@@ -164,13 +177,33 @@ inline void solved_marker(U frame, U pane, U draw_info, bool player_picture) {
                 !named(load<U>(outer, 0x18), "RootPane")) return;
             break;
         }
-        if (label == "N_Capture_00" || label == "RootPane") return;
-        if (!icon) icon = icon_part(label);
+        if (label == "N_Capture_00") {
+            if (structure == Structure::empty) return;
+            capture = parent;
+        }
+        if (label == "RootPane") return;
+        if (!capture) {
+            if (!icon) icon = icon_part(label);
+            if (structure == Structure::empty) structure = structure_part(label, picture);
+        }
     }
-    if (!outer || !icon || player_picture != (*icon == Icon::player)) return;
+    if (!outer) return;
 
     const auto size = load<std::array<float, 2>>(pane, 0x50);
     const auto position = load<std::array<float, 12>>(pane, 0x70);
+    if (capture) {
+        // The offscreen capture evaluates in map coordinates about the capture center.
+        // A second evaluation in screen coordinates can visit the same pane.
+        if ((flags >> 24) != 0 || !(std::abs(position[3]) < 200) || !(std::abs(position[7]) < 170) ||
+            !(1 <= size[0] && size[0] <= 96 && 1 <= size[1] && size[1] <= 96)) return;
+        const std::array transform{position[0], position[1], position[4], position[5]};
+        for (float value : transform) if (!(std::abs(value) <= 2)) return;
+        if (std::abs(transform[0] * transform[3] - transform[1] * transform[2]) < 0.01f) return;
+        native_minimap_live::publish_decoration(frame, {pane, outer, capture,
+            {structure, size, {position[3], position[7]}, transform, float(alpha) / 255}});
+        return;
+    }
+    if (!icon || (picture == "P_Player_00") != (*icon == Icon::player)) return;
     if (position[1] != 0 || position[4] != 0 || position[0] <= 0 || position[5] <= 0) return;
     const float width = size[0] * position[0], height = size[1] * position[5];
     const uint32_t origin = flags >> 24;
@@ -193,8 +226,9 @@ inline void solved(U pane, U draw_info) {
     if (!read_metadata(name.data(), pane + 0xb0, name.size())) return;
 #ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
     if (native_minimap_live::observing(frame)) {
-        if (std::strncmp(name.data(), "P_Player_00", name.size()) == 0) solved_marker(frame, pane, draw_info, true);
-        else if (std::strncmp(name.data(), "P_Icon_00", name.size()) == 0) solved_marker(frame, pane, draw_info, false);
+        const std::string_view picture(name.data(), std::find(name.begin(), name.end(), '\0') - name.begin());
+        if (picture == "P_Player_00" || picture == "P_Icon_00" || picture == "P_IconFrame_00" ||
+            picture == "P_pict_00") solved_marker(frame, pane, draw_info, picture);
     }
 #endif
     uint32_t role = 0;

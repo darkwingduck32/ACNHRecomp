@@ -55,6 +55,7 @@ def generate(exefs, analysis, generated, output, *, live=False):
     shutil.copyfile(HERE / 'native_minimap_capture.h', output / 'native_minimap_capture.h')
     if live:
         shutil.copyfile(HERE / 'native_minimap_live.h', output / 'native_minimap_live.h')
+        shutil.copyfile(HERE.parent / 'minimap_infrastructure.h', output / 'minimap_infrastructure.h')
     mapping_file.write_text(json.dumps(mapping, indent=2), encoding='utf-8')
 
 

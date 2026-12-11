@@ -53,22 +53,29 @@ def _tinted_picture(combined, name, material, untiler, output):
     table, = unpack_from('<Q', combined, 0x28)
     (index, frame), = [(i, tex) for i, tex in enumerate(parse_bntx(combined)) if tex.name == name]
     info, = unpack_from('<Q', combined, table + index*8)
-    if (frame.format, frame.levels, frame.tile_mode, frame.depth, frame.layers, frame.samples) != (0x1E01, 1, 0, 1, 1, 1):
+    swizzles = {0x1D01: b'\x01\x01\x01\x02', 0x1E01: b'\x02\x02\x02\x03'}
+    if frame.format not in swizzles or (frame.levels, frame.tile_mode, frame.depth, frame.layers, frame.samples) != (1, 0, 1, 1, 1):
         raise ValueError(f'unexpected authored minimap texture format for {name}')
     if (not 0 < frame.width <= 512 or not 0 < frame.height <= 512 or frame.block_height_log2 > 5 or
-            combined[info+0x58:info+0x5c] != b'\x02\x02\x02\x03' or (material[39], material[43]) != (0, 255)):
+            combined[info+0x58:info+0x5c] != swizzles[frame.format] or (material[39], material[43]) != (0, 255)):
         raise ValueError(f'unsupported minimap channel or color mapping for {name}')
     with TemporaryDirectory(dir=output) as temporary:
         folder = Path(temporary)
         source, metadata = folder / 'frame.tiled.bin', folder / 'frame.txt'
         source.write_bytes(frame.tiled())
-        metadata.write_text(f'{frame.width} {frame.height} 1 1 4 4 16 {1 << frame.block_height_log2} BC5_UNORM\n0\n',
+        metadata.write_text(f'{frame.width} {frame.height} 1 1 4 4 {frame.bpb} '
+                            f'{1 << frame.block_height_log2} {frame.format_name}\n0\n',
                             encoding='ascii')
         subprocess.run([str(untiler.resolve(strict=True)), str(source), str(metadata), str(folder)],
                        check=True, capture_output=True)
         data = (folder / 'frame.linear.bin').read_bytes()
-    if len(data) != ((frame.width + 3) // 4) * ((frame.height + 3) // 4) * 16:
+    if len(data) != ((frame.width + 3) // 4) * ((frame.height + 3) // 4) * frame.bpb:
         raise ValueError(f'incorrect decoded minimap texture size for {name}')
+    if frame.format == 0x1D01:
+        alpha = Image.frombytes('L', (frame.width, frame.height), data, 'bcn', (4, 'BC4'))
+        image = Image.new('RGBA', alpha.size, (*high, 255))
+        image.putalpha(alpha)
+        return image
     image = Image.frombytes('RGB', (frame.width, frame.height), data, 'bcn', (5, 'BC5'))
     gray, alpha, _ = image.split()
     rgb = [gray.point([round(a + (b-a)*value/255) for value in range(256)]) for a, b in zip(low, high)]
@@ -81,7 +88,7 @@ def _tracks(layout, clip, pane, property):
     return track['keys']
 
 
-def _atlas(report, frame, terrain, *, geographic_romfs=None, tiles=(), road_surfaces=None):
+def _atlas(report, frame, terrain, *, geographic_romfs=None, tiles=(), road_surfaces=None, infrastructure=None):
     from PIL import Image, ImageDraw
 
     page = report['layout']['MapMini']
@@ -122,8 +129,10 @@ def _atlas(report, frame, terrain, *, geographic_romfs=None, tiles=(), road_surf
         raster, coverage = render_geography(report, terrain, geographic_romfs, (int(clip_w), int(clip_h)),
                                             (int(left - clip_l), int(clip_t - top)), scale,
                                             tiles=tiles, road_surfaces=road_surfaces)
-        atlas.alpha_composite(raster.convert('RGBA'),
-                              (int(clip_l - relative_left), int(relative_top - clip_t)))
+        capture = raster.convert('RGBA')
+        if infrastructure is not None:
+            capture.alpha_composite(infrastructure)
+        atlas.alpha_composite(capture, (int(clip_l - relative_left), int(relative_top - clip_t)))
     # A diagnostic grid at the exact authored separator coordinates.
     grid = Image.new('RGBA', atlas.size)
     painter = ImageDraw.Draw(grid)
@@ -167,7 +176,7 @@ def add_minimap_sprite(scene, device_save, romfs, untiler, output, *, show=False
                                      show=show, geography=geography)
 
 
-def _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography):
+def _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography, decorations=()):
     """Compose live map pixels without a catalog, generated header or saved raster."""
     from PIL import Image
 
@@ -177,13 +186,20 @@ def _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geogr
         from .minimap_geography import load_road_surfaces
 
         roads = load_road_surfaces(island, romfs, untiler, PROJECTION)
+    infrastructure = None
+    if decorations:
+        from .minimap_infrastructure import draw_layer
+
+        extent = tuple(map(int, report['layout']['LMapMini']['N_Capture_00']['extent']))
+        infrastructure = draw_layer(extent, decorations, romfs, untiler, scratch)
     return _atlas(report, _authored_frame(romfs, untiler, scratch), terrain,
-                  geographic_romfs=romfs if geography else None, tiles=island.tiles, road_surfaces=roads)
+                  geographic_romfs=romfs if geography else None, tiles=island.tiles, road_surfaces=roads,
+                  infrastructure=infrastructure)
 
 
-def compose_layout_atlas(island, romfs, untiler, scratch, *, geography=False):
+def compose_layout_atlas(island, romfs, untiler, scratch, *, geography=False, decorations=()):
     report, pixels = rasterize_layout(island, romfs)
-    return _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography)
+    return _compose_layout_atlas(island, report, pixels, romfs, untiler, scratch, geography, decorations)
 
 
 def add_layout_minimap_sprite(scene, island, romfs, untiler, output, *, show=False, geography=False):

@@ -40,6 +40,8 @@ def install(source, game, generated):
     mapping_path.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
     for header in ('native_minimap_capture.h', 'native_minimap_live.h'):
         shutil.copyfile(Path(__file__).with_name(header), source / header)
+    structure_header = Path(__file__).resolve().parents[1] / 'minimap_infrastructure.h'
+    shutil.copyfile(structure_header, source / structure_header.name)
     solved_source = Path(mapping['code_054.cpp']).read_text(encoding='utf-8')
     include_dirs = {Path(header).parent for header in re.findall(r'#include "([^"\n]+)"', solved_source)
                     if Path(header).is_absolute()}
@@ -62,6 +64,8 @@ def install(source, game, generated):
     # Exclusive publishers and the guest evaluator may use different copies of
     # the capture headers. Match the include scope already present in each TU.
     shutil.copyfile(Path(__file__).with_name('native_minimap_live.h'), adapter / 'native_minimap_live.h')
+    if adapter != source:
+        shutil.copyfile(structure_header, adapter / structure_header.name)
     publisher = adapter / 'live_capture.h'
     text = publisher.read_text(encoding='utf-8')
     if 'live_minimap_catalog.h' not in text:

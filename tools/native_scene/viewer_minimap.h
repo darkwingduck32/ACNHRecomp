@@ -198,7 +198,10 @@ private:
             std::ofstream out(source, std::ios::binary | std::ios::trunc);
             const auto& layout = update.layout;
             if (!shoreline) out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles));
-            if (!out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres)))
+            out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres));
+            if (!shoreline)
+                out.write(reinterpret_cast<const char*>(layout.infrastructure.data()), sizeof(layout.infrastructure));
+            if (!out)
                 throw std::runtime_error("could not pass live island data to the decoder");
         }
         std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.";

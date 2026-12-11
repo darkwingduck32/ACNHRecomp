@@ -1,6 +1,7 @@
 #pragma once
 
 #include "live_assets_channel.h"
+#include "minimap_infrastructure.h"
 
 #include <optional>
 
@@ -15,6 +16,7 @@ inline constexpr uint32_t revision_mask = 0x3fffffffu;
 struct Layout {
     std::array<uint16_t, tile_words> tiles;
     std::array<uint16_t, acre_words> acres;
+    minimap::Infrastructure infrastructure{};
     bool operator==(const Layout&) const = default;
 };
 
@@ -28,7 +30,7 @@ struct Update {
 class Mailbox {
 public:
     Mailbox(std::wstring_view channel, bool source)
-        : name_(win32_channel::prefix(channel) + L".layout-v1"), source_(source) {
+        : name_(win32_channel::prefix(channel) + L".layout-v2"), source_(source) {
         if (source_) {
             win32_channel::Handle mutex(CreateMutexW(nullptr, FALSE, (name_ + L".lock").c_str()));
             if (!mutex.get() || GetLastError() == ERROR_ALREADY_EXISTS)

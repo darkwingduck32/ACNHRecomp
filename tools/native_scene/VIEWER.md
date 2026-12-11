@@ -60,6 +60,8 @@ The 3D shoreline worker uses the exterior acre IDs to select and place authored 
 
 The resident pin and landmark icons use the positions and visibility from the running game's minimap layout. The viewer loads their artwork on demand from the game archives and caches it separately from the geography. The resident pin can move while the viewer keeps the same island atlas uploaded.
 
+The running game also supplies the plaza, bridge, and incline placements for the map's geography layer. The worker loads their artwork from the game archives, applies the evaluated positions and rotations, and preserves the authored end caps as bridges change length. Infrastructure edits invalidate the minimap while the loaded shoreline remains keyed to the exterior acres.
+
 To run without a baked minimap, omit `--minimap-from` when generating the bootstrap. Include the live field grid in the exclusive player and install the live minimap observers before relinking.
 
 ```powershell

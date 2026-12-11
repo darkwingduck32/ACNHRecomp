@@ -1,6 +1,7 @@
 #pragma once
 #include "native_capture.h"
 #include "live_window.h"
+#include "minimap_infrastructure.h"
 
 #include <bit>
 #include <optional>
@@ -24,6 +25,11 @@ struct Marker {
     MarkerSprite sprite;
 };
 
+struct CaptureDecoration {
+    U pane, outer, capture;
+    native_scene::minimap::Decoration decoration;
+};
+
 struct VisibleWindow {
     uint32_t map_pos;
     std::array<float, 4> rectangle;
@@ -37,6 +43,8 @@ struct Frame {
     size_t count{};
     std::array<Marker, 32> markers{};
     size_t marker_count{};
+    std::array<CaptureDecoration, native_scene::minimap::Infrastructure{}.size()> decorations{};
+    size_t decoration_count{};
     bool hide_requested{};
     bool conflict{};
 };
@@ -96,6 +104,51 @@ inline void publish_marker(U id, const Marker& marker) {
         }
     }
     if (frame.marker_count < frame.markers.size()) frame.markers[frame.marker_count++] = marker;
+}
+
+inline void publish_decoration(U id, const CaptureDecoration& decoration) {
+    if (!observing(id)) return;
+    std::lock_guard lock(mutex);
+    auto& frame = frames[id % frames.size()];
+    if (frame.id > id) return;
+    if (frame.id != id) {
+        frame = {};
+        frame.id = id;
+    }
+    for (size_t i = 0; i < frame.decoration_count; ++i) {
+        if (frame.decorations[i].pane == decoration.pane) {
+            frame.decorations[i] = decoration;
+            return;
+        }
+    }
+    if (frame.decoration_count < frame.decorations.size())
+        frame.decorations[frame.decoration_count++] = decoration;
+}
+
+inline native_scene::minimap::Infrastructure infrastructure(U id) {
+    std::lock_guard lock(mutex);
+    static native_scene::minimap::Infrastructure previous;
+    static U published_id{};
+    if (id <= published_id || !observing(id)) return previous;
+    const auto& frame = frames[id % frames.size()];
+    if (frame.id != id || !frame.page || frame.conflict) return previous;
+    for (size_t i = 0; i < frame.count; ++i) {
+        const auto& row = frame.panes[i];
+        if (row.subtype != 4 || !row.b || !row.e) continue;
+        native_scene::minimap::Infrastructure result{};
+        size_t count = 0;
+        for (size_t j = 0; j < frame.decoration_count; ++j) {
+            const auto& item = frame.decorations[j];
+            if (item.outer == row.b && item.capture == row.e)
+                result[count++] = item.decoration;
+        }
+        if (count) {
+            published_id = id;
+            previous = result;
+            break;
+        }
+    }
+    return previous;
 }
 
 inline float number(const Row& pane, size_t index) {

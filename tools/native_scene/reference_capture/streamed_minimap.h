@@ -31,6 +31,9 @@ inline uint32_t publish_island_layout(U frame_id) {
     static_assert(sizeof(layout.tiles) == sizeof(tiles) && sizeof(layout.acres) == sizeof(acres));
     std::memcpy(layout.tiles.data(), tiles.data(), sizeof(tiles));
     layout.acres = acres;
+#ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
+    if (stream_minimap()) layout.infrastructure = native_minimap_live::infrastructure(frame_id);
+#endif
     try {
         static native_scene::island_layout::Mailbox publisher(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true);
         return publisher.publish(layout);

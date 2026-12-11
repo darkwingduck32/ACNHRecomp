@@ -90,7 +90,7 @@ struct OutfitBinding {
 
 inline bool texture_name(U address, std::string_view expected) {
     uint16_t length = 0;
-    std::array<char, 16> name{};
+    std::array<char, 64> name{};
     return read(length, address) && length == expected.size() && length < name.size() &&
            read_metadata(name.data(), address + 2, length) && std::string_view(name.data(), length) == expected;
 }
@@ -119,20 +119,19 @@ inline std::array<U, 2> active_shirt_design(U model, U resource) {
     return active_design(model, resource, 0, "mTops", "mTops_Alb");
 }
 
-inline std::array<uint64_t, 2> active_outfit(U material, U header,
-                                             const native_scene::asset_channel::OutfitMaterial& garment) {
+inline std::array<uint64_t, 2> active_texture_digests(U material, U header,
+                                                      const std::array<std::string_view, 2>& expected) {
     U names = 0;
     uint8_t count = 0;
     if (!read(count, header + 157) || count > 32 || !read(names, header + 48) || !names) return {};
     constexpr size_t absent = SIZE_MAX;
-    const std::array expected{garment.albedo, garment.opacity};
     std::array<size_t, 2> slots{absent, absent};
     std::array<U, 2> textures{};
     for (size_t i = 0; i < count; ++i) {
         U label = 0;
         if (!read(label, names + i * sizeof(U))) return {};
         for (size_t target = 0; target < expected.size(); ++target) {
-            if (!texture_name(label, expected[target])) continue;
+            if (expected[target].empty() || !texture_name(label, expected[target])) continue;
             if (slots[target] != absent) return {};
             slots[target] = i;
             textures[target] = active_texture(material, i);

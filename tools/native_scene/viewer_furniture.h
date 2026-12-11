@@ -331,6 +331,7 @@ private:
         if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);
+        if (asset.kind == asset_channel::Kind::localized_sign) command += L" --localized-sign " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::house)
             command += L" --house " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
@@ -345,7 +346,8 @@ private:
         if (equipment || island_flag || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
             ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field ||
-              asset.kind == asset_channel::Kind::room_surface) && asset.bone_count > 1))
+              asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::localized_sign) &&
+             asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;
     }

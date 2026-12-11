@@ -17,7 +17,7 @@ from ..snapshot import Instance, Mesh, Scene, SkinInfluence, Texture, write_snap
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX, sections
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import is_alpha_blend
+from .materials import LOCALIZED_SIGN_ALBEDOS, is_alpha_blend
 from .skin import IDENTITY, matrix_bindings, vertex_influences
 from .visibility import section_visibility
 
@@ -148,7 +148,8 @@ def _append_models(scene, observed, additional, romfs, untiler, opened, *,
             return owner, texture
         if field:
             shared = ('IdrShareTexture',) if owner.startswith('Idr') else ('BridgeShareTexture', 'StrcShareTexture')
-            for candidate in (owner + '_Tex_' + texture, owner + '_USen', *shared):
+            locale = () if owner.startswith('Strc') and texture in LOCALIZED_SIGN_ALBEDOS else (owner + '_USen',)
+            for candidate in (owner + '_Tex_' + texture, *locale, *shared):
                 if (directory / (candidate + SUFFIX)).is_file() and texture in asset_textures(candidate):
                     return candidate, texture
         if texture in DUMMY_ALBEDO:

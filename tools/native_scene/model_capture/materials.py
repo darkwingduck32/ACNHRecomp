@@ -1,6 +1,8 @@
 """Render state for the native model catalog's straight-alpha pass."""
 from ..tree_capture.canopy import render_info
 
+LOCALIZED_SIGN_ALBEDOS = {'mSignBoard_Alb', 'mWallSign_Alb', 'mSign_Alb', 'mBlackfridayDeco2_Alb'}
+
 
 _ALPHA_BLEND = {
     'gsys_render_state_mode': 'translucent',

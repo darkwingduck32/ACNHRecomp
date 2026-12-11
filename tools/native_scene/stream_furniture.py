@@ -10,7 +10,9 @@ from tempfile import NamedTemporaryFile
 
 from tools.maxwell.bntx import find_textures
 
+from .albedo import load_albedo
 from .house_capture.stream_house import decode as decode_house
+from .model_capture.materials import LOCALIZED_SIGN_ALBEDOS
 from .model_capture.room_assets import MODEL_NAME, SUFFIX, _append_models
 from .model_capture.villagers import attachment_remake, section as decode_villager_section
 from .bfres_geometry import _Bfres, _resource_member
@@ -100,7 +102,8 @@ def decode(romfs, untiler, cache, archive, model, body, fabric, bones, body_dige
     animated = bones > 1
     schema = b'ACNH posed furniture v1\0' if animated else CACHE_SCHEMA
     if field:
-        schema = b'ACNH live field model v1\0'
+        locale = archive.startswith('Strc') and local(archive + '_USen').is_file()
+        schema = b'ACNH live field model v2\0' if locale else b'ACNH live field model v1\0'
     digest = sha256(schema + repr(identity).encode('ascii'))
     for name in (archive, *variants):
         with local(name).open('rb') as source:
@@ -181,6 +184,66 @@ def decode_room_surface(romfs, untiler, cache, model, finish, bones, shape):
     if bones > 1:
         write_pose(pose_path, bindings, -1 if bindings else 0)
     print(f'live room surface decoded {model} shape={shape} finish={finish or "-"}', flush=True)
+    return path
+
+
+def decode_localized_sign(romfs, untiler, cache, archive, model, witnessed, bones, shape, fingerprint):
+    if (archive != model or not model.startswith('Strc') or not MODEL_NAME.fullmatch(model) or
+            not 0 <= shape <= 255 or not 1 <= bones <= 256 or not fingerprint):
+        raise ValueError('invalid localized sign request')
+    directory = (romfs / 'Model').resolve()
+
+    def resource(name):
+        path = (directory / (name + SUFFIX)).resolve()
+        if path.parent != directory:
+            raise ValueError('localized sign archive is outside the local Model directory')
+        return path
+
+    geometry = resource(model)
+    asset = _Bfres(_resource_member(geometry, 'output.bfres'))
+    record = asset.model(model)
+    sections = asset.sections(model)
+    if shape >= len(sections):
+        raise ValueError('localized sign shape differs from its archive')
+    section = sections[shape]
+    refs = asset.material_textures(record, asset.u64(record + 40) + 96 * shape, section.material)
+    albedos = tuple(ref for ref in refs if ref in LOCALIZED_SIGN_ALBEDOS)
+    if len(albedos) != 1:
+        raise ValueError('the authored sign does not have a supported localized color slot')
+    albedo, = albedos
+    locale = re.compile(re.escape(model) + r'_[A-Z]{2}[a-z]{2}')
+    if witnessed and not locale.fullmatch(witnessed):
+        raise ValueError('the language archive belongs to a different structure')
+    candidates = (witnessed,) if witnessed else sorted(
+        path.name.removesuffix(SUFFIX) for path in directory.glob(model + '_????' + SUFFIX)
+        if locale.fullmatch(path.name.removesuffix(SUFFIX)))
+    choice = next((name for name in candidates if resource(name).is_file() and
+                   remake_matches(resource(name), albedo, fingerprint)), None)
+    if not choice:
+        raise ValueError('no authored language texture matches the active sign')
+    texture = resource(choice)
+    key = sha256(b'ACNH live localized sign v1\0' + repr((model, choice, bones, shape)).encode('ascii'))
+    for source in (geometry, texture):
+        with source.open('rb') as stream:
+            key.update(file_digest(stream, 'sha256').digest())
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / (key.hexdigest() + '.nxs')
+    pose = path.with_suffix('.pose')
+    if path.is_file() and (bones == 1 or pose.is_file()):
+        print(f'live localized sign disk hit {model} shape={shape} archive={choice}', flush=True)
+        return path
+    color = load_albedo(texture, albedo, untiler)
+    scene, report = _append_models(Scene(1, 1, IDENTITY, (), ()), {model: bones}, (), romfs, untiler, (),
+                                   skin=bones > 1, furniture_archive=model, field=True, room_shape=shape,
+                                   color_overrides={(model, albedo): color})
+    if len(scene.meshes) != 1:
+        raise ValueError(f'could not decode the authored sign: {report["skipped"]}')
+    bindings = report['entries'][model].get('bindings', ())
+    instance = Instance(0, (1, 1, 1, 1), IDENTITY[:12], 0 if bindings else None)
+    write_snapshot(path, replace(scene, instances=(instance,), bone_palette=(IDENTITY[:12],) * len(bindings)))
+    if bones > 1:
+        write_pose(pose, bindings, -1 if bindings else 0)
+    print(f'live localized sign decoded {model} shape={shape} archive={choice}', flush=True)
     return path
 
 
@@ -388,6 +451,7 @@ def main():
     parser.add_argument('--road', type=int)
     parser.add_argument('--house', type=int)
     parser.add_argument('--room-surface', type=int)
+    parser.add_argument('--localized-sign', type=int)
     parser.add_argument('--field', action='store_true')
     parser.add_argument('archive')
     parser.add_argument('model')
@@ -416,6 +480,10 @@ def main():
         elif args.room_surface is not None:
             scene_path = decode_room_surface(args.romfs, args.untiler, args.cache, args.model,
                                              '' if args.body == '-' else args.body, args.bones, args.room_surface)
+        elif args.localized_sign is not None:
+            scene_path = decode_localized_sign(args.romfs, args.untiler, args.cache, args.archive, args.model,
+                                               '' if args.body == '-' else args.body, args.bones,
+                                               args.localized_sign, args.body_digest)
         elif args.road is not None:
             scene_path = decode_road(args.romfs, args.untiler, args.cache, args.road)
         elif args.face is not None:

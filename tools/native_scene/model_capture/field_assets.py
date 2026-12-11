@@ -10,7 +10,7 @@ from ..snapshot import Mesh, SkinInfluence, Texture
 from ..tree_capture.canopy import _untile_base, render_info
 from ..tree_capture.foreground_assets import RENDER_FIELDS, SUFFIX
 from .asset_recipe import PLACEHOLDER_SKIN, PLACEHOLDER_TEXTURE, section_geometry
-from .materials import is_alpha_blend
+from .materials import LOCALIZED_SIGN_ALBEDOS, is_alpha_blend
 from .npc_expressions import append_expression
 from .room_assets import FACILITY_MAP_MATERIALS, placements
 from .skin import IDENTITY, matrix_bindings, vertex_influences
@@ -150,6 +150,9 @@ def append_field_assets(scene, capture, romfs, untiler, open_log, *, facility=Fa
                 mask = next((ref for ref in refs if re.search(r'_OP(?:\.\d+)?$', ref)), None)
                 color_archive = texture_source(owner, color) if color else None
                 mask_archive = texture_source(owner, mask) if mask else None
+                if (stream and owner.startswith('Strc') and color in LOCALIZED_SIGN_ALBEDOS and
+                        color_archive == owner + '_USen'):
+                    continue
                 if not color_archive or (mask and not mask_archive) or (blend and not mask):
                     raise GeometryError('no unique authored color or opacity texture: ' + ', '.join(refs))
                 cutoff = state.get('gsys_alpha_test_value') if mode == 'mask' else None

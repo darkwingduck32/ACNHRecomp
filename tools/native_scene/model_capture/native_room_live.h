@@ -84,7 +84,7 @@ struct AssetPose {
     U scene_parent{};
 };
 struct RoomShellPose {
-    struct Surface { uint32_t mesh; bool wall; };
+    struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
     Affine transform;
     std::vector<NativeSceneLiveBone> palette;
     std::vector<Surface> surfaces;
@@ -110,7 +110,7 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
-    std::map<U, RoomShellPose> room_shells;
+    std::map<U, RoomShellPose> room_shells, field_signs;
     std::map<U, VillagerPose> villagers;
 #endif
     std::array<std::map<U, Pose>, no_facility> facility_poses;
@@ -331,7 +331,8 @@ inline std::optional<AssetPose> find_mannequin_shirt(const native_models::Evalua
     return pose;
 }
 
-inline std::optional<RoomShellPose> find_room_shell(const native_models::EvaluatedModel& model, U wrapper) {
+inline std::optional<RoomShellPose> find_surfaces(const native_models::EvaluatedModel& model, U wrapper,
+                                                  bool localized = false) {
     const U resource = model.resource;
     uint16_t shapes{}, materials{};
     U shape_table{}, material_table{};
@@ -357,13 +358,22 @@ inline std::optional<RoomShellPose> find_room_shell(const native_models::Evaluat
             continue;
         std::array<char, 64> mat_name{}, finish_name{};
         const auto mat = native_furniture_source::room_texture_name(label, mat_name);
+        if (localized) {
+            const auto albedo = native_scene::asset_channel::localized_sign_albedo(mat);
+            if (albedo.empty()) continue;
+            const auto color = native_furniture_source::active_texture_digests(material, header, {albedo, {}})[0];
+            const auto mesh = native_furniture_source::localized_sign_reference(name, model.bone_count, index, color);
+            if (mesh) pose.surfaces.push_back({*mesh, false, index});
+            continue;
+        }
         if (mat.empty() || mat == "mOutside" || mat == "mShadow" || mat == "mDummyCeling" || mat == "mSoftMesh")
             continue;
         const auto finish = native_furniture_source::active_room_finish(material, header, finish_name);
         if (!finish) continue;
         const auto mesh = native_furniture_source::room_surface_reference(name, model.bone_count, index, *finish);
-        if (mesh) pose.surfaces.push_back({*mesh, wall || (name.starts_with("RoomMdlEntrance") && mat == "mDummyWall")});
+        if (mesh) pose.surfaces.push_back({*mesh, wall || (name.starts_with("RoomMdlEntrance") && mat == "mDummyWall"), index});
     }
+    if (localized && pose.surfaces.empty()) return {};
     return pose;
 }
 
@@ -432,7 +442,8 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
         if (outfit) {
             const auto& garment = special_outfit ? *special_outfit : native_scene::asset_channel::special_outfit_materials.front();
             if (mat != garment.material && !(special_outfit && mat == "mSoftmesh")) continue;
-            const auto [color, opacity] = native_furniture_source::active_outfit(material, header, garment);
+            const auto [color, opacity] =
+                native_furniture_source::active_texture_digests(material, header, {garment.albedo, garment.opacity});
             if (color && (special_outfit || opacity))
                 if (auto request = native_furniture_source::villager_reference(model.name(), model.bone_count,
                                                                                index, color, opacity))
@@ -521,7 +532,11 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     }
     const bool room_shell_model = !room && enabled() && native_furniture_source::stream_rooms() &&
                                   native_scene::asset_channel::room_shell_model(evaluated->name());
-    auto room_shell = room_shell_model ? find_room_shell(*evaluated, wrapper) : std::nullopt;
+    auto room_shell = room_shell_model ? find_surfaces(*evaluated, wrapper) : std::nullopt;
+    auto signs = field_enabled() && evaluated->name().starts_with("Strc") &&
+                 (!field || !field->model->visibility.empty()) &&
+                 native_furniture_source::has_localized_sign(evaluated->name())
+        ? find_surfaces(*evaluated, wrapper, true) : std::nullopt;
     const bool collect_actor = field_enabled() && !field;
     const bool attachment = collect_actor && attachment_owner &&
                             native_scene::asset_channel::npc_attachment_model(evaluated->name()) &&
@@ -551,7 +566,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                              native_furniture_source::field_model(evaluated->name()) && !field_marker(*evaluated);
     if (field_asset || (!design_easel && !display && !room && enabled() && evaluated->name().starts_with("Ftr")))
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-    if (!furniture && !villager && !facility_asset && !room_shell && !flag && !easel && !display && streamed_shell.empty())
+    if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display &&
+        streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -576,6 +592,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.field_designs.clear();
         frame.placed_designs.clear();
         frame.room_shells.clear();
+        frame.field_signs.clear();
         frame.villagers.clear();
 #endif
         for (auto& poses : frame.facility_poses) poses.clear();
@@ -589,6 +606,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.floor |= native_scene::asset_channel::room_floor(evaluated->name());
         frame.room_shells.insert_or_assign(wrapper, std::move(*room_shell));
     }
+    if (signs) frame.field_signs.insert_or_assign(wrapper, std::move(*signs));
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
     if (flag) frame.field_designs.insert_or_assign(wrapper, std::move(*flag));
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
@@ -655,8 +673,9 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         poses = frame.facility == no_facility ? &frame.poses : &frame.facility_poses[frame.facility];
     }
 #ifdef NX_LIVE_FURNITURE
-    if (view && frame.floor) {
-        for (const auto& [wrapper, shell] : frame.room_shells) {
+    const auto* shells = view ? (frame.floor ? &frame.room_shells : nullptr) : &frame.field_signs;
+    if (shells) {
+        for (const auto& [wrapper, shell] : *shells) {
             const bool hide_wall = near_wall(shell.transform);
             const auto added = instances.size();
             uint32_t palette_offset = UINT32_MAX;
@@ -749,10 +768,18 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                          visibility ? visibility->shapes[0] : 0, unsigned(visibility.has_value()));
         bool published = false;
         uint32_t palette_offset = UINT32_MAX;
+#ifdef NX_LIVE_FURNITURE
+        const auto signs = view ? frame.field_signs.end() : frame.field_signs.find(wrapper);
+#endif
         for (uint32_t i = 0; i < visible; ++i) {
             if (!model->visibility.empty()) {
                 const auto& section = model->visibility[i];
                 if (!(visibility ? visibility->visible(section.shape) : section.authored)) continue;
+#ifdef NX_LIVE_FURNITURE
+                if (signs != frame.field_signs.end() &&
+                    std::ranges::find(signs->second.surfaces, section.shape, &RoomShellPose::Surface::shape) !=
+                    signs->second.surfaces.end()) continue;
+#endif
             }
             if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return restore();
             if (!published) {

@@ -25,7 +25,7 @@ inline bool enabled() {
 
 struct Archives {
     bool base{};
-    std::set<std::string, std::less<>> body, fabric;
+    std::set<std::string, std::less<>> body, fabric, locales;
 };
 inline std::mutex lock;
 inline std::map<std::string, Archives, std::less<>> opened;
@@ -73,6 +73,12 @@ inline void opened_archive(std::string_view path) {
     if (!enabled() || !path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    const auto localized = native_scene::asset_channel::localized_structure(name);
+    if (!localized.empty()) {
+        std::lock_guard guard(lock);
+        opened[std::string(localized)].locales.emplace(name);
+        return;
+    }
     if (native_scene::asset_channel::outfit_texture_archive(name)) {
         Asset request;
         Asset::assign(request.archive, name);
@@ -167,6 +173,27 @@ inline std::optional<uint32_t> room_surface_reference(std::string_view model, ui
     std::lock_guard guard(lock);
     const auto found = opened.find(model);
     if (found == opened.end() || !found->second.base) return {};
+    return enroll(request);
+}
+
+inline bool has_localized_sign(std::string_view model) {
+    std::lock_guard guard(lock);
+    const auto found = opened.find(model);
+    return found != opened.end() && !found->second.locales.empty();
+}
+
+inline std::optional<uint32_t> localized_sign_reference(std::string_view model, uint32_t bones, uint16_t shape,
+                                                       uint64_t fingerprint) {
+    Asset request;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model) || !fingerprint) return {};
+    request.kind = native_scene::asset_channel::Kind::localized_sign;
+    request.bone_count = bones;
+    request.item_id = shape;
+    request.body_digest = fingerprint;
+    std::lock_guard guard(lock);
+    const auto found = opened.find(model);
+    if (found == opened.end() || found->second.locales.empty()) return {};
+    if (found->second.locales.size() == 1) Asset::assign(request.body, *found->second.locales.begin());
     return enroll(request);
 }
 

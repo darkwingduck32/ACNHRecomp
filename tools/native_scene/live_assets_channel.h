@@ -22,7 +22,7 @@ enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
-    island_flag = 16, design_easel = 17, ground_design = 18,
+    island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19,
 };
 
 inline constexpr uint32_t island_flag_bones(std::string_view archive) {
@@ -36,6 +36,22 @@ inline bool valid_name(std::string_view name) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (c >= '0' && c <= '9') || c == '_';
     });
+}
+
+inline std::string_view localized_structure(std::string_view name) {
+    if (!name.starts_with("Strc") || name.size() <= 9 || name[name.size() - 5] != '_') return {};
+    const auto suffix = name.substr(name.size() - 4);
+    if (suffix[0] < 'A' || suffix[0] > 'Z' || suffix[1] < 'A' || suffix[1] > 'Z' ||
+        suffix[2] < 'a' || suffix[2] > 'z' || suffix[3] < 'a' || suffix[3] > 'z') return {};
+    return name.substr(0, name.size() - 5);
+}
+
+inline std::string_view localized_sign_albedo(std::string_view material) {
+    if (material == "mSignBoard") return "mSignBoard_Alb";
+    if (material == "mWallSign") return "mWallSign_Alb";
+    if (material == "mSign") return "mSign_Alb";
+    if (material == "mBlackfridayDeco2") return "mBlackfridayDeco2_Alb";
+    return {};
 }
 
 inline std::string_view facility_shell(std::string_view name) {
@@ -165,6 +181,10 @@ struct Asset {
                                     (kind == Kind::ground_design && !item_id && bone_count == 1 &&
                                      name(archive) == ground_design_archive && name(model) == ground_design_model &&
                                      !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
+                                    (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
+                                     name(archive) == name(model) && name(model).starts_with("Strc") &&
+                                     (!body.front() || localized_structure(name(body)) == name(model)) &&
+                                     !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::face && item_id <= 0xffffu && bone_count == 30 &&
                                      !body.front() && !fabric.front() && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&

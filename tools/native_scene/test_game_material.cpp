@@ -829,6 +829,30 @@ void check_house_window(const std::filesystem::path& romfs) {
         throw std::runtime_error("Window admission did not follow the authored door style");
 }
 
+void check_fence_snow(const std::filesystem::path& romfs) {
+    constexpr std::array families{
+        std::pair{"FenceWoodWhite", "FenceWoodWhite"},
+        std::pair{"FenceHorizontalWood", "FenceHorizontalWood"},
+        std::pair{"FenceIkegakiSnow", "FenceIkegaki"},
+    };
+    for (const auto& [archive, base] : families) {
+        const native_scene::GameAssetArchive source(romfs, archive);
+        for (const char form : std::string_view{"ABCDGH"}) {
+            const auto model = std::string(base) + '_' + form;
+            const auto scene = source.fence_snow(model);
+            if (scene.meshes.size() != 1 || scene.textures.size() != 1)
+                throw std::runtime_error("Missing authored fence snow for " + model);
+            const auto& mesh = scene.meshes.front();
+            const auto& color = scene.textures.front();
+            if (!mesh.rigid_wave || !mesh.texture || mesh.alpha_blend || mesh.alpha_cutoff ||
+                mesh.positions.size() < 20 || mesh.indices.size() < 60 ||
+                !std::ranges::any_of(mesh.positions, [](const auto& p) { return p[1] > 5.f; }) ||
+                color.rgba != std::vector<uint8_t>{144, 151, 165, 255})
+                throw std::runtime_error("Fence snow lost its authored cap geometry or pigment for " + model);
+        }
+    }
+}
+
 void check_door_ornaments(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
     constexpr std::string_view festive = "FtrDoorOrnamentXmasWreath";
@@ -1246,6 +1270,7 @@ int main(int argc, char** argv) {
             check_tiled_house_roof(argv[1]);
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);
+            check_fence_snow(argv[1]);
             check_door_ornaments(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

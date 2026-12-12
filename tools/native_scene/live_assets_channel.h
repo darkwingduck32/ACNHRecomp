@@ -32,8 +32,15 @@ enum class Kind : uint32_t {
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
-    television = 26, fireplace = 27,
+    television = 26, fireplace = 27, fence_snow = 28,
 };
+
+inline bool fence_snow_model(std::string_view archive, std::string_view model) {
+    if (!archive.starts_with("Fence") || archive.size() < 6) return false;
+    const auto base = archive == "FenceIkegakiSnow" ? std::string_view{"FenceIkegaki"} : archive;
+    return model.size() == base.size() + 2 && model.starts_with(base) &&
+           model[base.size()] == '_' && std::string_view{"ABCDGH"}.find(model.back()) != std::string_view::npos;
+}
 
 inline constexpr bool resident_nose(std::string_view model) {
     return model == "Nose00__mNose" || model == "Nose01__mNose" || model == "Nose02__mNose";
@@ -248,6 +255,9 @@ struct Asset {
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&
                                      name(model) == fireplace_effect && !body.front() && !fabric.front() &&
+                                     !body_digest && !fabric_digest) ||
+                                    (kind == Kind::fence_snow && !item_id && bone_count == 1 &&
+                                     fence_snow_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&

@@ -178,6 +178,11 @@ inline size_t append_ground_designs(U frame, const Cache& terrain, const Land& t
 #endif
 
 #ifdef NX_LIVE_FENCE_CATALOG
+#if defined(NX_LIVE_EQUIPMENT_ASSETS) && __has_include("live_fence_snow_catalog.h") && __has_include("fence_snow_live.h")
+#define NX_LIVE_FENCE_SNOW_CATALOG
+#include "live_fence_snow_catalog.h"
+#endif
+
 inline bool fences_enabled() {
     static const bool enabled = [] {
         const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_FENCES");
@@ -195,6 +200,9 @@ struct FenceCache {
     native_field_grid::FieldItems previous{}, observed{};
     std::array<FencePlacement, native_field_grid::item_count> cells{};
     std::vector<size_t> placed;
+#ifdef NX_LIVE_FENCE_SNOW_CATALOG
+    std::array<std::array<std::optional<uint32_t>, 6>, std::size(native_foreground_live::fence_models)> snow{};
+#endif
     bool loaded{};
 
     bool update(U frame) {
@@ -242,6 +250,9 @@ inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSce
     if (!cache->update(frame)) return 0;
     static const bool trace = std::getenv("NX_NATIVE_SCENE_FENCE_TRACE") != nullptr;
     const auto before = instances.size();
+#ifdef NX_LIVE_FENCE_SNOW_CATALOG
+    const bool winter = native_fence_snow::visible.load(std::memory_order_relaxed);
+#endif
     for (const size_t cell : cache->placed) {
         const int x = static_cast<int>(cell / item_height), z = static_cast<int>(cell % item_height);
         const auto height_level = elevation(x, z);
@@ -274,19 +285,40 @@ inline size_t append_fences(U frame, const Cache& terrain, std::vector<NativeSce
             if (!matched) continue;
         }
         const auto [sections, count] = forms[form];
-        if (count > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size()) break;
+        std::optional<uint32_t> snow;
+#ifdef NX_LIVE_FENCE_SNOW_CATALOG
+        const auto& winter_model = fence_snow_models[placement.item->model];
+        if (winter && (winter_model.forms & (1u << form))) {
+            auto& mesh = cache->snow[placement.item->model][form];
+            if (!mesh) {
+                auto model = std::string(winter_model.model);
+                model.push_back('_');
+                model.push_back("ABCDGH"[form]);
+                mesh = native_furniture_source::fence_snow_reference(winter_model.archive, model);
+            }
+            snow = mesh;
+        }
+#endif
+        if (count + bool(snow) > NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size()) break;
         foliage.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
         const auto [c, s] = turns[turn];
+        const float offset_x = float(x + 1) * item_spacing, offset_z = terrain_edge + float(z + 1) * item_spacing;
+        const auto transform = std::array{c, 0.f, s, offset_x, 0.f, 1.f, 0.f, *height_level * elevation_spacing,
+                                          -s, 0.f, c, offset_z};
+        const auto append_mesh = [&](uint32_t mesh, float row) {
+            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(transform, instance.model);
+            instances.push_back(instance);
+            foliage.push_back(row);
+        };
         if (trace && frame % 60 == 0)
             std::fprintf(stderr, "native fence placement %llu %u %d %d %c %u %.9f %zu\n",
                          static_cast<unsigned long long>(frame), unsigned(placement.item->item), x, z,
                          "ABCDGH"[form], unsigned(turn), placement.item->row, count);
         for (const auto& mesh : std::span(sections, count)) {
-            instances.push_back({mesh.mesh, {1, 1, 1, 1},
-                {c, 0, s, float(x + 1) * item_spacing, 0, 1, 0, *height_level * elevation_spacing,
-                 -s, 0, c, terrain_edge + float(z + 1) * item_spacing}});
-            foliage.push_back(mesh.graded ? placement.item->row : float(NATIVE_SCENE_LIVE_NO_FOLIAGE));
+            append_mesh(mesh.mesh, mesh.graded ? placement.item->row : float(NATIVE_SCENE_LIVE_NO_FOLIAGE));
         }
+        if (snow) append_mesh(*snow, NATIVE_SCENE_LIVE_NO_FOLIAGE);
     }
     return instances.size() - before;
 }

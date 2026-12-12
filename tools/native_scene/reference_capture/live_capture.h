@@ -21,6 +21,9 @@
 #if defined(NX_COMPILED_LIVE_TERRAIN_CATALOG) && __has_include("live_field_map_catalog.h")
 #define NX_COMPILED_NATIVE_LIVE_FIELD_MAP
 #include "field_grid.h"
+#if __has_include("fence_snow_live.h")
+#include "fence_snow_live.h"
+#endif
 #include <memory>
 #endif
 

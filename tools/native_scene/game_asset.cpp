@@ -1723,6 +1723,37 @@ public:
         return mesh;
     }
 
+    Scene fence_snow(uint64_t model) const {
+        constexpr std::array<std::string_view, 1> materials{"mWinterSnow"};
+        const auto surfaces = material_surfaces(model, materials);
+        const auto root = skeleton(model, 1);
+        if (!root || surfaces.size() != 1)
+            throw std::invalid_argument("expected one authored fence snow surface on a rigid root");
+        const auto& surface = surfaces.front();
+        const auto bone = file_.u64(*root + 16);
+        constexpr std::array transform{1.f, 1.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f};
+        for (size_t i = 0; i < transform.size(); ++i)
+            if (file_.f32(bone + 56 + i * 4) != transform[i])
+                throw std::invalid_argument("unexpected fence snow root transform");
+        const auto assignment = file_.u64(surface.material + 32);
+        if (file_.u16(bone + 48) != 0xffffu || file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90) ||
+            !assignment || shader_option(assignment, "material_diffuse_color") != "200" ||
+            render_string(surface.material, "gsys_render_state_mode") != "opaque" ||
+            render_string(surface.material, "gsys_depth_test_write") != "true")
+            throw std::invalid_argument("unexpected authored fence snow material");
+        const auto pigment = material_parameter(surface.material, "const_color0", 15, 16);
+        Texture color{1, 1, {0, 0, 0, 255}};
+        for (size_t i = 0; i < 3; ++i) {
+            const float linear = file_.f32(pigment + i * 4);
+            if (!(linear >= 0.f && linear <= 1.f)) throw std::invalid_argument("invalid fence snow pigment");
+            const float display = linear <= .0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
+            color.rgba[i] = static_cast<uint8_t>(std::lround(display * 255.f));
+        }
+        auto mesh = geometry(surface.shape, true);
+        mesh.rigid_wave = drum_without_wave(model, surface.shape);
+        return textured_surface(std::move(mesh), std::move(color));
+    }
+
     std::vector<ModelSection> house_wall_fixtures(uint64_t model) const {
         std::vector<ModelSection> result;
         const auto shapes = file_.u64(model + 40);
@@ -3469,6 +3500,11 @@ Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
 }
 
+Scene GameAssetArchive::fence_snow(std::string_view model) const {
+    const ModelFile file(model_member(archive_->members));
+    return file.fence_snow(file.model_record(model));
+}
+
 Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const {
     if (archive_->name != model || !bones || bones > 3 || attachment >= bones)
         throw std::invalid_argument("invalid live house archive or attachment");
@@ -3760,7 +3796,8 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     mesh.front_faces_only = recipe.front_faces_only;
     // The pinned paper and the cork use different tessellation at nearly the same depth.
     mesh.rigid_wave = bulletin_board(recipe.model) ||
-        (hall_decoration_assembly(recipe.model) && file.drum_without_wave(model, shape));
+        ((recipe.model.starts_with("Fence") || hall_decoration_assembly(recipe.model)) &&
+         file.drum_without_wave(model, shape));
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
     if (recipe.faces != WorldFaces::front) reverse_blend_faces(mesh.indices, recipe.faces == WorldFaces::both);
     scene.meshes.push_back(std::move(mesh));

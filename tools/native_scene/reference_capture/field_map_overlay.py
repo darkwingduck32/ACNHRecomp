@@ -3,8 +3,10 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+from ..bfres_geometry import _Bfres, _resource_member
 from ..hud_capture.minimap import read_unit_models
 from ..shoreline.selection import read_outside_acres, shore_layout_fingerprint
+from ..tree_capture.foreground_assets import FENCE_FORMS, SUFFIX
 from ..tree_capture.overlay import check_words
 from .live_assets import FIELD_GRASS_ARCHIVE, terrain_catalog
 from .overlay import insert, verify_inputs
@@ -62,6 +64,39 @@ def cpp_field_catalog(romfs, catalog, expected_acres=None, roads=None):
     ))
 
 
+def cpp_fence_snow_catalog(romfs, fences):
+    entries = []
+    for base in fences:
+        if not base.startswith('Fence') or not base.isidentifier() or not base.isascii():
+            raise ValueError(f'invalid fence model {base!r}')
+        winter = 'FenceIkegakiSnow' if base == 'FenceIkegaki' else base
+        path = romfs / 'Model' / (winter + SUFFIX)
+        file = _Bfres(_resource_member(path, 'output.bfres'))
+        models = set(file.model_names())
+        forms = 0
+        for i, form in enumerate(FENCE_FORMS):
+            name = f'{base}_{form}'
+            if name in models and any(section.material == 'mWinterSnow' for section in file.sections(name)):
+                forms |= 1 << i
+        entries.append(f'    {{"{base}", "{winter}", {forms:#x}u}},')
+    return '\n'.join((
+        'struct FenceSnowModel { std::string_view model, archive; unsigned forms; };',
+        'inline constexpr FenceSnowModel fence_snow_models[] = {',
+        *entries,
+        '};',
+        'static_assert(std::size(fence_snow_models) == std::size(native_foreground_live::fence_models));',
+        '',
+    ))
+
+
+def patch_fence_snow_observer(source):
+    marker = 'x30 = NXB + 0x10c99c0ull;'
+    if source.count(marker) != 1:
+        raise ValueError('expected the evaluated fence snow climate decision')
+    after = source.index('\n', source.index(marker))
+    return '#include "fence_snow_live.h"\n' + source[:after] + '\n    native_fence_snow::observe(x0);' + source[after:]
+
+
 def install(exefs, analysis, generated, overlay, romfs, device_save, metadata):
     verify_inputs(exefs, analysis)
     check_words(analysis, GRID_ACCESS.items())
@@ -87,4 +122,17 @@ def install(exefs, analysis, generated, overlay, romfs, device_save, metadata):
     mapping_file = overlay / 'mapping.json'
     mapping = json.loads(mapping_file.read_text(encoding='utf-8'))
     mapping[unit] = str(output)
+    if fences := metadata.get('foreground', {}).get('fences'):
+        check_words(analysis, ((0x10c99bc, 0x97e30519), (0x10c99c0, 0xf948aa68), (0x10c9a24, 0x1a9f17e2)))
+        (overlay / 'live_fence_snow_catalog.h').write_text(cpp_fence_snow_catalog(romfs, fences), encoding='ascii')
+        header = Path(__file__).parents[1] / 'tree_capture/fence_snow_live.h'
+        (overlay / header.name).write_bytes(header.read_bytes())
+        unit = 'code_366.cpp'
+        original = Path(mapping.get(unit, generated / unit))
+        source = original.read_text(encoding='utf-8')
+        if 'native_fence_snow::observe(x0);' not in source:
+            source = patch_fence_snow_observer(source)
+        output = overlay / unit
+        output.write_text(source, encoding='utf-8')
+        mapping[unit] = str(output)
     mapping_file.write_text(json.dumps(mapping, indent=2) + '\n', encoding='utf-8')

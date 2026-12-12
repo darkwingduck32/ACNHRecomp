@@ -100,6 +100,17 @@ inline std::optional<uint32_t> fireplace_reference() {
     return enroll(request);
 }
 
+inline std::optional<uint32_t> fence_snow_reference(std::string_view archive, std::string_view model) {
+    if (!enabled()) return {};
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::fence_snow;
+    request.bone_count = 1;
+    Asset::assign(request.archive, archive);
+    Asset::assign(request.model, model);
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";

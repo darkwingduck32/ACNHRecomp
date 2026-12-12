@@ -807,6 +807,12 @@ private:
             std::cout << "live fireplace decoded from original particle textures in C++\n" << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::fence_snow) {
+            const auto model = Asset::name(asset.model);
+            auto scene = open_archive(Asset::name(asset.archive)).fence_snow(model);
+            std::cout << "live fence snow decoded " << model << " in C++\n" << std::flush;
+            return scene;
+        }
         if (asset.kind == Kind::reaction_particle) {
             if (!reactions_) reactions_.emplace(romfs_);
             const auto name = Asset::name(asset.model);

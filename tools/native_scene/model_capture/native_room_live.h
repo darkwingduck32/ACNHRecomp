@@ -872,9 +872,11 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool requires_sock_binding = fabric && fabric->material == "mSocks";
     const bool ordinary_furniture = !design_easel && !display && !requires_sock_binding &&
         evaluated->name().starts_with("Ftr") && evaluated->name() != "FtrClearModel";
+    // A hung door ornament has its own actor and an evaluated root that follows the hinge.
+    const bool door_ornament = evaluated->name().starts_with("FtrDoorOrnament");
     const bool stream_outdoor = field_enabled() && native_furniture_source::stream_field();
     const U furniture_heap = stream_outdoor && ordinary_furniture && !field && scene_owner &&
-        furniture_actor(component, base) ? scene_owner(wrapper, component, assembly, base) : 0;
+        (door_ornament || furniture_actor(component, base)) ? scene_owner(wrapper, component, assembly, base) : 0;
     // The permanent buildings and placed furniture share the island's scene heap.
     const U island_heap = stream_outdoor && scene_owner && island_building(evaluated->name())
         ? scene_owner(wrapper, component, assembly, base) : 0;

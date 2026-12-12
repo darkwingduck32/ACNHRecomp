@@ -123,6 +123,7 @@ add_custom_command(OUTPUT "${soft_depth_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn soft_depth_frag_spv
             -o "${soft_depth_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps} "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl"
     VERBATIM)
 list(APPEND shader_headers "${soft_depth_frag}")
 set(furnishing_flow_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_flow_frag_spv.h")

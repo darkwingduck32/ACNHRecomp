@@ -13,6 +13,7 @@ layout(location = 1) in float fog_amount;
 layout(location = 2) in vec3 eye_ray;
 layout(location = 3) in float view_depth;
 #else
+#include "furnishing_particle_lighting.glsl"
 layout(set = 0, binding = 0) uniform sampler2D albedo;
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
@@ -67,6 +68,27 @@ vec4 fireplace_surface() {
     vec3 rgb = texture(albedo, palette / extent).rgb * 3.0;
     return vec4(rgb, alpha);
 }
+
+vec4 furnishing_steam_surface() {
+    vec2 extent = vec2(textureSize(albedo, 0));
+    uint packed = uint(instance_color.z);
+    vec2 offset = vec2(uvec2(packed, packed >> 12) & 4095u) * (2.0 / 4095.0) - 1.0;
+    float age = instance_color.y;
+    vec2 noise_uv = fract((uv - 0.5) * (0.1 + age * 0.01) + 0.5 + offset - vec2(0.0, age * 0.002));
+    float shape = texture(albedo, (vec2(1.0) + uv * 128.0) / extent).r;
+    float noise = texture(albedo, (vec2(1.0) + noise_uv * 128.0) / extent).g;
+    float progress = instance_color.x;
+    float cutoff = mix(0.025, 0.25, clamp((progress - 0.25) / 0.75, 0.0, 1.0));
+    float envelope = min(progress / 0.26, (1.0 - progress) / 0.31);
+    float opacity = max(shape * noise - cutoff, 0.0) * min(envelope, 1.0) * 0.1 * instance_color.w;
+    vec3 right = normalize(dFdx(light_position));
+    vec3 up = normalize(-dFdy(light_position));
+    vec3 normal = normalize(cross(right, up));
+    vec3 sight = normalize(depth_view.eye.xyz - depth_view.eye.w * light_position);
+    const float one_over_pi = 0.318309886;
+    float pigment = mix(1.0, 0.9365079, progress);
+    return vec4(furnishing_particle_irradiance(normal, sight) * (pigment * one_over_pi), opacity);
+}
 #endif
 
 float intersection_fade() {
@@ -119,6 +141,13 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 14u) {
+        vec4 steam = furnishing_steam_surface();
+        steam.a *= intersection_fade();
+        if (steam.a <= material.alpha_reference) discard;
+        color = vec4(linear_to_display(steam.rgb), steam.a);
+        return;
+    }
     if (material.color_mode == 9u) {
         vec4 smoke = chimney_smoke_surface();
         vec3 right = normalize(dFdx(light_position));

@@ -176,6 +176,7 @@ struct SoftDepthMaterial {
     std::optional<std::array<float, 3>> normal_billboard_shadow;
     bool furnishing_flow{};
     FurnishingImpact furnishing_impact{};
+    bool furnishing_steam{};
 };
 
 struct Mesh {

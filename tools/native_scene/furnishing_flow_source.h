@@ -44,6 +44,12 @@ inline float pack_furnishing_pigment(const Attribute& color) {
     return static_cast<float>(bits);
 }
 
+inline float pack_furnishing_seeds(const Attribute& seeds) {
+    const auto u = uint32_t(std::lround(4095.f * seeds[0]));
+    const auto v = uint32_t(std::lround(4095.f * seeds[1]));
+    return float(u | (v << 12));
+}
+
 inline size_t sample_furnishing_impact(Address set, Address emitter, Address resource, uint32_t mesh, bool is_ring,
                                        std::span<ParticlePlacement> output) {
     const auto count = std::min({output.size(), emitter_limit, size_t(nx::ld<uint32_t>(emitter + 0x28))});
@@ -92,10 +98,8 @@ inline size_t sample_furnishing_impact(Address set, Address emitter, Address res
             // The stock quad uses the emitter's horizontal plane and the particle's authored yaw.
             const float cosine = std::cos(rotation[1]), sine = std::sin(rotation[1]);
             basis = {{{cosine, 0.f, -sine}, {-sine, 0.f, -cosine}, {0.f, 1.f, 0.f}}};
-            const auto seed_u = uint32_t(std::lround(4095.f * seed[0]));
-            const auto seed_v = uint32_t(std::lround(4095.f * seed[1]));
             particle.rgba = {std::fma(age, uv_growth[0], uv_growth[2]), std::fma(age, uv_growth[1], uv_growth[3]),
-                             float(seed_u | (seed_v << 12)), gain * color[0]};
+                             pack_furnishing_seeds(seed), gain * color[0]};
         } else {
             const auto axes = rotated_billboard_axes(rotation);
             basis = {axes[0], axes[1], cross(axes[0], axes[1])};
@@ -121,13 +125,68 @@ inline size_t sample_furnishing_impact(Address set, Address emitter, Address res
     return accepted;
 }
 
+inline size_t sample_furnishing_steam(Address set, Address emitter, Address resource, uint32_t mesh,
+                                      std::span<ParticlePlacement> output) {
+    const auto count = std::min({output.size(), emitter_limit, size_t(nx::ld<uint32_t>(emitter + 0x28))});
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    if (!count || active >= 3) return 0;
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+    std::array<Attribute, 4> dynamic, columns;
+    std::array<Attribute, emitter_limit> positions, births, scales, seeds;
+    BillboardCurve growth;
+    if (!read(dynamic.data(), buffer, sizeof dynamic) ||
+        !read(columns.data(), emitter + 0x3d0, sizeof columns) ||
+        !read_attributes(emitter, 0x1d0, {positions.data(), count}) ||
+        !read_attributes(emitter, 0x1d8, {births.data(), count}) ||
+        !read_attributes(emitter, 0x1e8, {scales.data(), count}) ||
+        !read_attributes(emitter, 0x1f0, {seeds.data(), count}) ||
+        !read_billboard_curve(resource + 0x600, growth, nx::ld<uint32_t>(resource + 0x70))) return 0;
+
+    const float time = dynamic[2][0], alpha = dynamic[3][0] * dynamic[1][3];
+    const float acceleration = nx::ld<float>(resource + 0xbc);
+    const float drag = nx::ld<float>(resource + 0xc0);
+    const auto finite = [](float value) { return std::isfinite(value); };
+    if (!finite(time) || !(alpha > 0.f && alpha <= 1.f) || !(acceleration >= 0.f && acceleration <= .1f) ||
+        !(drag > 0.f && drag < 1.f) || !(dynamic[3][1] > 0.f && dynamic[3][1] <= 10.f) ||
+        !(dynamic[3][2] > 0.f && dynamic[3][2] <= 10.f)) return 0;
+    const float terminal = acceleration / (1.f - drag);
+    const float log_drag = std::log(drag);
+    size_t accepted = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const float lifetime = std::trunc(positions[i][3]), age = time - births[i][3];
+        if (!(age >= 0.f && age < lifetime && lifetime <= 512.f) ||
+            !std::ranges::all_of(positions[i], finite) || !(births[i][1] >= 0.f && births[i][1] <= 1.f) ||
+            !std::ranges::all_of(seeds[i], [](float value) { return value >= 0.f && value <= 1.f; }) ||
+            !std::ranges::all_of(scales[i], [](float value) { return value > 0.f && value <= 100.f; })) continue;
+        const float progress = age / lifetime;
+        const auto size = growth.evaluate(progress);
+        // The stock simulation first advances a particle using its current velocity, then updates that velocity.
+        const float elapsed = std::max(0.f, age - 1.f);
+        const float decay = -std::expm1(elapsed * log_drag) / (1.f - drag);
+        const float rise = terminal * elapsed + (births[i][1] - terminal) * decay;
+        const float height = positions[i][1] + rise * scales[i][3];
+        ParticlePlacement particle{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()),
+            .rgba = {progress, age, pack_furnishing_seeds(seeds[i]), alpha},
+            .billboard_scale = {.5f * scales[i][0] * size[0] * dynamic[3][1],
+                                .5f * scales[i][1] * size[1] * dynamic[3][2], 1.f},
+            .billboard = true, .emitter_source = set};
+        for (size_t row = 0; row < 3; ++row)
+            particle.model[4 * row + 3] = columns[3][row] + columns[0][row] * positions[i][0] +
+                                           columns[1][row] * height + columns[2][row] * positions[i][2];
+        if (std::ranges::all_of(particle.model, finite) && std::ranges::all_of(particle.billboard_scale, finite))
+            output[accepted++] = particle;
+    }
+    return accepted;
+}
+
 inline void observe_furnishing_flow(Address set, const native_scene::furnishing_flow::Effect& effect) {
     namespace flow = native_scene::furnishing_flow;
     static const auto references = [] {
         std::array<std::array<std::optional<uint32_t>, flow::material_count>, flow::effects.size()> result;
         for (size_t i = 0; i < result.size(); ++i)
             for (uint32_t material = 0; material < flow::material_count; ++material)
-                result[i][material] = native_furniture_source::reaction_reference(flow::effects[i].name, material);
+                if (flow::effects[i].supports(material))
+                    result[i][material] = native_furniture_source::reaction_reference(flow::effects[i].name, material);
         return result;
     }();
     const auto& meshes = references[&effect - flow::effects.data()];
@@ -147,6 +206,9 @@ inline void observe_furnishing_flow(Address set, const native_scene::furnishing_
         } else if (program == effect.splash_program && meshes[flow::splash] &&
                    nx::ld<uint64_t>(resource + 0xa40) == flow::splash_mask && nx::ld<uint64_t>(resource + 0x910) == flow::splash_model_id) {
             count += sample_furnishing_impact(set, emitter, resource, *meshes[flow::splash], false, std::span(particles).subspan(count));
+        } else if (program == flow::steam_program && meshes[flow::steam] &&
+                   nx::ld<uint64_t>(resource + 0xa40) == flow::steam_noise && nx::ld<uint64_t>(resource + 0xa60) == flow::steam_mask) {
+            count += sample_furnishing_steam(set, emitter, resource, *meshes[flow::steam], std::span(particles).subspan(count));
         }
     }
     publish(nx::g_frame.load(std::memory_order_relaxed), std::span(particles).first(count), set);

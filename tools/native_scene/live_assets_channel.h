@@ -258,7 +258,7 @@ struct Asset {
                                     (kind == Kind::reaction_particle && bone_count == 1 && name(archive) == "Park_Static" &&
                                      !body.front() && !fabric.front() && !fabric_digest &&
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
-                                                       (item_id < furnishing_flow::material_count && furnishing_flow::find(name(model))))) ||
+                                                       furnishing_flow::supports(name(model), item_id))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&

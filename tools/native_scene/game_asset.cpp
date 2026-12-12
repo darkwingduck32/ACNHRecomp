@@ -602,6 +602,23 @@ public:
             throw std::invalid_argument("unexpected furnishing impact particle binding");
     }
 
+    void validate_furnishing_steam(const ParticleEmitter& emitter) const {
+        using namespace furnishing_flow;
+        const auto data = emitter.section.data;
+        const auto& [noise, mask, unused] = emitter.textures;
+        if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != steam_program ||
+            noise.identifier != steam_noise || noise.sampling != 0x0101 || mask.identifier != steam_mask ||
+            mask.sampling != 0x0202 || unused.identifier != reaction_particles::no_binding ||
+            particle_values<4>(file_, data + 0x2d0) != std::array{1.f, 1.f, .01f, .01f} ||
+            particle_values<4>(file_, data + 0x2e0) != std::array{.1f, .1f, 0.f, 0.f} ||
+            particle_values<4>(file_, data + 0x3a0) != std::array{0.f, 0.f, 1.f, 1.f} ||
+            particle_values<4>(file_, data + 0x440) != std::array{.025f, .025f, .025f, .25f} ||
+            particle_values<4>(file_, data + 0x450) != std::array{.25f, .25f, .25f, 1.f} ||
+            particle_values<4>(file_, data + 0x550) != std::array{.1f, .1f, .1f, .26f} ||
+            particle_values<4>(file_, data + 0x560) != std::array{.1f, .1f, .1f, .69f})
+            throw std::invalid_argument("unexpected furnishing steam particle binding");
+    }
+
     Bytes furnishing_flow_model(const ParticleEmitter& emitter, const furnishing_flow::Effect& effect) const {
         const auto origin = emitter.section.data;
         if (!primitive_models_ || primitive_models_->count != 1 ||
@@ -1222,6 +1239,22 @@ Mesh particle_quad(std::array<float, 2> origin = {}) {
 Scene particle_surface(Mesh mesh, Texture texture) {
     mesh.alpha_blend = true;
     return textured_surface(std::move(mesh), std::move(texture));
+}
+
+Texture furnishing_particle_masks(const Texture& mask, const Texture& noise) {
+    constexpr uint32_t side = 128;
+    if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
+        throw std::invalid_argument("unexpected furnishing particle mask extent");
+    Texture combined{.width = side + 2, .height = side + 2,
+                     .rgba = std::vector<uint8_t>(4 * (side + 2) * (side + 2)), .clamp = true};
+    for (uint32_t y = 0; y < combined.height; ++y) for (uint32_t x = 0; x < combined.width; ++x) {
+        const auto clamped = side * (std::clamp(y, 1u, side) - 1) + std::clamp(x, 1u, side) - 1;
+        const auto repeated = side * ((y + side - 1) % side) + (x + side - 1) % side;
+        const auto pixel = 4 * (combined.width * y + x);
+        combined.rgba[pixel] = mask.rgba[4 * clamped + 3];
+        combined.rgba[pixel + 1] = noise.rgba[4 * repeated + 3];
+    }
+    return combined;
 }
 
 Texture fireplace_atlas(const TextureRecord& silhouette, const TextureRecord& noise, const TextureRecord& palette) {
@@ -3578,7 +3611,7 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
-    if (const auto* effect = furnishing_flow::find(model); effect && item < furnishing_flow::material_count && !texture) {
+    if (const auto* effect = furnishing_flow::find(model); effect && effect->supports(item) && !texture) {
         using namespace furnishing_flow;
         const auto& file = archive_->file;
         if (file.name(effect->ordinal) != effect->name) throw std::invalid_argument("missing furnishing flow particle set");
@@ -3590,22 +3623,10 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             file.validate_furnishing_impact(emitter, ring_program, true);
             const auto& mask = archive_->atlas(emitter.textures[1].name, true);
             const auto& noise = archive_->atlas(emitter.textures[0].name, true);
-            constexpr uint32_t side = 128;
-            if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
-                throw std::invalid_argument("unexpected furnishing ring mask extent");
-            Texture rings{.width = side + 2, .height = side + 2,
-                          .rgba = std::vector<uint8_t>(4 * (side + 2) * (side + 2)), .clamp = true};
-            for (uint32_t y = 0; y < rings.height; ++y) for (uint32_t x = 0; x < rings.width; ++x) {
-                const auto contour = side * (std::clamp(y, 1u, side) - 1) + std::clamp(x, 1u, side) - 1;
-                const auto detail = side * ((y + side - 1) % side) + (x + side - 1) % side;
-                const auto pixel = 4 * (rings.width * y + x);
-                rings.rgba[pixel] = mask.rgba[4 * contour + 3];
-                rings.rgba[pixel + 1] = noise.rgba[4 * detail + 3];
-            }
             auto geometry = particle_quad();
             geometry.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = FurnishingImpact::ring};
             geometry.rigid_wave = true;
-            return particle_surface(std::move(geometry), std::move(rings));
+            return particle_surface(std::move(geometry), furnishing_particle_masks(mask, noise));
         }
         if (item == splash) {
             const auto& emitter = emitters[effect->splash_emitter];
@@ -3617,6 +3638,17 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             geometry.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = FurnishingImpact::splash};
             geometry.rigid_wave = true;
             return particle_surface(std::move(geometry), archive_->atlas(emitter.textures[0].name, true));
+        }
+        if (item == steam) {
+            const auto& emitter = emitters.at(effect->steam_emitter.value());
+            file.validate_furnishing_steam(emitter);
+            const auto& noise = archive_->atlas(emitter.textures[0].name, true);
+            const auto& mask = archive_->atlas(emitter.textures[1].name, true);
+            auto geometry = particle_quad();
+            geometry.soft_depth = file.billboard_soft_depth(emitter, true);
+            geometry.soft_depth->furnishing_steam = true;
+            geometry.rigid_wave = true;
+            return particle_surface(std::move(geometry), furnishing_particle_masks(mask, noise));
         }
         const auto& emitter = emitters.front();
         auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect))

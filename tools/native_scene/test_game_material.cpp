@@ -1064,6 +1064,13 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             !native_scene::valid_vertex_coverage(particles) || splash.textures.at(0).width != 128)
             throw std::runtime_error("Furnishing splash lost its authored geometry or coverage");
     }
+    const auto steam = reactions.decode("Ftr_BathHinoki", 3, 0);
+    const auto& plume = steam.meshes.at(0);
+    const auto& steam_masks = steam.textures.at(plume.texture.value());
+    if (!plume.alpha_blend || !plume.soft_depth || !plume.soft_depth->furnishing_steam ||
+        plume.soft_depth->fade_range != 3.f || plume.indices.size() != 6 ||
+        steam_masks.width != 130 || steam_masks.height != 130)
+        throw std::runtime_error("Furnishing steam lost its original masks or soft depth");
     const auto fire = reactions.fireplace();
     const auto& flame = fire.meshes.at(0);
     const auto& flame_atlas = fire.textures.at(flame.texture.value());

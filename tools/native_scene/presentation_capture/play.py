@@ -41,7 +41,7 @@ def read_profile(assets, player):
         picker_slot = assets.with_name('live-road-picker-atlas-slot.txt')
         if not picker_slot.is_file() or picker_slot.read_text(encoding='ascii').strip() != str(picker['texture']):
             raise ValueError('The runtime road picker slot differs from the scene catalog')
-    dialogue = profile.get('dialogue', {})
+    dialogue = profile.get('dialogue', profile.get('hud_text', {}))
     if dialogue.get('runtime'):
         path = assets.with_name('live-dialogue-atlas.txt')
         if not path.is_file():

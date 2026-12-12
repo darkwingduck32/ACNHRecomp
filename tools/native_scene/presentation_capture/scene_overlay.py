@@ -59,7 +59,7 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         minimap_overlay.generate(main, analysis, generated, output, live=True)
         shutil.copyfile(catalog / 'live_minimap_catalog.h', output / 'live_minimap_catalog.h')
     if 'road_picker' in meta:
-        road_picker_overlay.install(main, analysis, generated, output, catalog)
+        road_picker_overlay.install(main, analysis, generated, output, catalog, hud_text='hud_text' in meta)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)
         bell_glyphs.build(game / 'romfs', catalog, meta['texture_count'])

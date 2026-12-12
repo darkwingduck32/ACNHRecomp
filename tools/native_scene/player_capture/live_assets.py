@@ -361,9 +361,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         descriptions = room_metadata.get('room'), field_metadata.get('field_models'), facilities.values()
         (output / 'live_room_catalog.h').write_text(room_assets.cpp_catalog(*descriptions), encoding='ascii')
     dialogue_metadata = {}
-    if dialogue:
+    if dialogue or (road_picker and runtime_hud):
         scene, dialogue_profile = add_dialogue_catalog(scene, output, romfs, runtime=runtime_hud)
-        dialogue_metadata['dialogue'] = dialogue_profile
+        dialogue_metadata['dialogue' if dialogue else 'hud_text'] = dialogue_profile
     else:
         (output / 'live-dialogue-atlas.txt').unlink(missing_ok=True)
     if expression_families:

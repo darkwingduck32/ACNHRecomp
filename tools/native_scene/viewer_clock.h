@@ -32,7 +32,8 @@ public:
             if (!std::ranges::equal(textures[slot].rgba, std::span(digest).first(4)))
                 throw std::invalid_argument("runtime dialogue glyph table differs from the asset catalog");
         }
-        if (kind == Kind::road_picker && !std::ranges::equal(textures[slot].rgba, std::string_view("RPK1")))
+        if (kind == Kind::road_picker && !std::ranges::equal(textures[slot].rgba, std::string_view("RPK1")) &&
+            !std::ranges::equal(textures[slot].rgba, std::string_view("RPK2")))
             throw std::invalid_argument("runtime road picker atlas differs from the asset catalog");
         return slot;
     }

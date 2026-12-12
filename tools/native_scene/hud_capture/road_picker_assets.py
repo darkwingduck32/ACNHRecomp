@@ -19,7 +19,7 @@ def add_road_picker(scene, output, *, runtime=False):
         manifest.write_text(f'{slot}\n', encoding='ascii')
         (output / 'live_road_picker_catalog.h').write_text(
             f'#define NX_RUNTIME_ROAD_PICKER 1\ninline constexpr uint32_t atlas_texture = {slot};\n', encoding='ascii')
-        return replace(scene, textures=(*scene.textures, Texture(1, 1, b'RPK1'))), dict(
+        return replace(scene, textures=(*scene.textures, Texture(1, 1, b'RPK2'))), dict(
             texture=slot, option_count=len(OPTIONS), runtime=True)
     manifest.unlink(missing_ok=True)
 

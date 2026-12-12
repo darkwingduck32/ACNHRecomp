@@ -8,8 +8,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <optional>
 #include <string_view>
+
+#if __has_include("live_dialogue_catalog.h") && __has_include("native_dialogue.h")
+#include "native_dialogue.h"
+#define NX_ROAD_PICKER_LIVE_TEXT 1
+#endif
 
 namespace native_road_picker {
 using native_capture::U;
@@ -57,6 +63,14 @@ inline PaneName pane_name(U pane) {
 inline U parent(U pane) { return pane ? read<U>(pane + 0x18) : 0; }
 
 #ifdef NX_RUNTIME_ROAD_PICKER
+inline U ancestor(U pane, std::initializer_list<std::string_view> names) {
+    for (const auto name : names) {
+        pane = parent(pane);
+        if (pane_name(pane).name() != name) return 0;
+    }
+    return pane;
+}
+
 inline std::optional<Bounds> solved_bounds(U pane, float inset = 1.f) {
     const auto matrix = read<std::array<float, 12>>(pane + 0x70);
     const auto size = read<std::array<float, 2>>(pane + 0x50);
@@ -120,11 +134,178 @@ struct Cursor { U frame; Bounds bounds; uint8_t alpha; bool conflict; };
 inline std::array<Cursor, samples.size()> cursors;
 #endif
 
+#if defined(NX_RUNTIME_ROAD_PICKER) && defined(NX_ROAD_PICKER_LIVE_TEXT)
+struct Text {
+    Bounds bounds{};
+    std::array<char16_t, 48> units{};
+    size_t size = 0;
+    std::u16string_view view() const { return {units.data(), size}; }
+};
+
+struct Guide {
+    std::optional<Bounds> background, icon;
+    Text text;
+    uint8_t alpha = 0;
+    char16_t code = 0;
+};
+
+struct Labels {
+    U frame = 0, root = 0;
+    std::optional<Bounds> destination, balloon, beak;
+    Text name;
+    uint8_t alpha = 0;
+    std::array<Guide, 5> guides;
+};
+
+inline std::array<Labels, samples.size()> label_frames;
+
+inline Text read_text(U pane, const Bounds& bounds) {
+    Text text{bounds};
+    const auto page = native_dialogue::read_page(pane);
+    if (page && page->size <= text.units.size()) {
+        text.size = page->size;
+        std::copy_n(page->text.begin(), text.size, text.units.begin());
+    }
+    return text;
+}
+
+inline U item_name_root(U pane) {
+    return ancestor(pane, {"N_Invalid_00", "N_Pos_00", "N_InOut_00", "L_ItemName_00",
+                           "N_ItemNamePos_00", "RootPane"});
+}
+
+inline void observe_labels(U frame, U pane, std::string_view name) {
+    const auto capture = name == "W_Base_00" ? ancestor(pane, {"N_Capture_00"}) :
+        name == "P_Beak_00" ? ancestor(pane, {"N_BeakPos_00", "N_Capture_00"}) : 0;
+    const auto rotation = name == "P_Cap_00" || name == "T_Name_00" ? ancestor(pane, {"N_Rotate_00"}) : 0;
+    const auto root = item_name_root(capture ? capture : rotation);
+    int guide_index = -1;
+    if (!root && (name == "W_Base_00" || name == "T_Icon_00" || name == "T_Text_00")) {
+        const auto part = ancestor(pane, {"N_Normal_00", "N_InOut_00"});
+        const auto field = pane_name(parent(part));
+        const auto part_name = field.name();
+        if (part_name.size() == 10 && part_name.starts_with("L_Guide_0") &&
+            part_name.back() >= '0' && part_name.back() <= '4' &&
+            ancestor(parent(part), {"N_Align_00", "N_InOut_00", "RootPane"}))
+            guide_index = part_name.back() - '0';
+    }
+    if (!root && guide_index < 0) return;
+    auto bounds = solved_bounds(pane);
+    if (!bounds) return;
+    const auto alpha = read<uint8_t>(pane + 0x5a);
+    if (capture) {
+        const auto extent = read<std::array<float, 2>>(capture + 0x50);
+        if (!(extent[0] > 0 && extent[0] <= 1920 && extent[1] > 0 && extent[1] <= 1080)) return;
+        for (size_t i = 0; i < bounds->size(); ++i) {
+            const auto axis = i % 2;
+            (*bounds)[i] = .5f + ((*bounds)[i] - .5f) * (axis ? 1080.f : 1920.f) / extent[axis];
+        }
+    }
+    const auto text = name.starts_with("T_") ? read_text(pane, *bounds) : Text{};
+    std::lock_guard lock(picker_mutex);
+    auto& sample = label_frames[frame % label_frames.size()];
+    if (sample.frame > frame) return;
+    if (sample.frame != frame) sample = Labels{frame};
+    if (root) {
+        if (sample.root && sample.root != root) return;
+        sample.root = root;
+        if (name == "W_Base_00") sample.balloon = bounds;
+        else if (name == "P_Beak_00") sample.beak = bounds;
+        else if (name == "P_Cap_00") {
+            sample.destination = bounds;
+            sample.alpha = alpha;
+        } else sample.name = text;
+    } else {
+        auto& guide = sample.guides[size_t(guide_index)];
+        if (name == "W_Base_00") {
+            const float half_width = ((*bounds)[2] - (*bounds)[0]) * .5f;
+            (*bounds)[0] += half_width;
+            (*bounds)[2] += half_width;
+            guide.background = bounds;
+            guide.alpha = alpha;
+        } else if (name == "T_Icon_00" && alpha && text.size == 1) {
+            guide.icon = bounds;
+            guide.code = text.units[0];
+        } else if (name == "T_Text_00") guide.text = text;
+    }
+}
+
+template<class Add>
+inline void append_labels(U frame, U root, int focused, std::vector<NativeSceneLiveSprite>& sprites, const Add& add) {
+    using namespace native_scene::road_picker_atlas;
+    Labels labels;
+    {
+        std::lock_guard lock(picker_mutex);
+        labels = label_frames[frame % label_frames.size()];
+    }
+    if (labels.frame != frame) return;
+    const auto label = [&](const Text& text, float x, float right, float baseline, const Bounds& color, float size) {
+        const auto start = sprites.size();
+        native_dialogue::label_sprites(sprites, text.view(), x, right, baseline, color, size);
+        sprites.erase(std::remove_if(sprites.begin() + start, sprites.end(), [](const NativeSceneLiveSprite& glyph) {
+            return !std::ranges::all_of(glyph.rect, [](float coord) { return coord >= 0.f && coord <= 1.f; });
+        }), sprites.end());
+    };
+    const auto capsule = [&](Bounds rect, Cell left, Cell right, float aspect, const Bounds& color) {
+        const auto cap = std::min((rect[2] - rect[0]) * .49f, (rect[3] - rect[1]) * (720.f / 1280.f) * aspect);
+        if (cap <= 0.f) return;
+        const Cell center{uint16_t(left.x + left.width - 2), left.y, 1, left.height};
+        add({rect[0], rect[1], rect[0] + cap, rect[3]}, uv(left), color);
+        add({rect[0] + cap, rect[1], rect[2] - cap, rect[3]}, uv(center), color);
+        add({rect[2] - cap, rect[1], rect[2], rect[3]}, uv(right), color);
+    };
+    for (const auto& guide : labels.guides) {
+        const auto icon_index = size_t(unsigned(guide.code) - unsigned(first_guide_icon));
+        if (!guide.background || !guide.icon || !guide.text.size || !guide.alpha || icon_index >= guide_icons.size())
+            continue;
+        const float alpha = guide.alpha / 255.f;
+        capsule(*guide.background, guide_cap, guide_cap_right, 48.f / 70.f,
+                {245.f / 255.f, 247.f / 255.f, 224.f / 255.f, alpha});
+        const float x = ((*guide.icon)[0] + (*guide.icon)[2]) * 640.f;
+        const float y = ((*guide.icon)[1] + (*guide.icon)[3]) * 360.f;
+        const float radius = ((*guide.icon)[2] - (*guide.icon)[0]) * 480.f;
+        const Bounds ink{138.f / 255.f, 122.f / 255.f, 104.f / 255.f, alpha};
+        add({(x - radius) / 1280.f, (y - radius) / 720.f, (x + radius) / 1280.f, (y + radius) / 720.f},
+            uv(guide_icons[icon_index]), ink);
+        const auto& text = guide.text;
+        const float baseline = (text.bounds[1] + text.bounds[3]) * 360.f + 8.f;
+        const float size = (text.bounds[3] - text.bounds[1]) * 15.f;
+        label(text, (text.bounds[0] + text.bounds[2]) * 640.f,
+              std::min((*guide.background)[2] * 1280.f - 4.f, 1279.f), baseline, ink, size);
+    }
+    if (labels.root != root || focused < 0 || !labels.destination || !labels.balloon || !labels.name.size ||
+        !labels.alpha) return;
+    const auto project = [&](Bounds region) {
+        for (size_t i = 0; i < region.size(); ++i) {
+            const auto axis = i % 2;
+            region[i] = std::lerp((*labels.destination)[axis], (*labels.destination)[axis + 2], region[i]);
+        }
+        return region;
+    };
+    const float alpha = labels.alpha / 255.f;
+    const Bounds backdrop{0.f, 182.f / 255.f, 169.f / 255.f, alpha};
+    if (labels.beak) add(project(*labels.beak), uv(label_beak), backdrop);
+    capsule(project(*labels.balloon), label_cap, label_cap_right, 1.f, backdrop);
+    const auto& text = labels.name;
+    const float size = (text.bounds[3] - text.bounds[1]) * 13.f;
+    float text_width = 0.f;
+    for (const auto code : text.view()) text_width += native_dialogue::find_glyph(code).box[4] * size;
+    const float x = (text.bounds[0] + text.bounds[2]) * 640.f - text_width * .5f;
+    const float baseline = (text.bounds[1] + text.bounds[3]) * 360.f + 8.f;
+    label(text, std::max(x, 1.f), std::min(x + text_width + 1.f, 1279.f), baseline,
+          {1.f, 251.f / 255.f, 214.f / 255.f, alpha}, size);
+}
+#endif
+
 inline void observe(U pane) {
     const U frame = native_capture::frame();
     if (!observing(frame) || !pane) return;
     const auto text = pane_name(pane);
     const auto name = text.name();
+#if defined(NX_RUNTIME_ROAD_PICKER) && defined(NX_ROAD_PICKER_LIVE_TEXT)
+    if (name == "T_Name_00" || name == "P_Cap_00" || name == "P_Beak_00" || name == "W_Base_00" ||
+        name == "T_Icon_00" || name == "T_Text_00") observe_labels(frame, pane, name);
+#endif
 #ifdef NX_RUNTIME_ROAD_PICKER
     if (name == "P_Cursor_00") {
         U root = pane;
@@ -327,6 +508,9 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
         if (std::abs(x_offset) < .10f && std::abs(y_offset) < .14f)
             add(glove.bounds, uv(cursor), {1, 1, 1, float(glove.alpha) / 255.f});
     }
+#ifdef NX_ROAD_PICKER_LIVE_TEXT
+    append_labels(frame, sample.root, result.focused, sprites, add);
+#endif
 #else
     const Bounds tint{1, 1, 1, opacity};
     add(panel.rect, panel.uv, tint);
@@ -338,3 +522,5 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
     return result;
 }
 }
+
+#undef NX_ROAD_PICKER_LIVE_TEXT

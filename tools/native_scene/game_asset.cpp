@@ -3069,18 +3069,26 @@ std::vector<uint8_t> read_dialogue_font(const std::filesystem::path& romfs) {
     return read_scalable_font(romfs, "nintendoP_RodinNTLG-EB_003_Park.bfotf", 0x4f54544fu);  // OTTO
 }
 
+std::vector<uint8_t> read_button_guide_font(const std::filesystem::path& romfs) {
+    return read_scalable_font(romfs, "ParkExt.bfttf", 0x00000100u);
+}
+
 RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs) {
     const auto panel = load_archive(romfs, "Road", "Layout");
     const auto tiles = load_archive(romfs, "LRoadTex", "Layout");
     const auto permits = load_archive(romfs, "LRoadCreationSelectBtn", "Layout");
     const auto buttons = load_archive(romfs, "LRoadSelectBtn", "Layout");
     const auto cursor = load_archive(romfs, "LCursor", "Layout");
+    const auto label = load_archive(romfs, "LPocketBalloonStr", "Layout");
+    const auto guide = load_archive(romfs, "LKeyGuideParts", "Layout");
     std::vector<TextureRecord> records;
     scan_textures(layout_member(layout_member(panel, "Road.arc"), "timg/__Combined.bntx"), records);
     scan_textures(layout_member(layout_member(tiles, "LRoadTex.arc"), "timg/__Combined.bntx"), records);
     scan_textures(layout_member(layout_member(permits, "LRoadCreationSelectBtn.arc"), "timg/__Combined.bntx"), records);
     scan_textures(layout_member(layout_member(buttons, "LRoadSelectBtn.arc"), "timg/__Combined.bntx"), records);
     scan_textures(layout_member(layout_member(cursor, "LCursor.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(label, "LPocketBalloonStr.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(guide, "LKeyGuideParts.arc"), "timg/__Combined.bntx"), records);
 
     const auto texture = [&](std::string_view name, uint32_t encoding, uint32_t swizzle) -> const TextureRecord& {
         const auto record = std::ranges::find(records, name, &TextureRecord::name);
@@ -3116,6 +3124,9 @@ RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs) {
     out.panel = mask("RoadBase^s");
     out.tile_mask = mask("RoadMask^s");
     out.permit_base = mask("RoadCreationBaseL^s");
+    out.label_cap = mask("ItemBalloonBase^s");
+    out.label_beak = mask("BalloonBeakBlur^s");
+    out.guide_cap = mask("CmnGuideCorner^s");
     out.locked_dot = mask("Maru64_00^s");
     out.cursor = color("Cursor_00^w", 0x2d06, 4);
     constexpr std::array paths{"mGrass_AlbGry^_A", "mRoadSoil_AlbGry^_A", "RoadTexC^_A", "RoadTexD^_A",

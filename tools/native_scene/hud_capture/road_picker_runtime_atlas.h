@@ -68,6 +68,28 @@ inline Texture load_road_picker_atlas(const std::filesystem::path& romfs) {
         return std::array<uint8_t, 4>{component(art.cursor, u, v, 0), component(art.cursor, u, v, 1),
                                       component(art.cursor, u, v, 2), component(art.cursor, u, v, 3)};
     });
+    const auto paint_mask = [&](Cell cell, const Texture& mask, bool flip = false, bool mirrored = false) {
+        paint(cell, [&](double u, double v) {
+            const auto x = mirrored ? mirror(u) : flip ? 1. - u : u;
+            return std::array<uint8_t, 4>{255, 255, 255, component(mask, x, v, 3)};
+        });
+    };
+    paint_mask(label_cap, art.label_cap);
+    paint_mask(label_cap_right, art.label_cap, true);
+    paint_mask(label_beak, art.label_beak, false, true);
+    paint_mask(guide_cap, art.guide_cap);
+    paint_mask(guide_cap_right, art.guide_cap, true);
+    clock_detail::LayoutFont button_font;
+    button_font.open(read_button_guide_font(romfs), L"ParkExt");
+    button_font.set_size(40);
+    for (size_t i = 0; i < guide_icons.size(); ++i) {
+        const auto glyph = button_font.glyph(uint32_t(first_guide_icon + i));
+        paint(guide_icons[i], [&](double u, double v) {
+            const auto coverage = clock_detail::sample(u * glyph.width - .5, v * glyph.height - .5,
+                [&](int x, int y) { return clock_detail::glyph_pixel(glyph, x, y); });
+            return std::array<uint8_t, 4>{255, 255, 255, coverage};
+        });
+    }
     const auto custom_design = display_tint({239, 99, 114});
     const std::array permit_tints{display_tint({8, 92, 229}), display_tint({180, 70, 7})};
     const auto permit_mask = [&](double u, double v) {

@@ -438,7 +438,7 @@ void check_stucco_house_wall(const std::filesystem::path& romfs) {
     constexpr std::string_view model = "HouseWallNAStuccoA";
     const native_scene::GameAssetArchive wall(romfs, model);
     const auto exterior = wall.house_exterior(model, 1, 0);
-    if (exterior.meshes.size() != 3 || exterior.textures.size() != 2 ||
+    if (exterior.meshes.size() != 5 || exterior.textures.size() != 5 ||
         exterior.textures[0].width != 1024 || exterior.textures[0].height != 1024)
         throw std::runtime_error("The stucco wall lost its authored wall material");
 
@@ -453,6 +453,37 @@ void check_stucco_house_wall(const std::filesystem::path& romfs) {
             mesh.texture != 0 || mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count)
             throw std::runtime_error("The stucco wall lost its opaque authored geometry for " + std::string(section.shape));
     }
+    struct Fixture {
+        std::string_view shape;
+        std::size_t triangles, texel;
+        std::array<uint8_t, 4> color;
+    };
+    constexpr Fixture fixtures[]{
+        {"Board__mSignboard", 56, 87, {115, 97, 74, 255}},
+        {"Lamp_parts1__mLamp", 562, 8, {41, 40, 41, 255}},
+    };
+    for (std::size_t i = 0; i < std::size(fixtures); ++i) {
+        const auto& fixture = fixtures[i];
+        const auto authored = wall.mesh(model, fixture.shape, true);
+        const auto& mesh = exterior.meshes[2 + i];
+        if (mesh.indices.size() != fixture.triangles * 3 || mesh.indices != authored.indices ||
+            mesh.positions != authored.positions || mesh.texcoords != authored.texcoords ||
+            mesh.texture != 1 + i || mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count)
+            throw std::runtime_error("The stucco wall lost its original porch fixture " + std::string(fixture.shape));
+        const auto& texture = exterior.textures.at(*mesh.texture);
+        if (texture.width != 128 || texture.height != 128 ||
+            !std::ranges::equal(fixture.color, std::span(texture.rgba).subspan(fixture.texel * 4, 4)))
+            throw std::runtime_error("The stucco wall lost its authored porch fixture albedo");
+    }
+    const auto& lamp = exterior.meshes[3].surface_emission;
+    if (exterior.meshes[2].surface_emission || !lamp || lamp->shape != 5 || lamp->texture != 3 ||
+        lamp->intensity != 0.f || !lamp->fog_ignore || lamp->edge || lamp->uv_transform != std::array{1.f, 1.f, 0.f, 0.f})
+        throw std::runtime_error("The porch lamp lost its evaluated emission binding or daytime default");
+    const auto& glow = exterior.textures.at(lamp->texture);
+    constexpr std::array<uint8_t, 4> amber{173, 125, 41, 255};
+    if (!glow.srgb || glow.width != 128 || glow.height != 128 ||
+        !std::ranges::equal(amber, std::span(glow.rgba).subspan(68 * 4, 4)))
+        throw std::runtime_error("The porch lamp lost its authored amber emission map");
     const auto& entrance = exterior.meshes.back();
     if (!entrance.soft_depth || !entrance.soft_depth->house_entrance || !entrance.alpha_blend ||
         entrance.indices != wall.mesh(model, "Door_Dark__mSoftMesh", false).indices || entrance.joint_count)

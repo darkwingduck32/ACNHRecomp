@@ -424,8 +424,10 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
 }
 
 std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
-    // These maps store BC1 sRGB with authored R, G, B, one component selection.
-    if (source.file.u32(source.info + 0x1c) != 0x1a06 || source.file.u32(source.info + 0x58) != 0x01040302)
+    // The surface emission program reads RGB and supplies its own opacity.
+    const auto swizzle = source.file.u32(source.info + 0x58);
+    if (source.file.u32(source.info + 0x1c) != 0x1a06 ||
+        (swizzle != 0x01040302 && swizzle != 0x05040302))
         return std::nullopt;
     auto result = decode_color(source, false);
     result.srgb = true;
@@ -1260,6 +1262,32 @@ public:
         if (!house_root_attached(model, surface.shape, mesh.positions.size()))
             throw std::invalid_argument("expected a rigid house surface on the identity root");
         return mesh;
+    }
+
+    std::vector<ModelSection> house_wall_fixtures(uint64_t model) const {
+        std::vector<ModelSection> result;
+        const auto shapes = file_.u64(model + 40);
+        for (const auto& surface : single_mesh_surfaces(model)) {
+            const auto name = surface.material_name;
+            if (name != "mSignboard" && name != "mLamp") continue;
+            const auto assignment = file_.u64(surface.material + 32);
+            if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+                file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+                render_string(surface.material, "gsys_render_state_mode") != "opaque" ||
+                render_string(surface.material, "gsys_alpha_test_enable") != "false" ||
+                shader_option(assignment, "material_diffuse_color") != "0" ||
+                shader_option(assignment, "albed_texcoord") != "0" ||
+                shader_option(assignment, "tex_coord0_uv") != "0" ||
+                shader_option(assignment, "tex_coord0_mtx") != "0" ||
+                shader_option(assignment, "tex_coord0_calc") != "0") continue;
+            auto part = section(model, surface.shape, true);
+            if (!part || part->alpha_blend || part->alpha_cutoff ||
+                part->color != (name == "mLamp" ? "mLamp_Alb" : "mSignboard_Alb") ||
+                sampler_texture(surface.material, assignment, "_a0") != part->color) continue;
+            part->ordinal = static_cast<uint32_t>((surface.shape - shapes) / 96);
+            result.push_back(*part);
+        }
+        return result;
     }
 
     std::optional<Mesh> house_entrance(uint64_t model) const {
@@ -2615,6 +2643,32 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
         scene.meshes.push_back(std::move(mesh));
     }
     if (wall) {
+        for (const auto& part : file.house_wall_fixtures(record)) {
+            try {
+                auto mesh = file.geometry(part.shape, true);
+                if (!file.house_root_attached(record, part.shape, mesh.positions.size())) continue;
+                auto base = texture(part.color);
+                if (!base) continue;
+                std::optional<Texture> emission;
+                if (part.material == "mLamp") {
+                    auto source = file.surface_emission(record, part);
+                    if (source && source->name == "mLamp_Emm") {
+                        const auto* authored = archive_->texture(source->name);
+                        if (authored) emission = decode_surface_emission(*authored);
+                        if (emission) mesh.surface_emission = source->material;
+                    }
+                }
+                mesh.texture = static_cast<uint32_t>(scene.textures.size());
+                scene.textures.push_back(std::move(*base));
+                if (emission) {
+                    mesh.surface_emission->texture = static_cast<uint32_t>(scene.textures.size());
+                    scene.textures.push_back(std::move(*emission));
+                }
+                scene.meshes.push_back(std::move(mesh));
+            } catch (const std::invalid_argument&) {
+                // An unsupported fixture must not suppress the house shell.
+            }
+        }
         if (auto entrance = file.house_entrance(record)) {
             entrance->texture = static_cast<uint32_t>(scene.textures.size());
             scene.textures.push_back(Texture{1, 1, {255, 255, 255, 255}});

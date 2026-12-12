@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace native_room_live {
@@ -85,7 +86,7 @@ struct AssetPose {
     U scene_heap{};
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
-    std::optional<native_scene::SurfaceEmissionMotion> surface_emission;
+    std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -232,7 +233,32 @@ inline std::optional<MaterialParameters> material_parameters(U material) {
     return parameters;
 }
 
-inline std::optional<native_scene::SurfaceEmissionMotion> find_surface_emission_motion(
+inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_motion(
+    U material, uint32_t shape, std::string_view name, bool use_color_alpha) {
+    const auto parameters = material_parameters(material);
+    U label{};
+    if (!parameters || parameters->count <= 63 || !read(label, parameters->resource + 8) || !material_name(label, name))
+        return {};
+
+    native_scene::TextureSrt transform{};
+    float intensity{};
+    if (!read_material_parameter(transform, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
+        !read_material_parameter(intensity, parameters->records + 32 * 13, parameters->values,
+                                 "material_emission_intensity", 12, 52)) return {};
+    if (use_color_alpha) {
+        std::array<float, 4> color{};
+        if (!read_material_parameter(color, parameters->records + 32 * 55, parameters->values, "const_color4", 15, 260))
+            return {};
+        intensity *= color[3];
+    }
+    const auto uv = native_scene::axis_aligned_texture_transform(transform);
+    if (!uv) return {};
+    const native_scene::SurfaceEmissionMotion motion{0, shape, *uv, intensity};
+    if (!native_scene::valid_surface_emission_motion(motion)) return {};
+    return motion;
+}
+
+inline std::optional<native_scene::SurfaceEmissionMotion> find_event_emission_motion(
     const native_models::EvaluatedModel& evaluated, U wrapper, uint32_t shape_mask) {
     const auto name = evaluated.name();
     const bool stall = name == "EvtobjCountdownStall";
@@ -248,21 +274,78 @@ inline std::optional<native_scene::SurfaceEmissionMotion> find_surface_emission_
         !read(slot, shapes + 96 * shape + 82) || slot != 0 ||
         !read(material_count, evaluated.resource + 108) || slot >= material_count ||
         !read(materials, wrapper + 0x120) || !materials) return {};
-    const auto parameters = material_parameters(materials + 0x80 * slot);
-    U label{};
-    if (!parameters || parameters->count <= 63 || !read(label, parameters->resource + 8) ||
-        !material_name(label, stall ? "mEvtCountdownDenshoku" : "mReBody")) return {};
+    return read_surface_emission_motion(materials + 0x80 * slot, shape, stall ? "mEvtCountdownDenshoku" : "mReBody", false);
+}
 
-    native_scene::TextureSrt transform{};
-    float intensity{};
-    if (!read_material_parameter(transform, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
-        !read_material_parameter(intensity, parameters->records + 32 * 13, parameters->values,
-                                 "material_emission_intensity", 12, 52)) return {};
-    const auto uv = native_scene::axis_aligned_texture_transform(transform);
-    if (!uv) return {};
-    const native_scene::SurfaceEmissionMotion motion{0, shape, *uv, intensity};
-    if (!native_scene::valid_surface_emission_motion(motion)) return {};
-    return motion;
+inline bool edge_emission_option(U material) {
+    U assignment{}, label{}, keys{}, values{};
+    uint32_t count{};
+    if (!read(assignment, material + 32) || !assignment || !read(label, assignment) ||
+        !material_name(label, "Park_UBER") || !read(values, assignment + 48) || !values ||
+        !read(keys, assignment + 56) || !keys || !read(count, keys + 4) || count > 512) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!read(label, keys + 32 + i * 16)) return false;
+        if (material_name(label, "material_emission_color"))
+            return read(label, values + i * sizeof(U)) && material_name(label, "200");
+    }
+    return false;
+}
+
+struct FurnitureEmissionSection {
+    uint16_t shape, slot;
+};
+
+inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resource, U materials, uint16_t material_count) {
+    U shapes{};
+    uint16_t shape_count{};
+    if (!read(shapes, resource + 40) || !shapes || !read(shape_count, resource + 106) || shape_count > 256) return {};
+    std::vector<FurnitureEmissionSection> result;
+    for (uint16_t slot = 0; slot < material_count; ++slot) {
+        U material{}, label{};
+        uint32_t magic{};
+        if (!read(material, materials + 0x80 * slot) || !material || !read(magic, material) || magic != 0x54414d46 ||
+            !read(label, material + 8) || !material_name(label, "mReBody") || !edge_emission_option(material)) continue;
+        for (uint16_t shape = 0; shape < shape_count; ++shape) {
+            const U record = shapes + 96 * shape;
+            uint16_t binding{};
+            if (!read(magic, record) || magic != 0x50485346 || !read(binding, record + 82) || binding != slot) continue;
+            result.push_back({shape, slot});
+        }
+    }
+    std::ranges::sort(result, {}, &FurnitureEmissionSection::shape);
+    return result;
+}
+
+inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_motion(
+    const native_models::EvaluatedModel& model, U wrapper) {
+    U materials{};
+    uint16_t count{};
+    if (!read(materials, wrapper + 0x120) || !materials || !read(count, model.resource + 108) || !count || count > 96)
+        return {};
+
+    // The base model owns the shader assignment and shape bindings. Texture remakes
+    // and animation change the instance material, so the evaluated values are read on each call.
+    static std::mutex sections_lock;
+    static std::map<std::string, std::vector<FurnitureEmissionSection>, std::less<>> cache;
+    std::vector<FurnitureEmissionSection> sections;
+    {
+        std::lock_guard guard(sections_lock);
+        const auto found = cache.find(model.name());
+        if (found != cache.end()) {
+            sections = found->second;
+        } else {
+            sections = furniture_emission_sections(model.resource, materials, count);
+            if (cache.size() >= 512) cache.clear();
+            cache.emplace(model.name(), sections);
+        }
+    }
+    std::vector<native_scene::SurfaceEmissionMotion> result;
+    for (const auto& section : sections) {
+        if (section.slot >= count) continue;
+        if (const auto motion = read_surface_emission_motion(materials + 0x80 * section.slot, section.shape, "mReBody", true))
+            result.push_back(*motion);
+    }
+    return result;
 }
 
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
@@ -282,7 +365,12 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
-    if (shape_mask) pose.surface_emission = find_surface_emission_motion(evaluated, wrapper, shape_mask);
+    if (shape_mask) {
+        if (const auto motion = find_event_emission_motion(evaluated, wrapper, shape_mask))
+            pose.surface_emission.push_back(*motion);
+    } else if (!field && evaluated.name().starts_with("Ftr")) {
+        pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
+    }
     return pose;
 }
 
@@ -968,11 +1056,12 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
             if (asset.palette.size() > UINT32_MAX - bones.size()) return false;
             palette_offsets.push_back(asset.palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
             bones.insert(bones.end(), asset.palette.begin(), asset.palette.end());
-            if (surface_emission && asset.surface_emission &&
-                surface_emission->size() < native_scene::max_surface_emission_motion) {
-                auto motion = *asset.surface_emission;
-                motion.instance = static_cast<uint32_t>(instances.size());
-                surface_emission->push_back(motion);
+            if (surface_emission) {
+                for (auto motion : asset.surface_emission) {
+                    if (surface_emission->size() >= native_scene::max_surface_emission_motion) break;
+                    motion.instance = static_cast<uint32_t>(instances.size());
+                    surface_emission->push_back(motion);
+                }
             }
             instances.push_back(instance);
             ++count.objects;

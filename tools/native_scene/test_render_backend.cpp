@@ -669,6 +669,80 @@ void test_streamed_surface_emission() {
             "skinned surface emission lost the instance's animated UV transform, intensity or pose");
 }
 
+void test_normal_mapped_surface_emission() {
+    const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
+    const Texture albedo{1, 1, {0, 0, 100, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&albedo, 1));
+    // The first BC5 block leaves the vertex normal intact. The second points along -T.
+    Texture normal{8, 4, std::vector<uint8_t>(32), false, true, false, true};
+    normal.rgba[16] = normal.rgba[17] = 0x81;
+    if (!renderer.supports_streamed_signed_bc5(normal)) return;
+
+    constexpr uint32_t shape = 7;
+    auto face = triangle;
+    face.indices = {0, 2, 1};
+    face.texture = 0;
+    face.texcoords.assign(3, {.125f, .5f});
+    face.surface_normals.assign(3, {0, 0, -1});
+    face.surface_tangents.assign(3, {1, 0, 0, 1});
+    face.surface_emission = native_scene::SurfaceEmission{
+        1, {1, 1, 0, 0}, .5f, false, shape, native_scene::SurfaceEmissionEdge{2, 2.f, 1.f},
+    };
+    auto tangent = face;
+    tangent.texcoords.assign(3, {.625f, .5f});
+    auto skinned = face;
+    skinned.joint_count = 1;
+    skinned.skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    const Texture colored{4, 1, {0, 0, 100, 255, 0, 0, 140, 255, 0, 0, 100, 255, 0, 0, 100, 255}, false, true};
+    const Texture glow{4, 1, {128, 0, 0, 255, 0, 128, 0, 255, 128, 0, 0, 255, 0, 128, 0, 255}, true, true};
+    auto back = face;
+    back.indices = triangle.indices;
+    native_scene::Scene asset;
+    asset.meshes = {face, tangent, skinned, back};
+    asset.textures = {colored, glow, normal};
+    const auto base = renderer.register_asset(asset);
+    constexpr Rgba white{255, 255, 255, 255};
+    constexpr Rgba unlit{0, 0, 100, 255};
+    const auto face_on = place(base, white, 0, .2f);
+    const auto tilted_normal = place(base + 1, white, 0, .2f);
+    const auto back_face = place(base + 3, white, 0, .2f);
+    const auto behind = place(0, green, 0, .4f);
+    const auto in_front = place(0, green, 0, .1f);
+
+    const std::array<float, 16> perspective{
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -.1f, 0, 0, 1, 0,
+    };
+    const auto head_on = pixel(renderer.render(perspective, std::array{face_on, behind}), 64, 48);
+    const auto sideways = pixel(renderer.render(identity, std::array{behind, tilted_normal}), 64, 48);
+    require(head_on[0] >= 91 && head_on[0] <= 94 && head_on[1] == 0 && head_on[2] == 100 &&
+            sideways == unlit,
+            "the opaque emission did not use its perspective eye or signed normal map");
+    require(pixel(renderer.render(identity, std::array{tilted_normal, behind, in_front}), 64, 48) == green,
+            "edge-mapped opaque emission did not retain depth testing and writes");
+    require(pixel(renderer.render(identity, std::array{back_face, behind}), 64, 48) == green,
+            "the front-only surface emission pass showed the back face");
+
+    const std::array<float, 16> oblique{
+        .5f, 0, -.8660254f, 0, 0, 1, 0, 0, .21650635f, 0, .125f, .5f, 0, 0, 0, 1,
+    };
+    const auto oblique_face = pixel(renderer.render(oblique, std::span(&face_on, 1)), 53, 48);
+    const auto oblique_tangent = pixel(renderer.render(oblique, std::span(&tilted_normal, 1)), 53, 48);
+    require(oblique_face[0] > 0 && oblique_face[0] < head_on[0] && oblique_tangent[0] > oblique_face[0],
+            "edge emission did not track the direction to the camera and the signed tangent");
+
+    auto posed = place(base + 2, white, 0, .2f);
+    posed.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> pose{place(0, red, .4f, 0).model};
+    std::array motion{native_scene::SurfaceEmissionMotion{0, shape, {1, 1, .25f, 0}, .5f}};
+    const auto animated = renderer.render(identity, std::span(&posed, 1), {}, pose, {}, {}, {}, {}, 0, motion);
+    const auto shifted = pixel(animated, 90, 48);
+    require(shifted[0] == 0 && shifted[1] == head_on[0] && shifted[2] == 140 && pixel(animated, 60, 48) == black,
+            "the skinned emission and albedo lost their shared animated UV or pose");
+    motion[0].uv_transform[2] = .5f;
+    const auto grazing = renderer.render(identity, std::span(&posed, 1), {}, pose, {}, {}, {}, {}, 0, motion);
+    require(pixel(grazing, 90, 48) == unlit, "the signed normal map lost the shared animated UV");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -758,6 +832,7 @@ int main() {
         test_streamed_rigid_geometry();
         test_streamed_emissive_atlas();
         test_streamed_surface_emission();
+        test_normal_mapped_surface_emission();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

@@ -113,12 +113,18 @@ struct EmissiveMaterial {
     bool animated_mask{};
 };
 
+struct SurfaceEmissionEdge {
+    uint32_t normal;
+    float sharpness, intensity;
+};
+
 struct SurfaceEmission {
     uint32_t texture;
     std::array<float, 4> uv_transform;
     float intensity;
     bool fog_ignore;
     uint32_t shape = UINT32_MAX;
+    std::optional<SurfaceEmissionEdge> edge;
 };
 
 struct Mesh {
@@ -138,6 +144,8 @@ struct Mesh {
     std::optional<EmissiveMaterial> emissive;
     bool rigid_wave{};
     std::optional<SurfaceEmission> surface_emission;
+    std::vector<std::array<float, 3>> surface_normals;
+    std::vector<std::array<float, 4>> surface_tangents;
 };
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {

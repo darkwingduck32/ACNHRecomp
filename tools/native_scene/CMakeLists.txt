@@ -78,6 +78,32 @@ add_custom_command(OUTPUT "${surface_emission_frag}"
     VERBATIM)
 list(APPEND shader_headers "${surface_emission_frag}")
 
+set(surface_edge_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_edge_frag_spv.h")
+add_custom_command(OUTPUT "${surface_edge_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_SURFACE_EDGE=1
+            --vn surface_emission_edge_frag_spv -o "${surface_edge_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${surface_edge_frag}")
+
+set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")
+set(surface_edge_vertex_deps "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl")
+foreach(name IN ITEMS surface_emission_edge_vert surface_emission_edge_skinned_vert)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
+    set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
+    if(name STREQUAL "surface_emission_edge_skinned_vert")
+        list(APPEND defines -DNATIVE_SCENE_SKINNING=1)
+    endif()
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
+                --vn "${name}_spv" -o "${header}" "${surface_edge_source}"
+        DEPENDS "${surface_edge_source}" ${surface_edge_vertex_deps}
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
 set(skinned_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.vert")
 set(skinned_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_skinned_vert_spv.h")
 add_custom_command(OUTPUT "${skinned_header}"

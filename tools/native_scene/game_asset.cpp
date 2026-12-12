@@ -333,7 +333,12 @@ bool matches_face_binding(const TextureRecord& texture, uint32_t format, uint32_
     return payload.size() >= size && texture_fingerprint(payload.first(size)) == fingerprint;
 }
 
-Texture decode_color(const TextureRecord& texture, bool mask) {
+struct TextureBaseLevel {
+    uint32_t width, height;
+    std::vector<uint8_t> bytes;
+};
+
+TextureBaseLevel untile_base_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes) {
     const auto& [file, info, name] = texture;
     const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
     const auto levels = file.u16(info + 0x16);
@@ -343,19 +348,13 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
         pixels > (16ull << 20) || file.u32(info + 0x2c) != 1 || file.u32(info + 0x30) != 1 ||
         !levels || levels > 15 || block_height > 5)
         throw std::invalid_argument("unsupported BNTX color layout " + std::string(name));
-    const auto encoding = file.u32(info + 0x1c);
-    if (mask && (file.u16(info + 0x18) != 1 || (encoding != 0x1d01 && encoding != 0x0b06)))
-        throw std::invalid_argument("unsupported BNTX opacity layout " + std::string(name));
-    const bool rgba = encoding == 0x0b06, red = encoding == 0x0201;
-    const auto format = red ? AlbedoFormat{0, 1} : rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
-    const auto block = rgba || red ? 1u : 4u;
     const auto mips = file.u64(info + 0x70);
     file.bytes(mips, uint64_t{levels} * 8);
     const auto start = file.u64(mips);
     const auto tiled = texture_payload(texture);
     const auto bw = (width + block - 1) / block, bh = (height + block - 1) / block;
     const auto gob_height = nx::nvn::mip_block_height_gobs(bh, 1u << block_height);
-    const auto base_size = nx::nvn::block_linear_size(bw, bh, 1, format.bytes, gob_height, 1);
+    const auto base_size = nx::nvn::block_linear_size(bw, bh, 1, block_bytes, gob_height, 1);
     if (base_size > tiled.size()) throw std::invalid_argument("truncated BNTX color data");
     auto previous = start;
     for (uint64_t i = 1; i < levels; ++i) {
@@ -364,9 +363,21 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
             throw std::invalid_argument("invalid BNTX mip offsets");
         previous = offset;
     }
-    std::vector<uint8_t> linear(uint64_t{bw} * bh * format.bytes);
-    nx::nvn::deswizzle_block_linear(tiled.data(), linear.data(), bw, bh, 1, format.bytes, gob_height, 1);
+    std::vector<uint8_t> linear(uint64_t{bw} * bh * block_bytes);
+    nx::nvn::deswizzle_block_linear(tiled.data(), linear.data(), bw, bh, 1, block_bytes, gob_height, 1);
+    return {width, height, std::move(linear)};
+}
+
+Texture decode_color(const TextureRecord& texture, bool mask) {
+    const auto& [file, info, name] = texture;
+    const auto encoding = file.u32(info + 0x1c);
+    if (mask && (file.u16(info + 0x18) != 1 || (encoding != 0x1d01 && encoding != 0x0b06)))
+        throw std::invalid_argument("unsupported BNTX opacity layout " + std::string(name));
+    const bool rgba = encoding == 0x0b06, red = encoding == 0x0201;
+    const auto format = red ? AlbedoFormat{0, 1} : rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
+    auto [width, height, linear] = untile_base_level(texture, rgba || red ? 1u : 4u, format.bytes);
     if (rgba) return Texture{width, height, std::move(linear)};
+    const size_t pixels = size_t{width} * height;
     Texture result{width, height, std::vector<uint8_t>(pixels * 4)};
     if (red) {
         for (size_t i = 0; i < pixels; ++i) {
@@ -403,6 +414,14 @@ std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
     result.srgb = true;
     for (size_t i = 3; i < result.rgba.size(); i += 4) result.rgba[i] = 255;
     return result;
+}
+
+std::optional<Texture> decode_surface_normal(const TextureRecord& source) {
+    if (source.file.u32(source.info + 0x1c) != 0x1e02 || source.file.u32(source.info + 0x58) != 0x01000302 ||
+        source.file.u16(source.info + 0x18) != 1)
+        return std::nullopt;
+    auto [width, height, blocks] = untile_base_level(source, 4, 16);
+    return Texture{.width = width, .height = height, .rgba = std::move(blocks), .bc5_signed = true};
 }
 
 Texture apply_road_gradient(Texture mix, const Texture& gradient) {
@@ -727,6 +746,7 @@ enum class VertexFormat : uint16_t {
     float3 = 0x0518, half4 = 0x0515, half2 = 0x0512, float2 = 0x0517,
     unorm8x2 = 0x0109, snorm8x2 = 0x0209, unorm16x2 = 0x0112, snorm16x2 = 0x0212,
     uint8 = 0x0302, uint8x2 = 0x0309, uint8x4 = 0x030b, unorm8x4 = 0x010b,
+    snorm10x3 = 0x020e, snorm8x4 = 0x020b,
 };
 
 uint32_t vertex_width(VertexFormat format) {
@@ -738,7 +758,9 @@ uint32_t vertex_width(VertexFormat format) {
         case VertexFormat::unorm16x2:
         case VertexFormat::snorm16x2:
         case VertexFormat::uint8x4:
-        case VertexFormat::unorm8x4: return 4;
+        case VertexFormat::unorm8x4:
+        case VertexFormat::snorm10x3:
+        case VertexFormat::snorm8x4: return 4;
         case VertexFormat::unorm8x2:
         case VertexFormat::snorm8x2:
         case VertexFormat::uint8x2: return 2;
@@ -765,7 +787,12 @@ float component(const BinaryView& file, VertexFormat format, uint64_t offset, ui
         case VertexFormat::unorm8x2: return file.u8(offset + channel) / 255.0f;
         case VertexFormat::unorm16x2: return file.u16(offset + 2 * channel) / 65535.0f;
         case VertexFormat::snorm8x2:
+        case VertexFormat::snorm8x4:
             return std::max(-1.0f, std::bit_cast<int8_t>(file.u8(offset + channel)) / 127.0f);
+        case VertexFormat::snorm10x3: {
+            const auto bits = static_cast<int32_t>((file.u32(offset) >> (10 * channel)) & 1023u);
+            return std::max(-1.0f, ((bits ^ 512) - 512) / 511.0f);
+        }
         case VertexFormat::snorm16x2:
             return std::max(-1.0f, std::bit_cast<int16_t>(file.u16(offset + 2 * channel)) / 32767.0f);
         default: break;
@@ -801,7 +828,7 @@ struct ModelSection {
 };
 
 struct SurfaceEmissionSource {
-    std::string_view name;
+    std::string_view name, normal;
     SurfaceEmission material;
 };
 
@@ -1227,8 +1254,10 @@ public:
         std::vector<std::optional<ModelSection>> sections;
         sections.reserve(count);
         for (uint64_t i = 0; i < count; ++i) {
-            if (!mask || (i < 32 && (mask & (1u << i))))
-                sections.push_back(section(model, shapes + i * 96, animated, SectionUse::standard, {}, embedded_alpha));
+            if (mask && (i >= 32 || !(mask & (1u << i)))) continue;
+            auto part = section(model, shapes + i * 96, animated, SectionUse::standard, {}, embedded_alpha);
+            if (part) part->ordinal = static_cast<uint32_t>(i);
+            sections.push_back(std::move(part));
         }
         return sections;
     }
@@ -1260,20 +1289,23 @@ public:
         return result;
     }
 
-    std::optional<SurfaceEmissionSource> surface_emission(uint64_t model, const ModelSection& part) const {
+    std::optional<SurfaceEmissionSource> surface_emission(uint64_t model, const ModelSection& part,
+                                                         bool furniture = false) const {
         if (part.alpha_blend || part.alpha_cutoff) return std::nullopt;
         const auto material = material_record(model, part.shape);
         if (!material) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         if (file_.name(file_.u64(assignment)) != "Park_UBER") return std::nullopt;
         const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
+        const auto option = [&](std::string_view name) { return shader_entry(choices, keys, name); };
+        if (option("material_emission_color") != (furniture ? "200" : "3") ||
+            option("enable_emission_edge") != (furniture ? "1" : "0")) return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> options[]{
-            {"material_emission_color", "3"}, {"enable_emission", "1"}, {"enable_emission_albed", "0"},
-            {"enable_emission_edge", "0"}, {"emission_texcoord", "0"}, {"tex_coord0_uv", "0"},
+            {"enable_emission", "1"}, {"enable_emission_albed", "0"}, {"emission_texcoord", "0"}, {"tex_coord0_uv", "0"},
             {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
         };
-        if (!std::ranges::all_of(options, [&](const auto& option) {
-                return shader_entry(choices, keys, option.first) == option.second;
+        if (!std::ranges::all_of(options, [&](const auto& entry) {
+                return option(entry.first) == entry.second;
             })) return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> state[]{
             {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_blend_mode", "none"},
@@ -1283,8 +1315,8 @@ public:
         if (!std::ranges::all_of(state, [&](const auto& entry) {
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
-        const auto image = sampler_texture(*material, assignment, "_e0");
-        const auto fog_ignore = shader_entry(choices, keys, "enable_emission_fog_ignore");
+        const auto image = sampler_texture(*material, assignment, "_e0", furniture);
+        const auto fog_ignore = option("enable_emission_fog_ignore");
         if (image.empty() || (fog_ignore != "0" && fog_ignore != "1")) return std::nullopt;
         const auto offset = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
         const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
@@ -1292,7 +1324,56 @@ public:
         const auto uv = axis_aligned_texture_transform(srt);
         const auto intensity = file_.f32(material_parameter(*material, "material_emission_intensity", 12, 4));
         if (!uv || !std::isfinite(intensity) || intensity < 0) return std::nullopt;
-        return SurfaceEmissionSource{image, {0, *uv, intensity, fog_ignore == "1", part.ordinal}};
+        SurfaceEmissionSource source{image, {}, {0, *uv, intensity, fog_ignore == "1", part.ordinal}};
+        if (!furniture) return source;
+
+        // The stock furniture program emits TEV0's RGB texture times const_color4.a,
+        // with a view-angle attenuation from the UV0 tangent-space normal.
+        constexpr std::pair<std::string_view, std::string_view> edge_options[]{
+            {"material_diffuse_color", "0"}, {"albed_texcoord", "0"},
+            {"material_select_normal", "1"}, {"enable_normal_map", "1"}, {"normal_texcoord", "0"},
+            {"enable_normal_both", "0"}, {"enable_normal_map2", "0"}, {"enable_normal_scale", "0"},
+            {"enable_normal_scale_mask", "0"}, {"enable_materialblend_normal", "0"},
+            {"enable_tev0_color", "1"}, {"enable_tev0_texture", "0"}, {"tev_tev0_output", "200"},
+            {"tev_tev0_post_effect", "0"}, {"tev_tev0_mode", "0"}, {"tev_tev0_calc_mode", "7"},
+            {"tev_tev0_color_a", "104"}, {"tev_tev0_color_a_channel", "6"},
+            {"tev_tev0_color_b", "3"}, {"tev_tev0_color_b_channel", "0"},
+            {"tev_tev0_color_c", "500"}, {"tev_tev0_color_d", "500"},
+            {"enable_tev1_color", "0"}, {"enable_tev1_texture", "0"}, {"enable_tev2_color", "0"},
+            {"enable_tev2_texture", "0"}, {"enable_tev3_color", "0"}, {"enable_tev3_texture", "0"},
+            {"enable_tev4_color", "1"}, {"enable_tev4_texture", "0"}, {"tev_tev4_output", "201"},
+            {"enable_tev5_color", "0"}, {"enable_tev5_texture", "0"}, {"enable_tev6_color", "0"},
+            {"enable_tev6_texture", "0"}, {"enable_tev7_color", "0"}, {"enable_tev7_texture", "0"},
+        };
+        if (file_.name(file_.u64(assignment + 8)) != "park_uber" || fog_ignore != "0" ||
+            render_string(*material, "gsys_render_state_display_face") != "front" ||
+            sampler_texture(*material, assignment, "_a0") != part.color ||
+            !std::ranges::all_of(edge_options, [&](const auto& entry) {
+                return option(entry.first) == entry.second;
+            })) return std::nullopt;
+        source.normal = sampler_texture(*material, assignment, "_n0", true);
+        if (source.normal.empty()) return std::nullopt;
+        const auto color = material_parameter(*material, "const_color4", 15, 16);
+        const auto weight = file_.f32(color + 12);
+        const auto sharpness = file_.f32(material_parameter(*material, "emission_edge_gradation_sharpness", 12, 4));
+        const auto edge_intensity = file_.f32(material_parameter(*material, "emission_edge_intensity", 12, 4));
+        if (!(weight >= 0 && weight <= 1) || !std::isfinite(sharpness) || sharpness <= 0 ||
+            !std::isfinite(edge_intensity) || edge_intensity < 0) return std::nullopt;
+        source.material.intensity *= weight;
+        source.material.edge = SurfaceEmissionEdge{0, sharpness, edge_intensity};
+        return source;
+    }
+
+    void attach_surface_basis(Mesh& mesh, uint64_t shape) const {
+        const auto vertex = file_.u64(shape + 16);
+        const auto normals = vertex_stream(vertex, "_n0"), tangents = vertex_stream(vertex, "_t0");
+        if (normals.format != VertexFormat::snorm10x3 || tangents.format != VertexFormat::snorm8x4 ||
+            normals.count != mesh.positions.size() || tangents.count != mesh.positions.size())
+            throw std::invalid_argument("unsupported BFRES surface basis");
+        auto surface_normals = attributes<3>(normals);
+        auto surface_tangents = attributes<4>(tangents);
+        mesh.surface_normals = std::move(surface_normals);
+        mesh.surface_tangents = std::move(surface_tangents);
     }
 
     std::string_view sign_albedo(uint64_t model, uint32_t ordinal) const {
@@ -1558,7 +1639,8 @@ private:
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
     }
 
-    std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role) const {
+    std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
+                                     bool require_repeat = false) const {
         const auto alias = shader_alias(assignment, role);
         const auto dictionary = file_.u64(material + 72);
         if (alias.empty() || !dictionary) return {};
@@ -1566,6 +1648,10 @@ private:
         if (file_.u32(dictionary + 4) != count) return {};
         const auto index = dictionary_index(dictionary, alias);
         if (!index) return {};
+        if (require_repeat) {
+            const auto samplers = file_.u64(material + 64);
+            if (!samplers || file_.u8(samplers + *index * 32) != 0 || file_.u8(samplers + *index * 32 + 1) != 0) return {};
+        }
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{count} * 8);
         return file_.name(file_.u64(textures + *index * 8));
@@ -1796,6 +1882,11 @@ private:
             format == VertexFormat::unorm16x2 || format == VertexFormat::snorm16x2;
         if (!(Channels == 3 ? position_format : uv_format))
             throw std::invalid_argument("BFRES vertex format does not match its semantic");
+        return attributes<Channels>(stream);
+    }
+
+    template <size_t Channels>
+    std::vector<std::array<float, Channels>> attributes(const VertexStream& stream) const {
         std::vector<std::array<float, Channels>> values(stream.count);
         auto offset = stream.offset;
         for (auto& value : values) {
@@ -3330,24 +3421,57 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto body_archive = select_variant(body, "ReBody", is_tool);
     const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool);
     bool used_body = false, used_fabric = false;
-    const auto resolve = [&](std::string_view name, bool mask) {
+    const auto texture_archive = [&](std::string_view name) -> const GameAssetArchive& {
         if (body_archive && name.starts_with("mReBody_")) {
             used_body = true;
-            return body_archive->texture(name, mask);
+            return *body_archive;
         }
         if (fabric_archive && name.starts_with("mReFabric_")) {
             used_fabric = true;
-            return fabric_archive->texture(name, mask);
+            return *fabric_archive;
         }
-        return texture(name, mask);
+        return *this;
+    };
+    const auto resolve = [&](std::string_view name, bool mask) {
+        return texture_archive(name).texture(name, mask);
     };
     std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
+    const auto attach_emission = [&](Mesh& mesh, const ModelSection& section) {
+        try {
+            auto source = file.surface_emission(record, section, true);
+            if (!source) return;
+            const auto& resource = texture_archive(section.color);
+            const auto key = std::tuple{std::string_view(resource.archive_->name), source->name, source->normal};
+            auto maps = surface_maps.find(key);
+            if (maps == surface_maps.end()) {
+                const auto* emission_source = resource.archive_->texture(source->name);
+                const auto* normal_source = resource.archive_->texture(source->normal);
+                if (!emission_source || !normal_source) return;
+                auto emission = decode_surface_emission(*emission_source);
+                auto normal = decode_surface_normal(*normal_source);
+                if (!emission || !normal) return;
+                file.attach_surface_basis(mesh, section.shape);
+                const auto index = static_cast<uint32_t>(result.scene.textures.size());
+                maps = surface_maps.emplace(key, std::pair{index, index + 1}).first;
+                result.scene.textures.push_back(std::move(*emission));
+                result.scene.textures.push_back(std::move(*normal));
+            } else {
+                file.attach_surface_basis(mesh, section.shape);
+            }
+            source->material.texture = maps->second.first;
+            source->material.edge->normal = maps->second.second;
+            mesh.surface_emission = source->material;
+        } catch (const std::invalid_argument&) {
+            // A missing or unsupported emission input keeps the original base surface.
+        }
+    };
     size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
         const auto [material, added] = materials.try_emplace(
-            std::tuple{section->color, section->opacity, section->tint}, static_cast<uint32_t>(materials.size()));
+            std::tuple{section->color, section->opacity, section->tint}, static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() ? std::nullopt : resolve(section->color, false);
             if (!color && !section->tint) return std::nullopt;
@@ -3379,6 +3503,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+        if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section);
         result.scene.meshes.push_back(std::move(mesh));
     }
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||

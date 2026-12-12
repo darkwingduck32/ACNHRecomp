@@ -43,6 +43,7 @@ public:
         if (!result.scene) return;
         uint32_t first = 0;
         try {
+            remove_unavailable_surface_normals(renderer, *result.scene);
             first = renderer.register_asset(*result.scene);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
@@ -189,6 +190,42 @@ public:
     }
 
 private:
+    static void remove_unavailable_surface_normals(const OffscreenRenderer& renderer, Scene& scene) {
+        const auto unavailable = [&](const Texture& texture) {
+            return texture.bc5_signed && !renderer.supports_streamed_signed_bc5(texture);
+        };
+        if (std::ranges::none_of(scene.textures, unavailable)) return;
+        std::vector<uint32_t> remap(scene.textures.size(), UINT32_MAX);
+        std::vector<Texture> available;
+        available.reserve(scene.textures.size());
+        for (size_t i = 0; i < scene.textures.size(); ++i) {
+            if (unavailable(scene.textures[i])) continue;
+            remap[i] = static_cast<uint32_t>(available.size());
+            available.push_back(std::move(scene.textures[i]));
+        }
+        for (auto& mesh : scene.meshes) {
+            if (mesh.texture) *mesh.texture = remap.at(*mesh.texture);
+            if (mesh.emissive) mesh.emissive->mask = remap.at(mesh.emissive->mask);
+            if (mesh.foliage) {
+                mesh.foliage->gray = remap.at(mesh.foliage->gray);
+                mesh.foliage->gradient = remap.at(mesh.foliage->gradient);
+                if (mesh.foliage->opacity) *mesh.foliage->opacity = remap.at(*mesh.foliage->opacity);
+            }
+            if (!mesh.surface_emission) continue;
+            auto& material = *mesh.surface_emission;
+            material.texture = remap.at(material.texture);
+            if (material.edge) {
+                material.edge->normal = remap.at(material.edge->normal);
+                if (material.edge->normal == UINT32_MAX) {
+                    material.edge.reset();
+                    mesh.surface_normals.clear();
+                    mesh.surface_tangents.clear();
+                }
+            }
+        }
+        scene.textures = std::move(available);
+    }
+
     enum class ViewRole : uint8_t { background, room_shell, resident, furnishing };
     enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, cheeks_slot,
                                   left_ear_slot, right_ear_slot, nose_slot, resident_slot_count };

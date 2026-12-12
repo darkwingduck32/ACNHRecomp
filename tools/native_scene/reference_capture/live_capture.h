@@ -1057,7 +1057,12 @@ struct FramePublication {
         std::vector<NativeSceneLiveInstance> instances;
         std::vector<uint32_t> palette_offsets;
         std::vector<NativeSceneLiveBone> bones;
-        const auto room = native_room_live::append(frame_id, view, instances, palette_offsets, bones);
+        std::vector<native_scene::SurfaceEmissionMotion> emission_motion;
+        std::vector<native_scene::SurfaceEmissionMotion>* motion = nullptr;
+#ifdef NX_COMPILED_NATIVE_PRESENT
+        if (native_presentation::enabled() || native_presentation::external_scene_requested()) motion = &emission_motion;
+#endif
+        const auto room = native_room_live::append(frame_id, view, instances, palette_offsets, bones, motion);
         if (!room.objects) throw std::runtime_error("the room model placements were unavailable at the scene pass");
         const auto room_instances = instances.size();
         const auto room_bones = bones.size();
@@ -1078,7 +1083,8 @@ struct FramePublication {
         std::vector<float> foliage;
         const auto player_instances = instances.size() - room_instances;
         const auto status = channel().publish(frame_id, width, height, camera, instances, {}, palette_offsets, bones,
-                                              {}, sprites, foliage, native_player_live::actor_catalog_sha256, {});
+                                              {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
+                                              std::move(emission_motion));
         published = status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);

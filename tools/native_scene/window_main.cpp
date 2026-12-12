@@ -234,7 +234,7 @@ std::optional<SurfaceSpec> Presenter::query_surface(VkPhysicalDevice physical) c
     return std::nullopt;
 }
 
-void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool bc_compression) {
+void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool requires_bc5) {
     std::vector<const char*> instance_extensions{VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
     constexpr std::array surface_maintenance{VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME,
                                             VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME};
@@ -285,15 +285,14 @@ void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool bc_compre
     check(vkEnumeratePhysicalDevices(instance, &count, devices.data()), "physical devices");
     for (auto physical : devices) {
         VkPhysicalDeviceFeatures features{};
-        if (bc_compression) {
-            VkPhysicalDeviceFeatures supported{};
-            vkGetPhysicalDeviceFeatures(physical, &supported);
-            VkFormatProperties normal{};
-            vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_BC5_SNORM_BLOCK, &normal);
-            if (!supported.textureCompressionBC ||
-                !(normal.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) continue;
-            features.textureCompressionBC = VK_TRUE;
-        }
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physical, &supported);
+        VkFormatProperties normal{};
+        vkGetPhysicalDeviceFormatProperties(physical, VK_FORMAT_BC5_SNORM_BLOCK, &normal);
+        const bool bc5 = supported.textureCompressionBC &&
+                         (normal.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+        if (requires_bc5 && !bc5) continue;
+        features.textureCompressionBC = bc5;
         VkFormatProperties source{};
         vkGetPhysicalDeviceFormatProperties(physical, scene_format, &source);
         if (!(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !query_surface(physical))
@@ -344,7 +343,7 @@ void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool bc_compre
             const auto status = vkCreateDevice(physical, &info, nullptr, &device);
             if (status == VK_ERROR_EXTENSION_NOT_PRESENT) break;
             check(status, "vkCreateDevice");
-            context = {physical, device, {}, i, bc_compression};
+            context = {physical, device, {}, i, bc5};
             track_present = maintenance.swapchainMaintenance1;
             vkGetDeviceQueue(device, i, 0, &context.queue);
             if (source.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)

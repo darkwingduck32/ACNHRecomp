@@ -73,6 +73,7 @@ public:
     OffscreenRenderer& operator=(const OffscreenRenderer&) = delete;
 
     std::string_view device_name() const noexcept;
+    bool supports_streamed_signed_bc5(const Texture& texture) const;
     // Append decoded meshes and textures without changing prior mesh or texture IDs.
     // Call on the render thread after the bootstrap's texture layout exists.
     std::uint32_t register_asset(const Scene& asset);

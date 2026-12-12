@@ -66,6 +66,77 @@ void check_surface_emission(const std::filesystem::path& romfs) {
         throw std::runtime_error("RGB emission lost the skinned plane materials or their opaque silhouettes");
 }
 
+void check_furniture_emission(const std::filesystem::path& romfs) {
+    struct Fixture {
+        std::string_view model, remake;
+        uint64_t albedo_fingerprint, normal_fingerprint;
+        size_t meshes, vertices;
+        float intensity, edge_sharpness;
+        std::array<int, 3> normal;
+        std::array<int, 4> tangent;
+        std::array<uint32_t, 2> sample_position;
+        std::array<uint8_t, 4> sample;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrIllumiPresent", "FtrIllumiPresentReBody0", 0x78926e3255a360d3ull, 0xeadac779122056bdull,
+         1, 344, 12, 1.5f, {206, 468, 9}, {64, -26, -107, -127}, {295, 91}, {74, 12, 16, 255}},
+        {"FtrIllumiPresent", "FtrIllumiPresentReBody3", 0xe29658fab83c4a67ull, 0xf7ffa71d1f160647ull,
+         1, 344, 12, 1.5f, {206, 468, 9}, {64, -26, -107, -127}, {49, 14}, {0, 32, 99, 255}},
+        {"FtrStreetlamp", "FtrStreetlampReBody1", 0x2ec06a4dd7c9e31eull, 0x33ea84d0d59f63acull,
+         3, 856, 14, 5.0f, {225, 244, -389}, {-114, 30, -47, 127}, {18, 84}, {57, 40, 24, 255}},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto selected = std::string(fixture.remake);
+        const auto decoded = archive.furniture(fixture.model, 2, {{}, fixture.albedo_fingerprint}, {});
+        if (!decoded || decoded->variants[0] != fixture.remake || decoded->scene.meshes.size() != fixture.meshes)
+            throw std::runtime_error("Could not select the original lamp remake " + selected);
+        const auto& scene = decoded->scene;
+        const auto& mesh = scene.meshes.front();
+        const auto& emission = mesh.surface_emission;
+        if (!emission || !emission->edge || emission->shape != 0 || !mesh.texture ||
+            mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count || mesh.positions.size() != fixture.vertices ||
+            emission->texture >= scene.textures.size() || emission->edge->normal >= scene.textures.size() ||
+            emission->texture == *mesh.texture || emission->edge->normal == *mesh.texture ||
+            emission->texture == emission->edge->normal)
+            throw std::runtime_error("Lamp emission changed the opaque base for " + selected);
+        if (emission->intensity != fixture.intensity || emission->edge->sharpness != fixture.edge_sharpness ||
+            emission->edge->intensity != 1.f || emission->fog_ignore ||
+            emission->uv_transform != std::array{1.f, 1.f, 0.f, 0.f})
+            throw std::runtime_error("Lamp emission lost the authored material constants for " + selected);
+        const std::array normal{fixture.normal[0] / 511.f, fixture.normal[1] / 511.f, fixture.normal[2] / 511.f};
+        const std::array tangent{fixture.tangent[0] / 127.f, fixture.tangent[1] / 127.f,
+                                 fixture.tangent[2] / 127.f, fixture.tangent[3] / 127.f};
+        if (mesh.surface_normals.size() != fixture.vertices || mesh.surface_tangents.size() != fixture.vertices ||
+            mesh.surface_normals.front() != normal || mesh.surface_tangents.front() != tangent)
+            throw std::runtime_error("Lamp emission lost the authored tangent basis for " + selected);
+
+        const auto& color = scene.textures[emission->texture];
+        const auto [x, y] = fixture.sample_position;
+        if (!color.srgb || color.bc5_signed || color.width != 384 || color.height != 384 ||
+            color.rgba.size() != native_scene::texture_payload_bytes(color) ||
+            !std::ranges::equal(fixture.sample, std::span(color.rgba).subspan(4 * (size_t{y} * color.width + x), 4)))
+            throw std::runtime_error("Lamp emission lost the original remake's RGB texels for " + selected);
+
+        const auto& normal_map = scene.textures[emission->edge->normal];
+        uint64_t normal_fingerprint = 14695981039346656037ull;
+        for (const auto byte : normal_map.rgba) normal_fingerprint = (normal_fingerprint ^ byte) * 1099511628211ull;
+        if (!normal_map.bc5_signed || normal_map.srgb || normal_map.width != 384 || normal_map.height != 384 ||
+            normal_map.rgba.size() != native_scene::texture_payload_bytes(normal_map) ||
+            normal_fingerprint != fixture.normal_fingerprint)
+            throw std::runtime_error("Lamp emission lost the original signed normal blocks for " + selected);
+
+        for (const auto& sibling : std::span(scene.meshes).subspan(1)) {
+            if (sibling.surface_emission || !sibling.surface_normals.empty() || !sibling.surface_tangents.empty() ||
+                !sibling.texture || *sibling.texture >= scene.textures.size() ||
+                *sibling.texture == emission->texture || *sibling.texture == emission->edge->normal)
+                throw std::runtime_error("Lamp emission leaked into an unrelated surface for " + selected);
+        }
+        if (fixture.meshes > 1 && std::ranges::count_if(scene.meshes, &native_scene::Mesh::alpha_blend) != 1)
+            throw std::runtime_error("Streetlamp lost its separate glass pass for " + selected);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -124,6 +195,7 @@ int main(int argc, char** argv) {
     if (argc == 2) {
         try {
             check_surface_emission(argv[1]);
+            check_furniture_emission(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

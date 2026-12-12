@@ -818,6 +818,19 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     if (!std::ranges::equal(fire_pixel(0, 65), fire_pixel(128, 65)) ||
         !std::ranges::equal(fire_pixel(387, 129), fire_pixel(131, 129)))
         throw std::runtime_error("Fireplace lost its wrapped texture borders");
+    struct EmberFixture { std::string_view model, variant; float intensity; };
+    for (const auto& fixture : {EmberFixture{"FtrFireplace", "FtrFireplaceReBody0", 2.f},
+                                EmberFixture{"FtrCampfire", {}, 3.5f}}) {
+        const native_scene::GameAssetArchive body(romfs, fixture.model);
+        const auto asset = body.furniture(fixture.model, 1, {fixture.variant}, {});
+        if (!asset || asset->scene.meshes.size() != 1 || !asset->scene.meshes.front().surface_emission)
+            throw std::runtime_error("Missing authored ember surface for " + std::string(fixture.model));
+        const auto& embers = *asset->scene.meshes.front().surface_emission;
+        const auto& ember_map = asset->scene.textures.at(embers.texture);
+        if (embers.intensity != fixture.intensity || embers.edge ||
+            ember_map.width != 768 || ember_map.height != 768 || !ember_map.srgb)
+            throw std::runtime_error("Missing original ember RGB map or intensity for " + std::string(fixture.model));
+    }
     const auto confetti = reactions.decode("Mnp_Confetti", 0, 0);
     const auto& paper = confetti.meshes.at(0);
     const auto& cutout = confetti.textures.at(paper.texture.value());

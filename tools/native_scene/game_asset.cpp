@@ -2163,7 +2163,7 @@ public:
             render_string(*material, "gsys_render_state_display_face") != "front" ||
             sampler_texture(*material, assignment, "_a0") != part.color) return std::nullopt;
         if (!edge) {
-            // The festive bulbs multiply the authored RGB map by const_color0.a.
+            // This TEV program multiplies the authored RGB map by const_color0.a.
             constexpr std::pair<std::string_view, std::string_view> rgb_options[]{
                 {"material_diffuse_color", "0"}, {"albed_texcoord", "0"},
                 {"enable_tev0_color", "1"}, {"enable_tev0_texture", "0"}, {"tev_tev0_output", "3"},
@@ -2177,7 +2177,8 @@ public:
                 {"enable_tev5_color", "0"}, {"enable_tev5_texture", "0"}, {"enable_tev6_color", "0"},
                 {"enable_tev6_texture", "0"}, {"enable_tev7_color", "0"}, {"enable_tev7_texture", "0"},
             };
-            if (part.material != "mLight" || !matches(rgb_options)) return std::nullopt;
+            if ((part.material != "mLight" && part.material != "mBody" && part.material != "mReBody") ||
+                !matches(rgb_options)) return std::nullopt;
             const auto color = material_parameter(*material, "const_color0", 15, 16);
             const auto weight = file_.f32(color + 12);
             if (!(weight >= 0 && weight <= 1)) return std::nullopt;

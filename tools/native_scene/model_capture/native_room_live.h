@@ -343,6 +343,7 @@ inline bool emission_color_option(U material, std::string_view expected) {
 struct FurnitureEmissionSection {
     uint16_t shape, slot;
     EmissionAlpha alpha;
+    std::string_view material;
 };
 
 inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resource, U materials, uint16_t material_count) {
@@ -355,13 +356,16 @@ inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resou
         uint32_t magic{};
         if (!read(material, materials + 0x80 * slot) || !material || !read(magic, material) || magic != 0x54414d46 ||
             !read(label, material + 8)) continue;
-        const bool edge = material_name(label, "mReBody");
-        if ((!edge && !material_name(label, "mLight")) || !emission_color_option(material, edge ? "200" : "3")) continue;
+        constexpr std::array<std::string_view, 3> rgb_materials{"mLight", "mBody", "mReBody"};
+        const auto name = std::ranges::find_if(rgb_materials, [&](auto candidate) { return material_name(label, candidate); });
+        if (name == rgb_materials.end()) continue;
+        const bool edge = *name == "mReBody" && emission_color_option(material, "200");
+        if (!edge && !emission_color_option(material, "3")) continue;
         for (uint16_t shape = 0; shape < shape_count; ++shape) {
             const U record = shapes + 96 * shape;
             uint16_t binding{};
             if (!read(magic, record) || magic != 0x50485346 || !read(binding, record + 82) || binding != slot) continue;
-            result.push_back({shape, slot, edge ? EmissionAlpha::color4 : EmissionAlpha::color0});
+            result.push_back({shape, slot, edge ? EmissionAlpha::color4 : EmissionAlpha::color0, *name});
         }
     }
     std::ranges::sort(result, {}, &FurnitureEmissionSection::shape);
@@ -394,8 +398,8 @@ inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_
     std::vector<native_scene::SurfaceEmissionMotion> result;
     for (const auto& section : sections) {
         if (section.slot >= count) continue;
-        const auto name = section.alpha == EmissionAlpha::color4 ? "mReBody" : "mLight";
-        if (const auto motion = read_surface_emission_motion(materials + 0x80 * section.slot, section.shape, name, section.alpha))
+        if (const auto motion = read_surface_emission_motion(materials + 0x80 * section.slot, section.shape,
+                                                              section.material, section.alpha))
             result.push_back(*motion);
     }
     return result;

@@ -2811,9 +2811,10 @@ private:
         const bool bulletin_bird = use == SectionUse::field && bulletin_bird_model(model_name);
         const bool christmas_ribbon = use == SectionUse::field && model_name == "EvtobjChristmasGarland" &&
                                       material_name == "mEvtobjChristmasKazari";
+        const bool snowball = use == SectionUse::field && snowball_field_model(model_name);
         const bool enclosure = use == SectionUse::aquarium || use == SectionUse::insect_cage;
         const bool front_only = authored_front && (mode == "mask" ||
-            (mode == "opaque" && (bulletin_bird || enclosure || christmas_ribbon ||
+            (mode == "opaque" && (bulletin_bird || enclosure || christmas_ribbon || snowball ||
              (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
@@ -5762,7 +5763,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     }
     const bool construction = construction_model(model);
     const bool use_material_wave_setting = construction || hall_decoration_assembly(model) || bulletin_bird_model(model) ||
-                                           wild_insect_model(model) || seasonal_collectible_model(model);
+                                           wild_insect_model(model) || seasonal_collectible_model(model) || snowball_field_model(model);
     const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
         sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask,
         construction && shape_mask);

@@ -696,6 +696,25 @@ void check_feather_palette(const std::filesystem::path& romfs) {
     }
 }
 
+void check_snowballs(const std::filesystem::path& romfs) {
+    struct Fixture { std::string_view name; size_t vertices, indices; };
+    constexpr Fixture fixtures[]{
+        {"SnowBall", 481, 2304}, {"SnowBallFaceC", 584, 2826}, {"SnowBall1Day", 626, 3360},
+        {"SnowBall2Day", 678, 3450}, {"SnowBall3Day", 685, 3348},
+    };
+    for (const auto& [name, vertices, indices] : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, name);
+        const auto result = archive.field_model(name, 1, {}, {}, 1);
+        if (!result || result->scene.meshes.size() != 1 || !result->bindings.empty())
+            throw std::runtime_error("Missing live snowball model " + std::string(name));
+        const auto& mesh = result->scene.meshes.front();
+        if (mesh.positions.size() != vertices || mesh.indices.size() != indices || !mesh.texture ||
+            !mesh.skin.empty() || mesh.alpha_blend || mesh.alpha_cutoff != 0.f ||
+            !mesh.front_faces_only || !mesh.rigid_wave)
+            throw std::runtime_error("Snowball lost its authored geometry, facing or drum setting " + std::string(name));
+    }
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -1666,6 +1685,7 @@ int main(int argc, char** argv) {
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
             check_seasonal_collectibles(argv[1]);
+            check_snowballs(argv[1]);
             check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);
             check_shoreline_seabed(argv[1]);

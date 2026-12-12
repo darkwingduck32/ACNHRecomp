@@ -46,6 +46,11 @@ inline constexpr bool seasonal_collectible_model(std::string_view name) {
            name == "InsectSnowCrystal" || name == "InsectSnowCrystalLarge";
 }
 
+inline constexpr bool snowball_field_model(std::string_view name) {
+    return name == "SnowBall" || name == "SnowBallFaceC" || name == "SnowBall1Day" ||
+           name == "SnowBall2Day" || name == "SnowBall3Day";
+}
+
 inline constexpr bool swimming_fish_model(std::string_view name) {
     constexpr std::string_view prefix = "FishShadow";
     if (!name.starts_with(prefix)) return false;
@@ -63,7 +68,7 @@ inline constexpr bool diving_creature_model(std::string_view name) {
 
 inline constexpr bool field_model_visibility(std::string_view name) {
     return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name) || swimming_fish_model(name) ||
-           diving_creature_model(name) || seasonal_collectible_model(name);
+           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name);
 }
 
 inline constexpr bool construction_model(std::string_view name) {

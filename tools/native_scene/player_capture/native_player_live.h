@@ -239,6 +239,7 @@ inline bool copy_pose(Pose& dst, const Owner& owner, U model, const PartSpec& sp
 struct FramePoses {
     U frame = UINT64_MAX;
     uint32_t observed = 0;
+    uint32_t reevaluated = 0;
     uint32_t conflicting = 0;
     std::array<Pose, part_count> parts{};
 };
@@ -259,7 +260,11 @@ inline void observe(U frame, uint32_t part, const Owner& owner, U model, U base)
     }
     const uint32_t mask = 1u << part;
     if (slot.observed & mask) {
-        if (slot.parts[part] != fresh) slot.conflicting |= mask;
+        const auto& previous = slot.parts[part];
+        if (previous.owner != fresh.owner || previous.model != fresh.model)
+            slot.conflicting |= mask;
+        else if (previous != fresh)
+            slot.reevaluated |= mask;
         return;
     }
     slot.parts[part] = fresh;
@@ -993,7 +998,7 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
     std::array<NativeSceneLiveBone, palette_count> palette{};
     size_t count = 0, next = 0;
     for (uint32_t i = 0; i < part_count; ++i) {
-        const auto& pose = copied.parts[i];
+        auto& pose = copied.parts[i];
         const auto& spec = actor_parts[i];
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
         if (std::ranges::any_of(equipped_slots, [&](const auto& slot) {
@@ -1003,8 +1008,11 @@ inline bool append(U frame_id, U base, uint32_t first_actor_mesh,
         const auto owner = owner_for(base, spec);
         const U model = owner.assembly ? select_model(owner.assembly, spec.name) : 0;
         const uint32_t mask = 1u << i;
+        // Catch presentations can evaluate the same owned model twice. Read its
+        // final palette at publication when both evaluations belong to this model.
         const bool current = (copied.observed & mask) && !(copied.conflicting & mask) &&
-                             owner == pose.owner && model == pose.model;
+                             owner == pose.owner && model == pose.model &&
+                             (!(copied.reevaluated & mask) || copy_pose(pose, owner, model, spec));
         // Equipment changes can replace a catalogued part while the body stays live.
         if (spec.slot && !model) continue;
         if (spec.slot == held_tool_slot && !current) continue;

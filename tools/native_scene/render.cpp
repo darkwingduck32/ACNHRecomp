@@ -2521,6 +2521,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = active_soft_depth->near_surface ? 11u : 10u;
             } else if (active_soft_depth->near_surface) {
                 parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
+                parameters.effect_control = active_soft_depth->surface_cutoff;
             } else if (active_soft_depth->fireplace) {
                 parameters.color_mode = 6u;
             } else if (active_soft_depth->chimney_smoke) {
@@ -3138,6 +3139,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
+                               (!std::isfinite(mesh.soft_depth->surface_cutoff) || mesh.soft_depth->surface_cutoff < 0.f ||
+                                (mesh.soft_depth->surface_cutoff > 0.f &&
+                                 (!mesh.soft_depth->near_surface || !mesh.soft_depth->optical_density))) ||
                                (mesh.soft_depth->normal_billboard_shadow &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface ||
                                  mesh.soft_depth->hdr_optical_density ||

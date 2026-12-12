@@ -1099,6 +1099,14 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     if (!bubble_mesh.alpha_blend || !bubble_mesh.soft_depth || !bubble_mesh.soft_depth->optical_density ||
         bubble_mesh.soft_depth->fade_range != 1.f || bubble_mask.width != 32 || bubble_mask.height != 32)
         throw std::runtime_error("Absent-Minded lost its original bubble outline or soft depth");
+    const auto cheek_scene = reactions.decode("Mnp_Angry", 0, 0);
+    const auto& cheek = cheek_scene.meshes.at(0);
+    const auto& cheek_mask = cheek_scene.textures.at(cheek.texture.value());
+    if (cheek.positions.size() != 22 || cheek.indices.size() != 60 || !cheek.alpha_blend ||
+        cheek.positions.front() != std::array{1.f, -.5493972897529602f, -.5860500335693359f} ||
+        !cheek.soft_depth || !cheek.soft_depth->near_surface || !cheek.soft_depth->optical_density ||
+        cheek.soft_depth->surface_cutoff != 7.f || cheek_mask.width != 128 || cheek_mask.height != 64)
+        throw std::runtime_error("Outraged lost its authored curved cheek surface or depth bounds");
     for (const auto name : {"Mnp_AngrySmokeHigh", "Mnp_AngrySmokeLow"}) {
         const auto starter = reactions.decode(name, 0, 0);
         if (starter.textures.at(starter.meshes.at(0).texture.value()).width != 256)

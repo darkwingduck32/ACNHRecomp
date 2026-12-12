@@ -30,7 +30,10 @@ enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
 enum class FishingParticle { ring, splash, droplet };
-enum class AngryLayer { steam_start, steam };
+enum class AngryLayer { cheek, steam_start, steam };
+
+inline constexpr uint64_t angry_cheek_model = 0xc0f4a849;
+inline constexpr uint32_t angry_cheek_model_index = 4;
 
 inline constexpr uint32_t scare_aura_phases = 7, scare_stroke_phases = 8;
 inline constexpr uint32_t scare_aura_mirrors = 4, scare_aura_materials = scare_aura_phases * scare_aura_mirrors;
@@ -186,6 +189,13 @@ inline constexpr Emitter thought_ring(uint32_t program) {
                 .sampling = 0, .opacity_mask = true, .damped_motion = true, .depth_offset = 4.f}};
 }
 
+inline constexpr Emitter angry_cheek{
+    .material = 0, .primitive = no_binding, .primary = 0xf5ef3fbb, .secondary = no_binding,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x46b, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 64,
+        .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed,
+        .opacity_mask = true, .depth_offset = 1.5f, .angry = AngryLayer::cheek}};
+
 inline constexpr Emitter angry_steam_start{
     .material = 0, .primitive = no_binding, .primary = 0xdf148548, .secondary = 0x321eb708,
     .authored_billboard = AuthoredBillboard{
@@ -337,6 +347,7 @@ inline constexpr std::array effects{
         thought_cloud(0, false), thought_ring(0x30b), thought_ring(0x30b),
         thought_cloud(thought_cloud_phases, true), thought_ring(0x30c), thought_ring(0x30c),
     }}},
+    Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{
         angry_steam_start, angry_steam(0x31c, 3), angry_steam_start, angry_steam(0x31e, 3),
     }}},

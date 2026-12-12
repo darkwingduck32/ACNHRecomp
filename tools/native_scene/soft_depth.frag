@@ -85,6 +85,8 @@ float intersection_fade() {
         // Reciprocal clip W is interpolated for the particle and recovered from the opaque depth.
         distance_behind = 1.0 / back_w - 1.0 / gl_FragCoord.w;
     }
+    if (material.color_mode == 7u && material.effect_control > 0.0)
+        return distance_behind < material.effect_control ? clamp(distance_behind / material.fade_range, 0.0, 1.0) : 0.0;
     if (near_surface)
         return abs(distance_behind) < material.fade_range ? 1.0 : 0.0;
     float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;

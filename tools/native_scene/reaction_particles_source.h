@@ -204,6 +204,8 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
     const float color_duration = nx::ld<float>(resource + 0x80);
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
+        (profile.angry == AngryLayer::cheek &&
+         nx::ld<uint64_t>(resource + 0x910) != native_scene::reaction_particles::angry_cheek_model) ||
         (flags & pattern_modes) != pattern ||
         (random_tile && !(nx::ld<uint32_t>(resource + 0x54) & 1u)) ||
         nx::ld<uint32_t>(resource + 0x60) != profile.color_keys ||
@@ -318,9 +320,10 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
 
 struct BillboardFrame {
     float age, alpha;
-    std::array<float, 2> scale;
+    Vector scale;
     Vector rgb;
     float subframe{};
+    std::optional<std::array<Attribute, 3>> projection_axes;
 };
 
 inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
@@ -359,9 +362,25 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
             !std::ranges::all_of(std::span(dynamic[1]).first<3>(), [](float v) { return v == 1.f; }))
             return std::nullopt;
     }
+    const float scale_z = dynamic[3][3];
+    std::optional<std::array<Attribute, 3>> projection_axes;
+    if (profile.angry == AngryLayer::cheek) {
+        // The stock semicircle uses the evaluated axes from the particle's second transform.
+        auto& axes = projection_axes.emplace();
+        if (!std::isfinite(scale_z) || scale_z < 0.f || !read(axes.data(), buffer + 0x80, sizeof(axes)))
+            return std::nullopt;
+        const Vector lengths{std::hypot(axes[0][0], axes[0][1], axes[0][2]),
+                             std::hypot(axes[1][0], axes[1][1], axes[1][2]),
+                             std::hypot(axes[2][0], axes[2][1], axes[2][2])};
+        if (!std::ranges::all_of(lengths, [](float length) { return std::isfinite(length) && length > 0.f; }))
+            return std::nullopt;
+        for (auto& row : axes)
+            for (size_t column = 0; column < lengths.size(); ++column)
+                row[column] /= lengths[column];
+    }
     const float subframe = dynamic[2][3];
     if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
-    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y}, rgb, subframe};
+    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y, scale_z}, rgb, subframe, projection_axes};
 }
 
 inline uint64_t sprite_texture(Address emitter) {
@@ -390,7 +409,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto count = std::min({size_t(nx::ld<uint32_t>(emitter + 0x28)), output.size(), emitter_limit});
     if (!count) return 0;
     std::optional<BillboardPlayback> playback;
-    BillboardFrame billboard_frame{nx::ld<float>(emitter + 0x44), 1.f, {1.f, 1.f}, {1.f, 1.f, 1.f}};
+    BillboardFrame billboard_frame{nx::ld<float>(emitter + 0x44), 1.f, {1.f, 1.f, 1.f}, {1.f, 1.f, 1.f}};
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
     if (binding.authored_billboard) {
         playback = read_billboard_playback(resource, *binding.authored_billboard);
@@ -611,13 +630,22 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 stretch[axis] = (after[axis] - before[axis]) * (motion.stretch / step);
             }
         }
+        const auto& projection = billboard_frame.projection_axes;
+        const auto& axes = projection ? *projection : basis;
+        Vector model_scale{scales[i][0], scales[i][1], scales[i][2]};
+        if (projection) {
+            item.billboard = false;
+            const auto growth = playback->scale_curve.evaluate(progress);
+            for (size_t axis = 0; axis < model_scale.size(); ++axis)
+                model_scale[axis] *= growth[axis] * billboard_frame.scale[axis];
+        }
         for (size_t row = 0; row < 3; ++row) {
             auto position = basis[row][3];
             for (size_t axis = 0; axis < 3; ++axis) {
                 position += basis[row][axis] * (positions[i][axis] + displacement[axis]);
                 if (velocity_aligned) item.billboard_direction[row] += basis[row][axis] * velocities[i][axis];
                 if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
-                item.model[4 * row + axis] = basis[row][axis] * scales[i][axis];
+                item.model[4 * row + axis] = axes[row][axis] * model_scale[axis];
             }
             item.model[4 * row + 3] = position;            if (water_ring) {
                 item.model[4 * row] = basis[row][0] * item.billboard_scale[0];
@@ -967,6 +995,9 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                     }
                 }
             }
+        } else if (particle.view_offset != 0.f) {
+            for (size_t row = 0; row < 3; ++row)
+                instance.model[4 * row + 3] += facing[row] * particle.view_offset;
         }
         if (trace && particle.effect == 0) {
             ++flower_count;

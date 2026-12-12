@@ -603,6 +603,12 @@ public:
                 texture.sampling != furnishing_flow::sampling[slot])
                 throw std::invalid_argument("unexpected furnishing flow particle texture");
         }
+        return embedded_model(effect.model_index, effect.model_id);
+    }
+
+    Bytes embedded_model(uint32_t model_index, uint64_t model_id) const {
+        if (!primitive_models_ || primitive_models_->count != 1)
+            throw std::invalid_argument("missing embedded particle model library");
         const auto& models = *primitive_models_;
         const auto table = section_at(models.offset + models.child, models.end);
         const auto member = models.data;
@@ -612,12 +618,19 @@ public:
             throw std::invalid_argument("invalid particle model library");
         const auto size = file_.u32(member + 0x1c);
         const auto model_count = file_.u16(member + 0xdc);
-        const auto entry = table.data + static_cast<uint64_t>(effect.model_index) * 24;
-        if (size < 0xde || member + size != models.offset + models.next || effect.model_index >= model_count ||
+        const auto entry = table.data + static_cast<uint64_t>(model_index) * 24;
+        if (size < 0xde || member + size != models.offset + models.next || model_index >= model_count ||
             table.end + particle_section_bytes - table.data != 24ull * model_count ||
-            file_.u64(entry) != effect.model_id || file_.u32(entry + 8) != 24 || file_.u32(entry + 12) != 8)
-            throw std::invalid_argument("furnishing flow model does not match its authored binding");
+            file_.u64(entry) != model_id || file_.u32(entry + 8) != 24 || file_.u32(entry + 12) != 8)
+            throw std::invalid_argument("embedded particle model does not match its authored binding");
         return file_.bytes(member, size);
+    }
+
+    Bytes cheek_model(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) const {
+        const auto data = emitter.section.data;
+        if (file_.u32(data + 0x954) != profile.program || file_.u64(data + 0x910) != reaction_particles::angry_cheek_model)
+            throw std::invalid_argument("unexpected Outraged cheek model binding");
+        return embedded_model(reaction_particles::angry_cheek_model_index, reaction_particles::angry_cheek_model);
     }
 
     void validate_chimney_smoke(const ParticleEmitter& emitter) const {
@@ -3300,6 +3313,24 @@ struct GameReactionArchive::Archive {
                           uint32_t cell) {
         using reaction_particles::AngryLayer;
         const auto& [primary, secondary, unused] = emitter.textures;
+        if (profile.angry == AngryLayer::cheek) {
+            auto mesh = ModelFile(file.cheek_model(emitter, profile)).mesh("semicircle01", "pCylinder1__lambert1", true);
+            const auto scale = file.reaction_values<2>(emitter, 0x2e0);
+            const auto cutoff = file.reaction_values<1>(emitter, 0x5e0).front();
+            const auto& mask = atlas(primary.name, true);
+            if (mesh.positions.size() != 22 || mesh.indices.size() != 60 || cutoff <= 0.f ||
+                scale[0] <= 0.f || scale[1] <= 0.f || mask.width != profile.width || mask.height != profile.height ||
+                !particle_opacity_mask(file.texture(primary.name)))
+                throw std::invalid_argument("unexpected Outraged cheek geometry or mask");
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            mesh.soft_depth->near_surface = true;
+            mesh.soft_depth->surface_cutoff = cutoff;
+            for (auto& uv : mesh.texcoords) {
+                uv[0] = std::fma(uv[0] - .5f, scale[0], .5f);
+                uv[1] = std::fma(uv[1] - .5f, scale[1], .5f);
+            }
+            return particle_surface(std::move(mesh), mask);
+        }
         const auto& source = atlas(primary.name);
         if (source.width != profile.width || source.height != profile.height)
             throw std::invalid_argument("unexpected Outraged particle texture dimensions");

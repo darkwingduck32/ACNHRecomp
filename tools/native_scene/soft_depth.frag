@@ -106,9 +106,25 @@ float reaction_wind_opacity() {
     vec2 mask_uv = uv * vec2(1.5, 0.7) + vec2(0.0, 0.5 - 0.06 * age);
     return texture(albedo, shape_uv).a * texture(albedo, mask_uv).a;
 }
+
+vec4 oops_star_surface() {
+    ivec2 extent = textureSize(albedo, 0);
+    int tile = int(instance_color.x);
+    vec2 noise_uv = fract(uv + (vec2(tile % 3, tile / 3) - 1.0) / 3.0);
+    float noise = texture(albedo, (1.0 + noise_uv * 128.0) / vec2(extent)).g;
+    vec2 shape_uv = (uv - 0.5) * 2.0 + 0.5 + (2.0 * noise - 1.0) * 0.02;
+    float center = texture(albedo, (1.0 + clamp(shape_uv, 0.0, 1.0) * 128.0) / vec2(extent)).r;
+    float shift = instance_color.y;
+    vec2 rim_uv = shape_uv + vec2(-0.1 - shift, -0.1 + shift);
+    float rim = texture(albedo, (1.0 + clamp(rim_uv, 0.0, 1.0) * 128.0) / vec2(extent)).r * (1.0 - center);
+    vec3 main_tint = texelFetch(albedo, ivec2(0, extent.y - 1), 0).rgb;
+    vec3 rim_tint = texelFetch(albedo, ivec2(1, extent.y - 1), 0).rgb;
+    float alpha = clamp((center + rim - 0.7) * instance_color.a, 0.0, 1.0) * instance_color.z;
+    return vec4(center * main_tint + rim * rim_tint, alpha);
+}
 #endif
 
-float intersection_fade() {
+float intersection_fade(float depth_bias) {
     float background = subpassLoad(scene_depth).r;
     bool near_surface = material.color_mode == 7u || material.color_mode == 8u || material.color_mode == 11u;
     if (background >= 1.0 || depth_view.valid == 0u || material.fade_range == 0.0)
@@ -129,8 +145,10 @@ float intersection_fade() {
     if (near_surface)
         return abs(distance_behind) < material.fade_range ? 1.0 : 0.0;
     float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;
-    return clamp((distance_behind - fade_start) / material.fade_range, 0.0, 1.0);
+    return clamp((distance_behind + depth_bias - fade_start) / material.fade_range, 0.0, 1.0);
 }
+
+float intersection_fade() { return intersection_fade(0.0); }
 
 void main() {
 #ifdef NATIVE_SCENE_HOUSE_ENTRANCE
@@ -158,6 +176,14 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 17u) {
+        vec4 star = oops_star_surface();
+        float alpha = star.a * intersection_fade(material.effect_control);
+        if (alpha <= material.alpha_reference) discard;
+        vec3 density = clamp(-log(max(1.0 - star.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
+        color = vec4(linear_to_display(density), alpha);
+        return;
+    }
     if (material.color_mode == 15u) {
         float alpha = reaction_wind_opacity() * vertex_coverage * instance_color.a * intersection_fade();
         if (alpha <= material.alpha_reference) discard;

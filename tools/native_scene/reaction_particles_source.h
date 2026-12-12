@@ -26,6 +26,7 @@ using native_scene::reaction_particles::FishingParticle;
 using native_scene::reaction_particles::fishing_ordinal;
 using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
+using native_scene::reaction_particles::OopsLayer;
 using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
 using native_scene::reaction_particles::ScareLayer;
@@ -165,6 +166,7 @@ struct BillboardPlayback {
     BillboardCurve scale_curve, alpha_curve, color_curve;
     BillboardCurve uv_sway;
     BillboardCurve opacity_curve;
+    BillboardCurve star_mask_curve;
     float brightness, roll_variance;
     float color_duration{};
     BillboardPattern pattern;
@@ -250,6 +252,18 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         result.angular_motion = read_billboard_angular_motion(resource, flags);
         if (!result.angular_motion) return std::nullopt;
     }
+    if (profile.oops && *profile.oops != OopsLayer::triangle) {
+        const bool rebound = *profile.oops == OopsLayer::rebounding_star;
+        if (nx::ld<uint32_t>(resource + 0x74) != (rebound ? 2u : 1u) ||
+            !read_billboard_curve(resource + 0x680, result.star_mask_curve, rebound ? 2u : 1u, true) ||
+            nx::ld<float>(resource + 0x540) != .02f) return std::nullopt;
+        for (const auto& layer : std::span(result.star_mask_curve.keys).first(result.star_mask_curve.count))
+            if (layer[0] != -.1f || layer[1] > .1f || layer[2] != .7f) return std::nullopt;
+        if (rebound) {
+            result.angular_motion = read_billboard_angular_motion(resource, flags);
+            if (!result.angular_motion) return std::nullopt;
+        }
+    }
     if (profile.birth_roll) {
         // These camera-facing primitives only rotate around the view axis.
         std::array<Attribute, 3> angular_controls{};
@@ -323,7 +337,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
          !std::ranges::all_of(std::span(result.uv_sway.keys).first(result.uv_sway.count),
                               [](const Attribute& key) { return key[1] <= max_uv_sway_degrees; }))) return std::nullopt;
     // The subtractive program shares the regular soft-depth pass when the game evaluates its threshold to zero.
-    const float alpha_limit = profile.fishing == FishingParticle::droplet ? 5.f :
+    const float alpha_limit = (profile.fishing == FishingParticle::droplet || result.star_mask_curve.count) ? 5.f :
                               profile.alpha == BillboardAlpha::subtract ? 0.f : 1.f;
     if (!std::ranges::all_of(std::span(result.alpha_curve.keys).first(result.alpha_curve.count),
                              [&](const Attribute& key) { return key[0] <= alpha_limit; }) ||
@@ -338,6 +352,7 @@ struct BillboardFrame {
     float subframe{};
     std::optional<std::array<Attribute, 3>> projection_axes;
     std::optional<std::array<Attribute, 3>> local_basis;
+    float emitter_alpha{1.f};
 };
 
 inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
@@ -368,6 +383,10 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     if (profile.chill && *profile.chill != ChillLayer::leaf &&
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1][3] != 1.f || nx::ld<float>(resource + 0x540) != 1.f))
         return std::nullopt;
+    if (profile.oops && *profile.oops != OopsLayer::triangle &&
+        (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
+         nx::ld<Vector>(resource + 0x3c0) != nx::ld<Vector>(resource + 0x9f0) ||
+         nx::ld<Vector>(resource + 0x4c0) != nx::ld<Vector>(resource + 0xa00))) return std::nullopt;
     if (profile.velocity_aligned_palette &&
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
@@ -397,7 +416,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
                 row[column] /= lengths[column];
     }
     std::optional<std::array<Attribute, 3>> local_basis;
-    if (profile.chill) {
+    if (profile.chill || profile.oops) {
         // These programs apply the current local emitter rows to their live birth positions.
         auto& rows = local_basis.emplace();
         if (!read(rows.data(), buffer + 0x40, sizeof(rows))) return std::nullopt;
@@ -405,7 +424,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     const float subframe = dynamic[2][3];
     if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
     return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y, scale_z}, rgb, subframe,
-                          projection_axes, local_basis};
+                          projection_axes, local_basis, emitter_alpha};
 }
 
 inline uint64_t sprite_texture(Address emitter) {
@@ -458,6 +477,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto fishing = binding.authored_billboard ? binding.authored_billboard->fishing : std::nullopt;
     const auto angry = binding.authored_billboard ? binding.authored_billboard->angry : std::nullopt;
     const auto chill = binding.authored_billboard ? binding.authored_billboard->chill : std::nullopt;
+    const auto oops = binding.authored_billboard ? binding.authored_billboard->oops : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
     const bool billboard = binding.primitive == no_binding && !water_ring;
     const bool layered = billboard && binding.tertiary != no_binding;
@@ -525,7 +545,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         const float tile_seed = random_tile ? random[i][0] : 0.f;
         if (!(tile_seed >= 0.f && tile_seed <= 1.f)) continue;
         const auto cell = playback ? playback->tile(elapsed, tile_seed) : 0u;
-        auto material = binding.material + cell;
+        const bool oops_star = playback && playback->star_mask_curve.count;
+        auto material = binding.material + (oops_star ? 0u : cell);
         if (palette_pairs) {
             const auto seed = random[i][0];
             if (!(seed >= 0.f && seed <= 1.f)) continue;
@@ -586,7 +607,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (playback) {
             item.origin_x = binding.authored_billboard->origin_x;
             item.origin_y = binding.authored_billboard->origin_y;
-            item.view_offset = binding.authored_billboard->depth_offset;
+            // Oops stars apply their depth bias during soft intersection, with the screen center fixed.
+            if (!oops || oops == OopsLayer::triangle)
+                item.view_offset = binding.authored_billboard->depth_offset;
             if (chill == ChillLayer::wisp) {
                 // The authored curve is half extent for quads and full scale for mesh vertices.
                 item.billboard_scale[0] *= 2.f;
@@ -650,6 +673,12 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 item.billboard_rotation = angular->rotation(rotations[i], seed, elapsed);
                 if (!std::ranges::all_of(*item.billboard_rotation, [](float v) { return std::isfinite(v); })) continue;
             }
+            if (oops_star) {
+                const float emitter_alpha = billboard_frame.emitter_alpha;
+                if (emitter_alpha == 0.f) continue;
+                item.rgba = {float(cell), playback->star_mask_curve.evaluate(progress)[1], emitter_alpha,
+                             item.rgba[3] / emitter_alpha};
+            }
             if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             if (trace && accepted == 0)
                 std::fprintf(stderr, "live reaction billboard frame=%llu elapsed=%.3f lifetime=%.3f tile=%u "
@@ -662,8 +691,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             item.rgba[3] *= ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         }
         Vector displacement{velocities[i][0] * elapsed, velocities[i][1] * elapsed, velocities[i][2] * elapsed};
-        // Cast and steam particles already contain their stepped positions. Reel droplets retain their births here.
-        if (fishing || angry) displacement = {};
+        // The falling star, cast, and steam upload positions already stepped by the game.
+        if (fishing || angry || oops == OopsLayer::falling_star) displacement = {};
         Vector stretch{};
         if (playback && playback->motion) {
             const auto& motion = *playback->motion;

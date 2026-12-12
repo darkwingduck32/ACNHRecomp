@@ -1266,10 +1266,10 @@ Texture wind_ribbon_masks(const Texture& ribbon, const Texture& mask) {
     return combined;
 }
 
-Texture furnishing_particle_masks(const Texture& mask, const Texture& noise) {
+Texture particle_padded_masks(const Texture& mask, const Texture& noise) {
     constexpr uint32_t side = 128;
     if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
-        throw std::invalid_argument("unexpected furnishing particle mask extent");
+        throw std::invalid_argument("unexpected particle mask extent");
     Texture combined{.width = side + 2, .height = side + 2,
                      .rgba = std::vector<uint8_t>(4 * (side + 2) * (side + 2)), .clamp = true};
     for (uint32_t y = 0; y < combined.height; ++y) for (uint32_t x = 0; x < combined.width; ++x) {
@@ -3562,6 +3562,35 @@ struct GameReactionArchive::Archive {
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.angry) return angry_billboard(emitter, profile, material_offset);
         if (profile.chill) return chill_particle(emitter, profile);
+        if (profile.oops && *profile.oops != reaction_particles::OopsLayer::triangle) {
+            using Values = std::array<float, 4>;
+            const auto primary_tint = file.reaction_values<3>(emitter, 0x9f0);
+            const auto secondary_tint = file.reaction_values<3>(emitter, 0xa00);
+            const auto view_depth_bias = file.reaction_values<1>(emitter, 0xdc).front();
+            const auto& star = file.texture(secondary.name);
+            const auto unit = [](float pigment) { return pigment >= 0.f && pigment <= 1.f; };
+            if (secondary.sampling != 0x0202 || !particle_opacity_mask(file.texture(primary.name)) ||
+                star.file.u32(star.info + 0x1c) != 0x1c06 || star.file.u32(star.info + 0x58) != 0x05040302 ||
+                view_depth_bias != profile.depth_offset ||
+                file.reaction_values<4>(emitter, 0x2e0) != Values{3.f, 3.f, 0.f, 0.f} ||
+                file.reaction_values<4>(emitter, 0x330) != Values{2.f, 2.f, 0.f, 0.f} ||
+                file.reaction_values<2>(emitter, 0x308) != std::array{3.f, 3.f} ||
+                file.reaction_values<1>(emitter, 0xa0c).front() != .02f ||
+                !std::ranges::all_of(primary_tint, unit) || !std::ranges::all_of(secondary_tint, unit))
+                throw std::invalid_argument("unexpected Oops star textures or pigment");
+            auto image = particle_padded_masks(atlas(secondary.name), atlas(primary.name, true));
+            const auto palette_offset = 4 * image.width * image.height;
+            ++image.height;
+            image.rgba.resize(4 * image.width * image.height);
+            for (size_t channel = 0; channel < primary_tint.size(); ++channel) {
+                image.rgba[palette_offset + channel] = uint8_t(std::lround(255.f * primary_tint[channel]));
+                image.rgba[palette_offset + 4 + channel] = uint8_t(std::lround(255.f * secondary_tint[channel]));
+            }
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            mesh.soft_depth->oops_star_depth_bias = view_depth_bias;
+            return particle_surface(std::move(mesh), std::move(image));
+        }
         if (profile.palette_pairs) {
             if (primary.identifier != reaction_particles::no_binding || secondary.sampling != 0x0202 ||
                 material_offset >= profile.palette_pairs || !file.billboard_glow_uv(emitter))
@@ -3814,7 +3843,7 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             auto geometry = particle_quad();
             geometry.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = FurnishingImpact::ring};
             geometry.rigid_wave = true;
-            return particle_surface(std::move(geometry), furnishing_particle_masks(mask, noise));
+            return particle_surface(std::move(geometry), particle_padded_masks(mask, noise));
         }
         if (item == splash) {
             const auto& emitter = emitters[effect->splash_emitter];
@@ -3836,7 +3865,7 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             geometry.soft_depth = file.billboard_soft_depth(emitter, true);
             geometry.soft_depth->furnishing_steam = true;
             geometry.rigid_wave = true;
-            return particle_surface(std::move(geometry), furnishing_particle_masks(mask, noise));
+            return particle_surface(std::move(geometry), particle_padded_masks(mask, noise));
         }
         const auto& emitter = emitters.front();
         auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect, shutting_off))

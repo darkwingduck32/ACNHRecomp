@@ -36,6 +36,7 @@ enum class ScareLayer { aura, face_shade, face_strokes };
 enum class FishingParticle { ring, splash, droplet };
 enum class AngryLayer { cheek, steam_start, steam };
 enum class ChillLayer { ribbon, wisp, leaf };
+enum class OopsLayer { falling_star, rebounding_star, triangle };
 
 inline constexpr uint64_t chill_wisp_model = 0x7d396b92, chill_leaf_model = 0xb13ad306;
 inline constexpr uint32_t chill_wisp_model_index = 110, chill_leaf_model_index = 111;
@@ -97,8 +98,10 @@ struct AuthoredBillboard {
     float origin_x{};
     uint32_t palette_pairs{};
     std::optional<ChillLayer> chill{};
+    std::optional<OopsLayer> oops{};
 
     constexpr uint32_t material_count() const {
+        if (oops && *oops != OopsLayer::triangle) return 1;
         if (palette_pairs) return palette_pairs;
         if (thought_cloud) return thought_cloud_phases;
         if (scare == ScareLayer::aura) return scare_aura_materials;
@@ -268,6 +271,22 @@ inline constexpr Emitter chill_leaf{
         .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = 2,
         .damped_motion = true, .depth_offset = 8.f, .chill = ChillLayer::leaf}};
 
+inline constexpr Emitter oops_star(bool rebound) {
+    return {.material = rebound ? 1u : 0u, .primitive = no_binding, .primary = 0x2041f8bc, .secondary = 0x98764cf7,
+            .authored_billboard = AuthoredBillboard{
+                .program = rebound ? 0x2acu : 0x340u, .cells = 9, .columns = 3, .rows = 3, .width = 128, .height = 128,
+                .scale_keys = 1, .alpha_keys = rebound ? 2u : 1u, .pattern = BillboardPattern::repeating,
+                .birth_roll = !rebound, .sampling = 0x0101, .damped_motion = rebound, .depth_offset = 13.f,
+                .oops = rebound ? OopsLayer::rebounding_star : OopsLayer::falling_star}};
+}
+
+inline constexpr Emitter oops_triangle{
+    .material = 2, .primitive = no_binding, .primary = 0x81bbf9e3, .secondary = no_binding,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x259, .cells = 2, .columns = 2, .rows = 1, .width = 256, .height = 256,
+        .scale_keys = 1, .alpha_keys = 1, .birth_roll = true, .opacity_mask = true, .depth_offset = 4.f,
+        .oops = OopsLayer::triangle}};
+
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
         {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
@@ -415,6 +434,9 @@ inline constexpr std::array effects{
     }}},
     Effect{"Mnp_Chill", 0x3b8, 3, 6, {{
         chill_ribbon, chill_ribbon, chill_ribbon, chill_wisp, chill_wisp, chill_leaf,
+    }}},
+    Effect{"Mnp_Oops", 0x3d6, 4, 5, {{
+        oops_star(false), oops_star(true), oops_triangle, oops_triangle, oops_triangle,
     }}},
     Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{

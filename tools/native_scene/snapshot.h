@@ -180,6 +180,7 @@ struct SoftDepthMaterial {
     FurnishingImpact furnishing_impact{};
     bool furnishing_steam{};
     std::optional<ReactionWind> reaction_wind;
+    std::optional<float> oops_star_depth_bias;
 };
 
 struct Mesh {

@@ -1302,6 +1302,25 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Outraged lost the normal-mapped steam frame or palette");
         }
     }
+    for (uint32_t material = 0; material < 4; ++material) {
+        const auto oops = reactions.decode("Mnp_Oops", material, 0);
+        const auto& mesh = oops.meshes.at(0);
+        const auto& texture = oops.textures.at(mesh.texture.value());
+        const bool star = material < 2;
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->oops_star_depth_bias.value_or(0.f) != (star ? 13.f : 0.f) ||
+            mesh.soft_depth->fade_range != (star ? 1.f : .5f) ||
+            texture.width != (star ? 130u : 256u) || texture.height != (star ? 131u : 256u))
+            throw std::runtime_error("Oops lost its layered star mask or triangular atlas");
+        if (star) {
+            const auto palette = texture.rgba.end() - 4 * texture.width;
+            if (palette[0] != (material == 0 ? 220u : 144u) || palette[2] != (material == 0 ? 100u : 242u))
+                throw std::runtime_error("Oops lost the authored falling or rebounding star palette");
+        } else if (mesh.texcoords.front() != std::array{float(material - 2) / 2.f, 0.f} ||
+                   mesh.texcoords[2] != std::array{float(material - 1) / 2.f, 1.f}) {
+            throw std::runtime_error("Oops lost an authored triangle animation tile");
+        }
+    }
     for (uint32_t material = 0; material < 3; ++material) {
         const auto chill = reactions.decode("Mnp_Chill", material, 0);
         const auto& mesh = chill.meshes.at(0);

@@ -918,6 +918,40 @@ void test_streamed_house_entrance() {
             "the entrance drew without verified environment inputs");
 }
 
+void test_streamed_house_window() {
+    const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
+    const Texture green{1, 1, {0, 255, 0, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&green, 1), {.soft_depth = true});
+    auto pane = triangle;
+    pane.texture = 0;
+    pane.texcoords.assign(3, {0.f, 0.f});
+    native_scene::HouseWindowMaterial material{};
+    material.emission_colors[1] = {1.f, 0.f, 0.f, 1.f};
+    material.emission_colors[3] = {0.f, 1.f, 0.f, 1.f};
+    material.controls[0] = 1.f;
+    pane.house_window = material;
+    native_scene::Scene asset;
+    asset.meshes = {pane};
+    asset.textures = {green};
+    const auto glass = renderer.register_asset(asset);
+    constexpr std::array<float, 16> camera{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 1, 0};
+    native_scene::HouseEntranceEnvironment env{};
+    env.dark_fog_plane = {0, 0, -1, 0};
+    env.sun_direction = {0, 0, 1, 0};
+    env.scatter_range = {1, 100, 0, 0};
+    const auto center = [&](float night, float background) {
+        env.fog_controls[1] = night;
+        const auto instances = std::array{place(glass, blue, 0, 2.f), place(0, blue, 0, background)};
+        return pixel(renderer.render(camera, instances, {}, {}, {}, {}, {}, {}, 0, {}, env), 64, 48);
+    };
+    require(center(0, 2.4f) == red && center(1, 2.4f) == std::array<uint8_t, 4>{0, 255, 0, 255} &&
+            center(1, 1.8f) == blue,
+            "house window must use the green mix channel, live palette and opaque depth");
+    env.has_window_emission = 1;
+    require(center(0, 2.4f) == std::array<uint8_t, 4>{0, 0, 0, 255},
+            "the evaluated house window emission can turn off the authored glow");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -1012,6 +1046,7 @@ int main() {
         test_resident_face_material();
         test_streamed_soft_depth();
         test_streamed_house_entrance();
+        test_streamed_house_window();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

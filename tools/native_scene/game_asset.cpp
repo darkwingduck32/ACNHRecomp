@@ -1298,6 +1298,62 @@ public:
         return mesh;
     }
 
+    std::optional<Mesh> house_window(uint64_t model, uint32_t bones) const {
+        constexpr std::string_view name = "mWindowGlass", mix = "mWindowGlass_Mix";
+        const auto surfaces = single_mesh_surfaces(model);
+        const auto pane = std::ranges::find(surfaces, name, &SurfaceSection::material_name);
+        if (pane == surfaces.end() || std::ranges::count(surfaces, name, &SurfaceSection::material_name) != 1)
+            return std::nullopt;
+        const auto material = pane->material;
+        const auto assignment = file_.u64(material + 32);
+        const auto sampler = file_.u64(material + 64);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            !std::ranges::equal(surface_textures(*pane), std::array{mix}) ||
+            sampler_texture(material, assignment, "_e0") != mix || !sampler ||
+            file_.u8(sampler) != static_cast<uint8_t>(SamplerAddress::repeat) ||
+            file_.u8(sampler + 1) != static_cast<uint8_t>(SamplerAddress::clamp))
+            return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"}, {"gsys_alpha_test_enable", "false"},
+        };
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"enable_drum", "1"}, {"enable_emission_fog_ignore", "1"}, {"material_emission_color", "3"},
+            {"emission_texcoord", "2"}, {"tex_coord2_uv", "0"}, {"tex_coord2_mtx", "2"},
+            {"enable_tex_coord2_parallax", "1"}, {"tev_tev3_calc_mode", "12"}, {"tev_tev4_calc_mode", "12"},
+            {"tev_tev3_color_a", "100"}, {"tev_tev3_color_b", "101"}, {"tev_tev3_color_c_channel", "4"},
+            {"tev_tev4_color_a", "102"}, {"tev_tev4_color_b", "103"}, {"tev_tev4_color_c_channel", "4"},
+            {"tev_tev5_color_c", "406"}, {"tev_tev7_color_c", "406"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& field) { return render_string(material, field.first) == field.second; }) ||
+            !std::ranges::all_of(options, [&](const auto& opt) { return shader_option(assignment, opt.first) == opt.second; }) ||
+            file_.u8(pane->shape + 90) != 1) return std::nullopt;
+
+        auto mesh = geometry(pane->shape, true);
+        const auto binds = matrix_bindings(file_.u64(model + 24), bones);
+        const auto weights = vertex_influences(file_.u64(pane->shape + 16), 1, binds.size());
+        if (weights.size() != mesh.positions.size() || !std::ranges::all_of(weights, [&](const auto& weight) {
+                return binds[weight.joints[0]].bone == 1 && binds[weight.joints[0]].inverse == identity_bind;
+            })) return std::nullopt;
+
+        const auto srt = material_parameter(material, "tex_srt2", 30, sizeof(TextureSrt));
+        const auto transform = axis_aligned_texture_transform(TextureSrt{file_.u32(srt), file_.f32(srt + 4),
+            file_.f32(srt + 8), file_.f32(srt + 12), file_.f32(srt + 16), file_.f32(srt + 20)});
+        if (!transform) return std::nullopt;
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(material, key, 12, 4)); };
+        const auto color = [&](std::string_view key) {
+            const auto at = material_parameter(material, key, 15, 16);
+            return std::array{file_.f32(at), file_.f32(at + 4), file_.f32(at + 8), file_.f32(at + 12)};
+        };
+        mesh.house_window = HouseWindowMaterial{{color("const_color0"), color("const_color1"),
+            color("const_color2"), color("const_color3")}, *transform,
+            {scalar("material_emission_intensity"), scalar("tex_coord2_parallax_shift_value"),
+             scalar("material_fresnel_offset"), 0.f}};
+        return mesh;
+    }
+
     Mesh house_door_attachment(uint64_t model, const SurfaceSection& surface, uint32_t bones,
                                uint32_t attachment) const {
         const auto source = file_.u64(model + 24);
@@ -2528,6 +2584,19 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
             entrance->texture = static_cast<uint32_t>(scene.textures.size());
             scene.textures.push_back(Texture{1, 1, {255, 255, 255, 255}});
             scene.meshes.push_back(std::move(*entrance));
+        }
+    }
+    if (door && attachment == 1) {
+        if (auto pane = file.house_window(record, bones)) {
+            auto mask = texture("mWindowGlass_Mix");
+            constexpr std::string_view shared = "HouseDoorShareTexture";
+            if (!mask && std::filesystem::is_regular_file(archive_->romfs / "Model/HouseDoorShareTexture.Nin_NX_NVN.zs"))
+                mask = GameAssetArchive(archive_->romfs, shared).texture("mWindowGlass_Mix");
+            if (mask) {
+                pane->texture = static_cast<uint32_t>(scene.textures.size());
+                scene.textures.push_back(std::move(*mask));
+                scene.meshes.push_back(std::move(*pane));
+            }
         }
     }
     return scene;

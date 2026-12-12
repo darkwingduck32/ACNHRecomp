@@ -139,6 +139,13 @@ struct HouseEntranceMaterial {
     float fill_ratio, emission, force_alpha, prepass_alpha;
 };
 
+struct HouseWindowMaterial {
+    std::array<std::array<float, 4>, 4> emission_colors;
+    std::array<float, 4> emission_uv;
+    std::array<float, 4> controls;  // Emission intensity, parallax shift, Fresnel reflectance, reserved.
+};
+static_assert(sizeof(HouseWindowMaterial) == 96);
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -167,6 +174,7 @@ struct Mesh {
     std::vector<std::array<float, 4>> surface_tangents;
     std::optional<ResidentFaceMaterial> resident_face;
     std::optional<SoftDepthMaterial> soft_depth;
+    std::optional<HouseWindowMaterial> house_window;
 };
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {

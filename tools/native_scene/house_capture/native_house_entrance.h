@@ -66,7 +66,7 @@ inline std::optional<native_scene::HouseEntranceEnvironment> read_environment(ui
     const float inverse_range = 1.f / (far_distance - near_distance);
     environment.dark_fog_color[3] = dark_enabled ? intensity : 0.f;
     environment.dark_fog_plane = {0.f, 0.f, -1.f, -near_distance * inverse_range};
-    environment.fog_controls = {inverse_range, selector, 0.f, 0.f};
+    environment.fog_controls = {inverse_range, selector};
     environment.sun_direction = {sky->direction[0], sky->direction[1], sky->direction[2], 0.f};
     environment.sun_color = sky->light;
     environment.scatter_range = {sky->transition[1], sky->transition[2], 0.f, 0.f};

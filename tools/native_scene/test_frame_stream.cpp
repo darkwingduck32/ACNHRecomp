@@ -63,7 +63,9 @@ void check_stream() {
     frame.sky = sky;
     auto& entrance = frame.entrance.emplace();
     entrance.dark_fog_plane = {0, 0, -1, -10};
-    entrance.fog_controls = {.04f, .5f, 0, 0};
+    entrance.fog_controls = {.04f, .5f};
+    entrance.window_emission = 6.f;
+    entrance.has_window_emission = 1;
     entrance.sun_direction = {0, -1, 0, 0};
     entrance.scatter_range = {100, 20, 0, 0};
     entrance.scatter_controls = {.1f, .2f, .8f, 0};
@@ -122,7 +124,8 @@ void check_stream() {
         decoded.grass_edge->eye[2] != 30 || decoded.grass_edge->ratio != .25f || !decoded.lighting ||
         decoded.lighting->direct_intensity != .8f || decoded.lighting->ground_color[1] != .2f ||
         decoded.lighting->direction[1] != -1 || decoded.sky != sky || !decoded.entrance ||
-        decoded.entrance->fog_controls != std::array{.04f, .5f, 0.f, 0.f} ||
+        decoded.entrance->fog_controls != std::array{.04f, .5f} ||
+        decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");

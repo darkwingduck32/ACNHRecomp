@@ -406,6 +406,26 @@ void check_house_entrance(const std::filesystem::path& romfs) {
             throw std::runtime_error("The entrance lost its perspective-interpolated vertex red");
 }
 
+void check_house_window(const std::filesystem::path& romfs) {
+    constexpr std::string_view model = "HouseDoorWindowAR";
+    const native_scene::GameAssetArchive door(romfs, model);
+    const auto hinge = door.house_exterior(model, 3, 1);
+    const auto knob = door.house_exterior(model, 3, 2);
+    if (hinge.meshes.size() != 2 || knob.meshes.size() != 1 || knob.meshes[0].house_window)
+        throw std::runtime_error("House window geometry did not attach to the hinge");
+    const auto& glass = hinge.meshes.back();
+    if (!glass.house_window || !glass.texture || glass.indices.size() != 249 || glass.alpha_blend ||
+        glass.joint_count || glass.house_window->emission_uv != std::array{1.f, 1.f, 0.f, -.2f} ||
+        glass.house_window->controls[1] != 1.f || hinge.textures.at(*glass.texture).srgb)
+        throw std::runtime_error("The door window lost its authored opaque pane, Mix map or parallax");
+    constexpr std::string_view vertical = "HouseDoorVerticalWindowAR", standard = "HouseDoorStandardHS";
+    const auto tall = native_scene::GameAssetArchive(romfs, vertical).house_exterior(vertical, 3, 1);
+    const auto solid = native_scene::GameAssetArchive(romfs, standard).house_exterior(standard, 3, 1);
+    if (tall.meshes.size() != 2 || !tall.meshes.back().house_window || solid.meshes.size() != 1 ||
+        solid.meshes.front().house_window)
+        throw std::runtime_error("Window admission did not follow the authored door style");
+}
+
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
@@ -511,6 +531,7 @@ int main(int argc, char** argv) {
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
             check_house_entrance(argv[1]);
+            check_house_window(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

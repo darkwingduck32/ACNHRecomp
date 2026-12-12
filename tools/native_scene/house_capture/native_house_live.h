@@ -84,15 +84,18 @@ struct LeafName {
     std::string_view view() const { return {text.data(), length}; }
 };
 
-inline std::optional<LeafName> leaf_name(U model) {
-    const U resource = load<U>(model, 0xd8);
-    if (load<uint32_t>(resource) != 0x4c444d46u) return {};
-    const U address = load<U>(resource, 8);
+inline std::optional<LeafName> read_name(U address) {
     const auto length = load<uint16_t>(address);
     LeafName name{.length = length};
     if (!length || length >= name.text.size() ||
         !read_metadata(name.text.data(), address + 2, length + 1) || name.text[length]) return {};
     return name;
+}
+
+inline std::optional<LeafName> leaf_name(U model) {
+    const U resource = load<U>(model, 0xd8);
+    if (load<uint32_t>(resource) != 0x4c444d46u) return {};
+    return read_name(load<U>(resource, 8));
 }
 
 inline U named_leaf(U assembly, std::string_view name, bool prefix = false) {
@@ -304,9 +307,36 @@ inline PublishedHouse door_pose(const Frame& frame, U base) {
 }
 
 #ifdef NX_LIVE_HOUSE_ASSETS
+inline std::optional<float> read_window_emission(U model) {
+    const U resource = load<U>(model, 0xd8);
+    const U materials = load<U>(model, 0x120);
+    const auto count = load<uint16_t>(resource, 108);
+    if (!materials || !count || count > 96) return {};
+    for (uint32_t i = 0; i < count; ++i) {
+        const U instance = materials + 0x80 * i;
+        const U material = load<U>(instance);
+        if (load<uint32_t>(material) != 0x54414d46u) continue;  // FMAT.
+        const auto name = read_name(load<U>(material, 8));
+        if (!name || name->view() != "mWindowGlass") continue;
+        const U records = load<U>(material, 0x50);
+        const U values = load<U>(instance, 0x48);
+        if (!records || !values || load<uint16_t>(material, 158) <= 13) return {};
+        const U parameter = records + 13 * 32;
+        const auto member = read_name(load<U>(parameter, 8));
+        const auto offset = load<uint16_t>(parameter, 18);
+        float gain{};
+        if (!member || member->view() != "material_emission_intensity" || load<uint8_t>(parameter, 16) != 12 ||
+            load<uint8_t>(parameter, 17) != sizeof(gain) || offset != 52 ||
+            !read_metadata(&gain, values + offset, sizeof(gain)) || !std::isfinite(gain) || gain < 0.f) return {};
+        return gain;
+    }
+    return {};
+}
+
 inline PublishedHouse append_streamed_house(const Frame& frame, U base,
                                              std::vector<NativeSceneLiveInstance>& instances,
-                                             std::vector<uint32_t>& palette_offsets) {
+                                             std::vector<uint32_t>& palette_offsets,
+                                             std::optional<float>& window_emission) {
     if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4 ||
         !rigid_basis(frame.wall.world) || !matches(frame.wall.world, frame.roof.world)) return PublishedHouse::none;
     const auto add = [&](U leaf, uint32_t attachment, uint32_t bones, const Affine& transform) {
@@ -330,7 +360,8 @@ inline PublishedHouse append_streamed_house(const Frame& frame, U base,
         if (nearby) return PublishedHouse::streamed;
         nearby = &door;
     }
-    if (nearby)
+    if (nearby) {
+        window_emission = read_window_emission(nearby->leaf);
         for (uint32_t bone = 1; bone < nearby->bone_count; ++bone)
             if (rigid_basis(nearby->bones[bone])) {
                 add(nearby->leaf, bone, nearby->bone_count, nearby->bones[bone]);
@@ -342,13 +373,15 @@ inline PublishedHouse append_streamed_house(const Frame& frame, U base,
                                  matrix[3], matrix[11]);
                 }
             }
+    }
     return PublishedHouse::streamed;
 }
 #endif
 
 inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
                              std::vector<NativeSceneLiveInstance>& instances,
-                             std::vector<uint32_t>& palette_offsets) {
+                             std::vector<uint32_t>& palette_offsets,
+                             [[maybe_unused]] std::optional<float>& window_emission) {
     if (!observing(id) || first_house_mesh != house_mesh_start ||
         palette_offsets.size() != instances.size() ||
         instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - house_mesh_count) return PublishedHouse::none;
@@ -360,7 +393,7 @@ inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
     if (frame.id != id || frame.shell_conflict || !valid_shell(frame.wall, false, base) ||
         !valid_shell(frame.roof, true, base)) return PublishedHouse::none;
 #ifdef NX_LIVE_HOUSE_ASSETS
-    if (stream_house()) return append_streamed_house(frame, base, instances, palette_offsets);
+    if (stream_house()) return append_streamed_house(frame, base, instances, palette_offsets, window_emission);
 #endif
     const auto& m = frame.wall.world;
     const Affine saved_basis{1, 0, 0, wall_x, 0, 1, 0, m[7], 0, 0, 1, wall_z};

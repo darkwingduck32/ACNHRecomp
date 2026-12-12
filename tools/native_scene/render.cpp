@@ -26,6 +26,7 @@
 #include "soft_depth_frag_spv.h"
 #include "house_entrance_frag_spv.h"
 #include "house_entrance_vert_spv.h"
+#include "house_window_frag_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -321,6 +322,7 @@ struct MeshOffsets {
     std::optional<SurfaceEmissionBinding> surface_emission;
     std::optional<ResidentFaceBinding> resident_face;
     std::optional<SoftDepthMaterial> soft_depth;
+    std::optional<uint32_t> house_window;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -340,7 +342,8 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth, house_entrance
+    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
+    house_entrance, house_window
 };
 
 struct Pipeline {
@@ -694,6 +697,7 @@ private:
     void upload_palette(std::span<const BoneMatrix> palette);
     void upload_surface_emission(std::span<const SurfaceEmissionConstants> materials);
     void upload_resident_faces(std::span<const ResidentFaceConstants> materials);
+    void upload_house_windows(std::span<const HouseWindowMaterial> materials);
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes);
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
@@ -774,6 +778,7 @@ private:
     Pipeline skinned_soft_depth_;
     Pipeline house_entrance_;
     bool house_entrance_ready_{};
+    Pipeline house_window_;
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -874,6 +879,13 @@ private:
     void* resident_face_mapping_{};
     uint32_t resident_face_capacity_{};
     std::vector<ResidentFaceConstants> resident_face_materials_;
+    VkDescriptorSetLayout house_window_layout_{};
+    VkDescriptorPool house_window_pool_{};
+    VkDescriptorSet house_window_set_{};
+    Buffer house_window_buffer_;
+    void* house_window_mapping_{};
+    uint32_t house_window_capacity_{};
+    std::vector<HouseWindowMaterial> house_window_materials_;
     VkDescriptorSetLayout soft_depth_layout_{};
     VkDescriptorPool soft_depth_pool_{};
     VkDescriptorSet soft_depth_set_{};
@@ -931,6 +943,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(soft_depth_);
         destroy_pipeline(skinned_soft_depth_);
         destroy_pipeline(house_entrance_);
+        destroy_pipeline(house_window_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -956,6 +969,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, surface_map_layout_, nullptr);
         vkDestroyDescriptorPool(device_, resident_face_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, resident_face_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, house_window_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, house_window_layout_, nullptr);
         vkDestroyDescriptorPool(device_, soft_depth_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, soft_depth_layout_, nullptr);
         vkDestroyDescriptorPool(device_, grass_pool_, nullptr);
@@ -982,6 +997,8 @@ OffscreenRenderer::Impl::~Impl() {
             vkUnmapMemory(device_, surface_emission_buffer_.memory);
         if (resident_face_mapping_)
             vkUnmapMemory(device_, resident_face_buffer_.memory);
+        if (house_window_mapping_)
+            vkUnmapMemory(device_, house_window_buffer_.memory);
         if (soft_depth_mapping_)
             vkUnmapMemory(device_, soft_depth_uniform_.memory);
         if (grass_mapping_)
@@ -996,6 +1013,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(palette_buffer_);
         destroy_buffer(surface_emission_buffer_);
         destroy_buffer(resident_face_buffer_);
+        destroy_buffer(house_window_buffer_);
         destroy_buffer(soft_depth_uniform_);
         destroy_buffer(grass_buffer_);
         destroy_buffer(shadow_uniform_);
@@ -1422,6 +1440,25 @@ void OffscreenRenderer::Impl::upload_resident_faces(std::span<const ResidentFace
     resident_face_materials_.insert(resident_face_materials_.end(), materials.begin(), materials.end());
 }
 
+void OffscreenRenderer::Impl::upload_house_windows(std::span<const HouseWindowMaterial> materials) {
+    constexpr uint32_t frame_slot = 1;
+    const auto old_size = house_window_materials_.size();
+    const auto count = frame_slot + old_size + materials.size();
+    const auto limit = properties_.limits.maxStorageBufferRange / sizeof(HouseWindowMaterial);
+    if (count > limit) throw std::length_error("too many house window materials");
+    if (grow_upload(house_window_buffer_, house_window_mapping_, house_window_capacity_, static_cast<uint32_t>(count),
+                    static_cast<uint32_t>(limit), sizeof(HouseWindowMaterial), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        write_buffer_descriptor(house_window_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, house_window_buffer_,
+                                VkDeviceSize{house_window_capacity_} * sizeof(HouseWindowMaterial));
+        if (old_size)
+            std::memcpy(static_cast<HouseWindowMaterial*>(house_window_mapping_) + frame_slot,
+                        house_window_materials_.data(), old_size * sizeof(HouseWindowMaterial));
+    }
+    auto* output = static_cast<HouseWindowMaterial*>(house_window_mapping_);
+    std::memcpy(output + frame_slot + old_size, materials.data(), materials.size_bytes());
+    house_window_materials_.insert(house_window_materials_.end(), materials.begin(), materials.end());
+}
+
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
     const auto first_texture = texture_images_.size();
     texture_images_.resize(first_texture + textures.size());
@@ -1796,10 +1833,11 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool resident_face = material == MaterialPass::resident_face;
     const bool surface_basis = surface_edge || resident_face;
     const bool house_entrance = material == MaterialPass::house_entrance;
+    const bool house_window = material == MaterialPass::house_window;
     const bool soft_depth = material == MaterialPass::soft_depth || house_entrance;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
-                          surface_emission || resident_face;
+                          surface_emission || resident_face || house_window;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -1823,6 +1861,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
                                      house_entrance ? Bytecode(house_entrance_frag_spv) :
+                                     house_window ? Bytecode(house_window_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      resident_face ? Bytecode(resident_face_frag_spv) :
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
@@ -1934,7 +1973,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = alpha_blend || surface_basis ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    raster.cullMode = alpha_blend || surface_basis || house_window ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = caster;
@@ -1947,7 +1986,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !shadow_apply;
     depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
-    depth.depthCompareOp = (masked || alpha_blend || resident_face) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
+    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState rgba{};
     rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -1985,6 +2024,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
     const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
+    const std::array house_window_layouts{texture_layout_, house_window_layout_};
     const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     if (shadow_apply) {
@@ -2005,6 +2045,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (soft_depth) {
         layout.setLayoutCount = static_cast<uint32_t>(soft_depth_layouts.size());
         layout.pSetLayouts = soft_depth_layouts.data();
+    } else if (house_window) {
+        layout.setLayoutCount = static_cast<uint32_t>(house_window_layouts.size());
+        layout.pSetLayouts = house_window_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -2080,6 +2123,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     std::optional<GrassTextures> active_grass;
     std::optional<FoliageTextures> active_foliage;
     std::optional<SurfaceEmissionBinding> active_surface_emission;
+    std::optional<uint32_t> active_house_window;
     const ResidentFaceBinding* active_face = nullptr;
     const SoftDepthMaterial* active_soft_depth = nullptr;
     WaterSurface active_water{};
@@ -2119,6 +2163,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &emissive_;
         else if (offsets.resident_face)
             selected = offsets.joint_count ? &skinned_resident_face_ : &resident_face_;
+        else if (offsets.house_window)
+            selected = &house_window_;
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
@@ -2154,6 +2200,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.soft_depth)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &soft_depth_set_, 0, nullptr);
+            if (offsets.house_window)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                                        &house_window_set_, 0, nullptr);
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
@@ -2161,6 +2210,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_grass.reset();
             active_foliage.reset();
             active_surface_emission.reset();
+            active_house_window.reset();
             active_face = nullptr;
             active_soft_depth = nullptr;
             rigid_wave.reset();
@@ -2217,6 +2267,12 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                     &active_face->maps, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(active_face->material), &active_face->material);
+        }
+        if (offsets.house_window && offsets.house_window != active_house_window) {
+            const uint32_t material = *offsets.house_window;
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(material), &material);
+            active_house_window = material;
         }
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
@@ -2675,6 +2731,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     std::vector<Bounds> bounds;
     std::vector<SurfaceEmissionConstants> surface_emission_materials;
     std::vector<ResidentFaceConstants> resident_face_materials;
+    std::vector<HouseWindowMaterial> house_window_materials;
     uint32_t vertices = 0, indices = 0;
     uint32_t surface_map_count = 0;
     bool skinned = false;
@@ -2776,11 +2833,27 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 !std::ranges::all_of(mesh.texcoords, [&](const auto& uv) { return unit(uv[0]); }))
                 throw std::invalid_argument("invalid streamed house entrance material");
         }
+        std::optional<uint32_t> house_window;
+        if (const auto& pane = mesh.house_window) {
+            const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+            if (resident_materials || !mesh.texture || asset.textures[*mesh.texture].srgb ||
+                asset.textures[*mesh.texture].bc5_signed || mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count ||
+                mesh.water != WaterSurface::none || mesh.grass || mesh.foliage || mesh.soft_depth ||
+                emissive || surface_emission || resident_face || !finite(pane->emission_uv) || !finite(pane->controls) ||
+                pane->controls[0] < 0.f || !unit(pane->controls[2]) ||
+                !std::ranges::all_of(pane->emission_colors, [&](const auto& row) { return std::ranges::all_of(row, unit); }))
+                throw std::invalid_argument("invalid streamed house window material");
+            const auto index = house_window_materials_.size() + house_window_materials.size();
+            if (index + 1 >= properties_.limits.maxStorageBufferRange / sizeof(HouseWindowMaterial))
+                throw std::length_error("too many house window materials");
+            house_window = static_cast<uint32_t>(index);
+            house_window_materials.push_back(*pane);
+        }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
-                                              ? mesh.soft_depth : std::nullopt});
+                                              ? mesh.soft_depth : std::nullopt, house_window});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2827,6 +2900,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         create_descriptor(bindings, resident_face_layout_, resident_face_pool_, resident_face_set_);
     }
+    if (!house_window_materials.empty() && !house_window_layout_) {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, house_window_layout_, house_window_pool_, house_window_set_);
+    }
     if (surface_map_count && !surface_map_layout_) {
         const std::array bindings{
             VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
@@ -2856,6 +2934,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             ensure_pipeline(emissive_, MaterialPass::emissive);
         } else if (mesh.resident_face) {
             ensure_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
+        } else if (mesh.house_window) {
+            ensure_pipeline(house_window_, MaterialPass::house_window);
         } else if (options_.soft_depth && mesh.soft_depth) {
             if (!soft_depth_layout_) create_soft_depth_resources();
             if (mesh.soft_depth->house_entrance)
@@ -2921,6 +3001,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                            surface_emission_materials.begin(), surface_emission_materials.end());
     }
     if (!resident_face_materials.empty()) upload_resident_faces(resident_face_materials);
+    if (!house_window_materials.empty()) upload_house_windows(house_window_materials);
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
@@ -3251,7 +3332,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         // A completed submission owns no reads of the frame tail. The authored entries keep their indices.
         if (!animated_materials.empty()) upload_surface_emission(animated_materials);
     }
-    if (surface_map_layout_ && (surface_emission_mapping_ || resident_face_mapping_)) {
+    if (surface_emission_mapping_ || resident_face_mapping_ || house_window_mapping_) {
         const auto view = surface_view(camera);
         if (surface_emission_mapping_) {
             const auto eye = view.value_or(std::array{0.f, 0.f, -1.f, 0.f});
@@ -3260,6 +3341,14 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         if (resident_face_mapping_) {
             const auto eye = view.value_or(std::array<float, 4>{});
             std::memcpy(resident_face_mapping_, eye.data(), sizeof(eye));
+        }
+        if (house_window_mapping_) {
+            const auto eye = view.value_or(std::array{0.f, 0.f, 1.f, 0.f});
+            const bool environment = entrance && valid_house_entrance_environment(*entrance);
+            const float night = environment ? entrance->fog_controls[1] : 0.f;
+            const float emission = environment && entrance->has_window_emission ? entrance->window_emission : -1.f;
+            const std::array frame{eye, std::array{night, emission, 0.f, 0.f}};
+            std::memcpy(house_window_mapping_, frame.data(), sizeof(frame));
         }
     }
     house_entrance_ready_ = false;

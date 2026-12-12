@@ -2,6 +2,7 @@
 #include "live_render.h"
 #include "live_window.h"
 #include "native_capture.h"
+#include "surface_emission_motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -335,7 +336,12 @@ inline PublishedHouse door_pose(const Frame& frame, U base) {
 }
 
 #ifdef NX_LIVE_HOUSE_ASSETS
-inline std::optional<float> read_window_emission(U model) {
+struct HouseEmission {
+    uint32_t material;
+    float intensity;
+};
+
+inline std::optional<HouseEmission> read_material_emission(U model, std::string_view material_name) {
     const U resource = load<U>(model, 0xd8);
     const U materials = load<U>(model, 0x120);
     const auto count = load<uint16_t>(resource, 108);
@@ -345,7 +351,7 @@ inline std::optional<float> read_window_emission(U model) {
         const U material = load<U>(instance);
         if (load<uint32_t>(material) != 0x54414d46u) continue;  // FMAT.
         const auto name = read_name(load<U>(material, 8));
-        if (!name || name->view() != "mWindowGlass") continue;
+        if (!name || name->view() != material_name) continue;
         const U records = load<U>(material, 0x50);
         const U values = load<U>(instance, 0x48);
         if (!records || !values || load<uint16_t>(material, 158) <= 13) return {};
@@ -356,9 +362,23 @@ inline std::optional<float> read_window_emission(U model) {
         if (!member || member->view() != "material_emission_intensity" || load<uint8_t>(parameter, 16) != 12 ||
             load<uint8_t>(parameter, 17) != sizeof(gain) || offset != 52 ||
             !read_metadata(&gain, values + offset, sizeof(gain)) || !std::isfinite(gain) || gain < 0.f) return {};
-        return gain;
+        return HouseEmission{i, gain};
     }
     return {};
+}
+
+inline void append_porch_emission(U wall, uint32_t instance, std::vector<native_scene::SurfaceEmissionMotion>& motion) {
+    const auto lamp = read_material_emission(wall, "mLamp");
+    if (!lamp) return;
+    const U resource = load<U>(wall, 0xd8);
+    const U shapes = load<U>(resource, 40);
+    const auto count = load<uint16_t>(resource, 106);
+    if (!shapes || !count || count > 256) return;
+    for (uint16_t shape = 0; shape < count && motion.size() < native_scene::max_surface_emission_motion; ++shape) {
+        const U record = shapes + 96 * shape;
+        if (load<uint32_t>(record) == 0x50485346u && load<uint16_t>(record, 82) == lamp->material)  // FSHP.
+            motion.push_back({instance, shape, {1, 1, 0, 0}, lamp->intensity});
+    }
 }
 
 inline std::optional<std::array<float, 3>> read_door_socket(const Shell& wall) {
@@ -408,7 +428,8 @@ inline bool door_at_house(const Door& door, const HouseShell& house) {
 inline PublishedHouse append_streamed_houses(Frame& frame, U base,
                                               std::vector<NativeSceneLiveInstance>& instances,
                                               std::vector<uint32_t>& palette_offsets,
-                                              std::optional<float>& window_emission) {
+                                              std::optional<float>& window_emission,
+                                              std::vector<native_scene::SurfaceEmissionMotion>* surface_emission) {
     const auto first = instances.size();
     auto& shells = frame.observed_shells;
     std::erase_if(shells, [&](const HouseShell& house) {
@@ -436,7 +457,10 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
     };
     for (const auto& house : shells) {
         if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4) break;
+        const auto wall = static_cast<uint32_t>(instances.size());
         add(house.wall.leaf, 0, 1, house.wall.world);
+        if (surface_emission && instances.size() > wall)
+            append_porch_emission(house.wall.leaf, wall, *surface_emission);
         add(house.roof.leaf, 0, 1, house.roof.world);
         // Door actors have their own keys. The evaluated door root follows the wall's authored socket.
         const auto matches_house = [&](const Door& door) { return door_at_house(door, house); };
@@ -445,7 +469,9 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
             std::find_if(std::next(nearby), frame.observed_doors.end(), matches_house) != frame.observed_doors.end())
             continue;
         const bool player = primary(house.wall.owner, base);
-        if (player) window_emission = read_window_emission(nearby->leaf);
+        if (player)
+            if (const auto emission = read_material_emission(nearby->leaf, "mWindowGlass"))
+                window_emission = emission->intensity;
         for (uint32_t bone = 1; bone < nearby->bone_count; ++bone)
             if (rigid_basis(nearby->bones[bone])) {
                 add(nearby->leaf, bone, nearby->bone_count, nearby->bones[bone]);
@@ -465,7 +491,8 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
 inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
                              std::vector<NativeSceneLiveInstance>& instances,
                              std::vector<uint32_t>& palette_offsets,
-                             [[maybe_unused]] std::optional<float>& window_emission) {
+                             [[maybe_unused]] std::optional<float>& window_emission,
+                             [[maybe_unused]] std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr) {
     if (!observing(id) || first_house_mesh != house_mesh_start ||
         palette_offsets.size() != instances.size() ||
         instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - house_mesh_count) return PublishedHouse::none;
@@ -476,7 +503,7 @@ inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
     }
     if (frame.id != id) return PublishedHouse::none;
 #ifdef NX_LIVE_HOUSE_ASSETS
-    if (stream_house()) return append_streamed_houses(frame, base, instances, palette_offsets, window_emission);
+    if (stream_house()) return append_streamed_houses(frame, base, instances, palette_offsets, window_emission, surface_emission);
 #endif
     if (frame.shell_conflict || !valid_shell(frame.wall, false, base, false) ||
         !valid_shell(frame.roof, true, base, false)) return PublishedHouse::none;

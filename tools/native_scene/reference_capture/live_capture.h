@@ -1273,12 +1273,13 @@ struct FramePublication {
         }
 #endif
         [[maybe_unused]] std::optional<float> window_emission;
+        std::vector<native_scene::SurfaceEmissionMotion> emission_motion;
 #ifdef NX_COMPILED_NATIVE_LIVE_HOUSE
         if (native_house_live::enabled() && live_mode() == LiveMode::terrain) {
             const auto before = instances.size();
             palette_offsets.resize(before, UINT32_MAX);
             const auto house = native_house_live::append(frame_id, module_base, native_house_live::house_mesh_start,
-                                                        instances, palette_offsets, window_emission);
+                                                        instances, palette_offsets, window_emission, &emission_motion);
             using native_house_live::PublishedHouse;
             if (house != PublishedHouse::none) {
                 std::fprintf(stderr, "native scene live house: frame %llu instances %zu\n",
@@ -1302,7 +1303,6 @@ struct FramePublication {
             }
         }
 #endif
-        std::vector<native_scene::SurfaceEmissionMotion> emission_motion;
         [[maybe_unused]] U outdoor_scene = 0;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {

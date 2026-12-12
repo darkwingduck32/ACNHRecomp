@@ -113,6 +113,13 @@ struct EmissiveMaterial {
     bool animated_mask{};
 };
 
+struct SurfaceEmission {
+    uint32_t texture;
+    std::array<float, 4> uv_transform;
+    float intensity;
+    bool fog_ignore;
+};
+
 struct Mesh {
     std::vector<std::array<float, 3>> positions;
     std::vector<uint32_t> indices;
@@ -129,6 +136,7 @@ struct Mesh {
     bool front_faces_only{};
     std::optional<EmissiveMaterial> emissive;
     bool rigid_wave{};
+    std::optional<SurfaceEmission> surface_emission;
 };
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {

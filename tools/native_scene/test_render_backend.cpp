@@ -592,6 +592,39 @@ void test_streamed_emissive_atlas() {
             "the ring did not use its current mask offset and glow color");
 }
 
+void test_streamed_surface_emission() {
+    const Mesh background{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
+    const Texture albedo{1, 1, {0, 0, 100, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&background, 1), std::span(&albedo, 1));
+    const auto behind = place(0, green, 0, .4f);
+    auto display = background;
+    display.texcoords.assign(3, {0, 0});
+    display.texture = 0;
+    display.surface_emission = native_scene::SurfaceEmission{1, {1, 1, .25f, .5f}, .5f, false};
+    native_scene::Scene asset;
+    asset.meshes = {display};
+    asset.textures = {albedo, Texture{2, 1, {128, 0, 0, 255, 0, 128, 0, 255}, true, true}};
+    const auto mask_red = place(renderer.register_asset(asset), {255, 255, 255, 255}, 0, .2f);
+    asset.meshes.front().surface_emission->uv_transform[2] = .75f;
+    const auto mask_green = place(renderer.register_asset(asset), {255, 255, 255, 255}, 0, .2f);
+    const auto red_surface = pixel(renderer.render(identity, std::array{mask_red, behind}), 64, 48);
+    const auto green_surface = pixel(renderer.render(identity, std::array{behind, mask_green}), 64, 48);
+    require(red_surface[0] >= 91 && red_surface[0] <= 94 && red_surface[1] == 0 &&
+            red_surface[2] == 100 && red_surface[3] == 255 && green_surface[0] == 0 &&
+            green_surface[1] == red_surface[0] && green_surface[2] == 100 && green_surface[3] == 255,
+            "opaque surface emission lost linear RGB, its UV transform, depth or the cached material");
+
+    auto& skinned = asset.meshes.front();
+    skinned.joint_count = 1;
+    skinned.skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    auto animation = place(renderer.register_asset(asset), {255, 255, 255, 255}, 0, .2f);
+    animation.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> pose{place(0, red, .4f, .2f).model};
+    const auto moved = renderer.render(identity, std::span(&animation, 1), {}, pose);
+    require(pixel(moved, 90, 48) == green_surface && pixel(moved, 60, 48) == black,
+            "skinned surface emission lost the current palette or emission material");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -680,6 +713,7 @@ int main() {
 #ifdef _WIN32
         test_streamed_rigid_geometry();
         test_streamed_emissive_atlas();
+        test_streamed_surface_emission();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

@@ -395,6 +395,16 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
     return result;
 }
 
+std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
+    // These maps store BC1 sRGB with authored R, G, B, one component selection.
+    if (source.file.u32(source.info + 0x1c) != 0x1a06 || source.file.u32(source.info + 0x58) != 0x01040302)
+        return std::nullopt;
+    auto result = decode_color(source, false);
+    result.srgb = true;
+    for (size_t i = 3; i < result.rgba.size(); i += 4) result.rgba[i] = 255;
+    return result;
+}
+
 Texture apply_road_gradient(Texture mix, const Texture& gradient) {
     // The base road material uses the first row of the authored color ramp.
     std::array<std::array<uint8_t, 4>, 256> ramp{};
@@ -787,6 +797,11 @@ struct ModelSection {
     std::optional<std::array<float, 3>> tint;
     bool front_faces_only{};
     bool alpha_blend{};
+};
+
+struct SurfaceEmissionSource {
+    std::string_view name;
+    SurfaceEmission material;
 };
 
 struct HairSection {
@@ -1240,6 +1255,41 @@ public:
                 result.push_back(*part);
         }
         return result;
+    }
+
+    std::optional<SurfaceEmissionSource> surface_emission(uint64_t model, const ModelSection& part) const {
+        if (part.alpha_blend || part.alpha_cutoff) return std::nullopt;
+        const auto material = material_record(model, part.shape);
+        if (!material) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        if (file_.name(file_.u64(assignment)) != "Park_UBER") return std::nullopt;
+        const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_emission_color", "3"}, {"enable_emission", "1"}, {"enable_emission_albed", "0"},
+            {"enable_emission_edge", "0"}, {"emission_texcoord", "0"}, {"tex_coord0_uv", "0"},
+            {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+        };
+        if (!std::ranges::all_of(options, [&](const auto& option) {
+                return shader_entry(choices, keys, option.first) == option.second;
+            })) return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_blend_mode", "none"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) {
+                return render_string(*material, entry.first) == entry.second;
+            })) return std::nullopt;
+        const auto image = sampler_texture(*material, assignment, "_e0");
+        const auto fog_ignore = shader_entry(choices, keys, "enable_emission_fog_ignore");
+        if (image.empty() || (fog_ignore != "0" && fog_ignore != "1")) return std::nullopt;
+        const auto offset = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        const auto uv = axis_aligned_texture_transform(srt);
+        const auto intensity = file_.f32(material_parameter(*material, "material_emission_intensity", 12, 4));
+        if (!uv || !std::isfinite(intensity) || intensity < 0) return std::nullopt;
+        return SurfaceEmissionSource{image, {0, *uv, intensity, fog_ignore == "1"}};
     }
 
     std::string_view sign_albedo(uint64_t model, uint32_t ordinal) const {
@@ -3052,35 +3102,60 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     const auto fabric_archive = select_variant(fabric, "ReFabric", false);
     const bool indoor = archive_->name.starts_with("Idr");
 
+    enum class FieldTexture { color, opacity, emission };
+    const auto load = [](const GameAssetArchive& owner, std::string_view name, FieldTexture usage) {
+        if (usage != FieldTexture::emission) return owner.texture(name, usage == FieldTexture::opacity);
+        const auto* source = owner.archive_->texture(name);
+        return source ? decode_surface_emission(*source) : std::nullopt;
+    };
     std::map<std::string, std::optional<GameAssetArchive>> supplemental;
-    const auto external = [&](const std::string& name, std::string_view texture, bool mask) -> std::optional<Texture> {
+    const auto external = [&](const std::string& name, std::string_view texture, FieldTexture usage) {
         const auto [entry, inserted] = supplemental.try_emplace(name);
         if (inserted && std::filesystem::is_regular_file(archive_->romfs / "Model" / (name + ".Nin_NX_NVN.zs")))
             entry->second.emplace(archive_->romfs, name);
-        return entry->second ? entry->second->texture(texture, mask) : std::nullopt;
+        return entry->second ? load(*entry->second, texture, usage) : std::nullopt;
     };
-    const auto resolve = [&](std::string_view name, bool mask) -> std::optional<Texture> {
-        if (body_archive && name.starts_with("mReBody_")) return body_archive->texture(name, mask);
-        if (fabric_archive && name.starts_with("mReFabric_")) return fabric_archive->texture(name, mask);
-        if (sign && name == sign->albedo) return sign->resource.texture(name, mask);
-        if (auto found = texture(name, mask)) return found;
-        if (auto found = external(archive_->name + "_Tex_" + std::string(name), name, mask)) return found;
+    const auto resolve = [&](std::string_view name, FieldTexture usage) -> std::optional<Texture> {
+        if (body_archive && name.starts_with("mReBody_")) return load(*body_archive, name, usage);
+        if (fabric_archive && name.starts_with("mReFabric_")) return load(*fabric_archive, name, usage);
+        if (sign && name == sign->albedo) return load(sign->resource, name, usage);
+        if (auto found = load(*this, name, usage)) return found;
+        if (auto found = external(archive_->name + "_Tex_" + std::string(name), name, usage)) return found;
         if (!archive_->name.starts_with("Strc") || !localized_albedo(name)) {
-            if (auto found = external(archive_->name + "_USen", name, mask)) return found;
+            if (auto found = external(archive_->name + "_USen", name, usage)) return found;
         }
         if (indoor) {
-            if (auto found = external("IdrShareTexture", name, mask)) return found;
+            if (auto found = external("IdrShareTexture", name, usage)) return found;
         } else {
             if (event_field_model(model))
-                if (auto found = external("EvtobjShareTexture", name, mask)) return found;
-            if (auto found = external("BridgeShareTexture", name, mask)) return found;
-            if (auto found = external("StrcShareTexture", name, mask)) return found;
+                if (auto found = external("EvtobjShareTexture", name, usage)) return found;
+            if (auto found = external("BridgeShareTexture", name, usage)) return found;
+            if (auto found = external("StrcShareTexture", name, usage)) return found;
         }
-        return sign ? external("RoomTexShareTexture", name, mask) : std::nullopt;
+        return sign ? external("RoomTexShareTexture", name, usage) : std::nullopt;
     };
 
     std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
+    std::map<std::string_view, uint32_t> emission_textures;
     DecodedGameModel result{};
+    const auto load_emission = [&](const ModelSection& section) -> std::optional<SurfaceEmission> {
+        try {
+            auto source = file.surface_emission(record, section);
+            if (!source) return std::nullopt;
+            auto cached = emission_textures.find(source->name);
+            if (cached == emission_textures.end()) {
+                auto pixels = resolve(source->name, FieldTexture::emission);
+                if (!pixels) return std::nullopt;
+                cached = emission_textures.emplace(source->name, static_cast<uint32_t>(result.scene.textures.size())).first;
+                result.scene.textures.push_back(std::move(*pixels));
+            }
+            source->material.texture = cached->second;
+            return source->material;
+        } catch (const std::invalid_argument&) {
+            // Keep the original opaque surface if its optional emission map is unavailable.
+            return std::nullopt;
+        }
+    };
     size_t authored_bindings = 0;
     bool used_body = false, used_fabric = false;
     for (const auto& section : sections) {
@@ -3091,10 +3166,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             auto material = materials.find(key);
             std::optional<Texture> pixels;
             if (material == materials.end()) {
-                if (!section.color.empty()) pixels = resolve(section.color, false);
+                if (!section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
                 if (!pixels && !section.tint) continue;
                 if (!section.opacity.empty()) {
-                    const auto opacity = resolve(section.opacity, true);
+                    const auto opacity = resolve(section.opacity, FieldTexture::opacity);
                     if (!opacity) continue;
                     pixels = section.tint ? tint_opacity(*opacity, *section.tint) : apply_opacity(std::move(*pixels), *opacity);
                 }
@@ -3112,6 +3187,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             mesh.alpha_blend = section.alpha_blend;
             mesh.front_faces_only = section.front_faces_only;
             if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+            if (!sign) mesh.surface_emission = load_emission(section);
             // The display planes sit just in front of the cabinet. The field wave bends their
             // differently tessellated surfaces apart, so draw the set with the same drum bend only.
             mesh.rigid_wave = model == "EvtobjCountdownStall";

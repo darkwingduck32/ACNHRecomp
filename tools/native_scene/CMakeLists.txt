@@ -70,6 +70,14 @@ add_custom_command(OUTPUT "${emissive_frag}"
     VERBATIM)
 list(APPEND shader_headers "${emissive_frag}")
 
+set(surface_emission_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_frag_spv.h")
+add_custom_command(OUTPUT "${surface_emission_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn surface_emission_frag_spv
+            -o "${surface_emission_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${surface_emission_frag}")
+
 set(skinned_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.vert")
 set(skinned_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_skinned_vert_spv.h")
 add_custom_command(OUTPUT "${skinned_header}"

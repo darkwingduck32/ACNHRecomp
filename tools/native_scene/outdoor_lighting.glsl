@@ -4,7 +4,11 @@
 #include "display_color.glsl"
 
 layout(push_constant) uniform Material {
+#ifdef NATIVE_SCENE_SURFACE_EMISSION
+    layout(offset = 96) uint emission_index;
+#else
     layout(offset = 96) float alpha_cutoff;
+#endif
     layout(offset = 100) uint water_kind;
     layout(offset = 104) float water_phase;
     layout(offset = 108) uint front_faces_only;

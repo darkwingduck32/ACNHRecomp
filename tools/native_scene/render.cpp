@@ -18,6 +18,7 @@
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
 #include "emissive_frag_spv.h"
+#include "surface_emission_frag_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -269,6 +270,12 @@ bool intersects_frustum(const WorldBounds& world, std::span<const ClipPlane, 6> 
     return true;
 }
 
+struct SurfaceEmissionBinding {
+    uint32_t texture, material;
+
+    bool operator==(const SurfaceEmissionBinding&) const = default;
+};
+
 struct MeshOffsets {
     std::int32_t first_vertex;
     std::uint32_t first_index;
@@ -284,6 +291,7 @@ struct MeshOffsets {
     bool front_faces_only{};
     std::optional<EmissiveMaterial> emissive;
     bool rigid_wave{};
+    std::optional<SurfaceEmissionBinding> surface_emission;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -298,7 +306,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply, emissive
+    water, sprite, shadow_apply, emissive, surface_emission
 };
 
 struct Pipeline {
@@ -503,6 +511,11 @@ struct EmissionConstants {
     uint32_t animated_mask;
 };
 static_assert(sizeof(EmissionConstants) == 32);
+struct alignas(16) SurfaceEmissionConstants {
+    std::array<float, 4> uv_transform;
+    float intensity;
+};
+static_assert(sizeof(SurfaceEmissionConstants) == 32);
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
 constexpr uint32_t light_offset = 112;
 
@@ -592,6 +605,7 @@ private:
                      std::uint32_t limit, VkDeviceSize element_size, VkBufferUsageFlags usage);
     void upload_instances(std::span<const Instance> instances);
     void upload_palette(std::span<const BoneMatrix> palette);
+    void upload_surface_emission(std::span<const SurfaceEmissionConstants> materials);
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes);
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
@@ -648,6 +662,8 @@ private:
     Pipeline masked_;
     Pipeline alpha_blend_;
     Pipeline emissive_;
+    Pipeline surface_emission_;
+    Pipeline skinned_surface_emission_;
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -722,6 +738,13 @@ private:
     Buffer palette_buffer_;
     void* palette_mapping_{};
     std::uint32_t palette_capacity_{};
+    VkDescriptorSetLayout surface_emission_layout_{};
+    VkDescriptorPool surface_emission_pool_{};
+    VkDescriptorSet surface_emission_set_{};
+    Buffer surface_emission_buffer_;
+    void* surface_emission_mapping_{};
+    uint32_t surface_emission_capacity_{};
+    std::vector<SurfaceEmissionConstants> surface_emission_materials_;
     VkDescriptorSetLayout grass_layout_{};
     VkDescriptorPool grass_pool_{};
     VkDescriptorSet grass_set_{};
@@ -762,6 +785,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(masked_);
         destroy_pipeline(alpha_blend_);
         destroy_pipeline(emissive_);
+        destroy_pipeline(surface_emission_);
+        destroy_pipeline(skinned_surface_emission_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -782,6 +807,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, texture_layout_, nullptr);
         vkDestroyDescriptorPool(device_, palette_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, palette_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, surface_emission_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, surface_emission_layout_, nullptr);
         vkDestroyDescriptorPool(device_, grass_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, grass_layout_, nullptr);
         vkDestroySampler(device_, texture_sampler_, nullptr);
@@ -802,6 +829,8 @@ OffscreenRenderer::Impl::~Impl() {
             vkUnmapMemory(device_, sprites_.memory);
         if (palette_mapping_)
             vkUnmapMemory(device_, palette_buffer_.memory);
+        if (surface_emission_mapping_)
+            vkUnmapMemory(device_, surface_emission_buffer_.memory);
         if (grass_mapping_)
             vkUnmapMemory(device_, grass_buffer_.memory);
         if (shadow_mapping_)
@@ -812,6 +841,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(instances_);
         destroy_buffer(sprites_);
         destroy_buffer(palette_buffer_);
+        destroy_buffer(surface_emission_buffer_);
         destroy_buffer(grass_buffer_);
         destroy_buffer(shadow_uniform_);
         destroy_buffer(shadow_instances_);
@@ -1090,7 +1120,8 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
-        if (mesh.emissive) throw std::invalid_argument("emissive material requires a streamed asset");
+        if (mesh.emissive || mesh.surface_emission)
+            throw std::invalid_argument("emission material requires a streamed asset");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
         has_water_ |= mesh.water != WaterSurface::none;
@@ -1187,6 +1218,22 @@ void OffscreenRenderer::Impl::upload_palette(std::span<const BoneMatrix> palette
         write_buffer_descriptor(palette_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, palette_buffer_,
                                 VkDeviceSize{palette_capacity_} * sizeof(BoneMatrix));
     std::memcpy(palette_mapping_, palette.data(), palette.size_bytes());
+}
+
+void OffscreenRenderer::Impl::upload_surface_emission(std::span<const SurfaceEmissionConstants> materials) {
+    const auto count = static_cast<uint32_t>(surface_emission_materials_.size() + materials.size());
+    const auto limit = properties_.limits.maxStorageBufferRange / sizeof(SurfaceEmissionConstants);
+    if (grow_upload(surface_emission_buffer_, surface_emission_mapping_, surface_emission_capacity_, count,
+                    static_cast<uint32_t>(limit), sizeof(SurfaceEmissionConstants), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        write_buffer_descriptor(surface_emission_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_emission_buffer_,
+                                VkDeviceSize{surface_emission_capacity_} * sizeof(SurfaceEmissionConstants));
+        if (!surface_emission_materials_.empty())
+            std::memcpy(surface_emission_mapping_, surface_emission_materials_.data(),
+                        surface_emission_materials_.size() * sizeof(SurfaceEmissionConstants));
+    }
+    auto* output = static_cast<SurfaceEmissionConstants*>(surface_emission_mapping_);
+    std::memcpy(output + surface_emission_materials_.size(), materials.data(), materials.size_bytes());
+    surface_emission_materials_.insert(surface_emission_materials_.end(), materials.begin(), materials.end());
 }
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
@@ -1532,8 +1579,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage;
     const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
     const bool emissive = material == MaterialPass::emissive;
+    const bool surface_emission = material == MaterialPass::surface_emission;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive;
-    const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend;
+    const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
+                          surface_emission;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -1553,6 +1602,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      ground ? Bytecode(terrain_grass_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
+                                     surface_emission ? Bytecode(surface_emission_frag_spv) :
                                      textured ? Bytecode(terrain_textured_frag_spv) : Bytecode(terrain_frag_spv);
     if (caster) {
         vertex_code = skinned ? (masked ? Bytecode(shadow_skin_mask_vert_spv) : Bytecode(shadow_skin_vert_spv))
@@ -1699,6 +1749,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_};
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
+    const std::array surface_emission_layouts{texture_layout_, palette_layout_, texture_layout_, surface_emission_layout_};
     if (shadow_apply) {
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &shadow_layout_;
@@ -1711,6 +1762,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (emissive) {
         layout.setLayoutCount = static_cast<std::uint32_t>(emissive_layouts.size());
         layout.pSetLayouts = emissive_layouts.data();
+    } else if (surface_emission) {
+        layout.setLayoutCount = static_cast<uint32_t>(surface_emission_layouts.size());
+        layout.pSetLayouts = surface_emission_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -1783,6 +1837,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     std::optional<bool> active_front_faces_only;
     std::optional<GrassTextures> active_grass;
     std::optional<FoliageTextures> active_foliage;
+    std::optional<SurfaceEmissionBinding> active_surface_emission;
     WaterSurface active_water{};
     const auto rigid = constants.without_wave();
     std::optional<bool> rigid_wave;
@@ -1806,6 +1861,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.alpha_cutoff ? &masked_foliage_ : &foliage_;
         else if (offsets.emissive)
             selected = &emissive_;
+        else if (offsets.surface_emission)
+            selected = offsets.joint_count ? &skinned_surface_emission_ : &surface_emission_;
         else if (offsets.alpha_blend)
             selected = offsets.joint_count ? &skinned_alpha_blend_ : &alpha_blend_;
         else if (offsets.alpha_cutoff)
@@ -1823,12 +1880,16 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.joint_count)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &palette_set_, 0, nullptr);
+            if (offsets.surface_emission)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                        &surface_emission_set_, 0, nullptr);
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
             active_front_faces_only.reset();
             active_grass.reset();
             active_foliage.reset();
+            active_surface_emission.reset();
             rigid_wave.reset();
         }
         if (rigid_wave != offsets.rigid_wave) {
@@ -1863,6 +1924,13 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             const EmissionConstants parameters{emission->static_uv, emission->glow, emission->animated_mask};
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
+        }
+        if (const auto& emission = offsets.surface_emission; emission && emission != active_surface_emission) {
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                    &texture_sets_[emission->texture], 0, nullptr);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(emission->material), &emission->material);
+            active_surface_emission = emission;
         }
         const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
         if (cutoff && cutoff != active_cutoff) {
@@ -2303,6 +2371,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto texture_limit = resident_materials ? texture_images_.size() : asset.textures.size();
     std::vector<MeshOffsets> offsets;
     std::vector<Bounds> bounds;
+    std::vector<SurfaceEmissionConstants> surface_emission_materials;
     uint32_t vertices = 0, indices = 0;
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
@@ -2339,9 +2408,21 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 throw std::invalid_argument("invalid streamed emissive material");
             emissive->mask += first_texture;
         }
+        std::optional<SurfaceEmissionBinding> surface_emission;
+        if (const auto& emission = mesh.surface_emission) {
+            if (resident_materials || !texture || mesh.grass || mesh.foliage || mesh.alpha_blend || mesh.alpha_cutoff ||
+                emission->texture >= asset.textures.size() || !asset.textures[emission->texture].srgb ||
+                !finite(emission->uv_transform) || !std::isfinite(emission->intensity) || emission->intensity < 0.f)
+                throw std::invalid_argument("invalid opaque streamed surface emission");
+            const auto material = surface_emission_materials_.size() + surface_emission_materials.size();
+            if (material >= properties_.limits.maxStorageBufferRange / sizeof(SurfaceEmissionConstants))
+                throw std::length_error("too many opaque emission materials");
+            surface_emission = SurfaceEmissionBinding{first_texture + emission->texture, static_cast<uint32_t>(material)};
+            surface_emission_materials.push_back({emission->uv_transform, emission->intensity});
+        }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
-                           mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave});
+                           mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2370,10 +2451,15 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
 
     // The graphics thread owns Vulkan queue submissions. The worker supplies only decoded CPU data.
     wait_for_submission();
-    if (skinned && !palette_layout_) {
+    if ((skinned || !surface_emission_materials.empty()) && !palette_layout_) {
         const std::array bindings{VkDescriptorSetLayoutBinding{
             0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
         create_descriptor(bindings, palette_layout_, palette_pool_, palette_set_);
+    }
+    if (!surface_emission_materials.empty() && !surface_emission_layout_) {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, surface_emission_layout_, surface_emission_pool_, surface_emission_set_);
     }
     for (const auto& mesh : offsets) {
         const bool skin = mesh.joint_count != 0;
@@ -2390,6 +2476,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             continue;
         } else if (mesh.emissive) {
             ensure_pipeline(emissive_, MaterialPass::emissive);
+        } else if (mesh.surface_emission) {
+            ensure_pipeline(skin ? skinned_surface_emission_ : surface_emission_, MaterialPass::surface_emission, skin);
+            if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
         } else if (mesh.alpha_blend) {
             ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
         } else {
@@ -2429,6 +2518,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         upload_textures(asset.textures, texture_bytes);
         append_texture_descriptors(asset.textures);
     }
+    if (!surface_emission_materials.empty()) upload_surface_emission(surface_emission_materials);
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());

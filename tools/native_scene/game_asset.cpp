@@ -575,6 +575,30 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
+    std::array<uint32_t, 2> billboard_atlas_grid(const ParticleEmitter& emitter) const {
+        const auto data = emitter.section.data;
+        if (file_.u32(data + 0x954) != 0x33a ||
+            particle_values<4>(file_, data + 0x2c0) != std::array{0.f, 0.f, 0.f, 0.f} ||
+            particle_values<4>(file_, data + 0x2d0) != std::array{0.f, 0.f, 0.f, 0.f} ||
+            particle_values<4>(file_, data + 0x2e0) != std::array{1.f, 1.f, 0.f, 0.f})
+            throw std::invalid_argument("unsupported patterned billboard UV program");
+        const auto grid = particle_values<2>(file_, data + 0x308);
+        if (!std::ranges::all_of(grid, [](float value) { return value >= 1 && value <= 64 && value == std::trunc(value); }))
+            throw std::invalid_argument("invalid patterned billboard atlas grid");
+        return {static_cast<uint32_t>(grid[0]), static_cast<uint32_t>(grid[1])};
+    }
+
+    SoftDepthMaterial billboard_soft_depth(const ParticleEmitter& emitter) const {
+        const auto data = emitter.section.data;
+        if (file_.u32(data + 0x954) != 0x33a)
+            throw std::invalid_argument("unsupported soft billboard color program");
+        const auto reference = particle_values<1>(file_, data + 0x5e8).front();
+        const auto range = particle_values<1>(file_, data + 0x5f4).front();
+        if (reference < 0 || reference > 1 || range <= 0)
+            throw std::invalid_argument("invalid soft billboard opacity data");
+        return {range, reference, true};
+    }
+
     std::array<std::array<float, 3>, 2> palette(const ParticleEmitter& emitter) const {
         return {particle_values<3>(file_, emitter.section.data + 0x9f0),
                 particle_values<3>(file_, emitter.section.data + 0xa00)};
@@ -882,6 +906,7 @@ struct ActorPart {
     std::optional<float> cutoff;
     BlendFaces blend{};
     bool mix_alpha{};
+    std::optional<SoftDepthMaterial> soft_depth;
 };
 
 bool numbered_texture(std::string_view name, std::string_view suffix) {
@@ -1479,11 +1504,17 @@ public:
             if (opacity.empty() && numbered_texture(ref, "_OP")) opacity = ref;
         }
         if (color.empty()) return std::nullopt;
+        std::optional<SoftDepthMaterial> soft_depth;
         if (blend != BlendFaces::none && opacity.empty()) {
             const auto assignment = file_.u64(material + 32);
-            if (!special || blend != BlendFaces::back || name != "mSoftmesh" || count_textures != 1 ||
-                !assignment || shader_option(assignment, "material_alpha") != "1000" ||
+            if (!special || !assignment || shader_option(assignment, "material_alpha") != "1000" ||
                 shader_option(assignment, "material_alpha_channel") != "3") return std::nullopt;
+            const auto model_name = file_.name(file_.u64(model + 8));
+            if ((model_name == "NpcSpGstB" && name == "mBody" && blend == BlendFaces::front) ||
+                (model_name == "NpcSpBoc" && name == "mSoftmesh" && blend == BlendFaces::back))
+                soft_depth = actor_soft_depth(material, assignment, color);
+            if (!soft_depth && (blend != BlendFaces::back || name != "mSoftmesh" || count_textures != 1))
+                return std::nullopt;
         }
         std::optional<float> cutoff;
         bool mix_alpha = false;
@@ -1498,7 +1529,7 @@ public:
                 if (!mix_alpha) return std::nullopt;
             }
         }
-        return ActorPart{shape, name, color, opacity, mode, cutoff, blend, mix_alpha};
+        return ActorPart{shape, name, color, opacity, mode, cutoff, blend, mix_alpha, soft_depth};
     }
 
     bool single_mesh(const ModelSection& part) const { return file_.u8(part.shape + 91) == 1; }
@@ -1751,6 +1782,27 @@ private:
             file_.f32(material_parameter(material, "gsys_alpha_test_ref_value", 12, 4)) == cutoff &&
             file_.f32(material_parameter(material, "material_force_alpha", 12, 4)) == 1.f &&
             file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 15, 16)) == 1.f;
+    }
+
+    std::optional<SoftDepthMaterial> actor_soft_depth(uint64_t material, uint64_t assignment, std::string_view color) const {
+        if (file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            shader_option(assignment, "enable_soft_mesh") != "1" ||
+            shader_option(assignment, "material_diffuse_color") != "0" ||
+            shader_option(assignment, "albed_texcoord") != "0" ||
+            shader_option(assignment, "tex_coord0_uv") != "0" ||
+            shader_option(assignment, "tex_coord0_mtx") != "0" ||
+            shader_option(assignment, "tex_coord0_calc") != "0" ||
+            sampler_texture(material, assignment, "_a0") != color) return std::nullopt;
+        const auto offset = material_parameter(material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        const auto range = file_.f32(material_parameter(material, "soft_mesh_far_range", 12, 4));
+        if (axis_aligned_texture_transform(srt) != std::array{1.f, 1.f, 0.f, 0.f} ||
+            !std::isfinite(range) || range <= 0.f ||
+            file_.f32(material_parameter(material, "material_force_alpha", 12, 4)) != 1.f ||
+            file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 15, 16)) != 1.f) return std::nullopt;
+        return SoftDepthMaterial{range, 0.f};
     }
 
     bool masked_garment_material(uint64_t material, const ModelSection& part, bool design) const {
@@ -2151,10 +2203,13 @@ struct GameReactionArchive::Archive {
         const auto& image = atlas("surprisemark03");
         if (image.width != 512 || image.height != 341)
             throw std::invalid_argument("unexpected Surprise reaction atlas dimensions");
+        const auto [columns, rows] = file.billboard_atlas_grid(emitters.front());
+        if (cell >= columns * rows) throw std::invalid_argument("Surprise tile is outside the authored atlas grid");
         auto mesh = particle_quad();
+        mesh.soft_depth = file.billboard_soft_depth(emitters.front());
         for (auto& uv : mesh.texcoords) {
-            uv[0] = (static_cast<float>(cell % 3) + uv[0]) / 3;
-            uv[1] = (static_cast<float>(cell / 3) + uv[1]) / 2;
+            uv[0] = (static_cast<float>(cell % columns) + uv[0]) / columns;
+            uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
         }
         return particle_surface(std::move(mesh), image);
     }
@@ -3210,6 +3265,8 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
         for (size_t i = 3; i < color->rgba.size(); i += 4) color->rgba[i] = mask.rgba[i];
         color->clamp = true;
     }
+    if (part->soft_depth)
+        for (size_t i = 3; i < color->rgba.size(); i += 4) color->rgba[i] = 255;
 
     DecodedActorSection result{{}, std::string(part->material), std::string(albedo), source.archive_->name};
     auto mesh = file.geometry(part->shape, true);
@@ -3224,6 +3281,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     mesh.texture = 0;
     mesh.alpha_cutoff = part->cutoff;
     mesh.alpha_blend = part->blend != BlendFaces::none;
+    mesh.soft_depth = part->soft_depth;
     if (part->mix_alpha) {
         mesh.front_faces_only = true;
         mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);

@@ -805,6 +805,45 @@ void test_resident_face_material() {
             pixel(posed_frame, 64, 48) == black, "resident face lost its Drum or skinned tangent basis");
 }
 
+void test_streamed_soft_depth() {
+    const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1), {.soft_depth = true});
+    auto faded = triangle;
+    faded.texture = 0;
+    faded.texcoords.assign(3, {.5f, .5f});
+    faded.alpha_blend = true;
+    faded.soft_depth = native_scene::SoftDepthMaterial{.8f, .05f};
+    auto optical = faded;
+    optical.texture = 1;
+    optical.soft_depth->optical_density = true;
+    native_scene::Scene asset;
+    asset.meshes = {faded, optical};
+    asset.textures = {white, Texture{1, 1, {128, 128, 128, 255}, true}};
+    const auto first = renderer.register_asset(asset);
+
+    const auto center = [&](const auto& camera, const auto& instances) {
+        return pixel(renderer.render(camera, instances), 64, 48);
+    };
+    const auto half = [](Rgba color) {
+        return color[0] >= 127 && color[0] <= 128 && color[1] == 0 && color[2] >= 127 && color[2] <= 128;
+    };
+    const auto shell = place(first, red, 0, .2f);
+    const auto background = place(0, blue, 0, .6f);
+    require(half(center(identity, std::array{background, shell})) &&
+            center(identity, std::array{background, place(first, red, 0, .58f)}) == blue &&
+            center(identity, std::array{shell}) == red,
+            "streamed soft depth lost its orthographic fade, alpha reference, or uncovered opacity");
+
+    // W is world Z. NDC depth is 1 - 1/Z, so a buffer-depth difference cannot stand in for view distance.
+    constexpr std::array<float, 16> perspective{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 1, 0};
+    require(half(center(perspective, std::array{place(0, blue, 0, 2.4f), place(first, red, 0, 2.f)})),
+            "streamed soft depth did not reconstruct the perspective view distance");
+    const auto density = center(identity, std::array{place(first + 1, {255, 255, 255, 255}, 0, .2f)});
+    require(density[0] >= 134 && density[0] <= 137 && density[0] == density[1] && density[1] == density[2],
+            "soft particle color did not use its authored optical-density transfer");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -896,6 +935,7 @@ int main() {
         test_streamed_surface_emission();
         test_normal_mapped_surface_emission();
         test_resident_face_material();
+        test_streamed_soft_depth();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

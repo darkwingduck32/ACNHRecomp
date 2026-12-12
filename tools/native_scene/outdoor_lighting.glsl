@@ -4,6 +4,11 @@
 #include "display_color.glsl"
 
 layout(push_constant) uniform Material {
+#ifdef NATIVE_SCENE_SOFT_DEPTH
+    layout(offset = 96) float fade_range;
+    float alpha_reference;
+    uint optical_density;
+#else
 #ifdef NATIVE_SCENE_INDEXED_SURFACE
     layout(offset = 96) uint surface_index;
 #else
@@ -12,6 +17,7 @@ layout(push_constant) uniform Material {
     layout(offset = 100) uint water_kind;
     layout(offset = 104) float water_phase;
     layout(offset = 108) uint front_faces_only;
+#endif
     layout(offset = 112) uvec4 lights;
 } material;
 

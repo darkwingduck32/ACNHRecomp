@@ -23,6 +23,7 @@
 #include "surface_emission_edge_skinned_vert_spv.h"
 #include "surface_emission_edge_vert_spv.h"
 #include "resident_face_frag_spv.h"
+#include "soft_depth_frag_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -308,6 +309,7 @@ struct MeshOffsets {
     bool rigid_wave{};
     std::optional<SurfaceEmissionBinding> surface_emission;
     std::optional<ResidentFaceBinding> resident_face;
+    std::optional<SoftDepthMaterial> soft_depth;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -327,7 +329,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face
+    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth
 };
 
 struct Pipeline {
@@ -543,6 +545,17 @@ struct alignas(16) ResidentFaceConstants {
     std::array<float, 4> skin_and_eye, rim, iris;
 };
 static_assert(sizeof(ResidentFaceConstants) == 48);
+struct SoftDepthConstants {
+    float fade_range, alpha_reference;
+    uint32_t optical_density;
+};
+struct alignas(16) SoftDepthView {
+    std::array<float, 4> clip_to_world_w;
+    std::array<float, 2> inverse_extent;
+    float orthographic_scale{};
+    uint32_t valid{};
+};
+static_assert(sizeof(SoftDepthConstants) == 12 && sizeof(SoftDepthView) == 32);
 // One slot at the front of the buffer holds the current eye or view direction.
 constexpr uint32_t surface_frame_slots = 1;
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
@@ -677,7 +690,9 @@ private:
     void write_texture_descriptor(VkDescriptorSet set, std::uint32_t binding, std::uint32_t texture, VkSampler sampler);
     void create_targets();
     void create_shadow_targets();
+    void create_soft_depth_resources();
     void create_shadow_pipelines();
+    bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
@@ -732,6 +747,8 @@ private:
     Pipeline skinned_surface_emission_edge_;
     Pipeline resident_face_;
     Pipeline skinned_resident_face_;
+    Pipeline soft_depth_;
+    Pipeline skinned_soft_depth_;
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -821,6 +838,11 @@ private:
     void* resident_face_mapping_{};
     uint32_t resident_face_capacity_{};
     std::vector<ResidentFaceConstants> resident_face_materials_;
+    VkDescriptorSetLayout soft_depth_layout_{};
+    VkDescriptorPool soft_depth_pool_{};
+    VkDescriptorSet soft_depth_set_{};
+    Buffer soft_depth_uniform_;
+    void* soft_depth_mapping_{};
     VkDescriptorSetLayout grass_layout_{};
     VkDescriptorPool grass_pool_{};
     VkDescriptorSet grass_set_{};
@@ -867,6 +889,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_surface_emission_edge_);
         destroy_pipeline(resident_face_);
         destroy_pipeline(skinned_resident_face_);
+        destroy_pipeline(soft_depth_);
+        destroy_pipeline(skinned_soft_depth_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -892,6 +916,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, surface_map_layout_, nullptr);
         vkDestroyDescriptorPool(device_, resident_face_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, resident_face_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, soft_depth_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, soft_depth_layout_, nullptr);
         vkDestroyDescriptorPool(device_, grass_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, grass_layout_, nullptr);
         vkDestroySampler(device_, texture_sampler_, nullptr);
@@ -916,6 +942,8 @@ OffscreenRenderer::Impl::~Impl() {
             vkUnmapMemory(device_, surface_emission_buffer_.memory);
         if (resident_face_mapping_)
             vkUnmapMemory(device_, resident_face_buffer_.memory);
+        if (soft_depth_mapping_)
+            vkUnmapMemory(device_, soft_depth_uniform_.memory);
         if (grass_mapping_)
             vkUnmapMemory(device_, grass_buffer_.memory);
         if (shadow_mapping_)
@@ -928,6 +956,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(palette_buffer_);
         destroy_buffer(surface_emission_buffer_);
         destroy_buffer(resident_face_buffer_);
+        destroy_buffer(soft_depth_uniform_);
         destroy_buffer(grass_buffer_);
         destroy_buffer(shadow_uniform_);
         destroy_buffer(shadow_instances_);
@@ -986,7 +1015,7 @@ bool OffscreenRenderer::Impl::supports_scene(VkPhysicalDevice device,
     const auto& limits = properties.limits;
     return extent_.width <= limits.maxFramebufferWidth && extent_.height <= limits.maxFramebufferHeight &&
            supports_image(device, color_format, color_usage(options_.read_pixels || borrowed_), extent_) &&
-           supports_image(device, depth_format, depth_usage | (options_.shadows ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
+           supports_image(device, depth_format, depth_usage | (reads_opaque_depth() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
                           extent_) &&
            (!options_.shadows || supports_image(device, depth_format, shadow_usage, shadow_extent)) &&
            supports_textures(device, textures);
@@ -1218,6 +1247,8 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             throw std::invalid_argument("emission material requires a streamed asset");
         if (mesh.resident_face)
             throw std::invalid_argument("resident face material requires a streamed asset");
+        if (mesh.soft_depth)
+            throw std::invalid_argument("soft depth material requires a streamed asset");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
         has_water_ |= mesh.water != WaterSurface::none;
@@ -1519,7 +1550,8 @@ void OffscreenRenderer::Impl::write_texture_descriptor(VkDescriptorSet set, std:
 void OffscreenRenderer::Impl::create_targets() {
     const bool transfer_output = options_.read_pixels || borrowed_;
     create_image(color_, color_format, color_usage(transfer_output), VK_IMAGE_ASPECT_COLOR_BIT, extent_);
-    create_image(depth_, depth_format, depth_usage | (options_.shadows ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
+    const bool read_depth = reads_opaque_depth();
+    create_image(depth_, depth_format, depth_usage | (read_depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
                  VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
     if (options_.read_pixels) {
         const auto rgba_bytes = static_cast<VkDeviceSize>(extent_.width) * extent_.height * 4;
@@ -1547,8 +1579,8 @@ void OffscreenRenderer::Impl::create_targets() {
     depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    depth.finalLayout = options_.shadows ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth.finalLayout = read_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                   : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     const VkAttachmentReference color_reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     const VkAttachmentReference depth_reference{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -1567,7 +1599,7 @@ void OffscreenRenderer::Impl::create_targets() {
     subpasses[1].pDepthStencilAttachment = &depth_input;
     std::array<VkSubpassDependency, 2> dependencies{};
     uint32_t dependency_count = 0;
-    if (options_.shadows) {
+    if (read_depth) {
         // The read-only depth layout still has a discard store at pass end.
         dependencies[dependency_count++] = {
             0, 1,
@@ -1580,7 +1612,7 @@ void OffscreenRenderer::Impl::create_targets() {
         };
     }
     VkSubpassDependency to_transfer{};
-    to_transfer.srcSubpass = options_.shadows ? 1 : 0;
+    to_transfer.srcSubpass = read_depth ? 1 : 0;
     to_transfer.dstSubpass = VK_SUBPASS_EXTERNAL;
     to_transfer.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     to_transfer.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1591,7 +1623,7 @@ void OffscreenRenderer::Impl::create_targets() {
     pass.attachmentCount = static_cast<std::uint32_t>(attachments.size());
     pass.pAttachments = attachments.data();
     if (transfer_output) dependencies[dependency_count++] = to_transfer;
-    pass.subpassCount = options_.shadows ? 2 : 1;
+    pass.subpassCount = read_depth ? 2 : 1;
     pass.pSubpasses = subpasses.data();
     pass.dependencyCount = dependency_count;
     pass.pDependencies = dependencies.data();
@@ -1681,6 +1713,28 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
+void OffscreenRenderer::Impl::create_soft_depth_resources() {
+    const std::array bindings{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    create_descriptor(bindings, soft_depth_layout_, soft_depth_pool_, soft_depth_set_);
+    create_buffer(soft_depth_uniform_, sizeof(SoftDepthView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    check(vkMapMemory(device_, soft_depth_uniform_.memory, 0, VK_WHOLE_SIZE, 0, &soft_depth_mapping_),
+          "vkMapMemory (soft depth)");
+    const VkDescriptorImageInfo image{VK_NULL_HANDLE, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkDescriptorBufferInfo uniform{soft_depth_uniform_.handle, 0, sizeof(SoftDepthView)};
+    const std::array writes{
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = soft_depth_set_,
+                             .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+                             .pImageInfo = &image},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = soft_depth_set_,
+                             .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                             .pBufferInfo = &uniform},
+    };
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
 VkShaderModule OffscreenRenderer::Impl::create_shader(std::span<const std::uint32_t> bytecode) const {
     VkShaderModuleCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1700,7 +1754,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool surface_basis = surface_edge || resident_face;
-    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive;
+    const bool soft_depth = material == MaterialPass::soft_depth;
+    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
                           surface_emission || resident_face;
     const bool grass_detail = material == MaterialPass::grass_detail;
@@ -1724,6 +1779,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      ground ? Bytecode(terrain_grass_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
+                                     soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      resident_face ? Bytecode(resident_face_frag_spv) :
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
                                      surface_emission ? Bytecode(surface_emission_frag_spv) :
@@ -1884,6 +1940,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_};
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
+    const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
     const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     if (shadow_apply) {
@@ -1901,6 +1958,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (surface_emission || resident_face) {
         layout.setLayoutCount = static_cast<uint32_t>(surface_layouts.size());
         layout.pSetLayouts = surface_layouts.data();
+    } else if (soft_depth) {
+        layout.setLayoutCount = static_cast<uint32_t>(soft_depth_layouts.size());
+        layout.pSetLayouts = soft_depth_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -1922,7 +1982,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     pipeline.pColorBlendState = &blend;
     pipeline.layout = program.layout;
     pipeline.renderPass = caster ? shadow_pass_ : render_pass_;
-    pipeline.subpass = (options_.shadows && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
+    pipeline.subpass = (reads_opaque_depth() && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &program.handle),
           "vkCreateGraphicsPipelines");
 }
@@ -1977,6 +2037,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     std::optional<FoliageTextures> active_foliage;
     std::optional<SurfaceEmissionBinding> active_surface_emission;
     const ResidentFaceBinding* active_face = nullptr;
+    const SoftDepthMaterial* active_soft_depth = nullptr;
     WaterSurface active_water{};
     const auto rigid = constants.without_wave();
     std::optional<bool> rigid_wave;
@@ -2010,6 +2071,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &emissive_;
         else if (offsets.resident_face)
             selected = offsets.joint_count ? &skinned_resident_face_ : &resident_face_;
+        else if (offsets.soft_depth)
+            selected = offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_;
         else if (surface_binding) {
             if (surface_binding->edge_textures)
                 selected = offsets.joint_count ? &skinned_surface_emission_edge_ : &surface_emission_edge_;
@@ -2039,6 +2102,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.resident_face)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                         &resident_face_set_, 0, nullptr);
+            if (offsets.soft_depth)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                        &soft_depth_set_, 0, nullptr);
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
@@ -2047,6 +2113,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_foliage.reset();
             active_surface_emission.reset();
             active_face = nullptr;
+            active_soft_depth = nullptr;
             rigid_wave.reset();
         }
         if (rigid_wave != offsets.rigid_wave) {
@@ -2101,6 +2168,13 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                     &active_face->maps, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(active_face->material), &active_face->material);
+        }
+        if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
+            active_soft_depth = &*offsets.soft_depth;
+            const SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference,
+                                                active_soft_depth->optical_density};
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(parameters), &parameters);
         }
         const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
         if (cutoff && cutoff != active_cutoff) {
@@ -2371,7 +2445,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                sizeof(water_phase), &water_phase);
         draw_instances(constants, instances.first(opaque_count), 0, edge_texture, lighting, surface_emission, report);
     }
-    if (options_.shadows) {
+    if (reads_opaque_depth()) {
         vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
         if (shadow) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_apply_.handle);
@@ -2630,10 +2704,16 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             });
             ++surface_map_count;
         }
+        if (mesh.soft_depth && (resident_materials || !texture || !mesh.alpha_blend || mesh.alpha_cutoff ||
+                               mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
+                               !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range <= 0.f ||
+                               !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
+                               mesh.soft_depth->alpha_reference > 1.f))
+            throw std::invalid_argument("invalid streamed soft depth material");
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
-                           resident_face});
+                           resident_face, options_.soft_depth ? mesh.soft_depth : std::nullopt});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2709,6 +2789,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             ensure_pipeline(emissive_, MaterialPass::emissive);
         } else if (mesh.resident_face) {
             ensure_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
+        } else if (options_.soft_depth && mesh.soft_depth) {
+            if (!soft_depth_layout_) create_soft_depth_resources();
+            ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
             if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
         } else if (mesh.surface_emission) {
             if (mesh.surface_emission->normal != UINT32_MAX)
@@ -3099,6 +3182,17 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             const auto eye = view.value_or(std::array<float, 4>{});
             std::memcpy(resident_face_mapping_, eye.data(), sizeof(eye));
         }
+    }
+    if (soft_depth_mapping_) {
+        SoftDepthView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height}};
+        if (const auto clip_to_world = inverse(camera)) {
+            const auto& inverse = *clip_to_world;
+            std::copy_n(inverse.begin() + 12, 4, view.clip_to_world_w.begin());
+            if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)
+                view.orthographic_scale = std::hypot(inverse[2], inverse[6], inverse[10]);
+            view.valid = finite(view.clip_to_world_w) && std::isfinite(view.orthographic_scale);
+        }
+        std::memcpy(soft_depth_mapping_, &view, sizeof(view));
     }
     const auto upload_start = Clock::now();
     upload_instances(instances);

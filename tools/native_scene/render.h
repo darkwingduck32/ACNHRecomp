@@ -22,6 +22,7 @@ struct RenderOptions {
     bool read_pixels{true};
     bool queue_ordered{};  // Borrowed device only. Return after enqueueing the image on the caller's queue.
     bool shadows{};
+    bool soft_depth{};     // Read the opaque depth attachment while drawing blended materials.
 };
 
 struct RenderReport {

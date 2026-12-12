@@ -265,6 +265,32 @@ void check_actor_mix_alpha(const std::filesystem::path& romfs) {
         throw std::runtime_error("Wisp admitted a missing or wrong-material Mix binding");
 }
 
+void check_soft_depth_materials(const std::filesystem::path& romfs) {
+    using native_scene::ActorAssetKind;
+    native_scene::GameReactionArchive reactions(romfs);
+    const auto surprise = reactions.decode("Mnp_Aha", 4, 0);
+    const auto& glyph = surprise.meshes.at(0);
+    if (!glyph.alpha_blend || !glyph.soft_depth || !glyph.soft_depth->optical_density ||
+        glyph.soft_depth->fade_range != 1.f || glyph.soft_depth->alpha_reference != 0.f ||
+        glyph.texcoords.front() != std::array{1.f / 3, .5f} || glyph.texcoords[2] != std::array{2.f / 3, 1.f})
+        throw std::runtime_error("Surprise lost its authored atlas cell or particle opacity program");
+    struct Shell { const char* archive; uint32_t bones, shape; float range; };
+    constexpr Shell fixtures[]{{"NpcSpGstB", 34, 1, 1.f}, {"NpcSpBoc", 71, 5, .5f}};
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive actor(romfs, fixture.archive);
+        const auto shell = actor.actor_section({ActorAssetKind::body, fixture.bones, fixture.shape});
+        if (!shell || shell->model.scene.meshes.size() != 1)
+            throw std::runtime_error("The original soft mesh could not be decoded for " + std::string(fixture.archive));
+        const auto& mesh = shell->model.scene.meshes.front();
+        if (!mesh.texture || !mesh.alpha_blend || mesh.alpha_cutoff || !mesh.soft_depth || mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != fixture.range || mesh.soft_depth->alpha_reference != 0.f)
+            throw std::runtime_error("The original soft mesh depth fade was lost for " + std::string(fixture.archive));
+        const auto& color = shell->model.scene.textures.at(*mesh.texture).rgba;
+        for (size_t i = 3; i < color.size(); i += 4)
+            if (color[i] != 255) throw std::runtime_error("The soft mesh alpha should come from depth fade");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -327,6 +353,7 @@ int main(int argc, char** argv) {
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
             check_actor_mix_alpha(argv[1]);
+            check_soft_depth_materials(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

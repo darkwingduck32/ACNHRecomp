@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace native_scene::reaction_particles {
@@ -13,11 +14,15 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
 
+struct AuthoredBillboard {
+    uint32_t program, cells, columns, rows;
+};
+
 struct Emitter {
     uint32_t material;
     uint64_t primitive, primary, secondary;
-    uint32_t atlas_frames{1}, ticks_per_cell{1}, atlas_delay{};
     uint64_t tertiary{no_binding};
+    std::optional<AuthoredBillboard> authored_billboard{};
 };
 
 struct Effect {
@@ -45,7 +50,8 @@ inline constexpr std::array effects{
         {1, no_binding, 0x2041f8bc, 0x3a3f24bf},
     }}},
     Effect{"Mnp_Aha", 0x3a9, 5, 1, {{
-        {0, no_binding, 0x91c290f3, no_binding, 5, 2, 2},
+        {.material = 0, .primitive = no_binding, .primary = 0x91c290f3, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{0x33a, 5, 3, 2}},
     }}},
     Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
     Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},

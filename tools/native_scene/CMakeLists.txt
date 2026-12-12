@@ -94,6 +94,14 @@ add_custom_command(OUTPUT "${resident_face_frag}"
     VERBATIM)
 list(APPEND shader_headers "${resident_face_frag}")
 
+set(soft_depth_frag "${CMAKE_CURRENT_BINARY_DIR}/soft_depth_frag_spv.h")
+add_custom_command(OUTPUT "${soft_depth_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn soft_depth_frag_spv
+            -o "${soft_depth_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${soft_depth_frag}")
+
 set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")
 set(surface_edge_vertex_deps "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"

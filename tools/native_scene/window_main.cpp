@@ -702,7 +702,7 @@ int wmain(int argc, wchar_t** argv) {
         presenter.initialize(window.handle, {scene.width, scene.height}, std::ranges::any_of(scene.textures, &Texture::bc5_signed));
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
-                                    .shadows = shadows});
+                                    .shadows = shadows, .soft_depth = game_assets.has_value()});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
         if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true);

@@ -947,7 +947,8 @@ bool localized_albedo(std::string_view name) {
 
 bool field_resource(std::string_view name) {
     constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "Idr"};
-    return event_field_model(name) || std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
+    return event_field_model(name) || bulletin_bird_model(name) ||
+           std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
 bool bulletin_board(std::string_view model) {
@@ -1992,8 +1993,9 @@ private:
         const bool blend = mode == "translucent" && alpha_faces(material) == BlendFaces::front;
         if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
         const bool authored_front = render_string(material, "gsys_render_state_display_face") == "front";
-        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" &&
-            file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"));
+        const bool bulletin_bird = use == SectionUse::field && bulletin_bird_model(file_.name(file_.u64(model + 8)));
+        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" && (bulletin_bird ||
+            (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{texture_count} * 8);
@@ -2001,7 +2003,8 @@ private:
         for (uint64_t i = 0; i < texture_count; ++i) {
             const auto ref = file_.name(file_.u64(textures + i * 8));
             if (opacity.empty() && ref.ends_with("_OP")) opacity = ref;
-            if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry") || ref == albedo)) color = ref;
+            if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry") || ref == albedo ||
+                (bulletin_bird && numbered_texture(ref, "_Alb")))) color = ref;
         }
         if (opacity.empty() && (mode == "mask" || blend)) {
             const auto bound = sampler_texture(material, assignment, "_op0");
@@ -4204,7 +4207,7 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
                                                             uint32_t shape_mask) const {
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
-        (shape_mask && !event_field_model(model))) return std::nullopt;
+        (shape_mask && !field_model_visibility(model))) return std::nullopt;
     return assemble_field(model, bones, body, fabric, nullptr, shape_mask);
 }
 
@@ -4352,7 +4355,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // The countdown display and pinned notes sit close to their backing geometry.
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
-                (hall_decoration_assembly(model) && file.drum_without_wave(record, section.shape));
+                ((hall_decoration_assembly(model) || bulletin_bird_model(model)) && file.drum_without_wave(record, section.shape));
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

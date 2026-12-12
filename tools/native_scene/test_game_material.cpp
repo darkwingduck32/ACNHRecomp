@@ -318,6 +318,40 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
         throw std::runtime_error("Resident Services facade lost its authored wave setting");
 }
 
+void check_bulletin_birds(const std::filesystem::path& romfs) {
+    struct Bird {
+        const char* model;
+        unsigned bones;
+        std::span<const std::string_view> shapes;
+    };
+    constexpr std::array<std::string_view, 3> day{"Beak__mBody", "Body__mEye", "Wing__mBody"};
+    constexpr std::array<std::string_view, 2> night{"Body__mBody", "Wing__mBody"};
+    const Bird birds[]{
+        {"BbsBirdDay", 22, day}, {"BbsBirdDayWherearen", 22, day},
+        {"BbsBirdNight", 20, night}, {"BbsBirdNightWherearen", 20, night},
+    };
+    for (const auto& bird : birds) {
+        const native_scene::GameAssetArchive asset(romfs, bird.model);
+        const uint32_t mask = (1u << bird.shapes.size()) - 1;
+        const auto model = asset.field_model(bird.model, bird.bones, {}, {}, mask);
+        const auto wings = asset.field_model(bird.model, bird.bones, {}, {}, 1u << (bird.shapes.size()-1));
+        if (!model || !wings || model->scene.meshes.size() != bird.shapes.size() ||
+            wings->scene.meshes.size() != 1 || model->bindings.empty())
+            throw std::runtime_error(std::string("Bulletin bird lost its live sections or bone bindings for ") + bird.model);
+        for (size_t i = 0; i < bird.shapes.size(); ++i) {
+            const auto original = asset.mesh(bird.model, bird.shapes[i], true);
+            const auto& mesh = model->scene.meshes[i];
+            if (!mesh.texture || mesh.alpha_blend || mesh.alpha_cutoff != 0.f || !mesh.front_faces_only || !mesh.rigid_wave ||
+                mesh.positions != original.positions || mesh.indices != original.indices ||
+                mesh.skin.size() != mesh.positions.size())
+                throw std::runtime_error(std::string("Bulletin bird lost its authored surface for ") + bird.model);
+        }
+        const auto& wing = wings->scene.meshes.front();
+        if (wing.positions != model->scene.meshes.back().positions || wing.indices != model->scene.meshes.back().indices)
+            throw std::runtime_error(std::string("Bulletin bird visibility mask did not retain the wing for ") + bird.model);
+    }
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -860,6 +894,7 @@ int main(int argc, char** argv) {
             check_furniture_emission(argv[1]);
             check_festive_bulb_emission(argv[1]);
             check_bulletin_board_surfaces(argv[1]);
+            check_bulletin_birds(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);

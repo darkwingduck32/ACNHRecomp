@@ -14,6 +14,15 @@ inline constexpr bool event_field_model(std::string_view name) {
            !name.starts_with("EvtobjRadioPosition") && name != "EvtobjShareTexture" && !name.ends_with("_pbc");
 }
 
+inline constexpr bool bulletin_bird_model(std::string_view name) {
+    return name == "BbsBirdDay" || name == "BbsBirdDayWherearen" ||
+           name == "BbsBirdNight" || name == "BbsBirdNightWherearen";
+}
+
+inline constexpr bool field_model_visibility(std::string_view name) {
+    return event_field_model(name) || bulletin_bird_model(name);
+}
+
 inline constexpr bool countdown_locale(std::string_view name) {
     if (!name.starts_with(countdown_board) || name.size() != countdown_board.size() + 5) return false;
     const auto suffix = name.substr(countdown_board.size());

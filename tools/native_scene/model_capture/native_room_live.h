@@ -521,7 +521,7 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
     uint32_t shape_mask = 0;
-    if (field && native_scene::event_field_model(evaluated.name())) {
+    if (field && native_scene::field_model_visibility(evaluated.name())) {
         uint16_t shapes{};
         if (!read(shapes, evaluated.resource + 106) || !shapes || shapes > 32) return {};
         const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
@@ -535,7 +535,7 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
-    if (shape_mask) {
+    if (shape_mask && native_scene::event_field_model(evaluated.name())) {
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);

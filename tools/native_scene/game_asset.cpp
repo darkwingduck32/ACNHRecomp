@@ -591,6 +591,17 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
+    void validate_furnishing_impact(const ParticleEmitter& emitter, uint32_t program, bool ring) const {
+        const auto& [first, second, third] = emitter.textures;
+        using namespace furnishing_flow;
+        if (emitter.primitive != reaction_particles::no_binding || file_.u32(emitter.section.data + 0x954) != program ||
+            first.identifier != (ring ? ring_noise : splash_mask) || first.sampling != 0x0101 ||
+            second.identifier != (ring ? ring_mask : reaction_particles::no_binding) ||
+            (ring ? second.sampling != 0 : file_.u64(emitter.section.data + 0x910) != splash_model_id) ||
+            third.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected furnishing impact particle binding");
+    }
+
     Bytes furnishing_flow_model(const ParticleEmitter& emitter, const furnishing_flow::Effect& effect) const {
         const auto origin = emitter.section.data;
         if (!primitive_models_ || primitive_models_->count != 1 ||
@@ -1462,19 +1473,19 @@ public:
         return geometry(shape, texcoords);
     }
 
-    Mesh furnishing_flow_mesh(const furnishing_flow::Effect& effect) const {
-        const auto model = file_.u64(0x28) + 120ull * effect.model_index;
-        if (model != model_record(effect.model) || file_.u16(model + 106) != 1)
-            throw std::invalid_argument("unexpected furnishing flow model layout");
-        const auto shape = shape_record(model, effect.shape);
+    Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices) const {
+        const auto model = file_.u64(0x28) + 120ull * ordinal;
+        if (model != model_record(name) || file_.u16(model + 106) != 1)
+            throw std::invalid_argument("unexpected particle model layout");
+        const auto shape = shape_record(model, shape_name);
         auto mesh = geometry(shape, true);
         const auto vertex = file_.u64(shape + 16);
         const auto color = vertex_stream(vertex, "_c0");
         const auto normal = vertex_stream(vertex, "_n0");
         const auto tangent = vertex_stream(vertex, "_t0");
-        if (mesh.indices.size() != effect.index_count || color.format != VertexFormat::unorm8x4 ||
+        if (mesh.indices.size() != indices || color.format != VertexFormat::unorm8x4 ||
             normal.format != VertexFormat::snorm10x3 || tangent.format != VertexFormat::snorm8x4)
-            throw std::invalid_argument("unsupported furnishing flow vertex streams");
+            throw std::invalid_argument("unsupported particle model vertex streams");
         mesh.surface_normals = attributes<3>(normal);
         mesh.surface_tangents = attributes<4>(tangent);
         const auto colors = attributes<4>(color);
@@ -3567,13 +3578,49 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
-    if (const auto* effect = furnishing_flow::find(model); effect && !item && !texture) {
+    if (const auto* effect = furnishing_flow::find(model); effect && item < furnishing_flow::material_count && !texture) {
+        using namespace furnishing_flow;
         const auto& file = archive_->file;
         if (file.name(effect->ordinal) != effect->name) throw std::invalid_argument("missing furnishing flow particle set");
         const auto emitters = file.emitters(effect->ordinal);
-        if (emitters.empty()) throw std::invalid_argument("missing furnishing flow particle emitter");
+        if (emitters.size() <= std::max(effect->ring_emitter, effect->splash_emitter))
+            throw std::invalid_argument("missing furnishing flow particle emitters");
+        if (item == ring) {
+            const auto& emitter = emitters[effect->ring_emitter];
+            file.validate_furnishing_impact(emitter, ring_program, true);
+            const auto& mask = archive_->atlas(emitter.textures[1].name, true);
+            const auto& noise = archive_->atlas(emitter.textures[0].name, true);
+            constexpr uint32_t side = 128;
+            if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
+                throw std::invalid_argument("unexpected furnishing ring mask extent");
+            Texture rings{.width = side + 2, .height = side + 2,
+                          .rgba = std::vector<uint8_t>(4 * (side + 2) * (side + 2)), .clamp = true};
+            for (uint32_t y = 0; y < rings.height; ++y) for (uint32_t x = 0; x < rings.width; ++x) {
+                const auto contour = side * (std::clamp(y, 1u, side) - 1) + std::clamp(x, 1u, side) - 1;
+                const auto detail = side * ((y + side - 1) % side) + (x + side - 1) % side;
+                const auto pixel = 4 * (rings.width * y + x);
+                rings.rgba[pixel] = mask.rgba[4 * contour + 3];
+                rings.rgba[pixel + 1] = noise.rgba[4 * detail + 3];
+            }
+            auto geometry = particle_quad();
+            geometry.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = FurnishingImpact::ring};
+            geometry.rigid_wave = true;
+            return particle_surface(std::move(geometry), std::move(rings));
+        }
+        if (item == splash) {
+            const auto& emitter = emitters[effect->splash_emitter];
+            file.validate_furnishing_impact(emitter, effect->splash_program, false);
+            auto geometry = ModelFile(file.embedded_model(splash_model_index, splash_model_id))
+                .particle_model_mesh(splash_model_index, "corn00", "BiCorn00__PrimitiveMap", 264);
+            const float origin = file.origin(emitter)[1];
+            for (auto& point : geometry.positions) point[1] += .5f * origin;
+            geometry.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = FurnishingImpact::splash};
+            geometry.rigid_wave = true;
+            return particle_surface(std::move(geometry), archive_->atlas(emitter.textures[0].name, true));
+        }
         const auto& emitter = emitters.front();
-        auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect)).furnishing_flow_mesh(*effect);
+        auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect))
+            .particle_model_mesh(effect->model_index, effect->model, effect->shape, effect->index_count);
         const auto& sphere = archive_->atlas(furnishing_flow::textures[0]);
         const auto& normal = file.texture(furnishing_flow::textures[1]);
         if (!particle_gray_alpha(file.texture(furnishing_flow::textures[0])) ||

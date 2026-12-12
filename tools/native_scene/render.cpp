@@ -37,6 +37,8 @@
 #include "water_fish_frag_spv.h"
 #include "furnishing_water_frag_spv.h"
 #include "furnishing_flow_frag_spv.h"
+#include "furnishing_ring_frag_spv.h"
+#include "furnishing_splash_frag_spv.h"
 #include "water_fish_depth_vert_spv.h"
 #include "water_surface_vert_spv.h"
 #include "terrain_grass_vert_spv.h"
@@ -355,7 +357,7 @@ enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, fish_mask, furnishing_water,
-    furnishing_flow
+    furnishing_flow, furnishing_ring, furnishing_splash
 };
 
 struct Pipeline {
@@ -584,9 +586,9 @@ struct alignas(16) FurnishingWaterView {
     std::array<float, 4> clip_to_world_w;
     std::array<float, 2> inverse_extent;
     float orthographic_scale{}, valid{};
-    std::array<float, 4> eye, layer_origin;
+    std::array<float, 4> eye, layer_origin, impact;
 };
-static_assert(sizeof(FurnishingWaterView) == 64 && sizeof(FurnishingWaterConstants) == 24);
+static_assert(sizeof(FurnishingWaterView) == 80 && sizeof(FurnishingWaterConstants) == 24);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
     std::array<float, 2> inverse_extent;
@@ -756,7 +758,8 @@ private:
     void wait_for_submission();
     double submit(const VertexConstants& constants, std::span<const Instance> instances,
                   std::span<const Sprite> sprites, std::optional<uint32_t> edge_texture,
-                  const LightConstants& lighting, float water_phase, uint32_t opaque_count, uint32_t furnishing_count,
+                  const LightConstants& lighting, float water_phase, uint32_t opaque_count, uint32_t ring_count,
+                  uint32_t furnishing_count,
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
                   const std::optional<SkyAtmosphereDraw>& sky,
                   RenderReport& report);
@@ -798,8 +801,13 @@ private:
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
     Pipeline furnishing_flow_;
+    Pipeline furnishing_ring_, furnishing_splash_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
-    Image furnishing_color_, furnishing_depth_;
+    VkRenderPass furnishing_ring_pass_{};
+    VkFramebuffer furnishing_ring_target_{};
+    VkExtent2D furnishing_ring_extent_{};
+    bool furnishing_ring_ready_{};
+    Image furnishing_color_, furnishing_depth_, furnishing_ring_height_;
     VkDescriptorSetLayout furnishing_layout_{};
     VkDescriptorPool furnishing_pool_{};
     VkDescriptorSet furnishing_set_{};
@@ -958,6 +966,7 @@ private:
     DrumParameters bounded_drum_{};
     std::vector<Instance> visible_;
     std::vector<Instance> furnishing_placements_;
+    std::vector<Instance> furnishing_rings_;
     bool submission_unfinished_{};
     bool image_ready_{};
     bool timed_shadows_{};
@@ -1007,13 +1016,18 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(furnishing_water_);
         destroy_pipeline(skinned_furnishing_water_);
         destroy_pipeline(furnishing_flow_);
+        destroy_pipeline(furnishing_ring_);
+        destroy_pipeline(furnishing_splash_);
         vkDestroyDescriptorPool(device_, furnishing_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, furnishing_layout_, nullptr);
         vkDestroySampler(device_, furnishing_depth_sampler_, nullptr);
         vkDestroyRenderPass(device_, furnishing_prepare_pass_, nullptr);
         vkDestroyRenderPass(device_, furnishing_resume_pass_, nullptr);
+        vkDestroyFramebuffer(device_, furnishing_ring_target_, nullptr);
+        vkDestroyRenderPass(device_, furnishing_ring_pass_, nullptr);
         destroy_image(furnishing_color_);
         destroy_image(furnishing_depth_);
+        destroy_image(furnishing_ring_height_);
         if (furnishing_mapping_) vkUnmapMemory(device_, furnishing_uniform_.memory);
         destroy_buffer(furnishing_uniform_);
         vkDestroyDescriptorPool(device_, fish_pool_, nullptr);
@@ -1805,10 +1819,38 @@ void OffscreenRenderer::Impl::create_targets() {
 void OffscreenRenderer::Impl::create_furnishing_water_resources() {
     create_image(furnishing_color_, color_format, texture_usage, VK_IMAGE_ASPECT_COLOR_BIT, extent_);
     create_image(furnishing_depth_, depth_format, texture_usage, VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
+    furnishing_ring_extent_ = {(extent_.width + 1) / 2, (extent_.height + 1) / 2};
+    constexpr auto ring_format = VK_FORMAT_R16_SFLOAT;
+    create_image(furnishing_ring_height_, ring_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                 VK_IMAGE_ASPECT_COLOR_BIT, furnishing_ring_extent_);
+    const VkAttachmentDescription height{.format = ring_format, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkAttachmentReference attachment{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkSubpassDescription subpass{.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                      .colorAttachmentCount = 1, .pColorAttachments = &attachment};
+    const std::array dependencies{
+        VkSubpassDependency{.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+            .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT},
+        VkSubpassDependency{.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT},
+    };
+    const VkRenderPassCreateInfo pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+        .pAttachments = &height, .subpassCount = 1, .pSubpasses = &subpass,
+        .dependencyCount = static_cast<uint32_t>(dependencies.size()), .pDependencies = dependencies.data()};
+    check(vkCreateRenderPass(device_, &pass, nullptr, &furnishing_ring_pass_), "vkCreateRenderPass (water impact height)");
+    const VkFramebufferCreateInfo target{.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = furnishing_ring_pass_,
+        .attachmentCount = 1, .pAttachments = &furnishing_ring_height_.view, .width = furnishing_ring_extent_.width,
+        .height = furnishing_ring_extent_.height, .layers = 1};
+    check(vkCreateFramebuffer(device_, &target, nullptr, &furnishing_ring_target_), "vkCreateFramebuffer (water impact height)");
     const std::array bindings{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, furnishing_layout_, furnishing_pool_, furnishing_set_);
     create_buffer(furnishing_uniform_, sizeof(FurnishingWaterView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -1823,6 +1865,7 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
     const std::array images{
         VkDescriptorImageInfo{clamp_sampler_, furnishing_color_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         VkDescriptorImageInfo{furnishing_depth_sampler_, furnishing_depth_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        VkDescriptorImageInfo{clamp_sampler_, furnishing_ring_height_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
     };
     const std::array writes{
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
@@ -1834,6 +1877,9 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
                              .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                              .pBufferInfo = &uniform},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
+                             .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &images[2]},
     };
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
@@ -2019,12 +2065,15 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool resident_face = material == MaterialPass::resident_face;
     const bool furnishing_water = material == MaterialPass::furnishing_water;
     const bool furnishing_flow = material == MaterialPass::furnishing_flow;
-    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow;
+    const bool furnishing_ring = material == MaterialPass::furnishing_ring;
+    const bool furnishing_splash = material == MaterialPass::furnishing_splash;
+    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
-    const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow;
+    const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow ||
+                            furnishing_ring || furnishing_splash;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
@@ -2050,6 +2099,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
                                      furnishing_flow ? Bytecode(furnishing_flow_frag_spv) :
+                                     furnishing_ring ? Bytecode(furnishing_ring_frag_spv) :
+                                     furnishing_splash ? Bytecode(furnishing_splash_frag_spv) :
                                      grass_edge ? Bytecode(terrain_grass_edge_frag_spv) :
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
@@ -2158,7 +2209,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     assembly.topology = sprite ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
-    const auto size = caster ? shadow_extent : extent_;
+    const auto size = caster ? shadow_extent : furnishing_ring ? furnishing_ring_extent_ : extent_;
     const VkViewport viewport{0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height), 0.0f, 1.0f};
     const VkRect2D area{{0, 0}, size};
     VkPipelineViewportStateCreateInfo viewport_state{};
@@ -2171,7 +2222,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = alpha_blend || surface_basis || house_window || room_environment ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    if (furnishing_flow) raster.cullMode = VK_CULL_MODE_NONE;
+    if (furnishing_flow || furnishing_ring || furnishing_splash) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = caster;
@@ -2182,7 +2233,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depth.depthTestEnable = !sprite && !shadow_apply;
+    depth.depthTestEnable = !sprite && !shadow_apply && !furnishing_ring;
     depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
     depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window) ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState rgba{};
@@ -2191,11 +2242,15 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (sprite || alpha_blend) {
         rgba.blendEnable = VK_TRUE;
         rgba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        rgba.dstColorBlendFactor = emissive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        rgba.dstColorBlendFactor = emissive || furnishing_ring ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         rgba.colorBlendOp = VK_BLEND_OP_ADD;
         rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         rgba.dstAlphaBlendFactor = sprite ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ZERO;
         rgba.alphaBlendOp = VK_BLEND_OP_ADD;
+        if (furnishing_ring) {
+            rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            rgba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        }
     }
     if (shadow_apply || multiply_tint) {
         rgba.blendEnable = VK_TRUE;
@@ -2225,6 +2280,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array house_window_layouts{texture_layout_, house_window_layout_};
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                         furnishing_layout_, surface_map_layout_};
+    const std::array rings_layouts{texture_layout_, texture_layout_, furnishing_layout_};
     const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     if (shadow_apply) {
@@ -2248,6 +2304,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (furnishing_water) {
         layout.setLayoutCount = static_cast<uint32_t>(furnishing_layouts.size());
         layout.pSetLayouts = furnishing_layouts.data();
+    } else if (furnishing_ring) {
+        layout.setLayoutCount = static_cast<uint32_t>(rings_layouts.size());
+        layout.pSetLayouts = rings_layouts.data();
     } else if (surface_emission || resident_face) {
         layout.setLayoutCount = static_cast<uint32_t>(surface_layouts.size());
         layout.pSetLayouts = surface_layouts.data();
@@ -2277,8 +2336,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     pipeline.pDepthStencilState = &depth;
     pipeline.pColorBlendState = &blend;
     pipeline.layout = program.layout;
-    pipeline.renderPass = caster ? shadow_pass_ : fish_mask ? fish_pass_ : render_pass_;
-    pipeline.subpass = (reads_opaque_depth() && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
+    pipeline.renderPass = caster ? shadow_pass_ : fish_mask ? fish_pass_ : furnishing_ring ? furnishing_ring_pass_ : render_pass_;
+    pipeline.subpass = (reads_opaque_depth() && !furnishing_ring && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &program.handle),
           "vkCreateGraphicsPipelines");
 }
@@ -2389,6 +2448,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 offsets.soft_depth->furnishing_flow ? &furnishing_flow_ :
+                offsets.soft_depth->furnishing_impact == FurnishingImpact::ring ? &furnishing_ring_ :
+                offsets.soft_depth->furnishing_impact == FurnishingImpact::splash ? &furnishing_splash_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
             if (surface_binding->edge_textures)
@@ -2419,7 +2480,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.resident_face)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                         &resident_face_set_, 0, nullptr);
-            if (offsets.soft_depth)
+            if (offsets.soft_depth && selected != &furnishing_ring_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &soft_depth_set_, 0, nullptr);
             if (offsets.house_window)
@@ -2428,7 +2489,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (selected == &water_fish_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                         &fish_set_, 0, nullptr);
-            if (offsets.furnishing_water)
+            if (offsets.furnishing_water || selected == &furnishing_ring_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &furnishing_set_, 0, nullptr);
             active = &program;
@@ -2812,7 +2873,7 @@ bool OffscreenRenderer::Impl::draw_fish_mask(const VertexConstants& constants, s
 double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const Instance> instances, std::span<const Sprite> sprites,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
-                                       float water_phase, uint32_t opaque_count, uint32_t furnishing_count,
+                                       float water_phase, uint32_t opaque_count, uint32_t ring_count, uint32_t furnishing_count,
                                        const std::optional<VertexConstants>& shadow,
                                        std::span<const SurfaceEmissionDraw> surface_emission,
                                        const std::optional<SkyAtmosphereDraw>& sky, RenderReport& report) {
@@ -2866,19 +2927,31 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
             vkCmdDraw(commands_, 3, 1, 0, 0);
         }
     }
+    const auto first_furnishing = opaque_count + ring_count;
     if (furnishing_count) {
         vkCmdEndRenderPass(commands_);
         copy_furnishing_water_inputs();
+        if (ring_count || !furnishing_ring_ready_) {
+            const VkClearValue zero{};
+            const VkRenderPassBeginInfo heights{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = furnishing_ring_pass_, .framebuffer = furnishing_ring_target_,
+                .renderArea = {{0, 0}, furnishing_ring_extent_}, .clearValueCount = 1, .pClearValues = &zero};
+            vkCmdBeginRenderPass(commands_, &heights, VK_SUBPASS_CONTENTS_INLINE);
+            draw_instances(constants, instances.subspan(opaque_count, ring_count), opaque_count,
+                           std::nullopt, lighting, {}, report);
+            vkCmdEndRenderPass(commands_);
+            furnishing_ring_ready_ = true;
+        }
         pass.renderPass = furnishing_resume_pass_;
         pass.clearValueCount = 0;
         pass.pClearValues = nullptr;
         vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        draw_instances(constants, instances.subspan(opaque_count, furnishing_count), opaque_count,
+        draw_instances(constants, instances.subspan(first_furnishing, furnishing_count), first_furnishing,
                        std::nullopt, lighting, {}, report);
         if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting), lighting.data());
     }
-    const auto first_alpha = opaque_count + furnishing_count;
+    const auto first_alpha = first_furnishing + furnishing_count;
     if (first_alpha != instances.size())
         draw_instances(constants, instances.subspan(first_alpha), first_alpha, std::nullopt, lighting, {}, report);
     if (!sprites.empty())
@@ -3174,6 +3247,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (mesh.joint_count || !valid_surface_basis(mesh) || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fade_range != 0.f || !mesh.soft_depth->unlit_pigment ||
                                  mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade)) ||
+                               (mesh.soft_depth->furnishing_impact != FurnishingImpact::none &&
+                                (mesh.joint_count || mesh.soft_depth->house_entrance || mesh.soft_depth->furnishing_flow ||
+                                 mesh.soft_depth->fade_range != 0.f || !mesh.soft_depth->unlit_pigment ||
+                                 mesh.soft_depth->near_surface || mesh.soft_depth->multiply_tint ||
+                                 (mesh.soft_depth->furnishing_impact == FurnishingImpact::splash && !valid_surface_basis(mesh)))) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
@@ -3263,7 +3341,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
     const bool surface_basis = surface_map_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
-        return mesh.soft_depth && mesh.soft_depth->furnishing_flow;
+        return mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     });
     const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
     const auto vertex_bytes = position_bytes + uv_bytes + skin_bytes + surface_bytes;
@@ -3340,6 +3418,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
             else if (mesh.soft_depth->furnishing_flow)
                 ensure_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
+            else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
+                if (!furnishing_layout_) create_furnishing_water_resources();
+                ensure_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);
+            } else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::splash)
+                ensure_pipeline(furnishing_splash_, MaterialPass::furnishing_splash);
             else if (mesh.soft_depth->multiply_tint)
                 ensure_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
             else
@@ -3382,7 +3465,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
         if (mesh.resident_face || mesh.furnishing_water || (mesh.surface_emission && mesh.surface_emission->edge) ||
-            (mesh.soft_depth && mesh.soft_depth->furnishing_flow)) {
+            (mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
             auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
             for (size_t j = 0; j < mesh.positions.size(); ++j)
                 basis[j] = {mesh.surface_normals[j], mesh.surface_tangents[j]};
@@ -3689,17 +3772,22 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     }
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
-    uint32_t furnishing_count = 0;
+    uint32_t ring_count = 0, furnishing_count = 0;
     if (has_alpha_blend_ || furnishing_layout_) {
         const auto rigid = constants.without_wave();
         ordered_instances_.clear();
         ordered_instances_.reserve(instances.size());
         blended_placements_.clear();
         furnishing_placements_.clear();
+        furnishing_rings_.clear();
         for (const Instance& instance : instances) {
             const auto& mesh = offsets_[instance.mesh];
             if (mesh.furnishing_water) {
                 furnishing_placements_.push_back(instance);
+                continue;
+            }
+            if (mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
+                furnishing_rings_.push_back(instance);
                 continue;
             }
             if (!mesh.alpha_blend) {
@@ -3713,7 +3801,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance), projection)});
         }
         opaque_count = static_cast<uint32_t>(ordered_instances_.size());
+        ring_count = static_cast<uint32_t>(furnishing_rings_.size());
         furnishing_count = static_cast<uint32_t>(furnishing_placements_.size());
+        ordered_instances_.insert(ordered_instances_.end(), furnishing_rings_.begin(), furnishing_rings_.end());
         ordered_instances_.insert(ordered_instances_.end(), furnishing_placements_.begin(), furnishing_placements_.end());
         std::ranges::stable_sort(blended_placements_, std::greater{}, &BlendedPlacement::depth);
         for (const auto& placement : blended_placements_) ordered_instances_.push_back(*placement.instance);
@@ -3807,7 +3897,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const auto upload_start = Clock::now();
     if (furnishing_count) {
         FurnishingWaterView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height},
-            .eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f})};
+            .eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f}),
+            .impact = {1.f / furnishing_ring_extent_.width, 1.f / furnishing_ring_extent_.height, float(ring_count != 0), 0.f}};
         if (const auto clip_to_world = inverse(camera)) {
             std::copy_n(clip_to_world->begin() + 12, 4, view.clip_to_world_w.begin());
             if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)
@@ -3854,7 +3945,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         }
     }
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
-                                            opaque_count, furnishing_count, shadow, animated_draws, sky, frame.report);
+                                            opaque_count, ring_count, furnishing_count, shadow, animated_draws, sky, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;

@@ -769,6 +769,39 @@ void test_furnishing_water_refraction() {
     }
     const auto nearer = pixel(renderer.render(identity, std::array{surface, place(0, blue, 0, .1f)}), 64, 48);
     require(nearer == blue, "furnishing water overwrote closer geometry");
+
+    auto ring = triangle;
+    ring.texture = 0;
+    ring.texcoords = water.texcoords;
+    ring.alpha_blend = true;
+    ring.soft_depth = native_scene::SoftDepthMaterial{.unlit_pigment = true, .furnishing_impact = native_scene::FurnishingImpact::ring};
+    Texture ring_mask{130, 130, std::vector<uint8_t>(130 * 130 * 4, 255)};
+    for (size_t y = 0; y < 130; ++y)
+        for (size_t x = 65; x < 130; ++x) ring_mask.rgba[4 * (130 * y + x)] = 0;
+    const auto impact = renderer.register_asset({.meshes = {ring}, .textures = {ring_mask}});
+    auto light = place(impact, red, 0, .4f);
+    light.rgba = {.1f, .1f, 0.f, .75f};
+    const auto dark = place(0, black, 0, .6f);
+    auto floor = triangle;
+    floor.texture = 0;
+    floor.texcoords = water.texcoords;
+    Texture stripe{32, 1, std::vector<uint8_t>(32 * 4, 255), false, true};
+    for (size_t x = 0; x < 32; ++x) {
+        stripe.rgba[4 * x] = x % 4 < 2 ? 255 : 0;
+        stripe.rgba[4 * x + 1] = x % 4 < 2 ? 0 : 255;
+        stripe.rgba[4 * x + 2] = 0;
+    }
+    const auto patterned = renderer.register_asset({.meshes = {floor}, .textures = {stripe}});
+    const auto background = place(patterned, {255, 255, 255, 255}, 0, .6f);
+    const auto dry = renderer.render(identity, std::array{light, dark});
+    const auto pool_only = renderer.render(identity, std::array{surface, background});
+    const auto filtered = renderer.render(identity, std::array{light, surface, background});
+    unsigned rippled = 0;
+    for (uint32_t y = 38; y <= 56; ++y) for (uint32_t x = 54; x <= 74; ++x) {
+        require(pixel(dry, x, y) == black, "furnishing height leaked into scene color");
+        rippled += pixel(filtered, x, y) != pixel(pool_only, x, y);
+    }
+    require(rippled >= 5, "furnishing water did not use the gradients of the live impact height");
 }
 
 void test_normal_mapped_surface_emission() {

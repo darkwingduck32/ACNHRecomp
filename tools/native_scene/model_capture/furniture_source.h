@@ -132,7 +132,9 @@ inline void opened_archive(std::string_view path) {
     if (!enabled()) return;
     if (path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
         reaction_reference(native_scene::chimney_smoke::name, 0);
-        for (const auto& effect : native_scene::furnishing_flow::effects) reaction_reference(effect.name, 0);
+        for (const auto& effect : native_scene::furnishing_flow::effects)
+            for (uint32_t material = 0; material < native_scene::furnishing_flow::material_count; ++material)
+                reaction_reference(effect.name, material);
         for (const auto& effect : native_scene::reaction_particles::effects)
             if (native_scene::reaction_particles::fishing_ordinal(effect.ordinal) || reaction_particles_enabled())
                 for (uint32_t material = 0; material < effect.material_count; ++material)

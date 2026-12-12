@@ -1010,6 +1010,17 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             !native_scene::valid_vertex_coverage(mesh) || mesh.vertex_coverage.size() != mesh.positions.size() ||
             atlas.width != 388 || atlas.height != 258 || atlas.srgb)
             throw std::runtime_error("Furnishing flow lost its original particle model, masks or normals");
+        const auto rings = reactions.decode(name, 1, 0);
+        const auto& ring = rings.meshes.at(0);
+        if (!ring.soft_depth || ring.soft_depth->furnishing_impact != native_scene::FurnishingImpact::ring ||
+            ring.indices.size() != 6 || rings.textures.at(0).width != 130 || rings.textures.at(0).height != 130)
+            throw std::runtime_error("Furnishing impact ring lost its authored masks");
+        const auto splash = reactions.decode(name, 2, 0);
+        const auto& particles = splash.meshes.at(0);
+        if (!particles.soft_depth || particles.soft_depth->furnishing_impact != native_scene::FurnishingImpact::splash ||
+            particles.indices.size() != 264 || particles.surface_normals.size() != particles.positions.size() ||
+            !native_scene::valid_vertex_coverage(particles) || splash.textures.at(0).width != 128)
+            throw std::runtime_error("Furnishing splash lost its authored geometry or coverage");
     }
     const auto fire = reactions.fireplace();
     const auto& flame = fire.meshes.at(0);

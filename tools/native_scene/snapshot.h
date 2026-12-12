@@ -155,6 +155,8 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+enum class FurnishingImpact { none, ring, splash };
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -173,6 +175,7 @@ struct SoftDepthMaterial {
     float surface_cutoff{};
     std::optional<std::array<float, 3>> normal_billboard_shadow;
     bool furnishing_flow{};
+    FurnishingImpact furnishing_impact{};
 };
 
 struct Mesh {
@@ -211,8 +214,9 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only;
-    const bool flow = mesh.soft_depth && mesh.soft_depth->furnishing_flow;
-    if (!mesh.texture || (!mesh.alpha_cutoff && !flow) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
+    const bool particle_coverage = mesh.soft_depth &&
+        (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
+    if (!mesh.texture || (!mesh.alpha_cutoff && !particle_coverage) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
     for (float value : mesh.vertex_coverage)
         if (!(value >= 0 && value <= 4)) return false;
     return true;

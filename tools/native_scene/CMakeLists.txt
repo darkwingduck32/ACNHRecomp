@@ -73,6 +73,7 @@ add_custom_command(OUTPUT "${furnishing_water_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_water_frag_spv
             -o "${furnishing_water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water_view.glsl"
     VERBATIM)
 list(APPEND shader_headers "${furnishing_water_frag}")
 
@@ -130,6 +131,7 @@ add_custom_command(OUTPUT "${furnishing_flow_frag}"
             -o "${furnishing_flow_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag" "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl"
     VERBATIM)
 list(APPEND shader_headers "${furnishing_flow_frag}")
 
@@ -146,6 +148,11 @@ function(compile_native_scene_shader source name)
         VERBATIM)
     set(shader_headers ${shader_headers} "${header}" PARENT_SCOPE)
 endfunction()
+
+compile_native_scene_shader(furnishing_impact.frag furnishing_ring_frag
+    DEFINES NATIVE_SCENE_FURNISHING_RING=1 INCLUDES outdoor_lighting.glsl display_color.glsl furnishing_water_view.glsl)
+compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
+    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
 
 compile_native_scene_shader(soft_depth.frag house_entrance_frag
     DEFINES NATIVE_SCENE_HOUSE_ENTRANCE=1 INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)

@@ -1,18 +1,11 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "display_color.glsl"
+#include "furnishing_water_view.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D first_normal;
 layout(set = 2, binding = 0) uniform sampler2D opaque_color;
-layout(set = 2, binding = 1) uniform sampler2D opaque_depth;
-layout(set = 2, binding = 2, std140) uniform WaterView {
-    vec4 clip_to_world_w;
-    vec2 inverse_extent;
-    float orthographic_scale;
-    float valid_view;
-    vec4 eye;
-    vec4 layer_origin;
-} view;
+layout(set = 2, binding = 3) uniform sampler2D impact_height;
 layout(set = 3, binding = 0) uniform sampler2D second_normal;
 layout(set = 3, binding = 1) uniform sampler2D fog_ramp;
 layout(push_constant) uniform WaterParameters {
@@ -54,10 +47,16 @@ void main() {
     vec2 second_uv = rotate_water(world_position.xz, second_direction) / vec2(50.0, 70.0) + view.layer_origin.zw;
     vec2 waves = rotate_water(texture(first_normal, first_uv).rg, first_direction) * 0.05 +
                  rotate_water(texture(second_normal, second_uv).rg, second_direction) * 0.01;
+    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
+    if (view.impact.z > 0.0) {
+        vec2 x = vec2(view.impact.x, 0.0), y = vec2(0.0, view.impact.y);
+        vec2 slope = vec2(texture(impact_height, uv - x).r - texture(impact_height, uv + x).r,
+                          texture(impact_height, uv + y).r - texture(impact_height, uv - y).r);
+        waves += slope * inversesqrt(dot(slope, slope) + 4.0);
+    }
     vec3 sight = normalize(view.eye.xyz - view.eye.w * world_position);
     vec3 surface = normalize(normal + normalize(tangent) * waves.x + normalize(bitangent) * waves.y);
     surface = faceforward(surface, -sight, surface);
-    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
     float depth = thickness(uv, texture(opaque_depth, uv).r);
     vec2 offset = vec2(surface.x, -surface.z) * (min(max(depth, 0.0), 20.0) * 7.0) * view.inverse_extent;
     vec2 warped = clamp(uv + offset, 0.0, 1.0);

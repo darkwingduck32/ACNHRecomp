@@ -700,8 +700,8 @@ int wmain(int argc, wchar_t** argv) {
                                     .shadows = shadows});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
-        if (world_manifest) world_models.emplace(*furniture_paths, *world_manifest, live_meshes.size(), true);
-        if (terrain_manifest) terrain.emplace(*furniture_paths, *terrain_manifest, live_meshes.size());
+        if (world_manifest) world_models.emplace((*furniture_paths)[0], *world_manifest, live_meshes.size(), true);
+        if (terrain_manifest) terrain.emplace((*furniture_paths)[0], *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, (*furniture_paths)[0], live_minimap, live_shoreline);

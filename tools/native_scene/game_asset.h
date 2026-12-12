@@ -120,6 +120,7 @@ public:
 
 private:
     friend class GameShoreline;
+    friend class GameWorldAssets;
     enum class ModelUse { furniture, tool, wearable };
     struct Assembly {
         ModelUse use;

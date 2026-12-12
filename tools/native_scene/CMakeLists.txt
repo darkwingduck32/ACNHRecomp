@@ -170,7 +170,7 @@ if(NATIVE_SCENE_BUILD_VIEWER)
     FetchContent_MakeAvailable(zstd)
 
     set(nvn_source "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/nvn")
-    add_library(native_scene_game_asset STATIC game_asset.cpp game_material.cpp game_minimap.cpp
+    add_library(native_scene_game_asset STATIC game_asset.cpp game_material.cpp game_minimap.cpp game_world.cpp
         "${nvn_source}/nvn_tiling.cpp" "${nvn_source}/nvn_bc.cpp")
     target_include_directories(native_scene_game_asset PRIVATE "${nvn_source}")
     target_compile_definitions(native_scene_game_asset PRIVATE NX_BC_DECODE_ONLY)

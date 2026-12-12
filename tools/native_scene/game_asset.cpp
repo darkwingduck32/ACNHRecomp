@@ -1,5 +1,6 @@
 #include "game_asset.h"
 #include "game_material.h"
+#include "game_world.h"
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
 
@@ -472,6 +473,20 @@ struct ModelSection {
 
 enum class BlendFaces { none, front, back, both };
 
+void reverse_blend_faces(std::vector<uint32_t>& indices, bool both) {
+    if (!both) {
+        for (size_t i = 0; i < indices.size(); i += 3) std::swap(indices[i + 1], indices[i + 2]);
+        return;
+    }
+    std::vector<uint32_t> doubled;
+    doubled.reserve(indices.size() * 2);
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const auto a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        doubled.insert(doubled.end(), {a, b, c, a, c, b});
+    }
+    indices = std::move(doubled);
+}
+
 struct ActorPart {
     uint64_t shape{};
     std::string_view material, color, opacity, mode;
@@ -510,7 +525,7 @@ public:
 
     Mesh mesh(std::string_view model_name, std::string_view shape_name, bool texcoords) const {
         const auto model = model_record(model_name);
-        const auto shape = named_record(file_.u64(model + 40), file_.u16(model + 106), 96, "FSHP", shape_name);
+        const auto shape = shape_record(model, shape_name);
         return geometry(shape, texcoords);
     }
 
@@ -553,6 +568,39 @@ public:
 
     uint64_t model_record(std::string_view name) const {
         return named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
+    }
+
+    uint64_t shape_record(uint64_t model, std::string_view name) const {
+        return named_record(file_.u64(model + 40), file_.u16(model + 106), 96, "FSHP", name);
+    }
+
+    void world_skin(Mesh& mesh, uint64_t model, uint64_t shape, std::span<const GameSkinBinding> bindings) const {
+        if (bindings.empty()) return;
+        mesh.joint_count = static_cast<uint32_t>(bindings.size());
+        const auto active = file_.u8(shape + 90);
+        if (active) {
+            const auto skeleton = file_.u64(model + 24);
+            file_.bytes(skeleton, 64);
+            const auto bones = file_.u16(skeleton + 56);
+            if (!file_.is(skeleton, "FSKL") || !bones || bones > 256 || active > 4)
+                throw std::invalid_argument("invalid world model skin skeleton");
+            const auto authored = matrix_bindings(skeleton, bones);
+            if (authored.empty() || authored.size() > bindings.size() ||
+                !std::ranges::equal(authored, bindings.first(authored.size()), [](const auto& a, const auto& b) {
+                    return a.bone == b.bone && a.inverse == b.inverse;
+                }))
+                throw std::invalid_argument("world model matrix bindings differ from the authored section");
+            mesh.skin = vertex_influences(file_.u64(shape + 16), active, authored.size());
+            if (mesh.skin.size() != mesh.positions.size()) throw std::invalid_argument("invalid world skin vertex count");
+        } else {
+            const auto bone = file_.u16(shape + 84);
+            const auto local = std::ranges::find_if(bindings, [&](const auto& bind) {
+                return bind.bone == bone && bind.inverse == identity_bind;
+            });
+            if (local == bindings.end()) throw std::invalid_argument("missing world model rigid attachment");
+            const auto slot = static_cast<uint8_t>(local - bindings.begin());
+            mesh.skin.assign(mesh.positions.size(), SkinInfluence{{slot, 0, 0, 0}, {255, 0, 0, 0}});
+        }
     }
 
     struct SurfaceSection {
@@ -1388,6 +1436,70 @@ bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerpri
     return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
 }
 
+const GameAssetArchive& GameWorldAssets::archive(const std::string& name) {
+    return archives_.try_emplace(name, romfs_, name).first->second;
+}
+
+std::vector<Texture> GameWorldAssets::textures(const WorldMaterial& material) {
+    const auto source = [&](const WorldTextureSource& reference) {
+        auto texture = archive(reference.archive).texture(reference.name);
+        if (!texture) throw std::invalid_argument("missing world texture " + reference.archive + '/' + reference.name);
+        return std::move(*texture);
+    };
+    if (material.tint) {
+        const auto mask = source(*material.opacity);
+        Texture color{mask.width, mask.height, std::vector<uint8_t>(mask.rgba.size())};
+        for (size_t i = 0; i < color.rgba.size(); i += 4)
+            std::ranges::copy(*material.tint, color.rgba.begin() + i);
+        return {apply_opacity(std::move(color), mask)};
+    }
+    if (!material.color) return {};
+    auto color = source(*material.color);
+    if (material.channel) {
+        const auto channel = std::string_view("RGBA").find(material.channel);
+        if (channel == std::string_view::npos) throw std::invalid_argument("invalid world texture channel");
+        for (size_t i = 0; i < color.rgba.size(); i += 4) {
+            const auto value = color.rgba[i + channel];
+            std::fill_n(color.rgba.begin() + i, 3, value);
+            color.rgba[i + 3] = 255;
+        }
+    }
+    if (!material.gradient) {
+        if (material.opacity) color = apply_opacity(std::move(color), source(*material.opacity));
+        return {std::move(color)};
+    }
+    auto gradient = source(*material.gradient);
+    gradient.srgb = gradient.clamp = gradient.repeat_v = true;
+    std::vector<Texture> result;
+    result.reserve(material.opacity ? 3 : 2);
+    result.push_back(std::move(color));
+    result.push_back(std::move(gradient));
+    if (material.opacity) result.push_back(source(*material.opacity));
+    return result;
+}
+
+Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
+    const auto& asset = archive(recipe.archive);
+    const ModelFile file(model_member(asset.archive_->members));
+    const auto model = file.model_record(recipe.model);
+    const auto shape = file.shape_record(model, recipe.shape);
+    auto material = materials_.find(recipe.material);
+    if (material == materials_.end()) material = materials_.emplace(recipe.material, textures(recipe.material)).first;
+    Scene scene{};
+    scene.textures = material->second;
+    auto mesh = file.geometry(shape, !scene.textures.empty());
+    if (recipe.material.gradient) mesh.foliage = FoliageTextures{0, 1, recipe.material.opacity ? std::optional{2u} : std::nullopt};
+    else if (!scene.textures.empty()) mesh.texture = 0;
+    file.world_skin(mesh, model, shape, recipe.bindings);
+    mesh.alpha_cutoff = recipe.cutoff;
+    mesh.alpha_blend = recipe.blend;
+    mesh.front_faces_only = recipe.front_faces_only;
+    if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+    if (recipe.faces != WorldFaces::front) reverse_blend_faces(mesh.indices, recipe.faces == WorldFaces::both);
+    scene.meshes.push_back(std::move(mesh));
+    return scene;
+}
+
 namespace {
 
 std::string_view layout_string(Bytes data) {
@@ -1889,17 +2001,8 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     mesh.texture = 0;
     mesh.alpha_cutoff = part->cutoff;
     mesh.alpha_blend = part->blend != BlendFaces::none;
-    if (part->blend == BlendFaces::back) {
-        for (size_t i = 0; i < mesh.indices.size(); i += 3) std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
-    } else if (part->blend == BlendFaces::both) {
-        std::vector<uint32_t> both;
-        both.reserve(mesh.indices.size() * 2);
-        for (size_t i = 0; i < mesh.indices.size(); i += 3) {
-            const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
-            both.insert(both.end(), {a, b, c, a, c, b});
-        }
-        mesh.indices = std::move(both);
-    }
+    if (part->blend == BlendFaces::back || part->blend == BlendFaces::both)
+        reverse_blend_faces(mesh.indices, part->blend == BlendFaces::both);
     result.model.scene.meshes.push_back(std::move(mesh));
     result.model.scene.textures.push_back(std::move(*color));
     return result;

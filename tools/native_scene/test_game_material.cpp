@@ -15,6 +15,13 @@
 
 namespace {
 
+uint64_t opacity_hash(std::span<const uint8_t> pixels) {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t pixel = 3; pixel < pixels.size(); pixel += 4)
+        hash = (hash ^ pixels[pixel]) * 1099511628211ull;
+    return hash;
+}
+
 void check_chimney_smoke(const std::filesystem::path& romfs) {
     using namespace native_scene::chimney_smoke;
     native_scene::GameReactionArchive effects(romfs);
@@ -498,12 +505,6 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
                                          std::string(shape.name));
             const auto& texture = model.scene.textures.at(mesh.texture.value());
-            const auto opacity_hash = [](std::span<const uint8_t> pixels) {
-                uint64_t hash = 14695981039346656037ull;
-                for (size_t pixel = 3; pixel < pixels.size(); pixel += 4)
-                    hash = (hash ^ pixels[pixel]) * 1099511628211ull;
-                return hash;
-            };
             if (!valid_texture_mips(texture) ||
                 (shape.opacity.empty() ? !texture.lower_mips.empty() :
                  texture.lower_mips.size() + 1 != shape.opacity.size() ||
@@ -1121,6 +1122,14 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
         !matches(wreath->scene.meshes[1], wreath_archive.mesh(festive, "BlueBall_low11__mLeaf", true), 0.5f) ||
         !matches(ornament->scene.meshes.front(), ornament_archive.mesh(baubles, "Bone__mReBody", true), std::nullopt))
         throw std::runtime_error("Door ornaments lost their authored geometry, UVs, wave or cutout setting");
+    constexpr uint64_t wreath_opacity[]{
+        0x6b5989e3c5bb4bd6ull, 0xf619eaae345298feull, 0x55243469a0c1dfe9ull, 0x64364976bb4bcfb0ull,
+        0xdf7e3c6a26e79475ull, 0xf0f942bb8d1fb1b9ull, 0x656e44c4975fe318ull, 0xaf63da4c8601e926ull,
+    };
+    const auto& leaves = wreath->scene.textures.at(wreath->scene.meshes[1].texture.value());
+    if (!native_scene::valid_texture_mips(leaves) || opacity_hash(leaves.rgba) != wreath_opacity[0] ||
+        !std::ranges::equal(leaves.lower_mips, std::span(wreath_opacity).subspan<1>(), {}, opacity_hash))
+        throw std::runtime_error("Door wreath lost its authored opacity mip levels");
 }
 
 void check_furnishing_water(const std::filesystem::path& romfs) {

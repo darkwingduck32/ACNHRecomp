@@ -1577,6 +1577,45 @@ public:
                shader_option(assignment, "enable_wave_simulation") == "0";
     }
 
+    std::optional<Mesh> feather_mesh(uint64_t model, uint64_t skeleton) const {
+        if (file_.u16(model + 106) != 1) return std::nullopt;
+        const auto shape = file_.u64(model + 40);
+        const auto material = material_record(model, shape);
+        if (!material || !drum_without_wave(model, shape) || file_.name(file_.u64(*material + 8)) != "mFeather" ||
+            file_.u8(shape + 90) != 1) return std::nullopt;
+
+        const auto assignment = file_.u64(*material + 32);
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"}, {"gsys_alpha_test_enable", "false"},
+        };
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"tev_tev0_texture_output", "4"}, {"tev_tev0_texture_select", "4"},
+            {"tev_tev0_texture_u_select", "0"}, {"tev_tev0_texture_u_select_channel", "0"},
+            {"tev_tev0_texture_v_select", "151"}, {"tev_tev0_texture_v_select_channel", "0"},
+            {"tev_tev0_color_a", "4"}, {"tev_tev0_calc_mode", "2"},
+        };
+        if (sampler_texture(*material, assignment, "_a0", SamplerAddress::repeat) != "mFeather_AlbGry" ||
+            sampler_texture(*material, assignment, "_ex0", SamplerAddress::clamp) != "mFeatherColor_Grd" ||
+            !std::ranges::all_of(state, [&](auto entry) { return render_string(*material, entry.first) == entry.second; }) ||
+            !std::ranges::all_of(options, [&](auto entry) { return shader_option(assignment, entry.first) == entry.second; }))
+            return std::nullopt;
+
+        auto mesh = geometry(shape, true);
+        const auto binds = matrix_bindings(skeleton, 2);
+        const auto weights = vertex_influences(file_.u64(shape + 16), 1, binds.size());
+        // The source mesh uses one full-weight slot bound directly to the animated feather bone.
+        if (weights.size() != mesh.positions.size() || !std::ranges::all_of(weights, [&](const auto& weight) {
+                const auto& binding = binds[weight.joints.front()];
+                return weight.weights.front() == 255 && binding.bone == 1 && binding.inverse == identity_bind;
+            })) return std::nullopt;
+        mesh.foliage = FoliageTextures{0, 1, std::nullopt};
+        mesh.front_faces_only = true;
+        mesh.rigid_wave = true;
+        return mesh;
+    }
+
     std::optional<DecodedGameModel> fish_water_mask(uint64_t model, uint64_t skeleton) const {
         if (file_.u16(model + 106) != 1) return std::nullopt;
         const auto shape = file_.u64(model + 40);
@@ -5438,6 +5477,28 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
                                                             uint32_t shape_mask) const {
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model))) return std::nullopt;
+    if (model == field_feather_model) {
+        if (archive_->name != model || bones != 2 || shape_mask > 1 || !body.archive.empty() || body.fingerprint ||
+            !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;
+        const ModelFile file(model_member(archive_->members));
+        const auto record = file.model_record(model);
+        const auto skeleton = file.skeleton(record, bones, false);
+        if (!skeleton) return std::nullopt;
+        auto mesh = file.feather_mesh(record, *skeleton);
+        const auto* gray = archive_->texture("mFeather_AlbGry");
+        const auto* grade = archive_->texture("mFeatherColor_Grd");
+        if (!mesh || !gray || !grade || gray->file.u32(gray->info + 0x1c) != 0x1d01 ||
+            grade->file.u32(grade->info + 0x1c) != 0x0b06) return std::nullopt;
+        auto palette = decode_color(*grade, false);
+        if (palette.width != 64 || palette.height != 16) return std::nullopt;
+        palette.srgb = palette.clamp = palette.repeat_v = true;
+        DecodedGameModel result;
+        result.attachment = 1;
+        result.scene.meshes.push_back(std::move(*mesh));
+        result.scene.textures.push_back(decode_color(*gray, false));
+        result.scene.textures.push_back(std::move(palette));
+        return result;
+    }
     return assemble_field(model, bones, body, fabric, nullptr, shape_mask);
 }
 

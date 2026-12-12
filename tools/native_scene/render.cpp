@@ -2614,7 +2614,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                sizeof(float), &*cutoff);
             active_cutoff = cutoff;
         }
-        if (offsets.alpha_cutoff && !offsets.foliage && offsets.front_faces_only != active_front_faces_only) {
+        if ((offsets.alpha_cutoff || offsets.foliage) && offsets.front_faces_only != active_front_faces_only) {
             const uint32_t front_faces_only = offsets.front_faces_only;
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, front_faces_only_offset,
                                sizeof(front_faces_only), &front_faces_only);

@@ -214,7 +214,7 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
-    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only;
+    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     if (!mesh.texture || (!mesh.alpha_cutoff && !particle_coverage) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;

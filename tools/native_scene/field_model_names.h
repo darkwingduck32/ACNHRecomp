@@ -35,8 +35,14 @@ inline constexpr bool wild_insect_model(std::string_view name) {
            name != "InsectSakurapetal" && !name.starts_with("InsectSnowCrystal") && name != "InsectYutaroWisp";
 }
 
+inline constexpr std::string_view field_feather_model = "InsectFeather";
+
+inline constexpr bool field_feather_palette_row(float row) {
+    return row == 0.03125f || row == 0.09375f || row == 0.15625f || row == 0.21875f;
+}
+
 inline constexpr bool seasonal_collectible_model(std::string_view name) {
-    return name == "InsectAutumnLeaf" || name == "InsectFeatherRainbow" || name == "InsectSakurapetal" ||
+    return name == "InsectAutumnLeaf" || name == field_feather_model || name == "InsectFeatherRainbow" || name == "InsectSakurapetal" ||
            name == "InsectSnowCrystal" || name == "InsectSnowCrystalLarge";
 }
 

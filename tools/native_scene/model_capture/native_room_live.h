@@ -92,6 +92,7 @@ struct AssetPose {
     U scene_heap{};
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
+    std::optional<float> foliage_v;
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
     bool night_emission{};
     std::optional<PoweredTelevision> television;
@@ -264,6 +265,18 @@ inline std::optional<MaterialParameters> material_parameters(U material) {
         !read(parameters.count, parameters.resource + 158) || parameters.count > 256 ||
         !read(parameters.values, material + 0x48) || !parameters.values) return {};
     return parameters;
+}
+
+inline std::optional<float> feather_palette_row(U wrapper) {
+    U material{}, label{};
+    if (!read(material, wrapper + 0x120) || !material) return {};
+    const auto parameters = material_parameters(material);
+    float row{};
+    if (!parameters || parameters->count <= 35 || !read(label, parameters->resource + 8) ||
+        !material_name(label, "mFeather") ||
+        !read_material_parameter(row, parameters->records + 32 * 35, parameters->values, "const_float1", 12, 140) ||
+        !native_scene::field_feather_palette_row(row)) return {};
+    return row;
 }
 
 enum class EmissionAlpha { none, color0, color4 };
@@ -558,6 +571,10 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
         shape_mask = visible->shapes.front();
     }
     AssetPose pose{};
+    if (evaluated.name() == native_scene::field_feather_model) {
+        pose.foliage_v = feather_palette_row(wrapper);
+        if (!field || !pose.foliage_v) return {};
+    }
     if (!read_asset_world(evaluated, pose.transform, pose.palette, evaluated.bone_count > 1)) return {};
     const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated.resource);
     const auto reference = native_furniture_source::model_reference(evaluated.name(), evaluated.bone_count,
@@ -1227,7 +1244,8 @@ struct RoomCounts {
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
                          std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
                          std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr,
-                         [[maybe_unused]] float night_selector = 0.f) {
+                         [[maybe_unused]] float night_selector = 0.f,
+                         std::vector<float>* foliage_v = nullptr) {
     std::array<float, 3> eye{};
     if (view)
         for (size_t col = 0; col < 3; ++col)
@@ -1242,11 +1260,13 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
     const auto original_instances = instances.size(), original_offsets = palette_offsets.size(), original_bones = bones.size();
     const auto original_emission = surface_emission ? surface_emission->size() : 0;
+    const auto original_foliage = foliage_v ? foliage_v->size() : 0;
     const auto restore = [&] {
         instances.resize(original_instances);
         palette_offsets.resize(original_offsets);
         bones.resize(original_bones);
         if (surface_emission) surface_emission->resize(original_emission);
+        if (foliage_v) foliage_v->resize(original_foliage);
         return RoomCounts{};
     };
     RoomCounts count;
@@ -1317,6 +1337,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const auto append_assets = [&](const auto& assets, U island_heap = 0) {
         for (const auto& [wrapper, asset] : assets) {
             if (island_heap && asset.scene_heap != island_heap) continue;
+            if (asset.foliage_v && !foliage_v) continue;
             if (!count.facility.empty()) {
                 // Fixed fixtures can use a sibling allocation heap under the active field scene.
                 const bool belongs = asset.scene_heap == frame.facility_heap ||
@@ -1353,6 +1374,10 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                 if (instance.mesh != asset.mesh)
                     std::ranges::sort(std::span(*surface_emission).subspan(first_emission), {},
                                       &native_scene::SurfaceEmissionMotion::shape);
+            }
+            if (asset.foliage_v) {
+                foliage_v->resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
+                foliage_v->push_back(*asset.foliage_v);
             }
             instances.push_back(instance);
             ++count.objects;

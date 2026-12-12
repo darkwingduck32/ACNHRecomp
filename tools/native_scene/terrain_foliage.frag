@@ -11,6 +11,9 @@ layout(location = 2) flat in float foliage_v;
 layout(location = 0) out vec4 color;
 
 void main() {
+    if (material.front_faces_only != 0u && !gl_FrontFacing)
+        discard;
+
     if (material.alpha_cutoff >= 0 && textureLod(opacity, uv, 0.0).r < material.alpha_cutoff)
         discard;
     float gray = textureLod(grayscale, uv, 0.0).r;

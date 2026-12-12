@@ -642,6 +642,31 @@ void check_seasonal_collectibles(const std::filesystem::path& romfs) {
     }
 }
 
+void check_feather_palette(const std::filesystem::path& romfs) {
+    constexpr auto model = native_scene::field_feather_model;
+    const native_scene::GameAssetArchive archive(romfs, model);
+    const auto decoded = archive.field_model(model, 2, {}, {}, 1);
+    if (!decoded || decoded->attachment != 1 || !decoded->bindings.empty() ||
+        decoded->scene.meshes.size() != 1 || decoded->scene.textures.size() != 2)
+        throw std::runtime_error("Ordinary feather lost its evaluated bone attachment or palette textures");
+    const auto& mesh = decoded->scene.meshes.front();
+    const auto authored = archive.mesh(model, "InsectFeather__mFeather", true);
+    if (mesh.positions != authored.positions || mesh.indices != authored.indices || mesh.texcoords != authored.texcoords ||
+        mesh.joint_count || !mesh.front_faces_only || !mesh.rigid_wave || mesh.alpha_blend || mesh.alpha_cutoff ||
+        !mesh.foliage || !native_scene::valid_foliage_textures(*mesh.foliage, decoded->scene.textures))
+        throw std::runtime_error("Ordinary feather lost its authored geometry or material");
+    const auto& palette = decoded->scene.textures.at(mesh.foliage->gradient);
+    constexpr std::array<uint8_t, 4> colors[]{
+        {195, 118, 0, 255}, {22, 125, 200, 255}, {110, 171, 0, 255}, {213, 87, 163, 255},
+    };
+    for (size_t row = 0; row < std::size(colors); ++row) {
+        const auto pixel = std::span(palette.rgba).subspan((row * 64 + 32) * 4, 4);
+        if (!std::ranges::equal(pixel, colors[row]) ||
+            !native_scene::field_feather_palette_row((static_cast<float>(row) + 0.5f) / 16.f))
+            throw std::runtime_error("Ordinary feather lost an authored palette row");
+    }
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -1540,6 +1565,7 @@ int main(int argc, char** argv) {
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
             check_seasonal_collectibles(argv[1]);
+            check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);

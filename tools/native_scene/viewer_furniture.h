@@ -150,7 +150,7 @@ public:
                 continue;
             }
             auto id = item.mesh & ~asset_channel::dynamic_bit;
-            if (id >= asset_channel::capacity || foliage != no_foliage)
+            if (id >= asset_channel::capacity)
                 throw std::invalid_argument("invalid live asset instance");
             if (live_skin && resident_slots_[id] != no_resident_slot) {
                 id = appearance[resident_slots_[id]];
@@ -198,6 +198,8 @@ public:
             for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
                 section.mesh = range.first + offset;
+                if (!valid_foliage_ordinate(foliage, meshes[section.mesh].foliage))
+                    throw std::invalid_argument("invalid live asset palette ordinate");
                 if (range.aquarium) {
                     const float reflection = meshes[section.mesh].aquarium_back_reflectance;
                     std::fill_n(section.rgba, 3, 1.f);
@@ -219,7 +221,7 @@ public:
                 }
                 instances_.push_back(section);
                 palettes_.push_back(skinned ? palette_start : UINT32_MAX);
-                foliage_.push_back(no_foliage);
+                foliage_.push_back(foliage);
             }
         }
         if (face_trace_) {

@@ -1106,6 +1106,23 @@ void test_streamed_foliage() {
     const auto changed = streamed.render(top_down, instances, {}, {}, {}, {}, {}, light);
     require(changed.rgba != uploaded.rgba && changed.rgba == baked.render(top_down, instances, {}, {}, {}, {}, {}, light).rgba,
             "streamed foliage ignored the current atlas row");
+
+    leaf.front_faces_only = true;
+    leaf.alpha_cutoff.reset();
+    leaf.foliage->opacity.reset();
+    OffscreenRenderer sided(128, 96, std::span(&ground, 1), std::span(&resident, 1));
+    asset.meshes = {leaf};
+    const auto first_face = sided.register_asset(asset);
+    for (size_t i = 0; i < leaf.indices.size(); i += 3) std::swap(leaf.indices[i], leaf.indices[i + 1]);
+    asset.meshes = {leaf};
+    const auto second_face = sided.register_asset(asset);
+    const auto bare = sided.render(top_down, std::span(instances).first(1), {}, {}, {}, {}, {}, light);
+    instances[1].mesh = first_face;
+    const auto first = sided.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    instances[1].mesh = second_face;
+    const auto second = sided.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    require((first.rgba == bare.rgba) != (second.rgba == bare.rgba),
+            "streamed opaque palette material ignored authored front-face visibility");
 }
 
 void test_viewer_status_cards() {

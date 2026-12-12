@@ -61,7 +61,7 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
     if 'road_picker' in meta:
         road_picker_overlay.install(main, analysis, generated, output, catalog,
                                   hud_text='hud_text' in meta, nook_phone='nook_phone' in meta,
-                                  reaction_wheel='reaction_wheel' in meta)
+                                  reaction_wheel='reaction_wheel' in meta, reaction_list='reaction_list' in meta)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)
         bell_glyphs.build(game / 'romfs', catalog, meta['texture_count'])

@@ -74,6 +74,7 @@ struct NookPhoneArtwork {
 NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons);
 
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
+Texture read_reaction_list_atlas(const std::filesystem::path& romfs);
 
 enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask };
 

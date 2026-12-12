@@ -118,6 +118,66 @@ inline void observe(U pane) {
     else wheel.title = text;
 }
 
+inline void sprite(std::vector<NativeSceneLiveSprite>& sprites, uint32_t texture,
+                   const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
+    if (!(0.f <= rect[0] && rect[0] < rect[2] && rect[2] <= 1.f &&
+          0.f <= rect[1] && rect[1] < rect[3] && rect[3] <= 1.f)) return;
+    NativeSceneLiveSprite instance{texture};
+    std::ranges::copy(rect, instance.rect);
+    std::ranges::copy(uv, instance.uv);
+    std::ranges::copy(rgba, instance.rgba);
+    sprites.push_back(instance);
+}
+
+inline Bounds tint(const Tile& tile) {
+    Bounds rgba{};
+    for (size_t i = 0; i < tile.pigment.size(); ++i) {
+        const float source = tile.pigment[i] / 255.f;
+        rgba[i] = source <= .0031308f ? 12.92f * source : 1.055f * std::pow(source, 1.f / 2.4f) - .055f;
+    }
+    rgba[3] = tile.alpha / 255.f;
+    return rgba;
+}
+
+template<class Add>
+inline void append_title(std::vector<NativeSceneLiveSprite>& sprites, const Tile& title, float title_width,
+                         const Text& name, const Add& picker_sprite) {
+    if (title.alpha && title_width > 0.f && name.size) {
+        const float x = (title.bounds[0] + title.bounds[2]) * .5f;
+        const float y = (title.bounds[1] + title.bounds[3]) * .5f;
+        const float height = (title.bounds[3] - title.bounds[1]) * .75f;
+        const float width = title_width * .75f;
+        const float left = x - width * .5f, right = x + width * .5f;
+        const float cap = std::min(width * .49f, height * (720.f / 1280.f) * .5f);
+        const float top = y - height * .5f, bottom = y + height * .5f;
+        const auto fill = tint(title);
+        const picker::Cell center{uint16_t(picker::label_cap.x + picker::label_cap.width - 2),
+                                  picker::label_cap.y, 1, picker::label_cap.height};
+        picker_sprite({left, top, left + cap, bottom}, picker::uv(picker::label_cap), fill);
+        picker_sprite({left + cap, top, right - cap, bottom}, picker::uv(center), fill);
+        picker_sprite({right - cap, top, right, bottom}, picker::uv(picker::label_cap_right), fill);
+        float advance = 0.f;
+        for (const auto code : name.view()) advance += native_dialogue::find_glyph(code).box[4];
+        const float font_scale = advance > 0.f ? std::clamp((width * 1280.f - 24.f) / advance, 0.f, .82f) : 0.f;
+        const float px = x * 1280.f - .5f * advance * font_scale;
+        if (font_scale > 0.f && px > 0.f && y > 0.f && y < .95f && px + advance * font_scale < 1280.f)
+            native_dialogue::label_sprites(sprites, name.view(), px, px + advance * font_scale + 1.f,
+                                           y * 720.f + 8.f, {1, 1, .89f, title.alpha / 255.f}, font_scale);
+    }
+}
+
+template<class Add>
+inline void append_controls(U frame, std::vector<NativeSceneLiveSprite>& sprites, const Add& picker_sprite) {
+    Cursor cursor;
+    {
+        std::lock_guard lock(picker_mutex);
+        cursor = cursors[frame % cursors.size()];
+    }
+    if (cursor.frame == frame && !cursor.conflict)
+        picker_sprite(cursor.bounds, picker::uv(picker::cursor), {1, 1, 1, cursor.alpha / 255.f});
+    append_labels(frame, 0, -1, sprites, picker_sprite);
+}
+
 inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     if (!observing(frame)) return;
     Wheel wheel;
@@ -131,25 +191,8 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
             return button.cloud.alpha || button.unused_cloud.alpha;
         })) return;
 
-    const auto sprite = [&](uint32_t texture, const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
-        if (!std::ranges::all_of(rect, [](float value) { return value >= 0.f && value <= 1.f; })) return;
-        NativeSceneLiveSprite instance{texture};
-        std::ranges::copy(rect, instance.rect);
-        std::ranges::copy(uv, instance.uv);
-        std::ranges::copy(rgba, instance.rgba);
-        sprites.push_back(instance);
-    };
-    const auto tint = [](const Tile& tile) {
-        Bounds rgba{};
-        for (size_t i = 0; i < tile.pigment.size(); ++i) {
-            const float source = tile.pigment[i] / 255.f;
-            rgba[i] = source <= .0031308f ? 12.92f * source : 1.055f * std::pow(source, 1.f / 2.4f) - .055f;
-        }
-        rgba[3] = tile.alpha / 255.f;
-        return rgba;
-    };
     const auto paint = [&](const Tile& tile, art::Cell cell) {
-        if (tile.alpha) sprite(atlas_texture, tile.bounds, art::uv(cell), tint(tile));
+        if (tile.alpha) sprite(sprites, atlas_texture, tile.bounds, art::uv(cell), tint(tile));
     };
     for (size_t i = 0; i < wheel.buttons.size(); ++i) {
         const auto& button = wheel.buttons[i];
@@ -160,42 +203,11 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         paint(button.large_dot, art::bubble_dot);
         if (icons[i] < art::names.size() && !art::names[icons[i]].empty()) paint(button.icon, art::icon(icons[i]));
     }
-
     const auto picker_sprite = [&](const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
-        sprite(native_road_picker::atlas_texture, rect, uv, rgba);
+        sprite(sprites, native_road_picker::atlas_texture, rect, uv, rgba);
     };
-    const auto& title = wheel.title_capture;
-    if (title.alpha && wheel.title_width > 0.f && wheel.title.size) {
-        const float x = (title.bounds[0] + title.bounds[2]) * .5f;
-        const float y = (title.bounds[1] + title.bounds[3]) * .5f;
-        const float height = (title.bounds[3] - title.bounds[1]) * .75f;
-        const float width = wheel.title_width * .75f;
-        const float left = x - width * .5f, right = x + width * .5f;
-        const float cap = std::min(width * .49f, height * (720.f / 1280.f) * .5f);
-        const float top = y - height * .5f, bottom = y + height * .5f;
-        const auto fill = tint(title);
-        const picker::Cell center{uint16_t(picker::label_cap.x + picker::label_cap.width - 2),
-                                  picker::label_cap.y, 1, picker::label_cap.height};
-        picker_sprite({left, top, left + cap, bottom}, picker::uv(picker::label_cap), fill);
-        picker_sprite({left + cap, top, right - cap, bottom}, picker::uv(center), fill);
-        picker_sprite({right - cap, top, right, bottom}, picker::uv(picker::label_cap_right), fill);
-        float advance = 0.f;
-        for (const auto code : wheel.title.view()) advance += native_dialogue::find_glyph(code).box[4];
-        const float font_scale = advance > 0.f ? std::clamp((width * 1280.f - 24.f) / advance, 0.f, .82f) : 0.f;
-        const float px = x * 1280.f - .5f * advance * font_scale;
-        if (font_scale > 0.f && px > 0.f && y > 0.f && y < .95f && px + advance * font_scale < 1280.f)
-            native_dialogue::label_sprites(sprites, wheel.title.view(), px, px + advance * font_scale + 1.f,
-                                           y * 720.f + 8.f, {1, 1, .89f, title.alpha / 255.f}, font_scale);
-    }
-
-    Cursor cursor;
-    {
-        std::lock_guard lock(picker_mutex);
-        cursor = cursors[frame % cursors.size()];
-    }
-    if (cursor.frame == frame && !cursor.conflict)
-        picker_sprite(cursor.bounds, picker::uv(picker::cursor), {1, 1, 1, cursor.alpha / 255.f});
-    append_labels(frame, 0, -1, sprites, picker_sprite);
+    append_title(sprites, wheel.title_capture, wheel.title_width, wheel.title, picker_sprite);
+    append_controls(frame, sprites, picker_sprite);
 }
 
 }  // namespace native_reaction_wheel

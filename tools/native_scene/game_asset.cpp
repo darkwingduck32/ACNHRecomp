@@ -11,6 +11,7 @@
 #include "television_program.h"
 #include "texture_srt.h"
 #include "hud_capture/reaction_atlas_layout.h"
+#include "hud_capture/reaction_list_atlas_layout.h"
 
 #include <zstd.h>
 
@@ -3656,6 +3657,64 @@ Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs) {
             throw std::invalid_argument("invalid authored reaction icon ASTC block " + std::string(name));
         paint(cell, pixels);
     }
+    return atlas;
+}
+
+Texture read_reaction_list_atlas(const std::filesystem::path& romfs) {
+    using namespace reaction_list_atlas;
+    const auto read = [&](std::string_view archive, std::string_view name, uint32_t width, uint32_t height,
+                          bool gray_alpha = false) {
+        const auto bytes = load_archive(romfs, archive, "Layout");
+        const auto nested = layout_member(bytes, std::string(archive) + ".arc");
+        std::vector<TextureRecord> textures;
+        scan_textures(layout_member(nested, "timg/__Combined.bntx"), textures);
+        const auto art = std::ranges::find(textures, name, &TextureRecord::name);
+        if (art == textures.end() || art->file.u16(art->info + 0x18) != 1 ||
+            art->file.u32(art->info + 0x24) != width || art->file.u32(art->info + 0x28) != height ||
+            art->file.u32(art->info + 0x1c) != (gray_alpha ? 0x1e01u : 0x1d01u) ||
+            art->file.u32(art->info + 0x58) != (gray_alpha ? 0x03020202u : 0x02010101u))
+            throw std::invalid_argument("invalid authored reaction list texture " + std::string(name));
+        return decode_color(*art, false);
+    };
+    Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+    const auto pixel = [&](Cell cell, unsigned x, unsigned y) {
+        return atlas.rgba.begin() + ((size_t(cell.y) + y) * width + cell.x + x) * 4;
+    };
+    const auto mask = [&](Cell cell, const Texture& source, bool mirror_u = false, bool mirror_v = false) {
+        for (unsigned y = 0; y < cell.height; ++y) {
+            const auto row = mirror_v ? std::min(y, cell.height - 1 - y) : y;
+            for (unsigned x = 0; x < cell.width; ++x) {
+                const auto column = mirror_u ? std::min(x, cell.width - 1 - x) : x;
+                const std::array<uint8_t, 4> rgba{255, 255, 255, source.rgba[(size_t(row) * source.width + column) * 4]};
+                std::ranges::copy(rgba, pixel(cell, x, y));
+            }
+        }
+    };
+    const auto badge = [&](Cell cell, const Texture& source, std::array<uint8_t, 3> edge,
+                           std::array<uint8_t, 3> fill) {
+        for (unsigned y = 0; y < cell.height; ++y) {
+            for (unsigned x = 0; x < cell.width; ++x) {
+                const auto* channels = &source.rgba[(size_t(y) * source.width + x) * 4];
+                auto rgba = pixel(cell, x, y);
+                for (size_t c = 0; c < edge.size(); ++c) {
+                    const float linear = std::lerp(float(edge[c]), float(fill[c]), channels[0] / 255.f) / 255.f;
+                    const float display = linear <= .0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
+                    rgba[c] = uint8_t(std::lround(display * 255.f));
+                }
+                rgba[3] = channels[1];
+            }
+        }
+    };
+    mask(panel, read("ListSigns", "PocketMenuBaseB^s", panel.width / 2, panel.height), true);
+    mask(arrow, read("LListSignsLR", "ListSignsArrow^s", arrow.width, arrow.height / 2), false, true);
+    for (unsigned y = 0; y < arrow.height; ++y) for (unsigned x = 0; x < arrow.width; ++x)
+        std::copy_n(pixel(arrow, arrow.width - 1 - x, y), 4, pixel(left_arrow, x, y));
+    mask(empty, read("LListSignsBtn", "Maru64_00^s", empty.width, empty.height));
+    mask(cloud_dot, read("ListSigns", "Ef_SmokeSphere^s", cloud_dot.width, cloud_dot.height));
+    badge(favorite, read("LListSignsBtn", "PocketMenuFavoriteMark^t", favorite.width, favorite.height, true),
+          {255, 255, 255}, {255, 148, 0});
+    badge(unread, read("LCmnNewBadge", "DeviceBadge^t", unread.width, unread.height, true),
+          {234, 227, 199}, {255, 24, 18});
     return atlas;
 }
 

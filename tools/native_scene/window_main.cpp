@@ -685,7 +685,7 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             scene = load_snapshot(catalog_path);
         }
-        std::array<std::optional<LiveHudAtlas>, 5> hud_atlases;
+        std::array<std::optional<LiveHudAtlas>, 6> hud_atlases;
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
             const auto manifest = catalog_path.parent_path() / filename;
             if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
@@ -699,6 +699,7 @@ int wmain(int argc, wchar_t** argv) {
         start_hud_atlas(2, "live-road-picker-atlas-slot.txt", LiveHudAtlas::Kind::road_picker);
         start_hud_atlas(3, "live-nook-phone-atlas-slot.txt", LiveHudAtlas::Kind::nook_phone);
         start_hud_atlas(4, "live-reaction-wheel-atlas-slot.txt", LiveHudAtlas::Kind::reaction_wheel);
+        start_hud_atlas(5, "live-reaction-list-atlas-slot.txt", LiveHudAtlas::Kind::reaction_list);
         if (follow && game_assets) {
             const auto manifest = catalog_path.parent_path() / "live-bell-atlas-slot.txt";
             if (std::filesystem::is_regular_file(manifest)) {

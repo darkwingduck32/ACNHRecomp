@@ -1,4 +1,4 @@
-"""Observe evaluated Island Designer picker panes in the private scene build."""
+"""Observe evaluated picker and reaction menu panes in the private scene build."""
 import json
 from pathlib import Path
 import shutil
@@ -6,7 +6,8 @@ import shutil
 from ..reference_capture.overlay import in_function, insert, verify_inputs
 
 
-def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook_phone=False, reaction_wheel=False):
+def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook_phone=False,
+            reaction_wheel=False, reaction_list=False):
     verify_inputs(exefs, analysis)
     with analysis.open('rb') as stream:
         stream.seek(0x27D6E8)
@@ -17,6 +18,11 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
                 stream.seek(address)
                 if int.from_bytes(stream.read(4), 'little') != instruction:
                     raise ValueError('unexpected reaction wheel assignment instruction')
+        if reaction_list:
+            for address, instruction in ((0x30D4740, 0xD10403FF), (0x30D4CE4, 0xA9BB7BFD)):
+                stream.seek(address)
+                if int.from_bytes(stream.read(4), 'little') != instruction:
+                    raise ValueError('unexpected reaction list page instruction')
     mapping_file = output / 'mapping.json'
     mapping = json.loads(mapping_file.read_text(encoding='utf-8'))
     unit = 'code_054.cpp'
@@ -31,6 +37,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if reaction_wheel:
         capture += '\n    native_reaction_wheel::observe(x19);'
         headers += '#include "native_reaction_wheel.h"\n'
+    if reaction_list:
+        capture += '\n    native_reaction_list::observe(x19);'
+        headers += '#include "native_reaction_list.h"\n'
     source = in_function(source, '0027D4C0', lambda body: insert(
         body, '// strb w8, [x19, #0x5c]', capture, after=True))
     dest = output / unit
@@ -57,5 +66,18 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
                 body, f'// sub sp, sp, #{stack}', '    native_reaction_wheel::observe_assignments(x0);'))
         dest = output / unit
         dest.write_text('#include "native_reaction_wheel.h"\n' + source, encoding='utf-8')
+        mapping[unit] = str(dest)
+    if reaction_list:
+        for header in ('native_reaction_list.h', 'reaction_list_atlas_layout.h'):
+            shutil.copyfile(Path(__file__).with_name(header), output / header)
+        shutil.copyfile(catalog / 'live_reaction_list_catalog.h', output / 'live_reaction_list_catalog.h')
+        unit = 'code_1066.cpp'
+        source = Path(mapping.get(unit, generated / unit)).read_text(encoding='utf-8-sig')
+        for address, instruction in (('030D4740', '// sub sp, sp, #0x100'),
+                                     ('030D4CE4', '// stp x29, x30, [sp, #-0x50]!')):
+            source = in_function(source, address, lambda body: insert(
+                body, instruction, '    native_reaction_list::observe_page(x0);'))
+        dest = output / unit
+        dest.write_text('#include "native_reaction_list.h"\n' + source, encoding='utf-8')
         mapping[unit] = str(dest)
     mapping_file.write_text(json.dumps(mapping, indent=2), encoding='utf-8')

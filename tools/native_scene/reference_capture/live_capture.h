@@ -63,6 +63,9 @@
 #endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #include "native_reaction_wheel.h"
+#if __has_include("live_reaction_list_catalog.h")
+#include "native_reaction_list.h"
+#endif
 #endif
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
@@ -1371,6 +1374,9 @@ struct FramePublication {
         native_nook_phone::append(frame_id, sprites);
 #endif
 #if __has_include("live_reaction_wheel_catalog.h")
+#if __has_include("live_reaction_list_catalog.h")
+        if (!native_reaction_list::append(frame_id, sprites))
+#endif
         native_reaction_wheel::append(frame_id, sprites);
 #endif
         const auto road_picker = native_road_picker::append(frame_id, sprites, grass ? grass->season : 0.f);

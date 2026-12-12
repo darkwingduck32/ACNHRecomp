@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "game_material.h"
 #include "game_world.h"
+#include "hud_capture/reaction_list_atlas_layout.h"
 #include "room_environment.h"
 #include "television_program.h"
 
@@ -10,6 +11,31 @@
 #include <stdexcept>
 
 namespace {
+
+void check_reaction_list_atlas(const std::filesystem::path& romfs) {
+    using namespace native_scene::reaction_list_atlas;
+    const auto atlas = native_scene::read_reaction_list_atlas(romfs);
+    if (atlas.width != width || atlas.height != height || atlas.rgba.size() != size_t(width) * height * 4)
+        throw std::runtime_error("Unexpected reaction list atlas dimensions");
+    const auto alpha = [&](Cell cell, unsigned x, unsigned y) {
+        return atlas.rgba[4 * (size_t(cell.y + y) * width + cell.x + x) + 3];
+    };
+    for (const auto cell : {panel, arrow, left_arrow, empty, favorite, unread, cloud_dot}) {
+        uint8_t low = 255, high = 0;
+        for (unsigned y = 0; y < cell.height; ++y) for (unsigned x = 0; x < cell.width; ++x) {
+            const auto coverage = alpha(cell, x, y);
+            low = std::min(low, coverage);
+            high = std::max(high, coverage);
+        }
+        if (low != 0 || high < 224) throw std::runtime_error("Reaction list art lost authored mask coverage");
+    }
+    for (unsigned y = 0; y < panel.height; ++y) for (unsigned x = 0; x < panel.width / 2; ++x)
+        if (alpha(panel, x, y) != alpha(panel, panel.width - 1 - x, y))
+            throw std::runtime_error("Reaction list panel lost the mirrored authored artwork");
+    for (unsigned y = 0; y < arrow.height; ++y) for (unsigned x = 0; x < arrow.width; ++x)
+        if (alpha(left_arrow, x, y) != alpha(arrow, arrow.width - 1 - x, y))
+            throw std::runtime_error("Reaction list arrows lost their opposing directions");
+}
 
 void check_resident_preload(const std::filesystem::path& romfs) {
     const native_scene::GameAssetArchive player(romfs, "PlayerBody");
@@ -1059,6 +1085,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2) {
         try {
+            check_reaction_list_atlas(argv[1]);
             check_resident_preload(argv[1]);
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);

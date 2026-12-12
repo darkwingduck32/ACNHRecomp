@@ -49,6 +49,10 @@ def read_profile(assets, player):
         wheel_slot = assets.with_name('live-reaction-wheel-atlas-slot.txt')
         if not wheel_slot.is_file() or wheel_slot.read_text(encoding='ascii').strip() != str(profile['reaction_wheel']['texture']):
             raise ValueError('The runtime reaction wheel slot differs from the scene catalog')
+    if 'reaction_list' in profile:
+        list_slot = assets.with_name('live-reaction-list-atlas-slot.txt')
+        if not list_slot.is_file() or list_slot.read_text(encoding='ascii').strip() != str(profile['reaction_list']['texture']):
+            raise ValueError('The runtime reaction list slot differs from the scene catalog')
     dialogue = profile.get('dialogue', profile.get('hud_text', {}))
     if dialogue.get('runtime'):
         path = assets.with_name('live-dialogue-atlas.txt')

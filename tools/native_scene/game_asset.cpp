@@ -6,15 +6,18 @@
 #include <zstd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 
 namespace native_scene {
@@ -585,6 +588,22 @@ public:
         result.reserve(count);
         for (uint64_t i = 0; i < count; ++i)
             result.push_back(file_.name(file_.u64(textures + i * 8)));
+        return result;
+    }
+
+    std::vector<SurfaceSection> single_mesh_surfaces(uint64_t model) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::vector<SurfaceSection> result;
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto shape = shapes + i * 96;
+            if (!file_.is(shape, "FSHP")) throw std::invalid_argument("invalid authored surface shape");
+            if (file_.u8(shape + 91) != 1) continue;
+            const auto material = material_record(model, shape);
+            if (!material) throw std::invalid_argument("invalid authored surface material");
+            result.push_back({shape, *material, file_.name(file_.u64(*material + 8))});
+        }
         return result;
     }
 
@@ -1356,6 +1375,129 @@ std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mas
 bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerprint) const {
     const auto* found = archive_->texture(name);
     return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
+}
+
+GameShoreline::GameShoreline(const std::filesystem::path& romfs) : field_(romfs, "FldUnit") {
+    const auto data = read_asset_file(romfs / "Bcsv/FieldOutsideParts.bcsv", 64ull << 20);
+    const BcsvTable table(data);
+    const auto ids = table.column(0x54706054, 2);  // UniqueID
+    const auto names = table.column(0x39b5a93d, 32);  // Authored model name
+    parts_.reserve(table.count());
+    for (uint32_t i = 0; i < table.count(); ++i) {
+        const auto row = table.row(i);
+        const auto id = row.u16(ids);
+        const auto value = row.bytes(names, 32);
+        const auto end = std::ranges::find(value, uint8_t{0});
+        const std::string_view name(reinterpret_cast<const char*>(value.data()), end - value.begin());
+        if (row.u32(0) != table.row_offset(i) || !id || end == value.end() || !archive_name(name) ||
+            !name.starts_with("FldOut") || name.size() == 6 || !parts_.try_emplace(id, name).second)
+            throw std::invalid_argument("invalid authored shoreline part row");
+    }
+}
+
+Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop) const {
+    struct Material {
+        std::string_view name, texture;
+        std::array<float, 4> color{1, 1, 1, 1};
+        WaterSurface water{WaterSurface::none};
+    };
+    constexpr std::array<float, 4> ocean{0.12f, 0.42f, 0.62f, 1};
+    constexpr Material materials[]{
+        {"mSand", "mSand_Alb"}, {"mBeach", "mSand_Alb"}, {"mSandStone", "mSandStone_Alb"},
+        {"mGrass", "", {0.43f, 0.64f, 0.25f, 1}},
+        {"mFldoutReef", "mFldoutReef_Alb"}, {"mFldoutSeaReef", "mFldoutSeaReef_Alb"},
+        {"mFldOutBridge", "mFldOutBridge_Alb"},
+        {"mSeaWave", "", ocean, WaterSurface::ocean}, {"mSeaWaveXlu", "", ocean, WaterSurface::ocean},
+    };
+    struct Surface {
+        Mesh mesh;
+        const Material* material;
+    };
+    struct Part {
+        std::string_view archive;
+        std::vector<Surface> surfaces;
+        std::exception_ptr error;
+        uint32_t first_mesh{};
+    };
+    std::vector<Part> parts;
+    std::array<std::optional<size_t>, std::tuple_size_v<ShorelineAcres>> assignments{};
+    for (size_t i = 0; i < acres.size(); ++i) {
+        if (!acres[i]) continue;
+        const auto name = parts_.find(acres[i]);
+        if (name == parts_.end())
+            throw std::invalid_argument("unknown shoreline acre selector " + std::to_string(acres[i]));
+        const auto existing = std::ranges::find(parts, name->second, &Part::archive);
+        assignments[i] = static_cast<size_t>(existing - parts.begin());
+        if (existing == parts.end()) parts.push_back({name->second});
+    }
+
+    // Each archive is independent. Assemble in acreage order after decoding
+    // so placement IDs and material order are stable across worker schedules.
+    std::atomic<size_t> next{};
+    const auto decode = [&] {
+        while (!stop.stop_requested()) {
+            const auto index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= parts.size()) return;
+            auto& part = parts[index];
+            try {
+                const GameAssetArchive asset(field_.archive_->romfs, part.archive);
+                const ModelFile file(model_member(asset.archive_->members));
+                for (const auto& section : file.single_mesh_surfaces(file.model_record(part.archive))) {
+                    const auto material = std::ranges::find(materials, section.material_name, &Material::name);
+                    if (material == std::end(materials)) continue;
+                    const bool textured = !material->texture.empty();
+                    if (textured) {
+                        const auto refs = file.surface_textures(section);
+                        if (std::ranges::find(refs, material->texture) == refs.end())
+                            throw std::invalid_argument("missing authored shoreline texture reference");
+                    }
+                    auto mesh = file.geometry(section.shape, textured);
+                    mesh.water = material->water;
+                    part.surfaces.push_back({std::move(mesh), material});
+                }
+            } catch (...) {
+                part.error = std::current_exception();
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> workers;
+        for (size_t i = 1; i < std::min<size_t>(3, parts.size()); ++i) workers.emplace_back(decode);
+        decode();
+    }
+    if (stop.stop_requested()) return {};
+
+    Scene scene{};
+    std::map<std::string_view, uint32_t> textures;
+    for (auto& part : parts) {
+        if (part.error) std::rethrow_exception(part.error);
+        part.first_mesh = static_cast<uint32_t>(scene.meshes.size());
+        for (auto& surface : part.surfaces) {
+            const auto texture = surface.material->texture;
+            if (!texture.empty()) {
+                const auto [slot, inserted] = textures.try_emplace(texture, static_cast<uint32_t>(scene.textures.size()));
+                if (inserted) {
+                    auto color = field_.texture(texture);
+                    if (!color) throw std::invalid_argument("missing shoreline albedo " + std::string(texture));
+                    scene.textures.push_back(std::move(*color));
+                }
+                surface.mesh.texture = slot->second;
+            }
+            scene.meshes.push_back(std::move(surface.mesh));
+        }
+    }
+    constexpr size_t columns = 9;
+    constexpr float spacing = 160;
+    for (size_t i = 0; i < assignments.size(); ++i) {
+        if (!assignments[i]) continue;
+        const auto& part = parts[*assignments[i]];
+        const auto x = spacing * (i % columns + 0.5f), z = spacing * (i / columns + 0.5f);
+        for (size_t j = 0; j < part.surfaces.size(); ++j) {
+            scene.instances.push_back({part.first_mesh + static_cast<uint32_t>(j), part.surfaces[j].material->color,
+                                       {1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, z}});
+        }
+    }
+    return scene;
 }
 
 std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::string_view expression, uint32_t selectors,

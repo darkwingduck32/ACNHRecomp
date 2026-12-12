@@ -1,17 +1,19 @@
 #pragma once
 
 #include "asset_decoder_process.h"
+#include "game_asset.h"
 #include "island_layout_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
 
 #include <condition_variable>
-#include <deque>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <thread>
+#include <utility>
 
 namespace native_scene {
 
@@ -20,36 +22,43 @@ public:
     LiveIslandLayout(std::wstring_view channel, const std::array<std::filesystem::path, 4>& paths,
                      bool minimap, bool shoreline)
         : mailbox_(channel, false), romfs_(paths[0]), cache_(paths[1]), python_(paths[2]), untiler_(paths[3]),
-          minimap_(minimap), shoreline_(shoreline), worker_([this](std::stop_token stop) { decode(stop); }) {}
+          minimap_(minimap), shoreline_(shoreline),
+          map_worker_(minimap ? std::jthread([this](std::stop_token stop) { decode_maps(stop); }) : std::jthread{}),
+          shore_worker_(shoreline ? std::jthread([this](std::stop_token stop) { decode_shores(stop); }) : std::jthread{}) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         if (auto update = mailbox_.updated(requested_)) {
             requested_ = update->revision;
-            if (shoreline_) requested_acres_ = update->layout.acres;
-            const bool changed_shore = shoreline_ && shore_acres_ != requested_acres_;
-            if (shoreline_ && !changed_shore) shore_revision_ = requested_;
-            if (minimap_ || changed_shore) {
-                std::lock_guard lock(mutex_);
-                pending_.emplace(Job{std::move(*update), changed_shore});
-                changed_.notify_one();
+            std::lock_guard lock(mutex_);
+            if (shoreline_) {
+                requested_acres_ = update->layout.acres;
+                if (shore_acres_ == requested_acres_) {
+                    shore_revision_ = requested_;
+                } else if (const auto found = uploaded_shores_.find(*requested_acres_); found != uploaded_shores_.end()) {
+                    activate_shoreline(found, true);
+                }
+                if (ready_shore_ && ready_shore_->acres != requested_acres_) ready_shore_.reset();
+                if (shore_acres_ == requested_acres_ || decoding_shore_ == requested_acres_ ||
+                    (ready_shore_ && ready_shore_->acres == requested_acres_))
+                    pending_shore_.reset();
+                else
+                    pending_shore_ = requested_acres_;
             }
+            if (minimap_) pending_map_.emplace(std::move(*update));
+            changed_.notify_all();
         }
-        std::optional<Decoded> ready;
+        std::optional<ShoreResult> shore;
+        std::optional<MapResult> map;
         {
             std::lock_guard lock(mutex_);
-            if (!ready_.empty()) {
-                ready.emplace(std::move(ready_.front()));
-                ready_.pop_front();
-            }
+            if (ready_shore_ && ready_shore_->acres == requested_acres_ && shore_revision_ != requested_)
+                shore = std::exchange(ready_shore_, std::nullopt);
+            else if (ready_map_ && ready_map_->revision == requested_)
+                map = std::exchange(ready_map_, std::nullopt);
         }
-        if (!ready) return;
         try {
-            if (ready->shoreline) {
-                if (ready->acres == requested_acres_ && shore_revision_ != requested_)
-                    upload_shoreline(renderer, meshes, *ready);
-            } else if (ready->revision == requested_) {
-                upload_minimap(renderer, *ready);
-            }
+            if (shore) upload_shoreline(renderer, meshes, *shore);
+            else if (map) upload_minimap(renderer, *map);
         } catch (const std::length_error& error) {
             std::cerr << "live island asset unavailable " << error.what() << std::endl;
         }
@@ -91,21 +100,19 @@ public:
     std::size_t texture_limit() const noexcept { return texture_limit_; }
 
 private:
-    using Acres = decltype(island_layout::Layout::acres);
-    struct Job {
-        island_layout::Update update;
-        bool shoreline;
-    };
-    struct Decoded {
+    struct MapResult {
         uint32_t revision;
-        bool shoreline;
-        Acres acres;
         std::string key;
         Scene scene;
         std::optional<Scene> icons;
     };
+    struct ShoreResult {
+        ShorelineAcres acres;
+        Scene scene;
+    };
+    using UploadedShores = std::map<ShorelineAcres, std::vector<NativeSceneLiveInstance>>;
 
-    void upload_minimap(OffscreenRenderer& renderer, const Decoded& ready) {
+    void upload_minimap(OffscreenRenderer& renderer, const MapResult& ready) {
         if (ready.scene.textures.size() != 1) throw std::invalid_argument("invalid cached minimap texture");
         const auto match = uploaded_maps_.find(ready.key);
         if (match != uploaded_maps_.end()) {
@@ -126,31 +133,32 @@ private:
         }
     }
 
-    void upload_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, const Decoded& ready) {
-        const auto match = uploaded_shores_.find(ready.key);
-        if (match != uploaded_shores_.end()) {
-            shore_ = &match->second;
-        } else {
-            if (ready.scene.instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES)
-                throw std::invalid_argument("cached shoreline exceeds the scene instance limit");
+    void upload_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, const ShoreResult& ready) {
+        if (ready.scene.instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES)
+            throw std::length_error("shoreline exceeds the scene instance limit");
+        std::vector<NativeSceneLiveInstance> instances;
+        if (!ready.scene.meshes.empty()) {
+            instances.reserve(ready.scene.instances.size());
             const auto first = renderer.register_asset(ready.scene);
             if (first != meshes.size()) throw std::logic_error("live shoreline mesh IDs are misaligned");
             const auto uses = mesh_uses(ready.scene.meshes);
             meshes.insert(meshes.end(), uses.begin(), uses.end());
-            std::vector<NativeSceneLiveInstance> instances;
-            instances.reserve(ready.scene.instances.size());
             for (const auto& instance : ready.scene.instances) {
                 NativeSceneLiveInstance result{first + instance.mesh, {}, {}};
                 std::ranges::copy(instance.rgba, result.rgba);
                 std::ranges::copy(instance.model, result.model);
                 instances.push_back(result);
             }
-            shore_ = &uploaded_shores_.emplace(ready.key, std::move(instances)).first->second;
         }
-        shore_acres_ = ready.acres;
+        activate_shoreline(uploaded_shores_.emplace(ready.acres, std::move(instances)).first, false);
+    }
+
+    void activate_shoreline(UploadedShores::const_iterator shore, bool reused) {
+        shore_ = &shore->second;
+        shore_acres_ = shore->first;
         shore_revision_ = requested_;
-        std::cout << "live shoreline registered revision=" << shore_revision_ << " instances=" << shore_->size()
-                  << std::endl;
+        std::cout << "live shoreline " << (reused ? "reused" : "registered") << " revision=" << shore_revision_
+                  << " instances=" << shore_->size() << std::endl;
     }
 
     void resolve_shoreline(TypedSceneFrame& frame) {
@@ -179,7 +187,7 @@ private:
         }
     }
 
-    Decoded fetch(const island_layout::Update& update, bool shoreline, std::stop_token stop) const {
+    MapResult fetch_map(const island_layout::Update& update, std::stop_token stop) const {
         namespace fs = std::filesystem;
         fs::create_directories(cache_);
         const auto job = cache_ / (L"layout-job-" + std::to_wstring(GetCurrentProcessId()) +
@@ -197,15 +205,13 @@ private:
         {
             std::ofstream out(source, std::ios::binary | std::ios::trunc);
             const auto& layout = update.layout;
-            if (!shoreline) out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles));
+            out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles));
             out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres));
-            if (!shoreline)
-                out.write(reinterpret_cast<const char*>(layout.infrastructure.data()), sizeof(layout.infrastructure));
+            out.write(reinterpret_cast<const char*>(layout.infrastructure.data()), sizeof(layout.infrastructure));
             if (!out)
                 throw std::runtime_error("could not pass live island data to the decoder");
         }
-        std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.";
-        command += shoreline ? L"stream_shoreline" : L"stream_minimap";
+        std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.stream_minimap";
         const auto path = [&](std::wstring_view flag, const fs::path& value) {
             command += L" " + std::wstring(flag) + L" \"" + value.wstring() + L"\"";
         };
@@ -219,37 +225,63 @@ private:
         std::string key;
         if (!(response >> key) || !frame_stream::valid_digest(key))
             throw std::runtime_error("island asset decoder did not return a cache key");
-        auto snapshot = load_snapshot(cache_ / ((shoreline ? "shore-" : "map-") + key + ".nxs"));
+        auto snapshot = load_snapshot(cache_ / ("map-" + key + ".nxs"));
         std::optional<Scene> icons;
         std::string icon_key;
-        if (!shoreline && response >> icon_key && frame_stream::valid_digest(icon_key)) {
+        if (response >> icon_key && frame_stream::valid_digest(icon_key)) {
             try {
                 icons.emplace(load_snapshot(cache_ / ("map-icons-" + icon_key + ".nxs")));
             } catch (const std::exception& error) {
                 std::cerr << "live minimap marker cache unavailable " << error.what() << std::endl;
             }
         }
-        return {update.revision, shoreline, update.layout.acres, std::move(key), std::move(snapshot), std::move(icons)};
+        return {update.revision, std::move(key), std::move(snapshot), std::move(icons)};
     }
 
-    void decode(std::stop_token stop) {
+    void decode_maps(std::stop_token stop) {
         while (!stop.stop_requested()) {
-            std::optional<Job> next;
+            std::optional<island_layout::Update> next;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return pending_.has_value(); })) return;
-                next = std::exchange(pending_, std::nullopt);
+                if (!changed_.wait(lock, stop, [&] { return pending_map_.has_value(); })) return;
+                next = std::exchange(pending_map_, std::nullopt);
             }
-            for (bool shoreline : {true, false}) {
-                if (stop.stop_requested() || (shoreline ? !next->shoreline : !minimap_)) continue;
-                try {
-                    auto asset = fetch(next->update, shoreline, stop);
-                    std::lock_guard lock(mutex_);
-                    ready_.push_back(std::move(asset));
-                } catch (const std::exception& error) {
-                    std::cerr << "live island asset unavailable " << error.what() << std::endl;
-                }
+            try {
+                auto asset = fetch_map(*next, stop);
+                std::lock_guard lock(mutex_);
+                ready_map_.emplace(std::move(asset));
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) std::cerr << "live minimap unavailable " << error.what() << std::endl;
             }
+        }
+    }
+
+    void decode_shores(std::stop_token stop) {
+        std::optional<GameShoreline> resources;
+        while (!stop.stop_requested()) {
+            ShorelineAcres next;
+            {
+                std::unique_lock lock(mutex_);
+                if (!changed_.wait(lock, stop, [&] { return pending_shore_.has_value(); })) return;
+                decoding_shore_ = std::exchange(pending_shore_, std::nullopt);
+                next = *decoding_shore_;
+            }
+            std::optional<ShoreResult> result;
+            try {
+                if (!resources) resources.emplace(romfs_);
+                auto scene = resources->compose(next, stop);
+                if (stop.stop_requested()) return;
+                std::ostringstream trace;
+                trace << "live shoreline decoded in C++ meshes=" << scene.meshes.size()
+                      << " instances=" << scene.instances.size() << '\n';
+                std::cout << trace.str() << std::flush;
+                result.emplace(ShoreResult{next, std::move(scene)});
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) std::cerr << "live shoreline unavailable " << error.what() << std::endl;
+            }
+            std::lock_guard lock(mutex_);
+            decoding_shore_.reset();
+            if (result && requested_acres_ == next) ready_shore_ = std::move(result);
         }
     }
 
@@ -258,17 +290,19 @@ private:
     bool minimap_, shoreline_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::optional<Job> pending_;
-    std::deque<Decoded> ready_;
+    std::optional<island_layout::Update> pending_map_;
+    std::optional<MapResult> ready_map_;
+    std::optional<ShorelineAcres> pending_shore_, decoding_shore_;
+    std::optional<ShoreResult> ready_shore_;
     std::map<std::string, uint32_t> uploaded_maps_;
     std::optional<uint32_t> icons_texture_;
     std::vector<std::array<float, 4>> icons_;
-    std::map<std::string, std::vector<NativeSceneLiveInstance>> uploaded_shores_;
-    std::optional<Acres> requested_acres_, shore_acres_;
+    UploadedShores uploaded_shores_;
+    std::optional<ShorelineAcres> requested_acres_, shore_acres_;
     const std::vector<NativeSceneLiveInstance>* shore_{};
     uint32_t requested_{}, texture_{}, map_revision_{}, traced_map_{}, traced_icons_{}, shore_revision_{}, traced_shore_{};
     size_t texture_limit_{};
-    std::jthread worker_;
+    std::jthread map_worker_, shore_worker_;
 };
 
 }  // namespace native_scene

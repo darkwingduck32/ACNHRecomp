@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -98,6 +99,7 @@ public:
     std::optional<DecodedActorSection> actor_section(const ActorAssetRequest& request) const;
 
 private:
+    friend class GameShoreline;
     enum class ModelUse { furniture, tool, wearable };
     struct Assembly {
         ModelUse use;
@@ -113,6 +115,18 @@ private:
     bool matches_texture(std::string_view name, uint64_t fingerprint) const;
     struct Archive;
     std::shared_ptr<const Archive> archive_;
+};
+
+using ShorelineAcres = std::array<uint16_t, 9 * 8>;
+
+class GameShoreline {
+public:
+    explicit GameShoreline(const std::filesystem::path& romfs);
+    Scene compose(const ShorelineAcres& acres, std::stop_token stop = {}) const;
+
+private:
+    GameAssetArchive field_;
+    std::unordered_map<uint16_t, std::string> parts_;
 };
 
 }  // namespace native_scene

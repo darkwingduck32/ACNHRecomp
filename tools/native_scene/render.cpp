@@ -719,7 +719,7 @@ private:
     VkDeviceMemory allocate(VkMemoryRequirements requirements, VkMemoryPropertyFlags properties) const;
     void create_buffer(Buffer& buffer, VkDeviceSize size, VkBufferUsageFlags usage);
     void create_image(Image& image, VkFormat format, VkImageUsageFlags usage,
-                      VkImageAspectFlags aspect, VkExtent2D extent);
+                      VkImageAspectFlags aspect, VkExtent2D extent, uint32_t levels = 1);
     VkDeviceSize prepare_geometry(std::span<const Mesh> meshes, std::span<const Texture> textures);
     void upload_geometry(std::span<const Mesh> meshes, VkDeviceSize bytes);
     bool grow_upload(Buffer& buffer, void*& mapping, std::uint32_t& used_capacity, std::uint32_t count,
@@ -1307,13 +1307,13 @@ void OffscreenRenderer::Impl::create_buffer(Buffer& buffer, VkDeviceSize size, V
 }
 
 void OffscreenRenderer::Impl::create_image(Image& image, VkFormat format, VkImageUsageFlags usage,
-                                            VkImageAspectFlags aspect, VkExtent2D extent) {
+                                            VkImageAspectFlags aspect, VkExtent2D extent, uint32_t levels) {
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = VK_IMAGE_TYPE_2D;
     info.format = format;
     info.extent = {extent.width, extent.height, 1};
-    info.mipLevels = 1;
+    info.mipLevels = levels;
     info.arrayLayers = 1;
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1331,7 +1331,7 @@ void OffscreenRenderer::Impl::create_image(Image& image, VkFormat format, VkImag
     view.image = image.handle;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.format = format;
-    view.subresourceRange = {aspect, 0, 1, 0, 1};
+    view.subresourceRange = {aspect, 0, levels, 0, 1};
     check(vkCreateImageView(device_, &view, nullptr, &image.view), "vkCreateImageView");
 }
 
@@ -1562,13 +1562,19 @@ void OffscreenRenderer::Impl::upload_house_windows(std::span<const HouseWindowMa
 }
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
+    size_t copy_count = 0;
+    for (const auto& texture : textures) copy_count += 1 + texture.lower_mips.size();
+    std::vector<VkBufferImageCopy> copies;
+    copies.reserve(copy_count);
     const auto first_texture = texture_images_.size();
     texture_images_.resize(first_texture + textures.size());
     std::vector<VkImageMemoryBarrier> barriers(textures.size());
     for (std::size_t i = 0; i < textures.size(); ++i) {
         const auto& texture = textures[i];
         auto& image = texture_images_[first_texture + i];
-        create_image(image, texture_format(texture), texture_usage, VK_IMAGE_ASPECT_COLOR_BIT, {texture.width, texture.height});
+        const auto levels = 1u + static_cast<uint32_t>(texture.lower_mips.size());
+        create_image(image, texture_format(texture), texture_usage, VK_IMAGE_ASPECT_COLOR_BIT,
+                     {texture.width, texture.height}, levels);
         auto& barrier = barriers[i];
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1577,7 +1583,7 @@ void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures,
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = image.handle;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     }
 
     create_buffer(texture_upload_, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -1585,10 +1591,21 @@ void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures,
     check(vkMapMemory(device_, texture_upload_.memory, 0, total, 0, &mapped), "vkMapMemory (textures)");
     auto* bytes = static_cast<std::byte*>(mapped);
     VkDeviceSize offset = 0;
-    for (const Texture& texture : textures) {
+    for (const auto& texture : textures) {
         offset = texture_offset(offset, texture);
-        std::memcpy(bytes + offset, texture.rgba.data(), texture.rgba.size());
-        offset += texture.rgba.size();
+        uint32_t level = 0;
+        const auto stage_level = [&](std::span<const uint8_t> pixels) {
+            std::memcpy(bytes + offset, pixels.data(), pixels.size());
+            VkBufferImageCopy copy{};
+            copy.bufferOffset = offset;
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+            copy.imageExtent = {std::max(1u, texture.width >> level), std::max(1u, texture.height >> level), 1};
+            copies.push_back(copy);
+            offset += pixels.size();
+            ++level;
+        };
+        stage_level(texture.rgba);
+        for (const auto& pixels : texture.lower_mips) stage_level(pixels);
     }
     vkUnmapMemory(device_, texture_upload_.memory);
 
@@ -1599,16 +1616,12 @@ void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures,
     const auto count = static_cast<std::uint32_t>(barriers.size());
     vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, nullptr, 0, nullptr, count, barriers.data());
-    offset = 0;
+    size_t first_copy = 0;
     for (std::size_t i = 0; i < textures.size(); ++i) {
-        const auto& texture = textures[i];
-        VkBufferImageCopy copy{};
-        copy.bufferOffset = offset = texture_offset(offset, texture);
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {texture.width, texture.height, 1};
+        const auto levels = barriers[i].subresourceRange.levelCount;
         vkCmdCopyBufferToImage(commands_, texture_upload_.handle, texture_images_[first_texture + i].handle,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        offset += texture.rgba.size();
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies.data() + first_copy);
+        first_copy += levels;
         barriers[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         barriers[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1629,7 +1642,8 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sampler.magFilter = VK_FILTER_LINEAR;
     sampler.minFilter = VK_FILTER_LINEAR;
-    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampler.maxLod = VK_LOD_CLAMP_NONE;
     sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -3069,11 +3083,11 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
         const auto pixels = VkDeviceSize{texture.width} * texture.height;
         if (!texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
             pixels > (16ull << 20) || texture_payload_bytes(texture) != texture.rgba.size() ||
-            (texture.bc5_signed && texture.srgb))
+            (texture.bc5_signed && texture.srgb) || !valid_texture_mips(texture))
             throw std::invalid_argument("invalid native scene texture dimensions or encoded bytes");
         if (texture.repeat_v && !texture.clamp)
             throw std::invalid_argument("asymmetric native scene sampler requires U clamp");
-        texture_bytes = texture_offset(texture_bytes, texture) + texture.rgba.size();
+        texture_bytes = texture_offset(texture_bytes, texture) + texture_storage_bytes(texture);
     }
     if (texture_bytes > (512ull << 20))
         throw std::invalid_argument("native scene texture bytes exceed the upload limit");
@@ -3393,9 +3407,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if ((texture.repeat_v && !texture.clamp) || !texture.width || !texture.height ||
             texture.width > 8192 || texture.height > 8192 ||
             (texture.bc5_signed && !supports_streamed_signed_bc5(texture)) ||
-            texture_payload_bytes(texture) != texture.rgba.size())
+            texture_payload_bytes(texture) != texture.rgba.size() || !valid_texture_mips(texture))
             throw std::invalid_argument("unsupported streamed asset texture");
-        texture_bytes = texture_offset(texture_bytes, texture) + texture.rgba.size();
+        texture_bytes = texture_offset(texture_bytes, texture) + texture_storage_bytes(texture);
     }
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
@@ -3659,17 +3673,18 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
 uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
     if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
         texture.bc5_signed || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
-        texture.rgba.size() != texture_payload_bytes(texture))
+        texture.rgba.size() != texture_payload_bytes(texture) || !valid_texture_mips(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
-    if (live_asset_bytes_ + texture.rgba.size() > (512ull << 20))
+    const auto bytes = texture_storage_bytes(texture);
+    if (live_asset_bytes_ + bytes > (512ull << 20))
         throw std::length_error("streamed overlay exceeds the graphics cache budget");
     const auto slot = static_cast<uint32_t>(texture_sets_.size());
     const auto input = std::span(&texture, 1);
     wait_for_submission();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed overlay)");
-    upload_textures(input, texture.rgba.size());
+    upload_textures(input, bytes);
     append_texture_descriptors(input);
-    live_asset_bytes_ += texture.rgba.size();
+    live_asset_bytes_ += bytes;
     return slot;
 }
 

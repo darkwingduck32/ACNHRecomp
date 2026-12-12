@@ -431,25 +431,38 @@ void check_insect_cages(const std::filesystem::path& romfs) {
 
 void check_resident_services_decorations(const std::filesystem::path& romfs) {
     using namespace native_scene;
+    constexpr uint64_t readiness_opacity[]{
+        0x61224f3ce9a9a297ull, 0x9c649607895c5517ull, 0xa7981dff70056cf9ull, 0x6c32e4d79dd2d7b0ull,
+        0x23485534abf6e9e9ull, 0x7b388ff87afd1fc7ull, 0x89afe1784b798d38ull, 0xaf63e64c8601fd8aull,
+    };
+    constexpr uint64_t toy_day_opacity[]{
+        0xcfb10590fea03096ull, 0x822838583e08d1d4ull, 0x40f005e01746efc9ull, 0x3335911df3d445d7ull,
+        0x3b2922c73185f0e7ull, 0xb276474d7aae79c4ull, 0x081317780226ae2cull, 0xaf63dc4c8601ec8cull,
+    };
+    constexpr uint64_t hanging_opacity[]{
+        0x3e9bae22bf83ca68ull, 0x23b3959c3573b4daull, 0x1b882f9df6df586cull, 0xc351633d2574de59ull,
+        0x55f975342dbacf04ull, 0x0ea381701e105e66ull, 0xe1f82d0713ad697full, 0xbb37348319051edeull,
+        0xe31a0e02f177c011ull, 0xaf64144c86024bb4ull,
+    };
     struct Shape {
         std::string_view name;
         std::array<size_t, 4> bone_vertices;
-        bool cutout;
+        std::span<const uint64_t> opacity;
         bool front_only{};
     };
-    constexpr Shape readiness[]{
-        {"Ball10_1__mLeaf", {}, true},
-        {"Ball1_1__mBody", {}, false},
-        {"Leaf3_1__mLeaf", {}, true},
+    const Shape readiness[]{
+        {"Ball10_1__mLeaf", {}, readiness_opacity},
+        {"Ball1_1__mBody", {}, {}},
+        {"Leaf3_1__mLeaf", {}, readiness_opacity},
     };
-    constexpr Shape toy_day[]{
-        {"Ball1__mBody", {0, 2078, 0, 0}, false},
-        {"EvtobjChristmasDecorations_Ball10_1__mLeaf", {0, 897, 0, 0}, true},
-        {"EvtobjChristmasDecorations_Leaf3_1__mLeaf", {0, 80, 0, 0}, true},
-        {"LineL__mEvtobjChristmasKazari", {0, 521, 0, 0}, false, true},
-        {"nukiL__mEvtobjChristmasGarland", {0, 20, 12, 8}, true},
+    const Shape toy_day[]{
+        {"Ball1__mBody", {0, 2078, 0, 0}, {}},
+        {"EvtobjChristmasDecorations_Ball10_1__mLeaf", {0, 897, 0, 0}, toy_day_opacity},
+        {"EvtobjChristmasDecorations_Leaf3_1__mLeaf", {0, 80, 0, 0}, toy_day_opacity},
+        {"LineL__mEvtobjChristmasKazari", {0, 521, 0, 0}, {}, true},
+        {"nukiL__mEvtobjChristmasGarland", {0, 20, 12, 8}, hanging_opacity},
     };
-    constexpr Shape door[]{{"DoorL__mDoor", {0, 618, 618, 0}, false}};
+    constexpr Shape door[]{{"DoorL__mDoor", {0, 618, 618, 0}, {}}};
     struct Fixture {
         std::string_view archive, model;
         uint32_t bones;
@@ -478,12 +491,25 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
             }
             if (bone_vertices != shape.bone_vertices)
                 throw std::runtime_error("Resident Services geometry uses different placement bones for " + std::string(shape.name));
-            const auto cutoff = shape.cutout ? std::optional{0.5f} :
-                                shape.front_only ? std::optional{0.f} : std::nullopt;
+            const auto cutoff = !shape.opacity.empty() ? std::optional{0.5f} :
+                shape.front_only ? std::optional{0.f} : std::nullopt;
             if (!mesh.rigid_wave || mesh.alpha_blend || mesh.alpha_cutoff != cutoff ||
                 mesh.front_faces_only != shape.front_only)
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
                                          std::string(shape.name));
+            const auto& texture = model.scene.textures.at(mesh.texture.value());
+            const auto opacity_hash = [](std::span<const uint8_t> pixels) {
+                uint64_t hash = 14695981039346656037ull;
+                for (size_t pixel = 3; pixel < pixels.size(); pixel += 4)
+                    hash = (hash ^ pixels[pixel]) * 1099511628211ull;
+                return hash;
+            };
+            if (!valid_texture_mips(texture) ||
+                (shape.opacity.empty() ? !texture.lower_mips.empty() :
+                 texture.lower_mips.size() + 1 != shape.opacity.size() ||
+                 opacity_hash(texture.rgba) != shape.opacity.front() ||
+                 !std::ranges::equal(texture.lower_mips, shape.opacity.subspan(1), {}, opacity_hash)))
+                throw std::runtime_error("Resident Services opacity mip levels differ for " + std::string(shape.name));
         };
         const auto decoded = asset.field_model(fixture.model, fixture.bones, {}, {});
         if (!decoded || decoded->scene.meshes.size() != fixture.shapes.size())

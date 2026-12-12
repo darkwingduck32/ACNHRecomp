@@ -297,6 +297,22 @@ void test_texture_alpha_mask() {
             "mask pass did not accept equal depth");
     require(renderer.render(identity, std::array{front_leaf, background}).rgba == frame.rgba,
             "mask leaked between frames");
+
+    auto distant_leaf = meshes[1];
+    for (auto& uv : distant_leaf.texcoords) {
+        uv[0] *= 128.f;
+        uv[1] *= 128.f;
+    }
+    Texture cutout{2, 2, {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255}};
+    const auto base_only = renderer.register_asset({.meshes = {distant_leaf}, .textures = {cutout}});
+    cutout.lower_mips = {{0, 255, 0, 0}};
+    const auto authored = renderer.register_asset({.meshes = {distant_leaf, meshes[1]}, .textures = {cutout}});
+    const auto render_leaf = [&](uint32_t mesh) {
+        return pixel(renderer.render(identity, std::array{place(mesh, {255, 255, 255, 255}, 0, .2f), background}),
+                     64, 48);
+    };
+    require(render_leaf(base_only) == green && render_leaf(authored) == blue && render_leaf(authored + 1) == green,
+            "a streamed cutout used the wrong opacity mip under minification or magnification");
 }
 
 void test_drum_bending() {

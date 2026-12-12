@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -21,6 +23,8 @@ struct Texture {
     bool clamp{};
     bool repeat_v{};
     bool bc5_signed{};  // rgba holds the original blocks in this format.
+    // Authored levels below the base image, used by live ROMFS textures.
+    std::vector<std::vector<uint8_t>> lower_mips;
     bool operator==(const Texture&) const = default;
 };
 
@@ -29,6 +33,26 @@ inline constexpr uint32_t max_snapshot_textures = 1024;
 inline uint64_t texture_payload_bytes(const Texture& texture) {
     const uint64_t width = texture.width, height = texture.height;
     return texture.bc5_signed ? ((width + 3) / 4) * ((height + 3) / 4) * 16 : width * height * 4;
+}
+
+inline bool valid_texture_mips(const Texture& texture) {
+    if (texture.lower_mips.empty()) return true;
+    if (texture.bc5_signed || texture.lower_mips.size() >= std::bit_width(std::max(texture.width, texture.height)))
+        return false;
+    uint32_t level = 0;
+    for (const auto& pixels : texture.lower_mips) {
+        ++level;
+        const auto width = std::max(1u, texture.width >> level);
+        const auto height = std::max(1u, texture.height >> level);
+        if (pixels.size() != uint64_t{width} * height * 4) return false;
+    }
+    return true;
+}
+
+inline size_t texture_storage_bytes(const Texture& texture) {
+    size_t total = texture.rgba.size();
+    for (const auto& pixels : texture.lower_mips) total += pixels.size();
+    return total;
 }
 
 struct GrassTextures {

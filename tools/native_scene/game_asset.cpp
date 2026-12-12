@@ -355,51 +355,61 @@ bool face_variant(std::string_view name) {
     return !name.empty() && name.size() <= 2 && name.find_first_not_of("0123456789") == std::string_view::npos;
 }
 
-struct TextureBaseLevel {
+struct UntiledTextureLevel {
     uint32_t width, height;
     std::vector<uint8_t> bytes;
 };
 
-TextureBaseLevel untile_base_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes,
-                                   uint32_t block_rows = 0) {
+UntiledTextureLevel untile_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes,
+                                uint32_t block_rows = 0, uint32_t level = 0) {
     const auto& [file, info, name] = texture;
-    const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
+    const auto base_width = file.u32(info + 0x24), base_height = file.u32(info + 0x28);
     const auto levels = file.u16(info + 0x16);
     const auto block_height = file.u32(info + 0x34) & 7;
-    const uint64_t pixels = uint64_t{width} * height;
-    if (file.u16(info + 0x12) != 0 || !width || !height || width > 8192 || height > 8192 ||
+    const uint64_t pixels = uint64_t{base_width} * base_height;
+    if (file.u16(info + 0x12) != 0 || !base_width || !base_height || base_width > 8192 || base_height > 8192 ||
         pixels > (16ull << 20) || file.u32(info + 0x2c) != 1 || file.u32(info + 0x30) != 1 ||
-        !levels || levels > 15 || block_height > 5)
+        !levels || levels > 15 || level >= levels || block_height > 5)
         throw std::invalid_argument("unsupported BNTX color layout " + std::string(name));
     const auto mips = file.u64(info + 0x70);
     file.bytes(mips, uint64_t{levels} * 8);
     const auto start = file.u64(mips);
     const auto tiled = texture_payload(texture);
+    const auto width = std::max(1u, base_width >> level), height = std::max(1u, base_height >> level);
     const auto rows_per_block = block_rows ? block_rows : block;
     const auto bw = (width + block - 1) / block, bh = (height + rows_per_block - 1) / rows_per_block;
     const auto gob_height = nx::nvn::mip_block_height_gobs(bh, 1u << block_height);
-    const auto base_size = nx::nvn::block_linear_size(bw, bh, 1, block_bytes, gob_height, 1);
-    if (base_size > tiled.size()) throw std::invalid_argument("truncated BNTX color data");
+    const auto level_size = nx::nvn::block_linear_size(bw, bh, 1, block_bytes, gob_height, 1);
+    uint64_t level_start = start, level_end = start + tiled.size();
     auto previous = start;
     for (uint64_t i = 1; i < levels; ++i) {
         const auto offset = file.u64(mips + 8 * i);
-        if (offset <= previous || offset >= start + tiled.size() || (i == 1 && offset < start + base_size))
+        if (offset <= previous || offset >= start + tiled.size())
             throw std::invalid_argument("invalid BNTX mip offsets");
+        if (i == level) level_start = offset;
+        if (i == level + 1) level_end = offset;
         previous = offset;
     }
+    if (level_size > level_end - level_start) throw std::invalid_argument("truncated BNTX color data");
     std::vector<uint8_t> linear(uint64_t{bw} * bh * block_bytes);
-    nx::nvn::deswizzle_block_linear(tiled.data(), linear.data(), bw, bh, 1, block_bytes, gob_height, 1);
+    nx::nvn::deswizzle_block_linear(tiled.data() + (level_start - start), linear.data(), bw, bh, 1,
+                                  block_bytes, gob_height, 1);
     return {width, height, std::move(linear)};
 }
 
-Texture decode_color(const TextureRecord& texture, bool mask) {
+UntiledTextureLevel untile_base_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes,
+                                      uint32_t block_rows = 0) {
+    return untile_level(texture, block, block_bytes, block_rows);
+}
+
+Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0) {
     const auto& [file, info, name] = texture;
     const auto encoding = file.u32(info + 0x1c);
     if (mask && (file.u16(info + 0x18) != 1 || (encoding != 0x1d01 && encoding != 0x0b06)))
         throw std::invalid_argument("unsupported BNTX opacity layout " + std::string(name));
     const bool rgba = encoding == 0x0b06, red = encoding == 0x0201;
     const auto format = red ? AlbedoFormat{0, 1} : rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
-    auto [width, height, linear] = untile_base_level(texture, rgba || red ? 1u : 4u, format.bytes);
+    auto [width, height, linear] = untile_level(texture, rgba || red ? 1u : 4u, format.bytes, 0, level);
     if (rgba) return Texture{width, height, std::move(linear)};
     const size_t pixels = size_t{width} * height;
     Texture result{width, height, std::vector<uint8_t>(pixels * 4)};
@@ -428,6 +438,22 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
         }
     }
     return result;
+}
+
+void attach_cutout_mips(Texture& base, const TextureRecord& color, const TextureRecord& opacity) {
+    const uint32_t levels = color.file.u16(color.info + 0x16);
+    if (levels != opacity.file.u16(opacity.info + 0x16) ||
+        levels != std::bit_width(std::max(base.width, base.height)) ||
+        color.file.u32(color.info + 0x24) != base.width || color.file.u32(color.info + 0x28) != base.height)
+        return;
+    std::vector<std::vector<uint8_t>> mips;
+    mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level) {
+        auto pigment = decode_color(color, false, level);
+        const auto coverage = decode_color(opacity, true, level);
+        mips.push_back(apply_opacity(std::move(pigment), coverage).rgba);
+    }
+    base.lower_mips = std::move(mips);
 }
 
 std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
@@ -5816,6 +5842,19 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                     const auto opacity = resolve(section.opacity, FieldTexture::opacity);
                     if (!opacity) continue;
                     pixels = section.tint ? tint_opacity(*opacity, *section.tint) : apply_opacity(std::move(*pixels), *opacity);
+                    const bool masked_garland = (model == "EvtobjChristmasDecorations" || model == "EvtobjChristmasGarland") &&
+                        section.alpha_cutoff && (section.material == "mLeaf" || section.material == "mEvtobjChristmasGarland");
+                    if (masked_garland) {
+                        const auto* pigment = archive_->texture(section.color);
+                        const auto* coverage = archive_->texture(section.opacity);
+                        if (pigment && coverage) {
+                            try {
+                                attach_cutout_mips(*pixels, *pigment, *coverage);
+                            } catch (const std::invalid_argument&) {
+                                // The base cutout is already valid if an optional level cannot be loaded.
+                            }
+                        }
+                    }
                 }
             }
             auto mesh = file.geometry(section.shape, true);

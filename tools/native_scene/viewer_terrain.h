@@ -37,7 +37,7 @@ public:
             while (!ready_.empty()) {
                 auto& next = ready_.front();
                 const auto bytes = std::accumulate(next.textures.begin(), next.textures.end(), size_t{0},
-                    [](size_t total, const Texture& texture) { return total + texture.rgba.size(); });
+                    [](size_t total, const Texture& texture) { return total + texture_storage_bytes(texture); });
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
                 ready.ids.push_back(next.id);
                 const auto first_texture = static_cast<uint32_t>(world.textures.size());

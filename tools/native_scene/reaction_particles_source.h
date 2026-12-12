@@ -24,6 +24,9 @@ using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
 using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
+using native_scene::reaction_particles::smoke_age_bands;
+using native_scene::reaction_particles::smoke_age_step;
+using native_scene::reaction_particles::smoke_seed_bands;
 using native_scene::reaction_particles::sprite_model;
 using native_scene::reaction_particles::TearMotion;
 using native_scene::reaction_particles::tear_age_bands;
@@ -151,6 +154,7 @@ struct BillboardPlayback {
     float ticks_per_tile;
     BillboardCurve scale_curve, alpha_curve, color_curve;
     BillboardCurve uv_sway;
+    BillboardCurve opacity_curve;
     float brightness, roll_variance;
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
@@ -176,6 +180,7 @@ struct BillboardPlayback {
     }
 
     float alpha(float progress) const {
+        if (opacity_curve.count) return opacity_curve.evaluate(progress)[0];
         return alpha_curve.evaluate(progress)[0];
     }
 };
@@ -184,8 +189,8 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     const auto& spark = profile.tumbling_spark;
     const bool random_tile = spark && spark->random_tile;
     const auto pattern = static_cast<uint32_t>(profile.pattern) | (random_tile ? 0x02000000u : 0u);
-    // The randomized start flag has no effect on the single-cell spark programs.
-    const uint32_t pattern_modes = spark && profile.pattern == BillboardPattern::fixed ? 0xf0u : 0x020000f0u;
+    // The randomized start flag has no effect when there is no tile sequence.
+    const uint32_t pattern_modes = profile.pattern == BillboardPattern::fixed ? 0xf0u : 0x020000f0u;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         (flags & pattern_modes) != pattern ||
@@ -200,7 +205,14 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     BillboardPlayback result{};
-    if (profile.tumbling_paper || spark) {
+    if (profile.layered_smoke) {
+        result.angular_motion = read_billboard_angular_motion(resource, flags);
+        const auto keys = nx::ld<uint32_t>(resource + 0x6c);
+        if (!result.angular_motion || nx::ld<float>(resource + 0x8c) != 0.f ||
+            !read_billboard_curve(resource + 0x540, result.opacity_curve, keys) ||
+            !std::ranges::all_of(std::span(result.opacity_curve.keys).first(keys),
+                                 [](const Attribute& key) { return key[0] <= 1.f; })) return std::nullopt;
+    } else if (profile.tumbling_paper || spark) {
         result.angular_motion = read_billboard_angular_motion(resource, flags);
         if (!result.angular_motion) return std::nullopt;
         result.palette_count = profile.tumbling_paper ? uint32_t(result.palette.size()) : spark->palette_colors;
@@ -295,7 +307,10 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     std::array<Attribute, 4> dynamic{};
     if (!read(dynamic.data(), buffer, sizeof(dynamic))) return std::nullopt;
     float particle_alpha = dynamic[0][3];
-    if (profile.alpha == BillboardAlpha::subtract) {
+    if (profile.layered_smoke) {
+        if (dynamic[0][3] != 1.f || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f}) return std::nullopt;
+        particle_alpha = dynamic[1][3];
+    } else if (profile.alpha == BillboardAlpha::subtract) {
         const float multiplier = nx::ld<float>(resource + 0x540);
         if (!(multiplier >= 0.f && multiplier <= 1.f) || !(dynamic[1][3] >= 0.f && dynamic[1][3] <= 1.f))
             return std::nullopt;
@@ -383,6 +398,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto* angular = playback && playback->angular_motion ? &*playback->angular_motion : nullptr;
     const bool random_tile = playback && playback->random_tile;
     const auto tears = binding.authored_billboard ? binding.authored_billboard->tears : std::nullopt;
+    const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
     const bool has_roll = billboard_roll || angular || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
@@ -424,6 +440,11 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             const auto age = *tears == TearMotion::falling
                 ? uint32_t(std::min(elapsed / tear_age_step, float(tear_age_bands - 1))) : 0u;
             material += age * tear_seed_bands + std::min(uint32_t(seed * tear_seed_bands), tear_seed_bands - 1);
+        } else if (layered_smoke) {
+            const auto seed = random[i][0];
+            if (!(seed >= 0.f && seed <= 1.f)) continue;
+            const auto age = uint32_t(std::min(elapsed / smoke_age_step, float(smoke_age_bands - 1)));
+            material += age * smoke_seed_bands + std::min(uint32_t(seed * smoke_seed_bands), smoke_seed_bands - 1);
         }
         if (billboard_roll) {
             if (rotations[i][0] != 0.f) continue;

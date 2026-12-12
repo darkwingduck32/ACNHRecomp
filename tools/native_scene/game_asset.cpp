@@ -638,6 +638,32 @@ public:
                particle_values<2>(file_, data + 0x358) == std::array{1.f, 1.f};
     }
 
+    struct SmokeMaskControls {
+        std::array<float, 2> scale, scroll;
+        std::array<float, 4> spin, cutoff_begin, cutoff_end;
+        float lifetime;
+    };
+
+    SmokeMaskControls smoke_mask_controls(const ParticleEmitter& emitter, uint32_t program) const {
+        const auto data = emitter.section.data;
+        const auto uv = [&](uint32_t offset) { return particle_values<4>(file_, data + offset); };
+        const auto scroll = uv(0x2d0);
+        const auto scale = uv(0x2e0);
+        const auto spin = uv(0x340);
+        const auto begin = uv(0x440), end = uv(0x450);
+        const auto lifetime = particle_values<1>(file_, data + 0xe8).front();
+        if (file_.u32(data + 0x954) != program || uv(0x2c0) != std::array{0.f, 0.f, 0.f, 0.f} ||
+            scroll[0] != 0.f || scroll[1] != 0.f || scale[0] <= 0.f || scale[1] <= 0.f ||
+            scale[2] != 0.f || scale[3] != 0.f || uv(0x2f0) != std::array{0.f, 0.f, 0.f, 0.f} ||
+            uv(0x310) != std::array{0.f, 0.f, 0.f, 0.f} || uv(0x320) != std::array{0.f, 0.f, 0.f, 0.f} ||
+            uv(0x330) != std::array{1.f, 1.f, 0.f, 0.f} || spin[1] != 0.f || spin[3] != 0.f ||
+            particle_values<2>(file_, data + 0x308) != std::array{1.f, 1.f} ||
+            particle_values<2>(file_, data + 0x358) != std::array{1.f, 1.f} ||
+            !(0.f <= begin[3] && begin[3] < end[3] && end[3] <= 1.f) || lifetime <= 0.f)
+            throw std::invalid_argument("unsupported layered smoke UV or threshold curves");
+        return {{scale[0], scale[1]}, {scroll[2], scroll[3]}, spin, begin, end, lifetime};
+    }
+
     struct TearMaskControls {
         std::array<float, 2> scale, scale_rate, seed_range, noise_offset, mask_offset, distortion;
     };
@@ -837,7 +863,7 @@ Texture particle_image(const TextureRecord& source, bool white_mask) {
     return result;
 }
 
-float particle_mask_sample(const Texture& layer, float u, float v, bool repeat = false) {
+float particle_mask_sample(const Texture& layer, float u, float v, bool repeat = false, uint32_t channel = 3) {
     const auto position = [repeat](float coord, uint32_t dimension) {
         const auto texel = coord * dimension - .5f;
         if (!repeat) return std::clamp(texel, 0.f, float(dimension - 1));
@@ -849,7 +875,7 @@ float particle_mask_sample(const Texture& layer, float u, float v, bool repeat =
     const auto y0 = std::min(uint32_t(y), layer.height - 1);
     const auto x1 = repeat ? (x0 + 1) % layer.width : std::min(x0 + 1, layer.width - 1);
     const auto y1 = repeat ? (y0 + 1) % layer.height : std::min(y0 + 1, layer.height - 1);
-    const auto opacity = [&](uint32_t a, uint32_t b) { return float(layer.rgba[4 * (size_t(b) * layer.width + a) + 3]); };
+    const auto opacity = [&](uint32_t a, uint32_t b) { return float(layer.rgba[4 * (size_t(b) * layer.width + a) + channel]); };
     return std::lerp(std::lerp(opacity(x0, y0), opacity(x1, y0), x - x0),
                      std::lerp(opacity(x0, y1), opacity(x1, y1), x - x0), y - y0);
 }
@@ -887,6 +913,37 @@ Texture particle_tear_mask(const Texture& noise, const Texture& circle,
             const float a = particle_mask_sample(circle, u + controls.mask_offset[0] + displacement * controls.distortion[0],
                                                    v + controls.mask_offset[1] + displacement * controls.distortion[1]);
             result.rgba[4 * (size_t(y) * result.width + x) + 3] = uint8_t(std::lround(a));
+        }
+    }
+    return result;
+}
+
+Texture particle_smoke_mask(const Texture& smoke, const Texture& circle,
+                            const ParticleFile::SmokeMaskControls& controls, uint32_t material) {
+    using namespace reaction_particles;
+    const float age = (float(material / smoke_seed_bands) + .5f) * smoke_age_step;
+    const float seed = (float(material % smoke_seed_bands) + .5f) / smoke_seed_bands;
+    // The particle is visible for a small part of its lifetime. Keep the two ROMFS masks at the
+    // nearest motion phase and evaluate the final opacity curve continuously in the live producer.
+    const float progress = age / controls.lifetime;
+    const auto& first = controls.cutoff_begin;
+    const auto& last = controls.cutoff_end;
+    const float cutoff = std::lerp(first[0], last[0], std::clamp((progress - first[3]) / (last[3] - first[3]), 0.f, 1.f));
+    const float angle = -std::fma(age, controls.spin[0], (1.f + seed) * controls.spin[2]);
+    const float cosine = std::cos(angle), sine = std::sin(angle);
+    constexpr uint32_t extent = 96;
+    Texture result{.width = extent, .height = extent, .rgba = std::vector<uint8_t>(extent * extent * 4, 255), .clamp = true};
+    for (uint32_t y = 0; y < extent; ++y) {
+        const float v = (float(y) + .5f) / extent - .5f;
+        for (uint32_t x = 0; x < extent; ++x) {
+            const float u = (float(x) + .5f) / extent - .5f;
+            const float smoke_u = (seed < .5f ? u : -u) * controls.scale[0] + .5f - age * controls.scroll[0];
+            const float smoke_v = v * controls.scale[1] + .5f - age * controls.scroll[1];
+            const float body = particle_mask_sample(smoke, smoke_u, smoke_v) / 255.f;
+            const float edge = particle_mask_sample(circle, .5f + u * cosine + v * sine,
+                                                     .5f - u * sine + v * cosine, false, 0) / 255.f;
+            const float alpha = std::clamp((body * edge - cutoff) * 4.f, 0.f, 1.f);
+            result.rgba[4 * (size_t(y) * extent + x) + 3] = uint8_t(std::lround(alpha * 255.f));
         }
     }
     return result;
@@ -2792,13 +2849,26 @@ struct GameReactionArchive::Archive {
             mesh.soft_depth = file.billboard_soft_depth(emitter);
             return particle_surface(std::move(mesh), particle_tear_mask(noise, circle, controls, material_offset));
         }
+        if (profile.layered_smoke) {
+            const auto& smoke = atlas(primary.name);
+            const auto& circle = atlas(secondary.name);
+            if (smoke.width != profile.width || smoke.height != profile.height ||
+                circle.width != smoke.width || circle.height != smoke.height || secondary.sampling != 0x0202 ||
+                !particle_gray_alpha(file.texture(primary.name)) || !particle_gray_alpha(file.texture(secondary.name)))
+                throw std::invalid_argument("unexpected layered smoke opacity textures");
+            const auto controls = file.smoke_mask_controls(emitter, profile.program);
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            return particle_surface(std::move(mesh), particle_smoke_mask(smoke, circle, controls, material_offset));
+        }
         const auto [columns, rows, u_scale, v_scale] = file.billboard_atlas_grid(emitter, profile);
         const auto& image = atlas(primary.name, profile.opacity_mask);
         if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||
             material_offset >= profile.material_count())
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
         const auto& spark = profile.tumbling_spark;
-        if (profile.sampling != 0x0202 && !spark && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
+        if (profile.sampling != 0x0202 && !spark && !profile.repeat_texture &&
+            (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
             throw std::invalid_argument("unsupported patterned billboard addressing at a visible edge");
         if (profile.uv_sway_keys && (columns != 1 || rows != 1 || !particle_sway_fits(image)))
             throw std::invalid_argument("billboard UV sway would clip visible texels");
@@ -2829,6 +2899,11 @@ struct GameReactionArchive::Archive {
             const auto v = std::fma(uv[1] - .5f, v_scale, .5f);
             uv[0] = (static_cast<float>(cell % columns) + u) / columns;
             uv[1] = (static_cast<float>(cell / columns) + v) / rows;
+        }
+        if (profile.repeat_texture) {
+            auto repeated = image;
+            repeated.clamp = false;
+            return particle_surface(std::move(mesh), std::move(repeated));
         }
         if (spark && spark->red_opacity) {
             if (!particle_gray_alpha(file.texture(primary.name)))

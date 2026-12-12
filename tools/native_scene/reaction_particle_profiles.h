@@ -23,6 +23,8 @@ enum class TearMotion { held, falling };
 
 inline constexpr uint32_t tear_seed_bands = 2, tear_age_bands = 3;
 inline constexpr float tear_age_step = 10.f / tear_age_bands;
+inline constexpr uint32_t smoke_seed_bands = 4, smoke_age_bands = 7;
+inline constexpr float smoke_age_step = 3.f;
 
 struct TumblingSpark {
     float view_origin, uv_scale;
@@ -48,8 +50,11 @@ struct AuthoredBillboard {
     bool tumbling_paper{};
     std::optional<TumblingSpark> tumbling_spark{};
     std::optional<TearMotion> tears{};
+    bool layered_smoke{};
+    bool repeat_texture{};
 
     constexpr uint32_t material_count() const {
+        if (layered_smoke) return smoke_seed_bands * smoke_age_bands;
         if (tears) return tear_seed_bands * (*tears == TearMotion::falling ? tear_age_bands : 1);
         return cells * (mirror_birth_yaw ? 2 : 1);
     }
@@ -219,6 +224,18 @@ inline constexpr std::array effects{
     sorrow("Mnp_Cry_DropR", 0x3bc, TearMotion::held),
     sorrow("Mnp_CryL", 0x3bd, TearMotion::falling),
     sorrow("Mnp_CryR", 0x3be, TearMotion::falling),
+    Effect{"Mnp_Sigh", 0x3f2, 1 + smoke_seed_bands * smoke_age_bands, 2, {{
+        {.material = 0, .primitive = no_binding, .primary = 0x5f31cdce, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0xce, .cells = 1, .columns = 1, .rows = 1, .width = 16, .height = 64,
+             .scale_keys = 3, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
+             .sampling = 0, .opacity_mask = true, .damped_motion = true, .repeat_texture = true}},
+        {.material = 1, .primitive = no_binding, .primary = 0x1adbd3ec, .secondary = 0xc659c527,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x1ad, .cells = 1, .columns = 1, .rows = 1, .width = 256, .height = 256,
+             .scale_keys = 3, .alpha_keys = 2, .pattern = BillboardPattern::fixed,
+             .damped_motion = true, .layered_smoke = true}},
+    }}},
 };
 
 inline constexpr uint32_t max_materials = [] {

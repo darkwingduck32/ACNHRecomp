@@ -797,6 +797,24 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             mask.rgba == later.textures.at(later.meshes.at(0).texture.value()).rgba)
             throw std::runtime_error("Sorrow lost its original warped opacity or depth fade");
     }
+    const auto mouth_puff = reactions.decode("Mnp_Sigh", 0, 0);
+    const auto& puff_mesh = mouth_puff.meshes.at(0);
+    const auto& puff_atlas = mouth_puff.textures.at(puff_mesh.texture.value());
+    if (!puff_mesh.alpha_blend || !puff_mesh.soft_depth || !puff_mesh.soft_depth->optical_density ||
+        puff_mesh.soft_depth->fade_range != 1.f || puff_atlas.width != 16 || puff_atlas.height != 64 ||
+        puff_atlas.srgb || puff_atlas.clamp)
+        throw std::runtime_error("Sighing lost its repeating mouth puff mask or depth fade");
+    const auto first_smoke = reactions.decode("Mnp_Sigh", 1, 0);
+    const auto scrolled_smoke = reactions.decode("Mnp_Sigh", 13, 0);
+    const auto& smoke_mesh = first_smoke.meshes.at(0);
+    const auto& smoke_atlas = first_smoke.textures.at(smoke_mesh.texture.value());
+    const auto& scrolled_atlas = scrolled_smoke.textures.at(scrolled_smoke.meshes.at(0).texture.value());
+    if (!smoke_mesh.alpha_blend || !smoke_mesh.soft_depth || !smoke_mesh.soft_depth->optical_density ||
+        smoke_mesh.soft_depth->fade_range != 1.f || smoke_atlas.srgb || !smoke_atlas.clamp ||
+        smoke_atlas.width != scrolled_atlas.width || smoke_atlas.height != scrolled_atlas.height ||
+        smoke_atlas.rgba == scrolled_atlas.rgba || smoke_atlas.rgba[3] != 0 ||
+        smoke_atlas.rgba[(size_t(smoke_atlas.width) * (smoke_atlas.height / 2) + smoke_atlas.width / 2) * 4 + 3] == 0)
+        throw std::runtime_error("Sighing lost its layered smoke opacity or animated mask");
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

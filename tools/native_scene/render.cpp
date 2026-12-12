@@ -3833,6 +3833,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
     uint32_t ring_count = 0, refraction_count = 0;
+    const auto refracts = [](const MeshOffsets& mesh) {
+        return mesh.furnishing_water.has_value() || mesh.water == WaterSurface::ocean;
+    };
     if (has_alpha_blend_ || furnishing_layout_) {
         const auto rigid = constants.without_wave();
         ordered_instances_.clear();
@@ -3842,7 +3845,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         furnishing_rings_.clear();
         for (const Instance& instance : instances) {
             const auto& mesh = offsets_[instance.mesh];
-            if (mesh.furnishing_water || mesh.water == WaterSurface::ocean) {
+            if (refracts(mesh)) {
                 refractive_placements_.push_back(instance);
                 continue;
             }
@@ -3878,7 +3881,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const bool culled = frame.report.culled_instances != 0;
         const auto draws_opaque = [&](uint32_t index) {
             const auto& mesh = offsets_[source_instances[index].mesh];
-            return !mesh.alpha_blend && !mesh.furnishing_water &&
+            return !mesh.alpha_blend && !refracts(mesh) &&
                    (!culled || mesh.joint_count || world_bounds_[index].visible);
         };
         const bool reordered = culled || opaque_count != instances.size();

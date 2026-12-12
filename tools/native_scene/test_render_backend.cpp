@@ -703,7 +703,9 @@ void test_streamed_surface_emission() {
     blended.texcoords.assign(3, {0, 0});
     blended.texture = 0;
     blended.alpha_blend = true;
-    const std::array bootstrap{background, blended};
+    auto ocean = background;
+    ocean.water = native_scene::WaterSurface::ocean;
+    const std::array bootstrap{background, blended, ocean};
     OffscreenRenderer renderer(128, 96, bootstrap, std::span(&albedo, 1), {.frustum_culling = true});
     const auto behind = place(0, green, 0, .4f);
     auto display = background;
@@ -741,6 +743,16 @@ void test_streamed_surface_emission() {
             pixel(animated, 29, 48) == red_surface && pixel(animated, 64, 48) == green_surface &&
             pixel(animated, 99, 48) == red_surface,
             "emission animation covered another draw or lost its instance after compaction");
+
+    const auto water = place(2, {30, 83, 120, 255}, 0, .8f);
+    const std::array coastal{water, mask_red, right};
+    const std::array coastal_motion{
+        native_scene::SurfaceEmissionMotion{1, display_shape, {1, 1, .25f, .5f}, 0.f},
+        native_scene::SurfaceEmissionMotion{2, display_shape, {1, 1, .75f, .5f}, .5f},
+    };
+    const auto coastal_scene = renderer.render(identity, coastal, {}, {}, {}, {}, {}, {}, 0, coastal_motion);
+    require(pixel(coastal_scene, 64, 48) == Rgba{0, 0, 100, 255} && pixel(coastal_scene, 99, 48) == green_surface,
+            "ocean refraction moved the live emission to another opaque draw");
 
     auto wrong_shape = motion;
     ++wrong_shape[1].shape;

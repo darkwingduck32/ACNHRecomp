@@ -767,6 +767,91 @@ inline void publish(uint64_t frame, std::span<const ParticlePlacement> particles
     observed_count += copied;
 }
 
+inline void observe_festivale_paper(Address set, uint64_t frame) {
+    using namespace native_scene::reaction_particles;
+    const auto emitter = nx::ld<Address>(set + 0x160);
+    if (!emitter) return;
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    if (!count) {
+        publish(frame, {}, set);
+        return;
+    }
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    const auto slot = nx::ld<uint32_t>(emitter + 0x30);
+    if (!resource || slot >= 3 || count > emitter_limit ||
+        nx::ld<uint32_t>(resource + 0x954) != festivale_paper_program ||
+        nx::ld<uint64_t>(resource + 0x910) != festivale_paper_model ||
+        nx::ld<uint64_t>(resource + 0xa40) != festivale_paper_texture ||
+        nx::ld<uint32_t>(resource + 0x68) != 6) return;
+    const auto flags = nx::ld<uint32_t>(resource + 0x50);
+    if (flags != 0x70001) return;
+    const auto angular = read_billboard_angular_motion(resource, flags);
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * slot);
+    std::array<Attribute, 4> dynamic{};
+    Attribute pulse{}, phase{}, primary{};
+    std::array<Attribute, 6> palette{};
+    BillboardCurve growth{};
+    if (!angular || !read(dynamic.data(), buffer, sizeof dynamic) ||
+        !read(pulse.data(), resource + 0xe0, sizeof pulse) || !read(phase.data(), resource + 0xf0, sizeof phase) ||
+        !read(primary.data(), resource + 0x3c0, sizeof primary) ||
+        !read(palette.data(), resource + 0x4c0, sizeof palette) ||
+        !read_billboard_curve(resource + 0x600, growth, nx::ld<uint32_t>(resource + 0x70)) ||
+        !(pulse[0] >= 0.f && pulse[0] <= 1.f && pulse[1] >= 0.f && pulse[1] <= 1.f && pulse[2] > 0.f && pulse[3] > 0.f) ||
+        dynamic[0][3] != 1.f || dynamic[3][0] != 1.f) return;
+    constexpr std::array<size_t, 8> slots{0x1d0, 0x1d8, 0x1e8, 0x1f0, 0x1f8, 0x108, 0x110, 0x118};
+    std::array<std::array<Attribute, emitter_limit>, slots.size()> streams;
+    for (size_t lane = 0; lane < slots.size(); ++lane)
+        if (!read_attributes(emitter, slots[lane], std::span(streams[lane]).first(count))) return;
+    static const auto mesh = native_furniture_source::reaction_reference(festivale_paper, 0);
+    if (!mesh) return;
+
+    const auto display = [](float linear) {
+        linear = std::clamp(linear, 0.f, 1.f);
+        return linear <= .0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
+    };
+    const auto finite = [](float value) { return std::isfinite(value) && std::abs(value) < 100000.f; };
+    constexpr float tau = 2.f * std::numbers::pi_v<float>;
+    std::array<ParticlePlacement, emitter_limit> placements;
+    size_t accepted = 0;
+    for (size_t i = 0; i < count; ++i) {
+        // The simulator has integrated this centre. The vertex program uses velocity for stretch.
+        const auto& center = streams[0][i];
+        const auto& seed = streams[3][i];
+        const auto age = dynamic[2][0] - streams[1][i][3];
+        const auto lifetime = std::trunc(center[3]);
+        if (!(age >= 0.f && age < lifetime) || !std::isfinite(lifetime) ||
+            !std::ranges::all_of(seed, [](float v) { return v >= 0.f && v <= 1.f; })) continue;
+        const auto [x, y, z] = angular->rotation(streams[4][i], seed, age);
+        const auto sx = std::sin(x), sy = std::sin(y), sz = std::sin(z);
+        const auto cx = std::cos(x), cy = std::cos(y), cz = std::cos(z);
+        const std::array<Vector, 3> rotation{{{cz * cy, sz * cy, -sy},
+            {cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx},
+            {cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx}}};
+        const std::array basis{streams[5][i], streams[6][i], streams[7][i]};
+        const std::array axes{unit_axis({basis[0][0], basis[1][0], basis[2][0]}),
+                              unit_axis({basis[0][1], basis[1][1], basis[2][1]}),
+                              unit_axis({basis[0][2], basis[1][2], basis[2][2]})};
+        auto scale = growth.evaluate(age / lifetime);
+        for (size_t axis = 0; axis < 3; ++axis) scale[axis] *= streams[2][i][axis] * dynamic[3][axis + 1];
+        for (size_t axis = 0; axis < 2; ++axis)
+            scale[axis] *= 1.f - pulse[axis] * (.5f + .5f * std::cos(tau * (age + phase[axis + 2]) / pulse[axis + 2]));
+        auto& item = placements[accepted];
+        item = ParticlePlacement{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()),
+                                 .rgba = {1.f, 1.f, 1.f, 1.f}, .emitter_source = set};
+        const auto& pigment = palette[std::min(size_t(seed[0] * palette.size()), palette.size() - 1)];
+        for (size_t row = 0; row < 3; ++row) {
+            const Vector emitter_row{axes[0][row], axes[1][row], axes[2][row]};
+            item.rgba[row] = display(primary[row] * dynamic[0][row] + pigment[row] * dynamic[1][row]);
+            item.model[row * 4 + 3] = dot({basis[row][0], basis[row][1], basis[row][2]},
+                                          {center[0], center[1], center[2]}) + basis[row][3];
+            for (size_t axis = 0; axis < 3; ++axis)
+                item.model[row * 4 + axis] = dot(emitter_row, rotation[axis]) * scale[axis];
+        }
+        if (std::ranges::all_of(item.model, finite) && std::ranges::all_of(item.rgba, finite)) ++accepted;
+    }
+    publish(frame, std::span(placements).first(accepted), set);
+}
+
 inline void observe_chimney(Address emitter, uint64_t frame) {
     using namespace native_scene::chimney_smoke;
     if (!emitter) return;
@@ -894,6 +979,10 @@ namespace native_reaction_particles {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (ordinal == native_scene::reaction_particles::festivale_paper_ordinal) {
+        observe_festivale_paper(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     for (const auto& effect : native_scene::furnishing_flow::effects) {
         if (ordinal != effect.ordinal && effect.shutoff_ordinal != ordinal) continue;
         observe_furnishing_flow(set, effect, effect.shutoff_ordinal == ordinal);

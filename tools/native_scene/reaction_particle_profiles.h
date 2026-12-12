@@ -12,6 +12,10 @@ namespace native_scene::reaction_particles {
 
 inline constexpr uint64_t no_binding = UINT64_MAX;
 inline constexpr std::string_view sprite_model = "Mnp_Billboard";
+inline constexpr std::string_view festivale_paper = "Env_Paper";
+inline constexpr uint32_t festivale_paper_ordinal = 36, festivale_paper_program = 0x381;
+inline constexpr uint64_t festivale_paper_model = 0x7666a6d7, festivale_paper_texture = 0xfc076d46;
+inline constexpr uint32_t festivale_paper_model_index = 8;
 inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
 inline constexpr float max_uv_sway_degrees = 10.f;
 
@@ -441,7 +445,7 @@ inline constexpr uint32_t max_materials = [] {
 static_assert(max_materials <= 32);
 
 inline constexpr uint32_t materials(std::string_view name) {
-    if (name == chimney_smoke::name) return 1;
+    if (name == chimney_smoke::name || name == festivale_paper) return 1;
     for (const auto& effect : effects)
         if (effect.name == name) return effect.material_count;
     return 0;

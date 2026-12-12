@@ -3763,6 +3763,39 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (model == festivale_paper && !item && !texture) {
+        const auto& file = archive_->file;
+        if (file.name(festivale_paper_ordinal) != model)
+            throw std::invalid_argument("missing authored Festivale paper set");
+        const auto emitters = file.emitters(festivale_paper_ordinal);
+        if (emitters.size() != 1)
+            throw std::invalid_argument("unexpected Festivale paper emitter count");
+        const auto& emitter = emitters.front();
+        const auto& binding = emitter.textures.front();
+        if (emitter.primitive != no_binding || binding.identifier != festivale_paper_texture ||
+            binding.name != "square01" || binding.sampling != 0x0202 ||
+            file.reaction_values<1>(emitter, 0x9fc).front() != 10.f ||
+            file.reaction_values<1>(emitter, 0x5e8).front() != .5f)
+            throw std::invalid_argument("unexpected Festivale paper mask binding");
+        auto mesh = ModelFile(file.embedded_model(festivale_paper_model_index, festivale_paper_model))
+            .mesh("littlecurve04", "pCylinder1__lambert2", true);
+        auto mask = archive_->atlas(binding.name);
+        if (mesh.positions.size() != 18 || mesh.indices.size() != 48 || mask.width != 64 || mask.height != 64)
+            throw std::invalid_argument("unexpected Festivale paper geometry or texture extent");
+        // The world-mesh program uses the authored UVs with a quarter turn.
+        for (auto& uv : mesh.texcoords) uv = {uv[1], 1.f - uv[0]};
+        for (size_t i = 0; i < mask.rgba.size(); i += 4) {
+            mask.rgba[i + 3] = mask.rgba[i];
+            std::fill_n(mask.rgba.begin() + i, 3, 255);
+        }
+        mesh.texture = 0;
+        mesh.alpha_cutoff = std::nextafter(.05f, 1.f);
+        mesh.rigid_wave = true;
+        Scene scene;
+        scene.meshes.push_back(std::move(mesh));
+        scene.textures.push_back(std::move(mask));
+        return scene;
+    }
     if (const auto* effect = furnishing_flow::find(model); effect && effect->supports(item) && !texture) {
         using namespace furnishing_flow;
         const auto& file = archive_->file;

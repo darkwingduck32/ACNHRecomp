@@ -1183,6 +1183,15 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         cutout.width != 64 || cutout.height != 64 || cutout.srgb ||
         cutout.rgba[(32 * 64 + 32) * 4 + 3] <= cutout.rgba[3])
         throw std::runtime_error("Confetti lost its authored paper cutout, pigment, or back face");
+    const auto ambient = reactions.decode("Env_Paper", 0, 0);
+    const auto& curved_paper = ambient.meshes.at(0);
+    const auto& paper_mask = ambient.textures.at(curved_paper.texture.value());
+    if (curved_paper.alpha_blend || curved_paper.front_faces_only || !curved_paper.rigid_wave ||
+        curved_paper.alpha_cutoff != std::nextafter(.05f, 1.f) || curved_paper.positions.size() != 18 ||
+        curved_paper.indices.size() != 48 || curved_paper.texcoords.size() != 18 ||
+        paper_mask.width != 64 || paper_mask.height != 64 || paper_mask.srgb ||
+        paper_mask.rgba[(32 * 64 + 32) * 4 + 3] <= paper_mask.rgba[3])
+        throw std::runtime_error("Festivale ambient paper lost its original curved geometry or depth-writing mask");
     for (uint32_t slot = 0; slot < 8; ++slot) {
         const bool large_star = slot == 6;
         const bool small_star = slot == 7;

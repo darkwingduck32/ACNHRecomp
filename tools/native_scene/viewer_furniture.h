@@ -66,6 +66,10 @@ public:
         const auto uses = mesh_uses(result.scene->meshes);
         meshes.insert(meshes.end(), uses.begin(), uses.end());
         if (kind == asset_channel::Kind::face) prepared_faces_.emplace(face_key(result.asset), first);
+        if (face_trace_ && kind == asset_channel::Kind::face && result.scene->meshes.front().resident_face)
+            std::cout << "live face signed material " << asset_channel::Asset::name(result.asset.model)
+                      << " archive=" << asset_channel::Asset::name(result.asset.body)
+                      << " normal=" << asset_channel::Asset::name(result.asset.fabric) << '\n';
         if (result.warm) {
             if (face_trace_) std::cout << "live face warmed " << asset_channel::Asset::name(result.asset.model)
                                        << " archive=" << asset_channel::Asset::name(result.asset.body) << '\n';
@@ -237,6 +241,18 @@ private:
                 mesh.foliage->gradient = remap.at(mesh.foliage->gradient);
                 if (mesh.foliage->opacity) *mesh.foliage->opacity = remap.at(*mesh.foliage->opacity);
             }
+            if (mesh.resident_face) {
+                auto& face = *mesh.resident_face;
+                face.normal = remap.at(face.normal);
+                if (face.normal == UINT32_MAX) {
+                    mesh.resident_face.reset();
+                    mesh.surface_normals.clear();
+                    mesh.surface_tangents.clear();
+                } else {
+                    face.albedo = remap.at(face.albedo);
+                    face.mix = remap.at(face.mix);
+                }
+            }
             if (!mesh.surface_emission) continue;
             auto& material = *mesh.surface_emission;
             material.texture = remap.at(material.texture);
@@ -291,10 +307,10 @@ private:
         return ViewRole::background;
     }
 
-    using FaceKey = std::tuple<std::array<char, 64>, uint32_t, uint64_t, uint64_t>;
+    using FaceKey = std::tuple<std::array<char, 64>, uint32_t, uint64_t, uint64_t, uint64_t>;
 
     static FaceKey face_key(const asset_channel::Asset& asset) {
-        return {asset.model, asset.item_id, asset.body_digest, asset.fabric_digest};
+        return {asset.model, asset.item_id, asset.body_digest, asset.fabric_digest, asset_channel::face_normal_digest(asset)};
     }
 
     bool reuse_face(uint32_t index, const asset_channel::Asset& asset) {
@@ -479,15 +495,19 @@ private:
     void queue_expression_family(const asset_channel::Asset& active, const std::string& archive) {
         // Bound speculative uploads across resident appearance changes.
         constexpr size_t warm_limit = 50;
-        if (warm_scheduled_ >= warm_limit || !expression_families_.emplace(archive, active.item_id).second) return;
+        const bool signed_normals = asset_channel::face_normal_digest(active) != 0;
+        if (warm_scheduled_ >= warm_limit || !expression_families_.emplace(archive, active.item_id, signed_normals).second)
+            return;
         using asset_channel::Asset;
         const auto textures = open_archive(archive);
-        for (const auto& binding : textures.resident_expression_bindings(Asset::name(active.model).starts_with("mEye_"))) {
+        const bool eye = Asset::name(active.model).starts_with("mEye_");
+        for (const auto& binding : textures.resident_expression_bindings(eye, signed_normals)) {
             auto asset = active;
             Asset::assign(asset.model, binding.expression);
             Asset::assign(asset.body, archive);
             asset.body_digest = binding.albedo;
             asset.fabric_digest = binding.mix;
+            asset_channel::assign_face_normal(asset, binding.normal);
             if (asset.same_registration(active)) continue;
             face_warm_queue_.push_back({0, asset, {}, {}, true});
             if (++warm_scheduled_ == warm_limit) break;
@@ -670,15 +690,16 @@ private:
                 return scene;
             }
             const auto expression = Asset::name(asset.model);
+            const auto normal_binding = asset_channel::face_normal_digest(asset);
             if (request.warm) {
                 const auto textures = open_archive(Asset::name(asset.body));
                 auto scene = player_body.resident_expression_from(textures, expression, asset.item_id,
-                                                                 asset.body_digest, asset.fabric_digest);
-                if (!scene) throw std::runtime_error("authored resident expression pair changed during preload");
+                                                                 asset.body_digest, asset.fabric_digest, normal_binding);
+                if (!scene) throw std::runtime_error("authored resident expression bindings changed during preload");
                 return std::move(*scene);
             }
             auto decoded = player_body.resident_expression(expression, asset.item_id, Asset::name(asset.body),
-                                                            asset.body_digest, asset.fabric_digest);
+                                                            asset.body_digest, asset.fabric_digest, normal_binding);
             if (!decoded) throw std::runtime_error("unsupported authored resident expression");
             std::ostringstream trace;
             trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
@@ -789,7 +810,7 @@ private:
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_;
-    std::set<std::pair<std::string, uint32_t>> expression_families_;
+    std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;

@@ -4,6 +4,7 @@
 #include "live_window.h"
 #include "native_player_capture.h"
 #include "native_face_binding_probe.h"
+#include "native_face_normal_probe.h"
 
 #include <cmath>
 #include <cstdio>
@@ -937,9 +938,13 @@ inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveIn
         const auto suffix = color_label.substr(color_prefix.size());
         if (suffix.empty() || suffix.size() > 2 || suffix != mix_label.substr(mix_prefix.size()) ||
             !std::ranges::all_of(suffix, [](char n) { return n >= '0' && n <= '9'; })) continue;
+        const auto normal = native_face_normal_probe::current(body.model, kind == 0);
+        const uint64_t normal_digest = normal.material == albedo.material &&
+            native_face_normal_probe::suffix(normal.name.data(), kind == 0) == suffix ? normal.digest : 0;
         const auto expression = std::string(material) + "_" + std::string(suffix);
         const auto selectors = static_cast<uint32_t>(skin) | ((kind ? 0u : iris.selector) << 8);
-        const auto reference = native_furniture_source::face_reference(expression, selectors, albedo.digest, mix.digest);
+        const auto reference = native_furniture_source::face_reference(expression, selectors, albedo.digest,
+                                                                      mix.digest, normal_digest);
         if (!reference) continue;
         auto part = instance;
         part.mesh = *reference;

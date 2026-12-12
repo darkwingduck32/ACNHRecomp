@@ -743,6 +743,68 @@ void test_normal_mapped_surface_emission() {
     require(pixel(grazing, 90, 48) == unlit, "the signed normal map lost the shared animated UV");
 }
 
+void test_resident_face_material() {
+    const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
+    const Texture fallback{1, 1, {0, 255, 0, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&fallback, 1));
+    // Equal albedo and Mix for both normals. BC5 encodes +N in the first block and -T in the second.
+    Texture normal{8, 4, std::vector<uint8_t>(32), false, true, false, true};
+    normal.rgba[16] = normal.rgba[17] = 0x81;
+    if (!renderer.supports_streamed_signed_bc5(normal)) return;
+
+    auto eye = triangle;
+    eye.indices = {0, 2, 1};
+    eye.texture = 0;
+    eye.texcoords.assign(3, {.125f, .5f});
+    eye.surface_normals.assign(3, {0, 0, -1});
+    eye.surface_tangents.assign(3, {1, 0, 0, 1});
+    eye.resident_face = native_scene::ResidentFaceMaterial{1, 2, 3, {.1f, .2f, .3f}, {.6f, 0, 0}, {0, .4f, 0}, true};
+    auto tangent = eye;
+    tangent.texcoords.assign(3, {.625f, .5f});
+    auto mouth = eye;
+    mouth.resident_face->eye = false;
+    auto back = eye;
+    back.indices = triangle.indices;
+    auto skinned = eye;
+    skinned.joint_count = 1;
+    skinned.skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    native_scene::Scene asset;
+    asset.meshes = {eye, tangent, mouth, back, skinned};
+    asset.textures = {fallback, Texture{1, 1, {0, 0, 100, 128}, true}, Texture{1, 1, {128, 0, 0, 255}}, normal};
+    const auto first = renderer.register_asset(asset);
+    constexpr Rgba white{255, 255, 255, 255};
+    const auto eye_on = place(first, white, 0, .2f);
+    const auto eye_side = place(first + 1, white, 0, .2f);
+    const auto mouth_on = place(first + 2, white, 0, .2f);
+    const auto back_on = place(first + 3, white, 0, .2f);
+    const auto same_depth = place(0, green, 0, .2f);
+    const auto frontal = pixel(renderer.render(identity, std::array{same_depth, eye_on}), 64, 48);
+    const auto grazing = pixel(renderer.render(identity, std::span(&eye_side, 1)), 64, 48);
+    const auto lips = pixel(renderer.render(identity, std::span(&mouth_on, 1)), 64, 48);
+    require(frontal[0] >= 62 && frontal[0] <= 65 && frontal[1] >= 147 && frontal[1] <= 151 && frontal[3] == 255 &&
+            grazing[0] >= 158 && grazing[0] <= 162 && grazing[1] == frontal[1] &&
+            lips[0] == frontal[0] && lips[1] >= 88 && lips[1] <= 91,
+            "resident eye or mouth lost its stock color equation, signed rim, or equal-depth visibility");
+    require(pixel(renderer.render(identity, std::array{same_depth, back_on}), 64, 48) == green &&
+            pixel(renderer.render(identity, std::array{eye_on, place(0, green, 0, .4f)}), 64, 48) == frontal,
+            "resident face material lost front-face visibility or depth writes");
+
+    const native_scene::OutdoorLighting light{{1, 1, 1, 1}, {}, {}, {0, 0, 1}, 10, 0};
+    const auto lit_front = pixel(renderer.render(identity, std::span(&eye_on, 1), {}, {}, {}, {}, {}, light), 64, 48);
+    const auto lit_side = pixel(renderer.render(identity, std::span(&eye_side, 1), {}, {}, {}, {}, {}, light), 64, 48);
+    require(lit_front[1] > frontal[1] && lit_side[1] < frontal[1], "resident typed diffuse ignored mapped normals");
+
+    const DrumParameters drum{{}, {90, 106.466667f, 1, 90}};
+    const auto curved = pixel(renderer.render(identity, std::span(&eye_on, 1), drum), 64, 24);
+    auto posed = place(first + 4, white, 0, .5f);
+    posed.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> pose{{{1, 0, 0, .4f, 0, .5f, -.8660254f, 0, 0, .8660254f, .5f, 0}}};
+    const auto posed_frame = renderer.render(identity, std::span(&posed, 1), {}, pose);
+    const auto rotated = pixel(posed_frame, 90, 48);
+    require(curved[0] > frontal[0] && curved[0] < grazing[0] && curved[1] == frontal[1] && rotated == curved &&
+            pixel(posed_frame, 64, 48) == black, "resident face lost its Drum or skinned tangent basis");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -833,6 +895,7 @@ int main() {
         test_streamed_emissive_atlas();
         test_streamed_surface_emission();
         test_normal_mapped_surface_emission();
+        test_resident_face_material();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

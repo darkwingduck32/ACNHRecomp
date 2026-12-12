@@ -7,7 +7,7 @@ from ..reference_capture.overlay import ROOT, in_function, insert, verify_inputs
 from .face_binding_probe import SITE
 
 
-def generate(exefs, analysis, generated, output, *, live=False):
+def generate(exefs, analysis, generated, output, *, live=False, normal=False):
     output = output.resolve()
     if not output.is_relative_to(ROOT / 'private'):
         raise ValueError('face Mix probe requires a private overlay')
@@ -30,11 +30,16 @@ def generate(exefs, analysis, generated, output, *, live=False):
     file = 'code_467.cpp'
     source = Path(mapping[file]) if file in mapping else generated / file
     flag = ',true' if live else ''
+    hook = f'    native_face_mix_probe::observe(x21,x22,x0,uint32_t(x23){flag});'
+    includes = '#include "native_face_mix_probe.h"\n'
+    if normal:
+        hook += '\n    native_face_normal_probe::observe(x21,x22,x0,uint32_t(x23));'
+        includes += '#include "native_face_normal_probe.h"\n'
+        shutil.copyfile(Path(__file__).with_name('native_face_normal_probe.h'), output / 'native_face_normal_probe.h')
     text = in_function(source.read_text(encoding='utf-8'), '01564990', lambda body: insert(
-        body, '// str x8, [x12, x28]',
-        f'    native_face_mix_probe::observe(x21,x22,x0,uint32_t(x23){flag});', after=True))
+        body, '// str x8, [x12, x28]', hook, after=True))
     destination = output / file
-    destination.write_text('#include "native_face_mix_probe.h"\n' + text, encoding='utf-8')
+    destination.write_text(includes + text, encoding='utf-8')
     capture.write_text(header, encoding='utf-8')
     shutil.copyfile(Path(__file__).with_name('native_face_mix_probe.h'), output / 'native_face_mix_probe.h')
     mapping[file] = str(destination)

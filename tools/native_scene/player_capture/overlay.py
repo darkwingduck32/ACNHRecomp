@@ -67,10 +67,16 @@ def generate_live(exefs, analysis, generated, overlay, catalog):
         output.write_text('#include "native_player_live.h"\n' + source, encoding='utf-8')
         mapping[name] = str(output)
     shutil.copyfile(HERE / 'native_player_capture.h', overlay / 'native_player_capture.h')
-    shutil.copyfile(HERE / 'native_player_live.h', overlay / 'native_player_live.h')
     shutil.copyfile(HERE / 'native_face_binding_probe.h', overlay / 'native_face_binding_probe.h')
     definitions = catalog.read_text(encoding='ascii')
-    eye = 'NX_PLAYER_CATALOG_EYE_MESH' in definitions or 'NX_PLAYER_CATALOG_STREAM_FACES' in definitions
+    stream_faces = 'NX_PLAYER_CATALOG_STREAM_FACES' in definitions
+    adapter = (HERE / 'native_player_live.h').read_text(encoding='utf-8')
+    if not stream_faces:
+        shutil.copyfile(HERE / 'native_face_normal_probe.h', overlay / 'native_face_normal_probe.h')
+    normal = (overlay / 'native_face_normal_probe.h').resolve().as_posix()
+    adapter = adapter.replace('#include "native_face_normal_probe.h"', f'#include "{normal}"', 1)
+    (overlay / 'native_player_live.h').write_text(adapter, encoding='utf-8')
+    eye = 'NX_PLAYER_CATALOG_EYE_MESH' in definitions or stream_faces
     if eye or 'NX_PLAYER_CATALOG_MOUTH_MESH' in definitions:
         from .face_binding_probe import enable_capture, patch_site
 
@@ -82,7 +88,7 @@ def generate_live(exefs, analysis, generated, overlay, catalog):
     if eye or 'NX_PLAYER_CATALOG_EXPRESSION_FAMILIES' in definitions:
         from . import face_mix_probe
 
-        face_mix_probe.generate(exefs, analysis, generated, overlay, live=True)
+        face_mix_probe.generate(exefs, analysis, generated, overlay, live=True, normal=stream_faces)
     if eye:
         from . import iris_probe
 

@@ -35,6 +35,53 @@ void check_resident_preload(const std::filesystem::path& romfs) {
     }
 }
 
+void check_signed_resident_faces(const std::filesystem::path& romfs) {
+    const native_scene::GameAssetArchive player(romfs, "PlayerBody");
+    struct Fixture {
+        std::string_view archive, expression;
+        size_t variants;
+        uint64_t albedo, mix, normal;
+        bool eye;
+    };
+    constexpr Fixture fixtures[]{
+        {"PlayerEye16", "mEye_5", 16, 0xbcaec22d1e4da649ull, 0xf62b3630190dc422ull, 0x831b98836f03df4cull, true},
+        {"PlayerMouth03", "mMouth_1", 9, 0x3aea1880862642a3ull, 0xe68c31149b71aaebull, 0x79626cad854fc4a4ull, false},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive textures(romfs, fixture.archive);
+        const auto family = textures.resident_expression_bindings(fixture.eye, true);
+        const auto binding = std::ranges::find(family, fixture.expression, &native_scene::ResidentExpressionBinding::expression);
+        if (family.size() != fixture.variants || binding == family.end() || binding->normal != fixture.normal)
+            throw std::runtime_error("Signed resident preload lost an observed normal binding");
+        const auto base = player.resident_expression(fixture.expression, 1, fixture.archive, fixture.albedo, fixture.mix);
+        const auto signed_face = player.resident_expression_from(textures, fixture.expression, 1,
+                                                                fixture.albedo, fixture.mix, fixture.normal);
+        if (!base || !signed_face || signed_face->meshes.size() != 1 || signed_face->textures.size() != 4 ||
+            signed_face->textures.front() != base->scene.textures.front() ||
+            player.resident_expression_from(textures, fixture.expression, 1, fixture.albedo, fixture.mix, fixture.normal ^ 1))
+            throw std::runtime_error("Signed resident face changed the fallback or accepted an unrelated normal");
+        const auto& mesh = signed_face->meshes.front();
+        const auto& face = mesh.resident_face;
+        if (!face || face->eye != fixture.eye || face->skin != std::array{0.91f, 0.47f, 0.25f} ||
+            face->rim != std::array{0.70f, 0.f, 0.09f} || mesh.joint_count != 30 ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            !signed_face->textures.at(face->albedo).srgb || signed_face->textures.at(face->mix).srgb ||
+            !signed_face->textures.at(face->normal).bc5_signed)
+            throw std::runtime_error("Signed resident face lost the authored texture roles, palette or skin colors");
+    }
+
+    const native_scene::GameAssetArchive eye_bite(romfs, "PlayerEyeBite02");
+    const auto family = eye_bite.resident_expression_bindings(true, true);
+    const auto find = [&](std::string_view name) {
+        const auto match = std::ranges::find(family, name, &native_scene::ResidentExpressionBinding::expression);
+        if (match == family.end()) throw std::runtime_error("Signed resident eye fixture is missing");
+        return *match;
+    };
+    const auto open = find("mEye_0"), alternate = find("mEye_8");
+    if (open.albedo != alternate.albedo || open.mix != alternate.mix || open.normal == alternate.normal)
+        throw std::runtime_error("Signed resident normal-only expression pair lost its distinct data");
+}
+
 void check_surface_emission(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, image;
@@ -276,6 +323,7 @@ int main(int argc, char** argv) {
     if (argc == 2) {
         try {
             check_resident_preload(argv[1]);
+            check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
             check_actor_mix_alpha(argv[1]);

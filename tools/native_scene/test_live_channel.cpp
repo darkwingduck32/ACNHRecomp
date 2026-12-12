@@ -96,6 +96,24 @@ void check_face_archive_hint(const std::wstring& name) {
     require(registry.enroll(face) == dynamic_bit, "an expression with no archive hint changed ID");
     face.fabric_digest = 3;
     require(registry.enroll(face) == (dynamic_bit | 1u), "a different Mix binding retained the expression ID");
+
+    constexpr uint64_t first_normal = 0x00123456789abcde;
+    assign_face_normal(face, first_normal);
+    require(Asset::name(face.fabric) == "00123456789abcde" && face_normal_digest(face) == first_normal,
+            "face normal digest did not round trip as fixed-width lowercase hexadecimal");
+    require(registry.enroll(face) == (dynamic_bit | 2u), "a signed normal reused the baked expression ID");
+    require(face.assign(face.body, "PlayerEye01") && registry.enroll(face) == (dynamic_bit | 2u),
+            "a normal-mapped expression ID changed when its archive hint changed");
+
+    assign_face_normal(face, 0xffffffffffffffffull);
+    require(registry.enroll(face) == (dynamic_bit | 3u) && face_normal_digest(registry.at(3)) == 0xffffffffffffffffull,
+            "a different normal did not receive its own registry entry");
+    for (const auto malformed : {"0000000000000000", "00123456789ABCDE", "00123456789abcdeg", "00123456789abcd"}) {
+        require(face.assign(face.fabric, malformed) && !registry.enroll(face), "an invalid face normal digest was accepted");
+    }
+    assign_face_normal(face, 0);
+    require(face_normal_digest(face) == 0 && registry.enroll(face) == (dynamic_bit | 1u),
+            "an empty normal digest failed to resolve the older expression");
 }
 
 void check_npc_face_mask(const std::wstring& name) {

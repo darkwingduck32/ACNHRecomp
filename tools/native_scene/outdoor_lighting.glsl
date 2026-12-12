@@ -4,8 +4,8 @@
 #include "display_color.glsl"
 
 layout(push_constant) uniform Material {
-#ifdef NATIVE_SCENE_SURFACE_EMISSION
-    layout(offset = 96) uint emission_index;
+#ifdef NATIVE_SCENE_INDEXED_SURFACE
+    layout(offset = 96) uint surface_index;
 #else
     layout(offset = 96) float alpha_cutoff;
 #endif

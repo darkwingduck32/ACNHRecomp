@@ -86,6 +86,14 @@ add_custom_command(OUTPUT "${surface_edge_frag}"
     VERBATIM)
 list(APPEND shader_headers "${surface_edge_frag}")
 
+set(resident_face_frag "${CMAKE_CURRENT_BINARY_DIR}/resident_face_frag_spv.h")
+add_custom_command(OUTPUT "${resident_face_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn resident_face_frag_spv
+            -o "${resident_face_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/resident_face.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resident_face.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${resident_face_frag}")
+
 set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")
 set(surface_edge_vertex_deps "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"

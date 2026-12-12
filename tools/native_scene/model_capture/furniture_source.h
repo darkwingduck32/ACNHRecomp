@@ -304,7 +304,7 @@ inline std::optional<uint32_t> held_tool_reference(std::string_view model, uint3
 }
 
 inline std::optional<uint32_t> face_reference(std::string_view expression, uint32_t selectors,
-                                              uint64_t albedo, uint64_t mix) {
+                                              uint64_t albedo, uint64_t mix, uint64_t normal = 0) {
     if (!enabled()) return {};
     Asset request;
     Asset::assign(request.archive, "PlayerBody");
@@ -314,6 +314,7 @@ inline std::optional<uint32_t> face_reference(std::string_view expression, uint3
     request.item_id = selectors;
     request.body_digest = albedo;
     request.fabric_digest = mix;
+    native_scene::asset_channel::assign_face_normal(request, normal);
     std::lock_guard guard(lock);
     request.body = opened_face_textures[expression.starts_with("mEye_") ? 0 : 1];
     return enroll(request);

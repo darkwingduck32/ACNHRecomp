@@ -86,7 +86,9 @@ The optional `face_mix_probe.generate()` composes after the face albedo probe on
 
 ## Live expression families
 
-The C++ viewer warms the eye and mouth families after a live binding confirms each original archive. First-view and requested assets take priority, and the viewer uploads at most one queued asset per poll. A warmed expression matches the game’s selected name, skin and iris selectors, and both tiled base-mip fingerprints before it is drawn. Each draw still uses the current frame’s evaluated pose. `NX_NATIVE_SCENE_FACE_TRACE=1` records requested and drawn asset IDs for cadence checks.
+The C++ viewer warms the eye and mouth families after a live binding confirms each original archive. First-view and requested assets take priority, and the viewer uploads at most one queued asset per poll. A warmed expression matches the game’s selected name, skin and iris selectors, and tiled base-mip fingerprints before it is drawn. Each draw still uses the current frame’s evaluated pose. `NX_NATIVE_SCENE_FACE_TRACE=1` records requested and drawn asset IDs for cadence checks.
+
+The signed face material also observes the resident’s active `_n0` texture and view. A joined albedo, Mix and normal binding identifies the original expression for live drawing and preloading. The Vulkan pass uses the skinned tangent basis, current view, skin rim preset and eye iris preset to shade the authored geometry. The baked base remains available for older streams and devices without sampled signed BC5 support.
 
 Pass `--expression-families` to `tools.native_scene.player_capture.live_assets` alongside `--skin-base` and the existing eye or mouth capture options. The catalog includes the authored Albedo and Mix pairs in each witnessed archive. Pairs with identical tiled base mips share a mesh and texture. The manifest lists those aliases and the corresponding mesh and texture indices.
 

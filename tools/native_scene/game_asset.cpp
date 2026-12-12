@@ -976,7 +976,7 @@ public:
         return {std::move(mesh), atlas, mask};
     }
 
-    Mesh resident_mesh(std::string_view material) const {
+    Mesh resident_mesh(std::string_view material, const std::optional<ResidentFaceMaterial>& face = {}) const {
         const auto model = model_record("PlayerBody");
         const auto skeleton = file_.u64(model + 24);
         file_.bytes(skeleton, 64);
@@ -997,6 +997,10 @@ public:
         mesh.skin = vertex_influences(file_.u64(shape + 16), 4, 30, true);
         mesh.joint_count = 30;
         mesh.texture = 0;
+        if (face && resident_face_surface(entry, material)) {
+            attach_surface_basis(mesh, shape);
+            mesh.resident_face = face;
+        }
         return mesh;
     }
 
@@ -1676,6 +1680,43 @@ private:
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{count} * 8);
         return file_.name(file_.u64(textures + *index * 8));
+    }
+
+    bool resident_face_surface(uint64_t material, std::string_view name) const {
+        if (name != "mEye" && name != "mMouth") return false;
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_write", "true"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& key) {
+                return render_string(material, key.first) == key.second;
+            })) return false;
+        const auto assignment = file_.u64(material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber") return false;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"material_alpha", "0"}, {"material_select_normal", "1"},
+            {"enable_normal_map", "1"}, {"gsys_normalmap_BC1", "0"}, {"enable_normal_both", "0"},
+            {"enable_normal_map2", "0"}, {"enable_normal_scale", "0"}, {"enable_normal_scale_mask", "0"},
+            {"enable_materialblend_normal", "0"}, {"normal_texcoord", "0"}, {"albed_texcoord", "0"},
+            {"spec_texcoord", "0"}, {"tex_coord0_uv", "0"}, {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+        };
+        if (!std::ranges::all_of(options, [&](const auto& key) {
+                return shader_option(assignment, key.first) == key.second;
+            })) return false;
+        const auto eye = name == "mEye";
+        if (shader_option(assignment, "tev_tev0_calc_mode") != (eye ? "8" : "12") ||
+            shader_option(assignment, eye ? "tev_tev2_calc_mode" : "tev_tev1_calc_mode") != "11" ||
+            sampler_texture(material, assignment, "_a0", SamplerAddress::repeat) != std::string(name) + "_Alb.0" ||
+            sampler_texture(material, assignment, "_n0", SamplerAddress::repeat) != std::string(name) + "_Nrm.0" ||
+            sampler_texture(material, assignment, "_s0", SamplerAddress::repeat) != std::string(name) + "_Mix.0")
+            return false;
+        const auto offset = material_parameter(material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        return axis_aligned_texture_transform(srt) == std::array{1.f, 1.f, 0.f, 0.f};
     }
 
     bool actor_mix_alpha(uint64_t material, std::string_view name, std::string_view color, float cutoff) const {
@@ -2763,7 +2804,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
 std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::string_view expression, uint32_t selectors,
                                                                         std::string_view observed_archive,
                                                                         uint64_t albedo_binding,
-                                                                        uint64_t mix_binding) const {
+                                                                        uint64_t mix_binding,
+                                                                        uint64_t normal_binding) const {
     constexpr std::string_view eye_prefix = "mEye_", mouth_prefix = "mMouth_";
     const bool eye = expression.starts_with(eye_prefix);
     if (archive_->name != "PlayerBody" || selectors > 0xffff || !albedo_binding || !mix_binding ||
@@ -2771,7 +2813,7 @@ std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::str
         !face_variant(expression.substr((eye ? eye_prefix : mouth_prefix).size()))) return std::nullopt;
     const auto decode = [&](std::string_view name) -> std::optional<ResidentExpression> {
         auto scene = resident_expression_from(GameAssetArchive(archive_->romfs, name), expression,
-                                               selectors, albedo_binding, mix_binding);
+                                               selectors, albedo_binding, mix_binding, normal_binding);
         if (!scene) return std::nullopt;
         return ResidentExpression{std::move(*scene), std::string(name)};
     };
@@ -2795,7 +2837,7 @@ std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::str
     return std::nullopt;
 }
 
-std::vector<ResidentExpressionBinding> GameAssetArchive::resident_expression_bindings(bool eye) const {
+std::vector<ResidentExpressionBinding> GameAssetArchive::resident_expression_bindings(bool eye, bool signed_normals) const {
     std::vector<ResidentExpressionBinding> result;
     if (!face_archive(archive_->name, eye)) return result;
     const std::string_view material = eye ? "mEye" : "mMouth";
@@ -2808,15 +2850,21 @@ std::vector<ResidentExpressionBinding> GameAssetArchive::resident_expression_bin
         if (!mix) continue;
         const auto albedo_digest = face_binding(albedo, eye ? 0x2006 : 0x1a06, eye);
         const auto mix_digest = face_binding(*mix, 0x2001, eye);
-        if (albedo_digest && mix_digest)
-            result.push_back({std::string(material) + "_" + std::string(variant), albedo_digest, mix_digest});
+        if (!albedo_digest || !mix_digest) continue;
+        uint64_t normal_digest = 0;
+        if (signed_normals) {
+            const auto* normal = archive_->texture(std::string(material) + "_Nrm." + std::string(variant));
+            if (!normal || !(normal_digest = face_binding(*normal, 0x1e02, eye))) continue;
+        }
+        result.push_back({std::string(material) + "_" + std::string(variant), albedo_digest, mix_digest, normal_digest});
     }
     return result;
 }
 
 std::optional<Scene> GameAssetArchive::resident_expression_from(const GameAssetArchive& textures,
                                                                std::string_view expression, uint32_t selectors,
-                                                               uint64_t albedo_binding, uint64_t mix_binding) const {
+                                                               uint64_t albedo_binding, uint64_t mix_binding,
+                                                               uint64_t normal_binding) const {
     const auto separator = expression.find('_');
     if (separator == std::string_view::npos || archive_->name != "PlayerBody" || selectors > 0xffff ||
         !albedo_binding || !mix_binding) return std::nullopt;
@@ -2828,15 +2876,37 @@ std::optional<Scene> GameAssetArchive::resident_expression_from(const GameAssetA
     const auto* mix = textures.archive_->texture(std::string(material) + "_Mix." + std::string(variant));
     if (!albedo || !mix || face_binding(*albedo, eye ? 0x2006 : 0x1a06, eye) != albedo_binding ||
         face_binding(*mix, 0x2001, eye) != mix_binding) return std::nullopt;
+    std::optional<Texture> normal;
+    if (normal_binding) {
+        const auto* source = textures.archive_->texture(std::string(material) + "_Nrm." + std::string(variant));
+        if (!source || face_binding(*source, 0x1e02, eye) != normal_binding) return std::nullopt;
+        normal = decode_surface_normal(*source);
+    }
 
     const auto skin = resident_skin_rgb(archive_->romfs, selectors & 0xff);
     std::optional<std::array<float, 3>> iris;
     if (eye) iris = resident_preset(archive_->romfs / "Bcsv/CharaMakeEyeColorParam.bcsv", selectors >> 8,
                                    {0xa05e5f9f, 0x085e476d, 0x68bed0ef});
     const ModelFile file(model_member(archive_->members));
+    auto albedo_pixels = decode_color(*albedo, false);
+    auto mix_pixels = decode_color(*mix, false);
     Scene result{};
-    result.textures.push_back(bake_resident_expression(decode_color(*albedo, false), decode_color(*mix, false), skin, iris));
-    result.meshes.push_back(file.resident_mesh(material));
+    std::optional<ResidentFaceMaterial> face;
+    if (normal) {
+        const auto rim = resident_preset(archive_->romfs / "Bcsv/CharaMakeSkinColorParam.bcsv", selectors & 0xff,
+                                        {0x3ab25276, 0x92b24a84, 0x5a52c5f4});
+        face = ResidentFaceMaterial{1, 2, 3, skin, rim, iris.value_or(std::array<float, 3>{}), eye};
+    }
+    auto mesh = file.resident_mesh(material, face);
+    auto baked_albedo = mesh.resident_face ? albedo_pixels : std::move(albedo_pixels);
+    result.textures.push_back(bake_resident_expression(std::move(baked_albedo), mix_pixels, skin, iris));
+    if (mesh.resident_face) {
+        albedo_pixels.srgb = true;
+        result.textures.push_back(std::move(albedo_pixels));
+        result.textures.push_back(std::move(mix_pixels));
+        result.textures.push_back(std::move(*normal));
+    }
+    result.meshes.push_back(std::move(mesh));
     return result;
 }
 

@@ -127,6 +127,12 @@ struct SurfaceEmission {
     std::optional<SurfaceEmissionEdge> edge;
 };
 
+struct ResidentFaceMaterial {
+    uint32_t albedo, mix, normal;
+    std::array<float, 3> skin, rim, iris;
+    bool eye;
+};
+
 struct Mesh {
     std::vector<std::array<float, 3>> positions;
     std::vector<uint32_t> indices;
@@ -146,6 +152,7 @@ struct Mesh {
     std::optional<SurfaceEmission> surface_emission;
     std::vector<std::array<float, 3>> surface_normals;
     std::vector<std::array<float, 4>> surface_tangents;
+    std::optional<ResidentFaceMaterial> resident_face;
 };
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {

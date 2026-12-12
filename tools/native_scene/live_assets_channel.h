@@ -176,6 +176,9 @@ inline bool npc_attachment_model(std::string_view name) {
            (name.size() > 9 && name.starts_with("Accessory"));
 }
 
+struct Asset;
+inline uint64_t face_normal_digest(const Asset& asset);
+
 struct Asset {
     std::array<char, 64> archive{}, model{}, body{}, fabric{};
     uint32_t bone_count{};
@@ -238,7 +241,7 @@ struct Asset {
                                      name(archive) == "PlayerBody" &&
                                      (name(model).starts_with("mEye_") || name(model).starts_with("mMouth_")) &&
                                      (!body.front() || face_texture_archive(name(body), name(model).starts_with("mEye_"))) &&
-                                     !fabric.front() && body_digest && fabric_digest) ||
+                                     (!fabric.front() || face_normal_digest(*this)) && body_digest && fabric_digest) ||
                                     (kind == Kind::socks && item_id <= 0xffffffu && bone_count == 30 &&
                                      name(archive) == "PlayerBody" && name(model) == "Body__mSocks" &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
@@ -287,10 +290,36 @@ struct Asset {
         // For a face, the archive hint only affects the decoder's search order.
         if (kind == Kind::face && other.kind == Kind::face)
             return model == other.model && item_id == other.item_id &&
-                   body_digest == other.body_digest && fabric_digest == other.fabric_digest;
+                   body_digest == other.body_digest && fabric_digest == other.fabric_digest &&
+                   face_normal_digest(*this) == face_normal_digest(other);
         return *this == other;
     }
 };
+
+// The face entry uses the optional fabric name for its third texture digest.
+inline uint64_t face_normal_digest(const Asset& asset) {
+    if (asset.kind != Kind::face) return 0;
+    const auto label = Asset::name(asset.fabric);
+    if (label.size() != 16) return 0;
+    uint64_t digest = 0;
+    for (const char digit : label) {
+        digest <<= 4;
+        if (digit >= '0' && digit <= '9') digest |= static_cast<uint64_t>(digit - '0');
+        else if (digit >= 'a' && digit <= 'f') digest |= static_cast<uint64_t>(digit - 'a' + 10);
+        else return 0;
+    }
+    return digest;
+}
+
+inline void assign_face_normal(Asset& asset, uint64_t digest) {
+    asset.fabric = {};
+    if (!digest) return;
+    constexpr std::string_view digits = "0123456789abcdef";
+    for (size_t i = 16; i != 0; --i) {
+        asset.fabric[i - 1] = digits[digest & 0xf];
+        digest >>= 4;
+    }
+}
 
 struct Shared {
     alignas(4) volatile LONG count;

@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#define NATIVE_SCENE_SURFACE_EMISSION 1
+#define NATIVE_SCENE_INDEXED_SURFACE 1
 #include "outdoor_lighting.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedo;
@@ -41,7 +41,7 @@ float edge_emission(EmissionParameters emission, vec2 surface_uv) {
 #endif
 
 void main() {
-    EmissionParameters emission = materials[material.emission_index];
+    EmissionParameters emission = materials[material.surface_index];
     vec2 emission_uv = uv * emission.uv_transform.xy + emission.uv_transform.zw;
     vec2 surface_uv = uv;
 #ifdef NATIVE_SCENE_SURFACE_EDGE

@@ -156,6 +156,7 @@ struct FurnishingWaterMaterial {
 };
 
 enum class FurnishingImpact { none, ring, splash };
+enum class ReactionWind { ribbon, wisp };
 
 struct SoftDepthMaterial {
     float fade_range;
@@ -177,6 +178,7 @@ struct SoftDepthMaterial {
     bool furnishing_flow{};
     FurnishingImpact furnishing_impact{};
     bool furnishing_steam{};
+    std::optional<ReactionWind> reaction_wind;
 };
 
 struct Mesh {
@@ -216,7 +218,8 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value();
     const bool particle_coverage = mesh.soft_depth &&
-        (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
+        (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
+         mesh.soft_depth->reaction_wind == ReactionWind::wisp);
     if (!mesh.texture || (!mesh.alpha_cutoff && !particle_coverage) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
     for (float value : mesh.vertex_coverage)
         if (!(value >= 0 && value <= 4)) return false;

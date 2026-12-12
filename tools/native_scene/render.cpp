@@ -2590,6 +2590,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.effect_control = 1.f / (outdoor_light_exposure * std::numbers::pi_v<float>);
             } else if (active_soft_depth->furnishing_steam) {
                 parameters.color_mode = 14u;
+            } else if (active_soft_depth->reaction_wind) {
+                parameters.color_mode = 15u;
+                parameters.effect_control = *active_soft_depth->reaction_wind == ReactionWind::wisp ? 1.f : 0.f;
             } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
@@ -3258,6 +3261,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (mesh.joint_count || mesh.soft_depth->fade_range <= 0.f || !mesh.soft_depth->unlit_pigment ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->near_surface || mesh.soft_depth->multiply_tint ||
                                  mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact != FurnishingImpact::none)) ||
+                               (mesh.soft_depth->reaction_wind &&
+                                (mesh.joint_count || !mesh.soft_depth->optical_density || mesh.soft_depth->near_surface ||
+                                 mesh.soft_depth->house_entrance || mesh.soft_depth->hdr_optical_density)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||

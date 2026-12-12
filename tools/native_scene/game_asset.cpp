@@ -1241,6 +1241,24 @@ Scene particle_surface(Mesh mesh, Texture texture) {
     return textured_surface(std::move(mesh), std::move(texture));
 }
 
+Texture wind_ribbon_masks(const Texture& ribbon, const Texture& mask) {
+    const auto height = ribbon.height + 2;
+    const auto width = ribbon.width + mask.width + 4;
+    Texture combined{.width = width, .height = height,
+                     .rgba = std::vector<uint8_t>(size_t(width) * height * 4), .clamp = true};
+    size_t start = 0;
+    for (const auto* image : {&ribbon, &mask}) {
+        for (uint32_t y = 0; y < height; ++y) for (uint32_t x = 0; x < image->width + 2; ++x) {
+            const auto row = std::clamp(y, 1u, image->height) - 1;
+            const auto column = std::clamp(x, 1u, image->width) - 1;
+            combined.rgba[4 * (size_t(y) * width + start + x) + 3] =
+                image->rgba[4 * (size_t(row) * image->width + column) + 3];
+        }
+        start += image->width + 2;
+    }
+    return combined;
+}
+
 Texture furnishing_particle_masks(const Texture& mask, const Texture& noise) {
     constexpr uint32_t side = 128;
     if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
@@ -1500,10 +1518,20 @@ public:
             throw std::invalid_argument("invalid BFRES GPU buffer base");
     }
 
-    Mesh mesh(std::string_view model_name, std::string_view shape_name, bool texcoords) const {
+    Mesh mesh(std::string_view model_name, std::string_view shape_name, bool texcoords,
+              bool opacity_stream = false) const {
         const auto model = model_record(model_name);
         const auto shape = shape_record(model, shape_name);
-        return geometry(shape, texcoords);
+        auto mesh = geometry(shape, texcoords);
+        if (opacity_stream) {
+            const auto color = vertex_stream(file_.u64(shape + 16), "_c0");
+            if (color.format != VertexFormat::unorm8x4)
+                throw std::invalid_argument("unsupported particle opacity vertex stream");
+            const auto colors = attributes<4>(color);
+            mesh.vertex_coverage.reserve(colors.size());
+            for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
+        }
+        return mesh;
     }
 
     Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices) const {
@@ -3458,6 +3486,59 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), particle_normal_atlas(source, file.texture(secondary.name)));
     }
 
+    Scene chill_particle(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) {
+        using namespace reaction_particles;
+        const auto layer = *profile.chill;
+        if (file.reaction_values<1>(emitter, 0xdc).front() != profile.depth_offset ||
+            file.reaction_values<2>(emitter, 0x308) != std::array{1.f, 1.f})
+            throw std::invalid_argument("unexpected Cold Chill placement or texture grid");
+        const auto& [primary, secondary, unused] = emitter.textures;
+        const auto& image = atlas(primary.name);
+        if (image.width != profile.width || image.height != profile.height)
+            throw std::invalid_argument("unexpected Cold Chill particle texture extent");
+        if (layer == ChillLayer::leaf) {
+            file.billboard_atlas_grid(emitter, profile);
+            auto mesh = ModelFile(file.embedded_model(chill_leaf_model_index, chill_leaf_model))
+                .mesh("leaf", "pPlane1__lambert1", true);
+            // The stock model particle interprets the leaf's XZ plane in its XY local rotation.
+            for (auto& position : mesh.positions) position = {position[0], position[2], -position[1]};
+            const auto front_count = mesh.indices.size();
+            for (size_t i = 0; i < front_count; i += 3) {
+                const std::array back{mesh.indices[i], mesh.indices[i + 2], mesh.indices[i + 1]};
+                mesh.indices.insert(mesh.indices.end(), back.begin(), back.end());
+            }
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            return particle_surface(std::move(mesh), image);
+        }
+
+        const bool ribbon = layer == ChillLayer::ribbon;
+        if (secondary.sampling != 0x0202 || file.reaction_values<4>(emitter, 0x9f0) != std::array{.85f, .95f, .95f, 1.f} ||
+            file.reaction_values<4>(emitter, 0x2e0) != (ribbon ? std::array{1.f, 1.f, 0.f, 0.f} :
+                                                               std::array{2.f, .8f, 0.f, 0.f}) ||
+            file.reaction_values<4>(emitter, 0x310) != (ribbon ? std::array{-.05f, 0.f, .5f, 0.f} :
+                                                               std::array{0.f, .06f, 0.f, -.5f}) ||
+            file.reaction_values<4>(emitter, 0x330) != (ribbon ? std::array{.5f, .5f, 0.f, 0.f} :
+                                                               std::array{1.5f, .7f, 0.f, 0.f}))
+            throw std::invalid_argument("unsupported Cold Chill wind texture transform");
+        const auto& mask = atlas(secondary.name);
+        auto mesh = ribbon ? particle_quad() : ModelFile(file.embedded_model(chill_wisp_model_index, chill_wisp_model))
+            .mesh("windline", "extrudedSurface1__lambert1", true, true);
+        mesh.soft_depth = file.billboard_soft_depth(emitter);
+        mesh.soft_depth->reaction_wind = ribbon ? ReactionWind::ribbon : ReactionWind::wisp;
+        if (!ribbon) {
+            if (!particle_gray_alpha(file.texture(primary.name)))
+                throw std::invalid_argument("unexpected Cold Chill wisp mask encoding");
+            // The stock mesh faces the reverse side of the camera-facing quad convention.
+            for (size_t i = 0; i < mesh.indices.size(); i += 3)
+                std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
+            return particle_surface(std::move(mesh), image);
+        }
+        if (mask.width != 256 || mask.height != 256 || !particle_opacity_mask(file.texture(primary.name)) ||
+            !particle_opacity_mask(file.texture(secondary.name)))
+            throw std::invalid_argument("unexpected Cold Chill ribbon mask encoding");
+        return particle_surface(std::move(mesh), wind_ribbon_masks(image, mask));
+    }
+
     Scene patterned_billboard(const ParticleEmitter& emitter, const reaction_particles::Emitter& binding,
                               const reaction_particles::AuthoredBillboard& profile, uint32_t material_offset) {
         if (emitter.primitive != reaction_particles::no_binding)
@@ -3469,6 +3550,7 @@ struct GameReactionArchive::Archive {
         if (profile.fishing) return fishing_particle(emitter, profile);
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.angry) return angry_billboard(emitter, profile, material_offset);
+        if (profile.chill) return chill_particle(emitter, profile);
         if (profile.palette_pairs) {
             if (primary.identifier != reaction_particles::no_binding || secondary.sampling != 0x0202 ||
                 material_offset >= profile.palette_pairs || !file.billboard_glow_uv(emitter))

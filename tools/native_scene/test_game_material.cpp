@@ -1283,6 +1283,23 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Outraged lost the normal-mapped steam frame or palette");
         }
     }
+    for (uint32_t material = 0; material < 3; ++material) {
+        const auto chill = reactions.decode("Mnp_Chill", material, 0);
+        const auto& mesh = chill.meshes.at(0);
+        const auto& texture = chill.textures.at(mesh.texture.value());
+        constexpr std::array positions{4u, 240u, 16u}, indices{6u, 1062u, 108u};
+        const auto wind = material == 2 ? std::nullopt : std::optional{material == 0
+            ? native_scene::ReactionWind::ribbon : native_scene::ReactionWind::wisp};
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->reaction_wind != wind || mesh.soft_depth->fade_range != (wind ? 3.f : 1.f) ||
+            mesh.positions.size() != positions[material] || mesh.indices.size() != indices[material] ||
+            texture.width != (material == 0 ? 772u : 128u) || texture.height != (material == 0 ? 258u : 128u))
+            throw std::runtime_error("Cold Chill lost its authored wind masks or embedded geometry");
+        if (material == 1 && (!native_scene::valid_vertex_coverage(mesh) ||
+            std::ranges::count(mesh.vertex_coverage, 1.f) != 214 ||
+            std::ranges::count(mesh.vertex_coverage, 0.f) != 12))
+            throw std::runtime_error("Cold Chill wisp lost its authored vertex opacity");
+    }
     for (uint32_t material = 0; material < 16; ++material) {
         const auto heart = reactions.decode("Mnp_BrokenHeart", material, 0);
         const auto& mesh = heart.meshes.at(0);

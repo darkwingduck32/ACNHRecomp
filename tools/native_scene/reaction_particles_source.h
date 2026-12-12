@@ -18,6 +18,7 @@ using native_scene::reaction_particles::AngryLayer;
 using native_scene::reaction_particles::AuthoredBillboard;
 using native_scene::reaction_particles::BillboardAlpha;
 using native_scene::reaction_particles::BillboardPattern;
+using native_scene::reaction_particles::ChillLayer;
 using native_scene::reaction_particles::Effect;
 using native_scene::reaction_particles::Emitter;
 using native_scene::reaction_particles::effects;
@@ -87,14 +88,15 @@ struct BillboardCurve {
     }
 };
 
-inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count) {
+inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count, bool signed_x = false) {
     if (!count || count > curve.keys.size()) return false;
     const auto keys = std::span(curve.keys).first(count);
     if (!read(keys.data(), address, keys.size_bytes())) return false;
     float previous_time = -1.f;
     for (const auto& key : keys) {
-        if (key[3] <= previous_time || key[3] > 1.f ||
-            !std::ranges::all_of(key, [](float v) { return std::isfinite(v) && v >= 0; })) return false;
+        const auto nonnegative = std::span(key).subspan(signed_x ? 1 : 0);
+        if (key[3] <= previous_time || key[3] > 1.f || !std::isfinite(key[0]) ||
+            !std::ranges::all_of(nonnegative, [](float v) { return std::isfinite(v) && v >= 0; })) return false;
         previous_time = key[3];
     }
     curve.count = count;
@@ -206,6 +208,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         (profile.angry == AngryLayer::cheek &&
          nx::ld<uint64_t>(resource + 0x910) != native_scene::reaction_particles::angry_cheek_model) ||
+        (profile.chill && nx::ld<uint64_t>(resource + 0x910) != chill_model(*profile.chill)) ||
         (flags & pattern_modes) != pattern ||
         (random_tile && !(nx::ld<uint32_t>(resource + 0x54) & 1u)) ||
         nx::ld<uint32_t>(resource + 0x60) != profile.color_keys ||
@@ -243,6 +246,9 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
             result.paper_opacity = nx::ld<float>(resource + 0x54c);
             if (!(result.paper_opacity >= 0.f && result.paper_opacity <= 1.f)) return std::nullopt;
         }
+    } else if (profile.chill == ChillLayer::leaf) {
+        result.angular_motion = read_billboard_angular_motion(resource, flags);
+        if (!result.angular_motion) return std::nullopt;
     }
     if (profile.birth_roll) {
         // These camera-facing primitives only rotate around the view axis.
@@ -283,7 +289,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
                                 [&](uint32_t tile) { return tile < profile.cells; })) return std::nullopt;
     }
     result.brightness = nx::ld<float>(resource + 0x3b0);
-    if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
+    if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys, profile.chill == ChillLayer::leaf) ||
         !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys)) return std::nullopt;
     if (profile.palette_pairs) {
         // These records are discrete colors indexed by one seed, rather than age keys.
@@ -331,6 +337,7 @@ struct BillboardFrame {
     Vector rgb;
     float subframe{};
     std::optional<std::array<Attribute, 3>> projection_axes;
+    std::optional<std::array<Attribute, 3>> local_basis;
 };
 
 inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
@@ -358,6 +365,9 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
         !std::isfinite(scale_x) || scale_x < 0.f || !std::isfinite(scale_y) || scale_y < 0.f) return std::nullopt;
     const Vector rgb{dynamic[0][0], dynamic[0][1], dynamic[0][2]};
     if (!std::ranges::all_of(rgb, [](float v) { return std::isfinite(v) && v >= 0.f; })) return std::nullopt;
+    if (profile.chill && *profile.chill != ChillLayer::leaf &&
+        (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1][3] != 1.f || nx::ld<float>(resource + 0x540) != 1.f))
+        return std::nullopt;
     if (profile.velocity_aligned_palette &&
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
@@ -386,9 +396,16 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
             for (size_t column = 0; column < lengths.size(); ++column)
                 row[column] /= lengths[column];
     }
+    std::optional<std::array<Attribute, 3>> local_basis;
+    if (profile.chill) {
+        // These programs apply the current local emitter rows to their live birth positions.
+        auto& rows = local_basis.emplace();
+        if (!read(rows.data(), buffer + 0x40, sizeof(rows))) return std::nullopt;
+    }
     const float subframe = dynamic[2][3];
     if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
-    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y, scale_z}, rgb, subframe, projection_axes};
+    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y, scale_z}, rgb, subframe,
+                          projection_axes, local_basis};
 }
 
 inline uint64_t sprite_texture(Address emitter) {
@@ -405,6 +422,11 @@ inline uint64_t sprite_texture(Address emitter) {
     const auto texture = nx::ld<uint64_t>(resource + 0xa40);
     return texture == no_binding ? 0 : texture;
 }
+
+inline Vector unit_axis(Vector axis);
+inline Vector cross(Vector a, Vector b);
+inline float dot(Vector a, Vector b);
+inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation);
 
 inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t effect,
                              std::span<const std::optional<uint32_t>> references,
@@ -435,6 +457,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
 
     const auto fishing = binding.authored_billboard ? binding.authored_billboard->fishing : std::nullopt;
     const auto angry = binding.authored_billboard ? binding.authored_billboard->angry : std::nullopt;
+    const auto chill = binding.authored_billboard ? binding.authored_billboard->chill : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
     const bool billboard = binding.primitive == no_binding && !water_ring;
     const bool layered = billboard && binding.tertiary != no_binding;
@@ -480,7 +503,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto basis_bytes = count * sizeof(Attribute);
     const bool local = !x && !y && !z;
     std::array<Attribute, 3> emitter_basis{};
-    if (local) {
+    if (local && billboard_frame.local_basis) {
+        emitter_basis = *billboard_frame.local_basis;
+    } else if (local) {
         std::array<Attribute, 4> columns{};
         if (!billboard || !read(columns.data(), emitter + 0x3d0, sizeof(columns))) return 0;
         for (size_t row = 0; row < emitter_basis.size(); ++row)
@@ -562,6 +587,12 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             item.origin_x = binding.authored_billboard->origin_x;
             item.origin_y = binding.authored_billboard->origin_y;
             item.view_offset = binding.authored_billboard->depth_offset;
+            if (chill == ChillLayer::wisp) {
+                // The authored curve is half extent for quads and full scale for mesh vertices.
+                item.billboard_scale[0] *= 2.f;
+                item.billboard_scale[1] *= 2.f;
+                item.billboard_scale[2] *= billboard_frame.scale[2];
+            }
             if (playback->uv_sway.count) {
                 const auto sway = playback->uv_sway.evaluate(progress);
                 item.uv_roll = std::sin(sway[0] * radians_per_degree) * sway[1] * radians_per_degree;
@@ -589,6 +620,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
+            if (chill && *chill != ChillLayer::leaf) item.rgba[0] = elapsed;
             if (fishing) {
                 Vector pigment{};
                 if (!read(pigment.data(), resource + 0x9f0, sizeof(pigment))) continue;
@@ -644,7 +676,22 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 stretch[axis] = (after[axis] - before[axis]) * (motion.stretch / step);
             }
         }
-        const auto& projection = billboard_frame.projection_axes;
+        std::optional<std::array<Attribute, 3>> leaf_projection;
+        if (chill == ChillLayer::leaf && item.billboard_rotation) {
+            const auto leaf = rotated_billboard_axes(*item.billboard_rotation);
+            const std::array rotated{leaf[0], leaf[1], cross(leaf[0], leaf[1])};
+            std::array<Vector, 3> emitter_axes{};
+            for (size_t axis = 0; axis < emitter_axes.size(); ++axis)
+                emitter_axes[axis] = unit_axis({basis[0][axis], basis[1][axis], basis[2][axis]});
+            auto& axes = leaf_projection.emplace();
+            for (size_t row = 0; row < axes.size(); ++row) {
+                const Vector emitter_row{emitter_axes[0][row], emitter_axes[1][row], emitter_axes[2][row]};
+                for (size_t axis = 0; axis < rotated.size(); ++axis)
+                    axes[row][axis] = dot(rotated[axis], emitter_row);
+            }
+            item.billboard_rotation.reset();
+        }
+        const auto& projection = leaf_projection ? leaf_projection : billboard_frame.projection_axes;
         const auto& axes = projection ? *projection : basis;
         Vector model_scale{scales[i][0], scales[i][1], scales[i][2]};
         if (projection) {
@@ -652,6 +699,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             const auto growth = playback->scale_curve.evaluate(progress);
             for (size_t axis = 0; axis < model_scale.size(); ++axis)
                 model_scale[axis] *= growth[axis] * billboard_frame.scale[axis];
+            if (chill == ChillLayer::leaf) std::swap(model_scale[1], model_scale[2]);
         }
         for (size_t row = 0; row < 3; ++row) {
             auto position = basis[row][3];

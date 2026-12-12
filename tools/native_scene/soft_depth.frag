@@ -18,6 +18,7 @@ layout(set = 0, binding = 0) uniform sampler2D albedo;
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
+layout(location = 4) in float vertex_coverage;
 
 vec2 chimney_rotate(vec2 p, float angle) {
     float c = cos(angle), s = sin(angle);
@@ -89,6 +90,22 @@ vec4 furnishing_steam_surface() {
     float pigment = mix(1.0, 0.9365079, progress);
     return vec4(furnishing_particle_irradiance(normal, sight) * (pigment * one_over_pi), opacity);
 }
+
+float reaction_wind_opacity() {
+    float age = instance_color.x;
+    if (material.effect_control == 0.0) {
+        vec2 extent = vec2(textureSize(albedo, 0));
+        vec2 scroll = (uv - 0.5) * 0.5 + vec2(0.05 * age, 0.5);
+        float silhouette = texture(albedo, (vec2(1.0) + uv * vec2(512.0, 256.0)) / extent).a;
+        float mask = texture(albedo, (vec2(515.0, 1.0) + clamp(scroll, 0.0, 1.0) * 256.0) / extent).a;
+        return silhouette * mask;
+    }
+    // The embedded windline's UVs start at the authored edge. Its opacity mask
+    // sweeps along Y while the silhouette samples the independent fixed scale.
+    vec2 shape_uv = uv * vec2(2.0, 0.8);
+    vec2 mask_uv = uv * vec2(1.5, 0.7) + vec2(0.0, 0.5 - 0.06 * age);
+    return texture(albedo, shape_uv).a * texture(albedo, mask_uv).a;
+}
 #endif
 
 float intersection_fade() {
@@ -141,6 +158,13 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 15u) {
+        float alpha = reaction_wind_opacity() * vertex_coverage * instance_color.a * intersection_fade();
+        if (alpha <= material.alpha_reference) discard;
+        vec3 density = -log(vec3(0.15, 0.05, 0.05));
+        color = vec4(linear_to_display(density), alpha);
+        return;
+    }
     if (material.color_mode == 14u) {
         vec4 steam = furnishing_steam_surface();
         steam.a *= intersection_fade();

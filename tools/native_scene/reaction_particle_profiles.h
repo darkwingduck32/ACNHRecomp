@@ -31,6 +31,19 @@ enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
 enum class FishingParticle { ring, splash, droplet };
 enum class AngryLayer { cheek, steam_start, steam };
+enum class ChillLayer { ribbon, wisp, leaf };
+
+inline constexpr uint64_t chill_wisp_model = 0x7d396b92, chill_leaf_model = 0xb13ad306;
+inline constexpr uint32_t chill_wisp_model_index = 110, chill_leaf_model_index = 111;
+
+inline constexpr uint64_t chill_model(ChillLayer layer) {
+    switch (layer) {
+        case ChillLayer::ribbon: return no_binding;
+        case ChillLayer::wisp: return chill_wisp_model;
+        case ChillLayer::leaf: return chill_leaf_model;
+    }
+    return no_binding;
+}
 
 inline constexpr uint64_t angry_cheek_model = 0xc0f4a849;
 inline constexpr uint32_t angry_cheek_model_index = 4;
@@ -79,6 +92,7 @@ struct AuthoredBillboard {
     std::optional<AngryLayer> angry{};
     float origin_x{};
     uint32_t palette_pairs{};
+    std::optional<ChillLayer> chill{};
 
     constexpr uint32_t material_count() const {
         if (palette_pairs) return palette_pairs;
@@ -231,6 +245,25 @@ inline constexpr Emitter broken_heart_splinter{
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
 // Multiple emitters can share the same uploaded material.
+inline constexpr Emitter chill_ribbon{
+    .material = 0, .primitive = no_binding, .primary = 0x5fb2175c, .secondary = 0x6bcf3719,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x2a5, .cells = 1, .columns = 1, .rows = 1, .width = 512, .height = 256,
+        .scale_keys = 1, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .birth_roll = true,
+        .depth_offset = -4.f, .chill = ChillLayer::ribbon}};
+inline constexpr Emitter chill_wisp{
+    .material = 1, .primitive = no_binding, .primary = 0x0e76abb4, .secondary = 0x0e76abb4,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x58e, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+        .scale_keys = 1, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .birth_roll = true,
+        .depth_offset = -4.f, .chill = ChillLayer::wisp}};
+inline constexpr Emitter chill_leaf{
+    .material = 2, .primitive = no_binding, .primary = 0x030c7da6, .secondary = no_binding,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x428, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+        .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = 2,
+        .damped_motion = true, .depth_offset = 8.f, .chill = ChillLayer::leaf}};
+
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
         {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
@@ -375,6 +408,9 @@ inline constexpr std::array effects{
              .program = 0x2c6, .cells = 3, .columns = 3, .rows = 1, .width = 768, .height = 256,
              .scale_keys = 1, .alpha_keys = 1, .sampling = 0x0101, .repeat_texture = true, .depth_offset = 4.f}},
         broken_heart_splinter, broken_heart_splinter, broken_heart_half(-.5f), broken_heart_half(.5f),
+    }}},
+    Effect{"Mnp_Chill", 0x3b8, 3, 6, {{
+        chill_ribbon, chill_ribbon, chill_ribbon, chill_wisp, chill_wisp, chill_leaf,
     }}},
     Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{

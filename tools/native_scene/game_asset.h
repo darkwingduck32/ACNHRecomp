@@ -66,6 +66,13 @@ struct RoadPickerArtwork {
 
 RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs);
 
+struct NookPhoneArtwork {
+    Texture shell, app_base, cursor, badge, signal, battery, dot;
+    std::vector<Texture> icons;
+};
+
+NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons);
+
 enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask };
 
 std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs);

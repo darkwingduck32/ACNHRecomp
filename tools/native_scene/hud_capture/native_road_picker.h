@@ -269,9 +269,14 @@ inline void append_labels(U frame, U root, int focused, std::vector<NativeSceneL
             uv(guide_icons[icon_index]), ink);
         const auto& text = guide.text;
         const float baseline = (text.bounds[1] + text.bounds[3]) * 360.f + 8.f;
-        const float size = (text.bounds[3] - text.bounds[1]) * 15.f;
-        label(text, (text.bounds[0] + text.bounds[2]) * 640.f,
-              std::min((*guide.background)[2] * 1280.f - 4.f, 1279.f), baseline, ink, size);
+        const float text_left = (text.bounds[0] + text.bounds[2]) * 640.f;
+        const float right = std::min((*guide.background)[2] * 1280.f - 4.f, 1279.f);
+        float advance = 0.f;
+        for (const auto code : text.view()) advance += native_dialogue::find_glyph(code).box[4];
+        if (advance > 0.f && right > text_left + 1.f) {
+            const float size = std::min((text.bounds[3] - text.bounds[1]) * 15.f, (right - text_left - 1.f) / advance);
+            label(text, text_left, right, baseline, ink, size);
+        }
     }
     if (labels.root != root || focused < 0 || !labels.destination || !labels.balloon || !labels.name.size ||
         !labels.alpha) return;

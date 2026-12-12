@@ -41,6 +41,10 @@ def read_profile(assets, player):
         picker_slot = assets.with_name('live-road-picker-atlas-slot.txt')
         if not picker_slot.is_file() or picker_slot.read_text(encoding='ascii').strip() != str(picker['texture']):
             raise ValueError('The runtime road picker slot differs from the scene catalog')
+    if 'nook_phone' in profile:
+        phone_slot = assets.with_name('live-nook-phone-atlas-slot.txt')
+        if not phone_slot.is_file() or phone_slot.read_text(encoding='ascii').strip() != str(profile['nook_phone']['texture']):
+            raise ValueError('The runtime phone slot differs from the scene catalog')
     dialogue = profile.get('dialogue', profile.get('hud_text', {}))
     if dialogue.get('runtime'):
         path = assets.with_name('live-dialogue-atlas.txt')

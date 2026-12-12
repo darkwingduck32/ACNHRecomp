@@ -9,7 +9,7 @@ from pathlib import Path
 from ..bfres_geometry import _Bfres, _resource_member
 from ..capture import read_capture
 from ..house_capture.live_assets import append_house_catalog, cpp_house_catalog
-from ..hud_capture.road_picker_assets import add_road_picker
+from ..hud_capture.road_picker_assets import add_nook_phone, add_road_picker
 from ..hud_capture.dialogue_assets import add_dialogue_catalog
 from ..model_capture import field_assets, room_assets
 from ..model_capture.stream_world_assets import world_recipes, write_world_recipes
@@ -361,11 +361,16 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         descriptions = room_metadata.get('room'), field_metadata.get('field_models'), facilities.values()
         (output / 'live_room_catalog.h').write_text(room_assets.cpp_catalog(*descriptions), encoding='ascii')
     dialogue_metadata = {}
-    if dialogue or (road_picker and runtime_hud):
+    nook_phone = road_metadata.get('road_picker', {}).get('runtime', False)
+    if dialogue or nook_phone:
         scene, dialogue_profile = add_dialogue_catalog(scene, output, romfs, runtime=runtime_hud)
         dialogue_metadata['dialogue' if dialogue else 'hud_text'] = dialogue_profile
     else:
         (output / 'live-dialogue-atlas.txt').unlink(missing_ok=True)
+    if nook_phone:
+        scene, road_metadata['nook_phone'] = add_nook_phone(scene, output)
+    else:
+        (output / 'live-nook-phone-atlas-slot.txt').unlink(missing_ok=True)
     if expression_families:
         scene, families = append_expression_families(scene, romfs, untiler, face_metadata,
                                                       skin_metadata['skin_const_color0'])

@@ -357,7 +357,8 @@ struct TextureBaseLevel {
     std::vector<uint8_t> bytes;
 };
 
-TextureBaseLevel untile_base_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes) {
+TextureBaseLevel untile_base_level(const TextureRecord& texture, uint32_t block, uint32_t block_bytes,
+                                   uint32_t block_rows = 0) {
     const auto& [file, info, name] = texture;
     const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
     const auto levels = file.u16(info + 0x16);
@@ -371,7 +372,8 @@ TextureBaseLevel untile_base_level(const TextureRecord& texture, uint32_t block,
     file.bytes(mips, uint64_t{levels} * 8);
     const auto start = file.u64(mips);
     const auto tiled = texture_payload(texture);
-    const auto bw = (width + block - 1) / block, bh = (height + block - 1) / block;
+    const auto rows_per_block = block_rows ? block_rows : block;
+    const auto bw = (width + block - 1) / block, bh = (height + rows_per_block - 1) / rows_per_block;
     const auto gob_height = nx::nvn::mip_block_height_gobs(bh, 1u << block_height);
     const auto base_size = nx::nvn::block_linear_size(bw, bh, 1, block_bytes, gob_height, 1);
     if (base_size > tiled.size()) throw std::invalid_argument("truncated BNTX color data");
@@ -3241,6 +3243,53 @@ RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs) {
     out.gradients = {gradient("mGrass_Grd^h"), gradient("mRoadSoil_Grd^h")};
     out.occlusion = {decode_color(texture("mGrass_Ocl^r", 0x1d01, 0x01020202), false),
                      decode_color(texture("mRoadSoil_Ocl^r", 0x1d01, 0x01020202), false)};
+    return out;
+}
+
+NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons) {
+    std::vector<TextureRecord> records;
+    // Texture records hold views into these four original archives.
+    const std::array archives{load_archive(romfs, "MenuDevice", "Layout"),
+                             load_archive(romfs, "LMenuDeviceBtn", "Layout"),
+                             load_archive(romfs, "LMenuDeviceIndicator", "Layout"),
+                             load_archive(romfs, "LCursor", "Layout")};
+    constexpr std::array names{"MenuDevice.arc", "LMenuDeviceBtn.arc", "LMenuDeviceIndicator.arc", "LCursor.arc"};
+    for (size_t i = 0; i < archives.size(); ++i)
+        scan_textures(layout_member(layout_member(archives[i], names[i]), "timg/__Combined.bntx"), records);
+
+    const auto texture = [&](std::string_view name) -> const TextureRecord& {
+        const auto entry = std::ranges::find(records, name, &TextureRecord::name);
+        if (entry == records.end() || entry->file.u16(entry->info + 0x18) != 1 ||
+            entry->file.u32(entry->info + 0x24) > 600 || entry->file.u32(entry->info + 0x28) > 600)
+            throw std::invalid_argument("invalid authored phone texture " + std::string(name));
+        return *entry;
+    };
+    const auto mask = [&](std::string_view name) {
+        const auto& record = texture(name);
+        if (record.file.u32(record.info + 0x1c) != 0x1d01 || record.file.u32(record.info + 0x58) != 0x02010101)
+            throw std::invalid_argument("invalid authored phone mask " + std::string(name));
+        return tint_opacity(decode_color(record, false), {1, 1, 1});
+    };
+    const auto color = [&](std::string_view name) {
+        const auto& record = texture(name);
+        const auto format = record.file.u32(record.info + 0x1c);
+        constexpr std::array<std::array<uint32_t, 2>, 5> block_sizes{{{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}}};
+        if (format < 0x2d06 || format > 0x3106 || (format & 0xff) != 6 ||
+            record.file.u32(record.info + 0x58) != 0x05040302)
+            throw std::invalid_argument("invalid authored phone color texture " + std::string(name));
+        const auto [block_width, block_height] = block_sizes[(format >> 8) - 0x2d];
+        auto [width, height, blocks] = untile_base_level(record, block_width, 16, block_height);
+        Texture result{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+        if (nx::nvn::astc_decode_image(blocks.data(), width, height, 1, block_width, block_height, true, result.rgba.data()))
+            throw std::invalid_argument("invalid authored phone ASTC block " + std::string(name));
+        return result;
+    };
+
+    NookPhoneArtwork out{mask("DeviceBase^s"), mask("DeviceBtnBase^s"), color("Cursor_00^w"),
+                         color("DeviceBadge^_A"), mask("DevicePict00^s"), mask("DevicePict01^s"),
+                         mask("Maru64_00^s"), {}};
+    out.icons.reserve(icons.size());
+    for (const auto name : icons) out.icons.push_back(color(name));
     return out;
 }
 

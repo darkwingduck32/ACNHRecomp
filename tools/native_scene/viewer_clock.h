@@ -2,6 +2,7 @@
 
 #include "hud_capture/clock_runtime_atlas.h"
 #include "hud_capture/dialogue_runtime_atlas.h"
+#include "hud_capture/phone_runtime_atlas.h"
 #include "hud_capture/road_picker_runtime_atlas.h"
 #include "frame_stream.h"
 #include "render.h"
@@ -16,7 +17,7 @@ namespace native_scene {
 
 class LiveHudAtlas {
 public:
-    enum class Kind { clock, dialogue, road_picker };
+    enum class Kind { clock, dialogue, road_picker, nook_phone };
 
     static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
                                         std::span<const Texture> textures, Kind kind) {
@@ -35,19 +36,23 @@ public:
         if (kind == Kind::road_picker && !std::ranges::equal(textures[slot].rgba, std::string_view("RPK1")) &&
             !std::ranges::equal(textures[slot].rgba, std::string_view("RPK2")))
             throw std::invalid_argument("runtime road picker atlas differs from the asset catalog");
+        if (kind == Kind::nook_phone && !std::ranges::equal(textures[slot].rgba, std::string_view("NPH1")))
+            throw std::invalid_argument("runtime phone atlas differs from the asset catalog");
         return slot;
     }
 
     LiveHudAtlas(const std::filesystem::path& romfs, const std::filesystem::path& manifest, uint32_t slot, Kind kind)
         : slot_(slot), kind_(kind), prepared_(std::async(std::launch::async, [=] {
             if (kind == Kind::road_picker) return load_road_picker_atlas(romfs);
+            if (kind == Kind::nook_phone) return load_nook_phone_atlas(romfs);
             return kind == Kind::clock ? load_clock_atlas(romfs) : load_dialogue_atlas(romfs, manifest, slot);
         })) {}
 
     void poll(OffscreenRenderer& renderer) {
         if (prepared_.valid() && prepared_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             texture_ = renderer.register_texture(prepared_.get());
-            const auto name = kind_ == Kind::clock ? "clock" : kind_ == Kind::dialogue ? "dialogue" : "road picker";
+            constexpr std::array names{"clock", "dialogue", "road picker", "NookPhone"};
+            const auto name = names[static_cast<size_t>(kind_)];
             std::cout << "live " << name << " atlas registered slot="
                       << slot_ << " texture=" << *texture_ << std::endl;
         }

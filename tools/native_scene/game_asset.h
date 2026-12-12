@@ -76,6 +76,16 @@ struct ResidentExpression {
     std::string texture_archive;
 };
 
+class GameReactionArchive {
+public:
+    explicit GameReactionArchive(const std::filesystem::path& romfs);
+    Scene decode(std::string_view model, uint32_t item, uint64_t texture);
+
+private:
+    struct Archive;
+    std::shared_ptr<Archive> archive_;
+};
+
 struct ClothingDisplay {
     Scene scene;
     std::string texture_archive;

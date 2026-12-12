@@ -172,6 +172,27 @@ Texture blend_scalp_albedo(Texture albedo, const std::array<float, 3>& primary,
     return albedo;
 }
 
+Texture compose_shock_particle(Texture silhouette, Texture watercolor, Texture falloff,
+                               const std::array<float, 3>& base, const std::array<float, 3>& highlight) {
+    resize_albedo(watercolor, silhouette.width, silhouette.height);
+    resize_albedo(falloff, silhouette.width, silhouette.height);
+    std::array<int, 3> first{}, second{};
+    for (size_t channel = 0; channel < first.size(); ++channel) {
+        if (!(base[channel] >= 0 && base[channel] <= 1 && highlight[channel] >= 0 && highlight[channel] <= 1))
+            throw std::invalid_argument("invalid shock particle palette");
+        first[channel] = static_cast<int>(std::nearbyint(255.0 * base[channel]));
+        second[channel] = static_cast<int>(std::nearbyint(255.0 * highlight[channel]));
+    }
+    for (size_t i = 0; i < silhouette.rgba.size(); i += 4) {
+        const int mix = watercolor.rgba[i] * falloff.rgba[i] / 255;
+        silhouette.rgba[i + 3] = silhouette.rgba[i];
+        for (size_t channel = 0; channel < first.size(); ++channel)
+            silhouette.rgba[i + channel] = static_cast<uint8_t>(((255 - mix) * first[channel] + mix * second[channel] + 127) / 255);
+    }
+    silhouette.clamp = true;
+    return silhouette;
+}
+
 Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,
                                  const std::optional<std::array<float, 3>>& iris) {
     if (albedo.width != mix.width || albedo.height != mix.height ||

@@ -3,6 +3,7 @@
 #include "game_world.h"
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
+#include "reaction_particle_profiles.h"
 
 #include <zstd.h>
 
@@ -16,10 +17,13 @@
 #include <map>
 #include <mutex>
 #include <ranges>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+
+extern "C" long yaz0_decode(const uint8_t* input, size_t length, uint8_t* output, size_t size);
 
 namespace native_scene {
 namespace {
@@ -154,6 +158,19 @@ std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::strin
     if (ZSTD_isError(actual) || actual != decoded.size())
         throw std::invalid_argument("could not decompress game archive " + std::string(archive));
     return decoded;
+}
+
+std::vector<uint8_t> load_particle_archive(const std::filesystem::path& romfs) {
+    const auto input = read_asset_file(romfs / "Effect/Park_Static.Nin_NX_NVN.szs", max_archive_bytes);
+    const BinaryView file(input);
+    if (file.size() < 16 || !file.is(0, "Yaz0")) throw std::invalid_argument("expected a Yaz0 particle archive");
+    uint32_t size = 0;
+    for (const auto byte : file.bytes(4, 4)) size = (size << 8) | byte;
+    if (!size || size > max_archive_bytes) throw std::invalid_argument("invalid Yaz0 particle archive size");
+    std::vector<uint8_t> output(size);
+    if (yaz0_decode(input.data(), input.size(), output.data(), output.size()) != static_cast<long>(size))
+        throw std::invalid_argument("could not decompress the Yaz0 particle archive");
+    return output;
 }
 
 std::array<float, 3> resident_preset(const std::filesystem::path& path, uint32_t ordinal,
@@ -397,6 +414,291 @@ Texture design_texture(std::span<const uint8_t> pixels) {
     constexpr uint32_t side = 32;
     if (pixels.size() != side * side * 4) throw std::invalid_argument("invalid live design dimensions");
     return {side, side, {pixels.begin(), pixels.end()}, false, true};
+}
+
+constexpr uint32_t no_particle_section = UINT32_MAX;
+constexpr uint64_t particle_section_bytes = 32;
+
+struct ParticleSection {
+    uint64_t offset, end, data, attributes;
+    uint32_t child, next;
+    uint16_t count;
+};
+
+struct ParticleTexture {
+    uint64_t identifier = reaction_particles::no_binding;
+    std::string_view name;
+    uint32_t sampling{};
+};
+
+struct ParticleEmitter {
+    ParticleSection section;
+    std::array<ParticleTexture, 3> textures;
+    uint64_t primitive;
+};
+
+template <size_t Count>
+std::array<float, Count> particle_values(const BinaryView& file, uint64_t offset) {
+    std::array<float, Count> result{};
+    for (size_t i = 0; i < Count; ++i) {
+        result[i] = file.f32(offset + 4 * i);
+        if (!std::isfinite(result[i])) throw std::invalid_argument("nonfinite particle attribute");
+    }
+    return result;
+}
+
+class ParticleFile {
+public:
+    explicit ParticleFile(Bytes archive) : file_(member(archive)) {
+        if (file_.size() < 0x40 || !file_.is(0, "VFXB    ") || file_.u16(10) != 0x26 ||
+            file_.u16(12) != 0xfeff || file_.u32(0x1c) != file_.size())
+            throw std::invalid_argument("unsupported particle file header");
+        std::map<std::string_view, ParticleSection> top;
+        for (const auto section : sections(file_.u16(0x16), file_.size())) {
+            const auto spelling = file_.bytes(section.offset, 4);
+            const std::string_view type(reinterpret_cast<const char*>(spelling.data()), 4);
+            if (!top.try_emplace(type, section).second) throw std::invalid_argument("duplicate particle file section");
+        }
+        const auto emitters = top.find("ESTA"), textures = top.find("GRTF");
+        if (emitters == top.end() || textures == top.end() || !emitters->second.count || textures->second.count != 1)
+            throw std::invalid_argument("particle file is missing the emitter or texture library");
+        const auto& sets = emitters->second;
+        std::set<std::string_view> names;
+        for (const auto group : sections(sets.offset + sets.child, sets.end, sets.count)) {
+            if (!file_.is(group.offset, "ESET") || group.data != group.offset + 0x20 || group.offset + 0x70 > group.end)
+                throw std::invalid_argument("invalid particle emitter set");
+            const auto name = resource_name(group.data + 0x10, group.offset + 0x70);
+            if (!names.insert(name).second) throw std::invalid_argument("duplicate particle emitter name");
+            groups_.emplace_back(name, group);
+        }
+        texture_names(textures->second);
+        if (const auto primitive = top.find("PRMA"); primitive != top.end()) primitives_ = primitive->second;
+        const auto library = textures->second;
+        if (library.data < library.offset + particle_section_bytes || library.data >= library.end ||
+            !file_.is(library.data, "BNTX"))
+            throw std::invalid_argument("invalid particle BNTX offset");
+        const auto bntx_size = file_.u32(library.data + 0x1c);
+        scan_textures(file_.bytes(library.data, bntx_size), textures_);
+        if (textures_.empty()) throw std::invalid_argument("missing particle BNTX textures");
+    }
+
+    std::string_view name(uint32_t ordinal) const {
+        if (ordinal >= groups_.size()) throw std::invalid_argument("invalid particle effect ordinal");
+        return groups_[ordinal].first;
+    }
+
+    std::vector<ParticleEmitter> emitters(uint32_t ordinal) const {
+        name(ordinal);
+        const auto& group = groups_[ordinal].second;
+        constexpr std::array<uint64_t, 3> bindings{0xa40, 0xa60, 0xa80};
+        std::vector<ParticleEmitter> result;
+        for (const auto part : sections(group.offset + group.child, group.end, group.count)) {
+            if (!file_.is(part.offset, "EMTR") || part.data < part.offset + particle_section_bytes ||
+                part.data + bindings.back() + 12 > part.attributes || part.attributes > part.end)
+                throw std::invalid_argument("invalid particle emitter");
+            ParticleEmitter emitter{part, {}, file_.u64(part.data + 0x8c0)};
+            for (size_t i = 0; i < bindings.size(); ++i) {
+                const auto offset = part.data + bindings[i];
+                const auto id = file_.u64(offset);
+                if (id == reaction_particles::no_binding) continue;
+                const auto name = texture_names_.find(id);
+                if (name == texture_names_.end()) throw std::invalid_argument("unknown emitter texture");
+                emitter.textures[i] = {id, name->second, file_.u32(offset + 8)};
+            }
+            result.push_back(emitter);
+        }
+        return result;
+    }
+
+    const TextureRecord& texture(std::string_view name) const {
+        const TextureRecord* found = nullptr;
+        for (const auto& texture : textures_) {
+            if (texture.name != name) continue;
+            if (found) throw std::invalid_argument("duplicate particle texture");
+            found = &texture;
+        }
+        if (!found) throw std::invalid_argument("missing particle texture " + std::string(name));
+        return *found;
+    }
+
+    std::array<float, 2> origin(const ParticleEmitter& emitter) const {
+        return particle_values<2>(file_, emitter.section.data + 0xd0);
+    }
+
+    std::array<std::array<float, 3>, 2> palette(const ParticleEmitter& emitter) const {
+        return {particle_values<3>(file_, emitter.section.data + 0x9f0),
+                particle_values<3>(file_, emitter.section.data + 0xa00)};
+    }
+
+    bool simple_billboard(const ParticleEmitter& emitter) const {
+        const auto& [primary, secondary, tertiary] = emitter.textures;
+        const auto& part = emitter.section;
+        const auto zeroes = [&](uint64_t offset, uint64_t count) {
+            return std::ranges::all_of(file_.bytes(part.data + offset, count), [](uint8_t byte) { return byte == 0; });
+        };
+        return emitter.primitive == reaction_particles::no_binding && !primary.name.empty() && secondary.name.empty() &&
+               tertiary.name.empty() && (primary.sampling == 0 || primary.sampling == 0x0101 || primary.sampling == 0x0202) &&
+               part.data + 0xac4 <= part.attributes && zeroes(0xa50, 16) && zeroes(0xaa0, 0x24);
+    }
+
+    Mesh primitive(uint64_t identifier) const {
+        if (!primitives_ || !primitives_->count) throw std::invalid_argument("missing particle primitive library");
+        const auto& library = *primitives_;
+        const auto limit = library.end + particle_section_bytes;
+        if (limit > file_.size()) throw std::invalid_argument("particle primitive library exceeds its file");
+        for (const auto part : sections(library.offset + library.child, limit, library.count)) {
+            const auto end = part.end + particle_section_bytes;
+            if (!file_.is(part.offset, "PRIM") || part.data != part.offset + particle_section_bytes ||
+                part.data + 0x54 > end || end > limit ||
+                (part.next != no_particle_section && end > part.offset + part.next))
+                throw std::invalid_argument("invalid particle primitive");
+            if (file_.u64(part.data) == identifier) return primitive_mesh(part.data, end);
+        }
+        throw std::invalid_argument("unknown particle primitive");
+    }
+
+private:
+    static Bytes member(Bytes archive) {
+        Bytes particle;
+        for (const auto& entry : archive_members(archive)) {
+            if (entry.name != "Particle.Nin_NX_NVN.ptcl") continue;
+            if (!particle.empty()) throw std::invalid_argument("duplicate particle archive member");
+            particle = entry.data;
+        }
+        if (particle.empty()) throw std::invalid_argument("missing particle archive member");
+        return particle;
+    }
+
+    ParticleSection section_at(uint64_t offset, uint64_t limit) const {
+        if (offset > limit || particle_section_bytes > limit - offset)
+            throw std::invalid_argument("particle section header exceeds its container");
+        const auto size = file_.u32(offset + 4);
+        if (size > limit - offset) throw std::invalid_argument("particle section exceeds its container");
+        return {offset, offset + size, offset + file_.u32(offset + 20), offset + file_.u32(offset + 16),
+                file_.u32(offset + 8), file_.u32(offset + 12), file_.u16(offset + 28)};
+    }
+
+    std::vector<ParticleSection> sections(uint64_t offset, uint64_t limit, std::optional<size_t> count = {}) const {
+        std::vector<ParticleSection> result;
+        while (!count || result.size() < *count) {
+            const auto section = section_at(offset, limit);
+            result.push_back(section);
+            if (section.next == no_particle_section) {
+                if (count && result.size() != *count) throw std::invalid_argument("incomplete particle section list");
+                break;
+            }
+            if (section.next < particle_section_bytes || section.next > limit - offset)
+                throw std::invalid_argument("invalid particle section link");
+            offset += section.next;
+        }
+        return result;
+    }
+
+    std::string_view resource_name(uint64_t offset, uint64_t limit) const {
+        const auto bytes = file_.bytes(offset, limit - offset);
+        const auto end = std::ranges::find(bytes, uint8_t{0});
+        const std::string_view name(reinterpret_cast<const char*>(bytes.data()), end - bytes.begin());
+        constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+        if (name.empty() || end == bytes.end() || name.find_first_not_of(alphabet) != std::string_view::npos)
+            throw std::invalid_argument("invalid particle resource name");
+        return name;
+    }
+
+    void texture_names(const ParticleSection& library) {
+        const auto table = section_at(library.offset + library.child, library.end);
+        const auto limit = table.end + particle_section_bytes;
+        if (!file_.is(table.offset, "GTNT") || table.child != no_particle_section ||
+            table.data != table.offset + particle_section_bytes || limit > library.end)
+            throw std::invalid_argument("invalid particle texture-name table");
+        auto cursor = table.data;
+        while (cursor + 16 <= limit) {
+            const auto id = file_.u64(cursor);
+            const auto following = file_.u32(cursor + 8), length = file_.u32(cursor + 12);
+            const auto end = following ? cursor + following : limit;
+            if (!length || length > 128 || end > limit || cursor + 16 + length > end)
+                throw std::invalid_argument("invalid particle texture-name record");
+            if (!texture_names_.try_emplace(id, resource_name(cursor + 16, cursor + 16 + length)).second)
+                throw std::invalid_argument("duplicate particle texture identifier");
+            cursor = end;
+        }
+        if (cursor != limit || texture_names_.empty()) throw std::invalid_argument("incomplete particle texture names");
+    }
+
+    Mesh primitive_mesh(uint64_t data, uint64_t end) const {
+        const auto count = file_.u32(data + 8), uv_count = file_.u32(data + 0x28);
+        const auto indices = file_.u32(data + 0x38);
+        const auto positions = file_.u32(data + 0x3c), uv = file_.u32(data + 0x4c), triangles = file_.u32(data + 0x50);
+        if (count < 3 || count > 4096 || count != uv_count || file_.u32(data + 12) != 3 ||
+            file_.u32(data + 0x2c) != 2 || indices < 3 || indices > 6 * count || indices % 3 ||
+            positions < 0x54 || positions + 16ull * count > uv || uv + 16ull * count > triangles ||
+            data + triangles + 4ull * indices > end)
+            throw std::invalid_argument("invalid particle primitive buffers");
+        Mesh mesh;
+        mesh.positions.reserve(count);
+        mesh.texcoords.reserve(count);
+        mesh.indices.reserve(indices);
+        for (uint64_t i = 0; i < count; ++i) {
+            mesh.positions.push_back(particle_values<3>(file_, data + positions + 16 * i));
+            mesh.texcoords.push_back(particle_values<2>(file_, data + uv + 16 * i));
+        }
+        for (uint64_t i = 0; i < indices; ++i) {
+            const auto index = file_.u32(data + triangles + 4 * i);
+            if (index >= count) throw std::invalid_argument("particle primitive index exceeds its vertices");
+            mesh.indices.push_back(index);
+        }
+        return mesh;
+    }
+
+    BinaryView file_;
+    std::vector<std::pair<std::string_view, ParticleSection>> groups_;
+    std::map<uint64_t, std::string_view> texture_names_;
+    std::vector<TextureRecord> textures_;
+    std::optional<ParticleSection> primitives_;
+};
+
+bool particle_opacity_mask(const TextureRecord& texture) {
+    return texture.file.u32(texture.info + 0x1c) == 0x1d01 &&
+           texture.file.u32(texture.info + 0x58) == 0x02020202;
+}
+
+Texture particle_image(const TextureRecord& source, bool white_mask) {
+    auto result = decode_color(source, false);
+    result.clamp = true;
+    const auto encoding = source.file.u32(source.info + 0x1c);
+    result.srgb = (encoding & 0xff) == 6;
+    const auto mapping = source.file.bytes(source.info + 0x58, 4);
+    if (std::ranges::any_of(mapping, [](uint8_t channel) { return channel > 5; }))
+        throw std::invalid_argument("invalid particle texture swizzle");
+    for (size_t i = 0; i < result.rgba.size(); i += 4) {
+        auto* rgba = result.rgba.data() + i;
+        const std::array<uint8_t, 6> channels{0, 255, rgba[0], rgba[1], rgba[2], rgba[3]};
+        for (size_t channel = 0; channel < mapping.size(); ++channel)
+            rgba[channel] = white_mask && channel < 3 ? uint8_t{255} : channels[mapping[channel]];
+    }
+    return result;
+}
+
+bool particle_sprite_edges(const Texture& texture) {
+    const auto alpha = [&](size_t x, size_t y) { return texture.rgba[4 * (y * texture.width + x) + 3]; };
+    for (size_t x = 0; x < texture.width; ++x)
+        if (alpha(x, 0) > 1 || alpha(x, texture.height - 1) > 1) return false;
+    for (size_t y = 0; y < texture.height; ++y)
+        if (alpha(0, y) > 1 || alpha(texture.width - 1, y) > 1) return false;
+    return true;
+}
+
+Mesh particle_quad(std::array<float, 2> origin = {}) {
+    const auto [x, y] = origin;
+    Mesh mesh;
+    mesh.positions = {{x - 1, y + 1, 0}, {x - 1, y - 1, 0}, {x + 1, y - 1, 0}, {x + 1, y + 1, 0}};
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.texcoords = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    return mesh;
+}
+
+Scene particle_surface(Mesh mesh, Texture texture) {
+    mesh.alpha_blend = true;
+    return textured_surface(std::move(mesh), std::move(texture));
 }
 
 // BFRES stores GPU attributes directly and uses big-endian attribute format
@@ -1477,6 +1779,146 @@ private:
 };
 
 }  // namespace
+
+struct GameReactionArchive::Archive {
+    explicit Archive(const std::filesystem::path& romfs) : data(load_particle_archive(romfs)), file(data) {}
+
+    const Texture& atlas(std::string_view name, bool white_mask = false) {
+        const auto key = std::pair{name, white_mask};
+        if (const auto image = textures.find(key); image != textures.end()) return image->second;
+        const auto& source = file.texture(name);
+        if (white_mask && !particle_opacity_mask(source))
+            throw std::invalid_argument("expected a BC4 reaction opacity mask");
+        return textures.emplace(key, particle_image(source, white_mask)).first->second;
+    }
+
+    Scene sprite(uint32_t ordinal, uint64_t identifier) {
+        if (!reaction_particles::reaction_ordinal(ordinal) || !identifier || identifier == reaction_particles::no_binding ||
+            !file.name(ordinal).starts_with("Mnp_"))
+            throw std::invalid_argument("invalid reaction sprite request");
+        std::optional<std::array<float, 2>> origin;
+        ParticleTexture binding;
+        for (const auto& emitter : file.emitters(ordinal)) {
+            const auto& source = emitter.textures.front();
+            if (source.identifier != identifier || !file.simple_billboard(emitter)) continue;
+            const auto offset = file.origin(emitter);
+            if (origin && (*origin != offset || binding.sampling != source.sampling))
+                throw std::invalid_argument("ambiguous reaction sprite binding");
+            origin = offset;
+            binding = source;
+        }
+        if (!origin) throw std::invalid_argument("reaction sprite does not match an authored binding");
+        const auto& image = atlas(binding.name, particle_opacity_mask(file.texture(binding.name)));
+        if (binding.sampling != 0x0202 && !particle_sprite_edges(image))
+            throw std::invalid_argument("unsupported reaction sprite addressing at a visible edge");
+        return particle_surface(particle_quad(*origin), image);
+    }
+
+    Scene flower(std::span<const ParticleEmitter> emitters) {
+        if (emitters.empty()) throw std::invalid_argument("missing flower reaction emitters");
+        const auto primitive = emitters.front().primitive;
+        if (primitive == reaction_particles::no_binding ||
+            !std::ranges::all_of(emitters, [&](const auto& emitter) {
+                return emitter.primitive == primitive && emitter.textures[0].name == "flower02_petal";
+            }))
+            throw std::invalid_argument("unexpected flower primitive or material");
+        auto mesh = file.primitive(primitive);
+        if (!std::ranges::all_of(mesh.positions, [](const auto& point) { return point[2] == 0; }))
+            throw std::invalid_argument("expected a planar flower primitive");
+        for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+            const auto& a = mesh.positions[mesh.indices[i]];
+            const auto& b = mesh.positions[mesh.indices[i + 1]];
+            const auto& c = mesh.positions[mesh.indices[i + 2]];
+            if ((double(b[0]) - a[0]) * (double(c[1]) - a[1]) < (double(b[1]) - a[1]) * (double(c[0]) - a[0]))
+                std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
+        }
+        return particle_surface(std::move(mesh), atlas("flower02_petal"));
+    }
+
+    Scene ripple(std::span<const ParticleEmitter> emitters, uint32_t material) {
+        constexpr std::array<std::string_view, 2> masks{"glow03", "ring05"};
+        if (emitters.size() != 6 || material >= masks.size())
+            throw std::invalid_argument("unexpected ripple emitter layout");
+        for (size_t i = 0; i < emitters.size(); ++i) {
+            const auto& map = emitters[i].textures;
+            const auto expected = i < 4 ? std::array<std::string_view, 3>{"noiz02", masks[i % 2], {}} :
+                                          std::array<std::string_view, 3>{"circle07", {}, {}};
+            for (size_t j = 0; j < map.size(); ++j)
+                if (map[j].name != expected[j]) throw std::invalid_argument("unexpected ripple texture binding");
+        }
+        return particle_surface(particle_quad(), atlas(masks[material], true));
+    }
+
+    Scene surprise(std::span<const ParticleEmitter> emitters, uint32_t cell) {
+        if (emitters.size() != 1 || emitters[0].textures[0].name != "surprisemark03" ||
+            !emitters[0].textures[1].name.empty() || !emitters[0].textures[2].name.empty() || cell >= 5)
+            throw std::invalid_argument("unexpected Surprise reaction atlas binding");
+        const auto& image = atlas("surprisemark03");
+        if (image.width != 512 || image.height != 341)
+            throw std::invalid_argument("unexpected Surprise reaction atlas dimensions");
+        auto mesh = particle_quad();
+        for (auto& uv : mesh.texcoords) {
+            uv[0] = (static_cast<float>(cell % 3) + uv[0]) / 3;
+            uv[1] = (static_cast<float>(cell / 3) + uv[1]) / 2;
+        }
+        return particle_surface(std::move(mesh), image);
+    }
+
+    Scene shock() {
+        if (shock_lines) return *shock_lines;
+        constexpr std::array<std::string_view, 3> names{"line01", "tex_watercolor", "gradation00"};
+        constexpr std::array<uint32_t, 3> sampling{0x0202, 0x0101, 0x0101};
+        std::optional<std::array<float, 2>> origin;
+        std::array<std::array<float, 3>, 2> colors{};
+        for (const auto ordinal : {0x3eeu, 0x3efu}) {
+            const auto emitters = file.emitters(ordinal);
+            if (emitters.size() != 3 || file.name(ordinal) != (ordinal == 0x3ee ? "Mnp_ShockedL" : "Mnp_ShockedR"))
+                throw std::invalid_argument("unexpected shock emitter set");
+            for (const auto& emitter : emitters) {
+                for (size_t i = 0; i < names.size(); ++i) {
+                    if (emitter.textures[i].name != names[i] || emitter.textures[i].sampling != sampling[i])
+                        throw std::invalid_argument("unexpected layered shock particle material");
+                }
+                const auto position = file.origin(emitter);
+                const auto palette = file.palette(emitter);
+                if (origin && (*origin != position || colors != palette))
+                    throw std::invalid_argument("shock emitters have different origins or palettes");
+                origin = position;
+                colors = palette;
+            }
+        }
+        const auto mask = [&](std::string_view name) {
+            const auto& source = file.texture(name);
+            if (!particle_opacity_mask(source)) throw std::invalid_argument("expected a BC4 shock mask");
+            return decode_color(source, false);
+        };
+        shock_lines = particle_surface(particle_quad(*origin), compose_shock_particle(
+            mask(names[0]), mask(names[1]), mask(names[2]), colors[0], colors[1]));
+        return *shock_lines;
+    }
+
+    std::vector<uint8_t> data;
+    ParticleFile file;
+    std::map<std::pair<std::string_view, bool>, Texture> textures;
+    std::optional<Scene> shock_lines;
+};
+
+GameReactionArchive::GameReactionArchive(const std::filesystem::path& romfs)
+    : archive_(std::make_shared<Archive>(romfs)) {}
+
+Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
+    using namespace reaction_particles;
+    if (model == sprite_model) return archive_->sprite(item, texture);
+    const auto effect = std::ranges::find(effects, model, &Effect::name);
+    if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
+        throw std::invalid_argument("unknown live reaction effect");
+    if (model == "Mnp_ShockedL" || model == "Mnp_ShockedR") return archive_->shock();
+    const auto emitters = archive_->file.emitters(effect->ordinal);
+    if (model == "Mnp_HappyFlower") return archive_->flower(emitters);
+    if (model == "Mnp_HappyRipple") return archive_->ripple(emitters, item);
+    if (model == "Mnp_Aha") return archive_->surprise(emitters, item);
+    throw std::invalid_argument("unsupported live reaction effect");
+}
 
 GameItemResources::GameItemResources(const std::filesystem::path& romfs) {
     const auto data = read_asset_file(romfs / "Bcsv/ItemParam.bcsv", 64ull << 20);

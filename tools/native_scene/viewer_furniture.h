@@ -6,12 +6,9 @@
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
-#include "windows_catalog.h"
 
-#include <bit>
 #include <charconv>
 #include <condition_variable>
-#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -647,22 +644,20 @@ private:
                 std::cerr << "live native asset decoder " << model << ' ' << error.what() << std::endl;
             }
         }
-        if (asset.kind == asset_channel::Kind::reaction_particle) {
-            if (!reaction_archive_digest_) {
-                catalog_digest::LockedFile file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs");
-                reaction_archive_digest_ = file.sha256();
+        if (asset.kind == Kind::reaction_particle) {
+            if (!reactions_) reactions_.emplace(romfs_);
+            const auto name = Asset::name(asset.model);
+            auto scene = reactions_->decode(name, asset.item_id, asset.body_digest);
+            std::ostringstream trace;
+            if (name == reaction_particles::sprite_model) {
+                trace << "live reaction sprite decoded effect=" << std::hex << asset.item_id
+                      << " texture=" << asset.body_digest;
+            } else {
+                trace << "live reaction particle decoded " << name << " material=" << asset.item_id;
             }
-            if (Asset::name(asset.model) == reaction_particles::sprite_model) {
-                const auto cached = sprite_snapshot(asset);
-                if (fs::is_regular_file(cached)) {
-                    auto scene = load_snapshot(cached);
-                    std::ostringstream trace;
-                    trace << "live reaction sprite disk hit effect=" << std::hex << asset.item_id
-                          << " texture=" << asset.body_digest << '\n';
-                    std::cout << trace.str() << std::flush;
-                    return scene;
-                }
-            }
+            trace << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return scene;
         }
         fs::create_directories(cache_);
         const auto result = cache_ / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -701,8 +696,6 @@ private:
                 throw std::runtime_error("could not pass the live design to the decoder");
             path(L"--design", cleanup.sources);
         }
-        if (asset.kind == asset_channel::Kind::reaction_particle)
-            command += L" --reaction-particle " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
@@ -739,23 +732,15 @@ private:
         return scene;
     }
 
-    std::filesystem::path sprite_snapshot(const asset_channel::Asset& asset) const {
-        static_assert(std::endian::native == std::endian::little);
-        constexpr char prefix[] = "ACNH reaction sprite v2"; // Includes the NUL used by the Python decoder.
-        std::array<UCHAR, sizeof(prefix) + sizeof(catalog_digest::Digest) + sizeof(asset.item_id) +
-                          sizeof(asset.body_digest)> key;
-        auto* cursor = key.data();
-        std::memcpy(cursor, prefix, sizeof(prefix));
-        cursor += sizeof(prefix);
-        cursor = std::ranges::copy(*reaction_archive_digest_, cursor).out;
-        std::memcpy(cursor, &asset.item_id, sizeof(asset.item_id));
-        std::memcpy(cursor + sizeof(asset.item_id), &asset.body_digest, sizeof(asset.body_digest));
-        catalog_digest::Sha256 digest;
-        digest.update(key);
-        return cache_ / (catalog_digest::digest_hex(digest.finish()) + ".nxs");
-    }
-
     void decode(std::stop_token stop) {
+        std::error_code error;
+        if (!stop.stop_requested() && std::filesystem::is_regular_file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs", error)) {
+            try {
+                reactions_.emplace(romfs_);
+            } catch (const std::exception& problem) {
+                std::cerr << "live reaction archive " << problem.what() << std::endl;
+            }
+        }
         while (!stop.stop_requested()) {
             Result result;
             {
@@ -796,7 +781,7 @@ private:
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;
     size_t archive_bytes_{};
-    std::optional<catalog_digest::Digest> reaction_archive_digest_;
+    std::optional<GameReactionArchive> reactions_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;

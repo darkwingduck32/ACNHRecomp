@@ -2781,10 +2781,14 @@ private:
         const bool blend = mode == "translucent" && alpha_faces(material) == BlendFaces::front;
         if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
         const bool authored_front = render_string(material, "gsys_render_state_display_face") == "front";
-        const bool bulletin_bird = use == SectionUse::field && bulletin_bird_model(file_.name(file_.u64(model + 8)));
+        const auto model_name = file_.name(file_.u64(model + 8));
+        const bool bulletin_bird = use == SectionUse::field && bulletin_bird_model(model_name);
+        const bool christmas_ribbon = use == SectionUse::field && model_name == "EvtobjChristmasGarland" &&
+                                      material_name == "mEvtobjChristmasKazari";
         const bool enclosure = use == SectionUse::aquarium || use == SectionUse::insect_cage;
-        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" && (bulletin_bird || enclosure ||
-            (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
+        const bool front_only = authored_front && (mode == "mask" ||
+            (mode == "opaque" && (bulletin_bird || enclosure || christmas_ribbon ||
+             (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{texture_count} * 8);

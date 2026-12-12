@@ -435,6 +435,7 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
         std::string_view name;
         std::array<size_t, 4> bone_vertices;
         bool cutout;
+        bool front_only{};
     };
     constexpr Shape readiness[]{
         {"Ball10_1__mLeaf", {}, true},
@@ -445,7 +446,7 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
         {"Ball1__mBody", {0, 2078, 0, 0}, false},
         {"EvtobjChristmasDecorations_Ball10_1__mLeaf", {0, 897, 0, 0}, true},
         {"EvtobjChristmasDecorations_Leaf3_1__mLeaf", {0, 80, 0, 0}, true},
-        {"LineL__mEvtobjChristmasKazari", {0, 521, 0, 0}, false},
+        {"LineL__mEvtobjChristmasKazari", {0, 521, 0, 0}, false, true},
         {"nukiL__mEvtobjChristmasGarland", {0, 20, 12, 8}, true},
     };
     constexpr Shape door[]{{"DoorL__mDoor", {0, 618, 618, 0}, false}};
@@ -477,8 +478,10 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
             }
             if (bone_vertices != shape.bone_vertices)
                 throw std::runtime_error("Resident Services geometry uses different placement bones for " + std::string(shape.name));
-            const auto cutoff = shape.cutout ? std::optional{0.5f} : std::nullopt;
-            if (!mesh.rigid_wave || mesh.alpha_blend || mesh.alpha_cutoff != cutoff)
+            const auto cutoff = shape.cutout ? std::optional{0.5f} :
+                                shape.front_only ? std::optional{0.f} : std::nullopt;
+            if (!mesh.rigid_wave || mesh.alpha_blend || mesh.alpha_cutoff != cutoff ||
+                mesh.front_faces_only != shape.front_only)
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
                                          std::string(shape.name));
         };

@@ -104,10 +104,12 @@ inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled()) return;
-    if (reaction_particles_enabled() && path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
-        for (const auto& effect : native_scene::reaction_particles::effects)
-            for (uint32_t material = 0; material < effect.material_count; ++material)
-                reaction_reference(effect.name, material);
+    if (path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
+        reaction_reference(native_scene::chimney_smoke::name, 0);
+        if (reaction_particles_enabled())
+            for (const auto& effect : native_scene::reaction_particles::effects)
+                for (uint32_t material = 0; material < effect.material_count; ++material)
+                    reaction_reference(effect.name, material);
         return;
     }
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;

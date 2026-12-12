@@ -159,6 +159,7 @@ struct SoftDepthMaterial {
     std::optional<float> fresnel_alpha_bias;
     bool square_depth_fade{};
     bool fireplace{};
+    bool chimney_smoke{};
     bool near_surface{};
     bool multiply_tint{};
 };

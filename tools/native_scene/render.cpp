@@ -586,17 +586,18 @@ constexpr uint32_t surface_frame_slots = 1;
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
 constexpr uint32_t light_offset = 112;
 
+constexpr float outdoor_light_exposure = 0.1f;
+
 LightConstants light_constants(const std::optional<OutdoorLighting>& lighting) {
     if (!lighting) return {};
     if (!valid_outdoor_lighting(*lighting)) throw std::invalid_argument("invalid outdoor lighting");
     // The game supplies HDR light intensities. Use a fixed exposure so the
     // player's adaptation does not cancel the day-to-night change.
-    constexpr float exposure = 0.1f;
     const auto pack = [](const auto& color, float intensity) {
         uint32_t packed = 0;
         for (size_t i = 0; i < 3; ++i) {
             // Square-root encoding preserves precision for low night-time intensities.
-            const float scaled = std::sqrt(std::min(color[i] * intensity * exposure, 4.0f)) * (1023.0f / 2.0f);
+            const float scaled = std::sqrt(std::min(color[i] * intensity * outdoor_light_exposure, 4.0f)) * (1023.0f / 2.0f);
             packed |= uint32_t(std::round(scaled)) << (10 * i);
         }
         return packed;
@@ -2364,6 +2365,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
             } else if (active_soft_depth->fireplace) {
                 parameters.color_mode = 6u;
+            } else if (active_soft_depth->chimney_smoke) {
+                parameters.color_mode = 9u;
+                parameters.effect_control = 1.f / (outdoor_light_exposure * std::numbers::pi_v<float>);
             } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
@@ -2975,6 +2979,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (!mesh.soft_depth->unlit_pigment || mesh.joint_count || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade ||
                                  mesh.soft_depth->fade_start != 0.f || mesh.soft_depth->fireplace)) ||
+                               (mesh.soft_depth->chimney_smoke &&
+                                (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
+                                 mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
+                                 mesh.soft_depth->fresnel_alpha_bias)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||

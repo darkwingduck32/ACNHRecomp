@@ -49,6 +49,8 @@ struct ParticlePlacement {
     float origin_y{}, uv_roll{};
     std::optional<Vector> billboard_rotation;
     float view_offset{};
+    float distance_limit{};
+    Address emitter_source{};
 };
 
 inline std::mutex capture_lock;
@@ -591,17 +593,106 @@ inline const Emitter* emitter_binding(const Effect& effect, Address emitter, siz
     return nullptr;
 }
 
-inline void publish(uint64_t frame, std::span<const ParticlePlacement> particles) {
-    if (particles.empty()) return;
+inline void publish(uint64_t frame, std::span<const ParticlePlacement> particles, Address emitter_source = 0) {
+    if (particles.empty() && !emitter_source) return;
     std::lock_guard guard(capture_lock);
     if (observed_frame != UINT64_MAX && frame < observed_frame) return;
     if (observed_frame != frame) {
         observed_frame = frame;
         observed_count = 0;
     }
+    if (emitter_source) {
+        // The effect set can evaluate twice while the exterior is being revealed.
+        const auto end = observed.begin() + observed_count;
+        const auto kept = std::remove_if(observed.begin(), end, [emitter_source](const auto& particle) {
+            return particle.emitter_source == emitter_source;
+        });
+        observed_count = static_cast<size_t>(kept - observed.begin());
+    }
     const auto copied = std::min(particles.size(), observed.size() - observed_count);
     std::copy_n(particles.begin(), copied, observed.begin() + observed_count);
     observed_count += copied;
+}
+
+inline void observe_chimney(Address emitter, uint64_t frame) {
+    using namespace native_scene::chimney_smoke;
+    if (!emitter) return;
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    if (!resource || nx::ld<uint32_t>(resource + 0x954) != program || count > emitter_limit ||
+        nx::ld<uint64_t>(resource + 0xa40) != texture_ids[0] ||
+        nx::ld<uint64_t>(resource + 0xa60) != texture_ids[1] ||
+        nx::ld<uint64_t>(resource + 0xa80) != texture_ids[2]) return;
+    if (!count) {
+        publish(frame, {}, emitter);
+        return;
+    }
+    static const auto mesh = native_furniture_source::reaction_reference(name, 0);
+    if (!mesh) return;
+
+    const auto index = nx::ld<uint32_t>(emitter + 0x30);
+    if (index >= 3) return;
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * index);
+    std::array<Attribute, 7> dynamic{};
+    std::array<Attribute, emitter_limit> positions, velocities, scales, seeds, rotations;
+    BillboardCurve growth{};
+    if (!read(dynamic.data(), buffer, sizeof dynamic) ||
+        !read_attributes(emitter, 0x1d0, std::span(positions).first(count)) ||
+        !read_attributes(emitter, 0x1d8, std::span(velocities).first(count)) ||
+        !read_attributes(emitter, 0x1e8, std::span(scales).first(count)) ||
+        !read_attributes(emitter, 0x1f0, std::span(seeds).first(count)) ||
+        !read_attributes(emitter, 0x1f8, std::span(rotations).first(count)) ||
+        !read_billboard_curve(resource + 0x600, growth, nx::ld<uint32_t>(resource + 0x70))) return;
+    const auto& time = dynamic[2];
+    const auto& emitter_scale = dynamic[3];
+    const float acceleration = nx::ld<float>(resource + 0xbc);
+    const float drag = nx::ld<float>(resource + 0xc0);
+    const auto pulse_amounts = nx::ld<Attribute>(resource + 0xe0);
+    const auto pulse_offsets = nx::ld<Attribute>(resource + 0xf0);
+    if (!std::isfinite(time[0]) || !(emitter_scale[0] >= 0.f && emitter_scale[0] <= 1.f) ||
+        !(emitter_scale[1] > 0.f && emitter_scale[1] < 10.f && emitter_scale[2] > 0.f && emitter_scale[2] < 10.f) ||
+        !(acceleration >= 0.f && acceleration < .01f && drag > .5f && drag < 1.f) ||
+        !(pulse_amounts[0] >= 0.f && pulse_amounts[0] <= 1.f && pulse_amounts[1] >= 0.f && pulse_amounts[1] <= 1.f) ||
+        !(pulse_amounts[2] >= 1.f && pulse_amounts[2] <= 4096.f &&
+          pulse_amounts[3] >= 1.f && pulse_amounts[3] <= 4096.f) ||
+        !std::isfinite(pulse_offsets[2]) || !std::isfinite(pulse_offsets[3])) return;
+
+    const auto finite = [](float value) { return std::isfinite(value) && std::abs(value) < 100000.f; };
+    const float steady_velocity = acceleration / (1.f - drag);
+    const float log_drag = std::log(drag);
+    std::array<ParticlePlacement, emitter_limit> particles{};
+    size_t accepted = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const float age = time[0] - velocities[i][3];
+        const float lifetime = std::trunc(positions[i][3]);
+        if (!(age >= 0.f && age < lifetime && lifetime <= 4096.f)) continue;
+        if (!std::ranges::all_of(scales[i], finite) || !std::ranges::all_of(rotations[i], finite) ||
+            !std::ranges::all_of(seeds[i], [](float seed) { return seed >= 0.f && seed <= 1.f; })) continue;
+        const float progress = age / lifetime;
+        const auto size = growth.evaluate(progress);
+        // Integrate the original upward force from the live birth tick. The GPU position stream stops advancing
+        // in the native producer, including particles already active when the exterior is revealed.
+        const float velocity_time = -std::expm1(age * log_drag) / (1.f - drag);
+        const float rise = steady_velocity * age + (initial_upward_velocity - steady_velocity) * velocity_time;
+        const auto pulse = [&](size_t axis) {
+            const float phase = (age + pulse_offsets[2 + axis]) * (2.f * std::numbers::pi_v<float>) /
+                                pulse_amounts[2 + axis];
+            return 1.f - pulse_amounts[axis] * (.5f * std::cos(phase) + .5f);
+        };
+        ParticlePlacement particle{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()),
+            .rgba = {progress, age, seeds[i][0], emitter_scale[0]},
+            .billboard_scale = {size[0] * scales[i][0] * emitter_scale[1] * pulse(0) * .5f,
+                                size[1] * scales[i][1] * emitter_scale[2] * pulse(1) * .5f, scales[i][2]},
+            .billboard_rotation = Vector{rotations[i][0], rotations[i][1], rotations[i][2]},
+            .distance_limit = distance_limit, .emitter_source = emitter};
+        for (size_t row = 0; row < 3; ++row) {
+            const auto& basis = dynamic[4 + row];
+            particle.model[4 * row + 3] = std::fma(rise, basis[1], basis[3]);
+        }
+        if (std::ranges::all_of(particle.model, finite) && std::ranges::all_of(particle.billboard_scale, finite))
+            particles[accepted++] = particle;
+    }
+    publish(frame, std::span(particles).first(accepted), emitter);
 }
 
 inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
@@ -644,6 +735,10 @@ inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (ordinal == native_scene::chimney_smoke::ordinal) {
+        observe_chimney(nx::ld<Address>(set + 0x160), nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     if (ordinal == 373) {
         if (const auto flame = sample_fireplace(nx::ld<Address>(set + 0x160)))
             publish(nx::g_frame.load(std::memory_order_relaxed), {&*flame, 1});
@@ -695,6 +790,18 @@ inline float dot(Vector a, Vector b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+inline std::optional<Vector> perspective_eye(std::span<const float, 16> camera) {
+    const Vector right{camera[0], camera[1], camera[2]}, up{camera[4], camera[5], camera[6]},
+                 depth{camera[12], camera[13], camera[14]};
+    const auto u = cross(up, depth), v = cross(depth, right), w = cross(right, up);
+    const float determinant = dot(right, u);
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1e-6f) return {};
+    Vector eye{};
+    for (size_t i = 0; i < eye.size(); ++i)
+        eye[i] = -(u[i] * camera[3] + v[i] * camera[7] + w[i] * camera[15]) / determinant;
+    return eye;
+}
+
 inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation) {
     const auto [x, y, z] = rotation;
     const float sx = std::sin(x), cx = std::cos(x), sy = std::sin(y), cy = std::cos(y);
@@ -719,6 +826,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
     std::array<size_t, 3> ripple_counts{};
     std::array<uint32_t, effects.size()> material_masks{};
     const ParticlePlacement* first_flower{};
+    std::optional<Vector> eye;
     for (size_t i = 0; i < count; ++i) {
         const auto& particle = observed[i];
         auto& instance = instances.emplace_back();
@@ -728,10 +836,23 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         if (particle.billboard_rotation) {
             const auto axes = rotated_billboard_axes(*particle.billboard_rotation);
             const auto normal = cross(axes[0], axes[1]);
+            float perspective_scale = 1.f;
+            if (particle.distance_limit > 0.f) {
+                if (!eye) eye = perspective_eye(camera);
+                if (eye) {
+                    const float distance = std::hypot((*eye)[0] - particle.model[3], (*eye)[1] - particle.model[7],
+                                                      (*eye)[2] - particle.model[11]);
+                    perspective_scale = std::min(distance / particle.distance_limit, 1.f);
+                }
+                if (trace && !(frame % 15))
+                    std::fprintf(stderr, "live chimney smoke frame=%llu age=%.3f scale=%.3f/%.3f distance=%.3f center=%.3f/%.3f/%.3f\n",
+                                 static_cast<unsigned long long>(frame), particle.rgba[1], particle.billboard_scale[0],
+                                 particle.billboard_scale[1], perspective_scale, particle.model[3], particle.model[7], particle.model[11]);
+            }
             for (size_t row = 0; row < 3; ++row) {
                 const Vector view{right[row], up[row], facing[row]};
-                instance.model[4 * row] = dot(axes[0], view) * particle.billboard_scale[0];
-                instance.model[4 * row + 1] = dot(axes[1], view) * particle.billboard_scale[1];
+                instance.model[4 * row] = dot(axes[0], view) * particle.billboard_scale[0] * perspective_scale;
+                instance.model[4 * row + 1] = dot(axes[1], view) * particle.billboard_scale[1] * perspective_scale;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
                 instance.model[4 * row + 3] += dot(normal, view) * particle.view_offset;
             }

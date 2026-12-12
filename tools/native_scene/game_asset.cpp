@@ -589,6 +589,21 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
+    void validate_chimney_smoke(const ParticleEmitter& emitter) const {
+        using namespace chimney_smoke;
+        const auto data = emitter.section.data;
+        if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != program ||
+            file_.f32(data + 0x5f4) != depth_fade || file_.f32(data + 0x740) != distance_limit ||
+            particle_values<4>(file_, data + 0x100) != std::array{.2f, .2f, 0.f, 0.f} ||
+            particle_values<4>(file_, data + 0x2e0) != std::array{.3f, .3f, 0.f, 0.f})
+            throw std::invalid_argument("unexpected authored chimney smoke material");
+        for (size_t i = 0; i < textures.size(); ++i) {
+            const auto& binding = emitter.textures[i];
+            if (binding.name != textures[i] || binding.identifier != texture_ids[i] || binding.sampling != sampling[i])
+                throw std::invalid_argument("unexpected authored chimney smoke texture binding");
+        }
+    }
+
     float fireplace_fade(const ParticleEmitter& emitter) const {
         const auto data = emitter.section.data;
         if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != 0x36e ||
@@ -3214,6 +3229,34 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (model == chimney_smoke::name && !item && !texture) {
+        using namespace chimney_smoke;
+        const auto& file = archive_->file;
+        const auto emitters = file.emitters(ordinal);
+        if (file.name(ordinal) != name || emitters.size() != 1)
+            throw std::invalid_argument("missing authored chimney smoke emitter");
+        file.validate_chimney_smoke(emitters.front());
+        if (!particle_opacity_mask(file.texture(textures[0])) || !particle_gray_alpha(file.texture(textures[1])))
+            throw std::invalid_argument("unexpected authored chimney smoke texture format");
+        Texture atlas{2 * texture_stride, texture_stride,
+                      std::vector<uint8_t>(size_t(2) * texture_stride * texture_stride * 4), false, true};
+        for (size_t cell = 0; cell < 2; ++cell) {
+            const auto& layer = archive_->atlas(textures[cell]);
+            if (layer.width != texture_side || layer.height != texture_side)
+                throw std::invalid_argument("unexpected authored chimney smoke texture size");
+            for (unsigned y = 0; y < texture_stride; ++y) for (unsigned x = 0; x < texture_stride; ++x) {
+                const auto from_x = std::clamp(x, 1u, texture_side) - 1;
+                const auto from_y = std::clamp(y, 1u, texture_side) - 1;
+                const auto from = (size_t(from_y) * texture_side + from_x) * 4;
+                const auto to = (size_t(y) * atlas.width + cell * texture_stride + x) * 4;
+                std::copy_n(layer.rgba.begin() + from, 4, atlas.rgba.begin() + to);
+            }
+        }
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = depth_fade, .alpha_reference = 0.f, .chimney_smoke = true};
+        mesh.rigid_wave = true;
+        return particle_surface(std::move(mesh), std::move(atlas));
+    }
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

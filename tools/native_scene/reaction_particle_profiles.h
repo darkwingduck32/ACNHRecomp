@@ -1,5 +1,7 @@
 #pragma once
 
+#include "house_capture/chimney_smoke.h"
+
 #include <array>
 #include <cstdint>
 #include <numbers>
@@ -279,6 +281,7 @@ inline constexpr uint32_t max_materials = [] {
 static_assert(max_materials <= 32);
 
 inline constexpr uint32_t materials(std::string_view name) {
+    if (name == chimney_smoke::name) return 1;
     for (const auto& effect : effects)
         if (effect.name == name) return effect.material_count;
     return 0;

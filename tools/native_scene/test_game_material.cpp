@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "game_material.h"
 #include "game_world.h"
+#include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "room_environment.h"
 #include "television_program.h"
@@ -11,6 +12,22 @@
 #include <stdexcept>
 
 namespace {
+
+void check_chimney_smoke(const std::filesystem::path& romfs) {
+    using namespace native_scene::chimney_smoke;
+    native_scene::GameReactionArchive effects(romfs);
+    const auto smoke = effects.decode(name, 0, 0);
+    if (smoke.meshes.size() != 1 || smoke.textures.size() != 1) throw std::runtime_error("Missing chimney smoke surface");
+    const auto& mesh = smoke.meshes.front();
+    const auto& atlas = smoke.textures.front();
+    if (!mesh.alpha_blend || mesh.alpha_cutoff || !mesh.rigid_wave || !mesh.soft_depth ||
+        !mesh.soft_depth->chimney_smoke || mesh.soft_depth->fade_range != depth_fade ||
+        atlas.width != 2 * texture_stride || atlas.height != texture_stride || atlas.srgb)
+        throw std::runtime_error("Chimney smoke lost its authored textures or depth fade");
+    const auto a = [&](unsigned x, unsigned y) { return atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3]; };
+    if (a(texture_stride + texture_side / 2, texture_side / 2) <= a(texture_stride + 1, 1))
+        throw std::runtime_error("Chimney smoke lost its authored silhouette");
+}
 
 void check_reaction_list_atlas(const std::filesystem::path& romfs) {
     using namespace native_scene::reaction_list_atlas;
@@ -1152,6 +1169,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2) {
         try {
+            check_chimney_smoke(argv[1]);
             check_reaction_list_atlas(argv[1]);
             check_resident_preload(argv[1]);
             check_signed_resident_faces(argv[1]);

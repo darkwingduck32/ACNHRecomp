@@ -18,6 +18,37 @@ layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
 
+vec2 chimney_rotate(vec2 p, float angle) {
+    float c = cos(angle), s = sin(angle);
+    return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+}
+
+vec4 chimney_smoke_surface() {
+    vec2 extent = vec2(textureSize(albedo, 0));
+    float progress = instance_color.x;
+    float age = instance_color.y;
+    float seed = instance_color.z;
+    vec2 centered = uv - 0.5;
+    vec2 noise_uv = centered * 0.3 + vec2(0.5 + seed * 0.3, 0.5 - age * 0.001);
+    noise_uv = 1.0 - abs(mod(noise_uv, 2.0) - 1.0);
+    float noise = texture(albedo, (vec2(1.0) + noise_uv * 128.0) / extent).r;
+    float phase = age * 0.034906585 + seed * 6.2831855;
+    vec2 smoke_uv = chimney_rotate(centered, -phase) + 0.5;
+    vec2 warped_uv = smoke_uv + vec2((2.0 * noise - 1.0) * 0.2);
+    vec4 source = texture(albedo, (vec2(131.0, 1.0) + clamp(smoke_uv, 0.0, 1.0) * 128.0) / extent);
+    float warped = texture(albedo, (vec2(131.0, 1.0) + clamp(warped_uv, 0.0, 1.0) * 128.0) / extent).a;
+    float fade_out = progress <= 0.77 ? 0.4206349 * clamp((progress - 0.62) / 0.15, 0.0, 1.0) :
+                     mix(0.4206349, 0.7936508, (progress - 0.77) / 0.23);
+    float gain = progress <= 0.12 ? progress / 0.12 :
+                 progress <= 0.77 ? mix(1.0, 1.8, (progress - 0.12) / 0.65) :
+                 progress <= 0.88 ? mix(1.8, 2.0, (progress - 0.77) / 0.11) :
+                                    mix(2.0, 3.0, (progress - 0.88) / 0.12);
+    float opacity = clamp((warped * source.a - fade_out) * gain, 0.0, 1.0) * instance_color.w;
+    float pigment = mix(0.2936508, 1.0, clamp((progress - 0.07) / 0.09, 0.0, 1.0));
+    vec3 rgb = mix(vec3(0.333333, 0.27861, 0.1455), vec3(pigment), source.r);
+    return vec4(rgb, opacity);
+}
+
 vec4 fireplace_silhouette(vec2 position, vec2 extent) {
     return texture(albedo, (vec2(1.0) + fract(position) * 128.0) / extent);
 }
@@ -86,6 +117,25 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 9u) {
+        vec4 smoke = chimney_smoke_surface();
+        vec3 right = normalize(dFdx(light_position));
+        vec3 up = normalize(-dFdy(light_position));
+        vec3 normal = normalize(cross(right, up) + right * (uv.x - 0.5) + up * (0.5 - uv.y));
+        float alpha = smoke.a * intersection_fade();
+        if (alpha <= material.alpha_reference) discard;
+        if (material.lights.w != 0u) {
+            vec3 sun = unpack_light_color(material.lights.x);
+            vec3 direction = unpack_light_vector(material.lights.w) - 1.0;
+            // This effect uses HDR sunlight and a diffuse floor on the rounded billboard.
+            float incidence = max(dot(normal, direction), 0.2);
+            vec3 indirect = mix(unpack_light_color(material.lights.z), unpack_light_color(material.lights.y),
+                                0.5 + 0.5 * normal.y);
+            smoke.rgb *= indirect + sun * (incidence * material.effect_control);
+        }
+        color = vec4(linear_to_display(smoke.rgb), alpha);
+        return;
+    }
     if (material.color_mode == 6u) {
         vec4 flame = fireplace_surface();
         float flicker = 1.0 - 0.05 * (1.0 + cos(instance_color.w * 6.2831855));

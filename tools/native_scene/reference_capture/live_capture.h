@@ -5,6 +5,12 @@
 #include "native_drum_capture.h"
 #include "outdoor_lighting.h"
 
+#if __has_include("native_sky_source.h")
+#include "native_sky_source.h"
+#else
+#include "../sky_capture/native_sky_source.h"
+#endif
+
 #if defined(NX_COMPILED_LIVE_TERRAIN_CATALOG) && __has_include("live_field_map_catalog.h")
 #define NX_COMPILED_NATIVE_LIVE_FIELD_MAP
 #include "field_grid.h"
@@ -250,12 +256,13 @@ struct Channel {
                     std::vector<NativeSceneLiveSprite>& sprites,
                     std::vector<float>& foliage_v, [[maybe_unused]] std::string_view digest,
                     [[maybe_unused]] const std::optional<NativeSceneLiveGrassEdge>& grass_edge,
-                    [[maybe_unused]] const std::optional<native_scene::OutdoorLighting>& lighting = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::OutdoorLighting>& lighting = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::SkyScatterParameters>& sky = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
                                                          std::move(palette_offsets), std::move(bones), grass, 0,
-                                                         std::move(sprites), std::move(foliage_v), grass_edge, lighting}, digest);
+                                                         std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
         const auto count = static_cast<uint32_t>(instances.size());
@@ -1332,12 +1339,18 @@ struct FramePublication {
         digest = native_player_live::actor_catalog_sha256;
 #endif
         std::optional<native_scene::OutdoorLighting> lighting;
+        std::optional<native_scene::SkyScatterParameters> sky;
 #ifdef NX_COMPILED_NATIVE_PRESENT
-        if (native_presentation::external_scene_requested())
+        if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
+            const auto services = pointer_at(pointer_at(module_base, 0x4ab2200), 0);
+            const auto scene = pointer_at(pointer_at(services, 0x50), 0x88);
+            if (const auto input = native_sky_source::read(scene, read_metadata))
+                sky = input->scatter;
+        }
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
-                                              palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting);
+                                              palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

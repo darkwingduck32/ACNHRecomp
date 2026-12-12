@@ -2,6 +2,7 @@
 
 #include "live_render.h"
 #include "outdoor_lighting.h"
+#include "sky_parameters.h"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +33,7 @@ struct TypedSceneFrame {
     std::vector<float> foliage_v;
     std::optional<NativeSceneLiveGrassEdge> grass_edge;
     std::optional<OutdoorLighting> lighting;
+    std::optional<SkyScatterParameters> sky;
 };
 
 struct FrameStreamInfo {
@@ -46,11 +48,11 @@ static_assert(std::endian::native == std::endian::little && sizeof(float) == 4);
 static_assert(sizeof(NativeSceneLiveInstance) == 68 && sizeof(NativeSceneLiveDrum) == 32 &&
               sizeof(NativeSceneLiveBone) == 48 && sizeof(NativeSceneLiveGrass) == 68 &&
               sizeof(NativeSceneLiveSprite) == 52 && sizeof(NativeSceneLiveGrassEdge) == 20 &&
-              sizeof(OutdoorLighting) == 68);
+              sizeof(OutdoorLighting) == 68 && sizeof(SkyScatterParameters) == 32);
 
 inline constexpr std::array<char, 4> magic{'N', 'X', 'F', '1'};
 inline constexpr uint32_t has_drum = 1, has_grass = 2, has_palette_offsets = 4, has_foliage = 8, has_grass_edge = 16;
-inline constexpr uint32_t has_lighting = 32;
+inline constexpr uint32_t has_lighting = 32, has_sky = 64;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -118,12 +120,13 @@ public:
             (bones && frame.palette_offsets.empty()) ||
             (!frame.palette_offsets.empty() && frame.palette_offsets.size() != instances) ||
             (!frame.foliage_v.empty() && frame.foliage_v.size() != instances) || (frame.grass_edge && !frame.grass) ||
-            (frame.lighting && !valid_outdoor_lighting(*frame.lighting)))
+            (frame.lighting && !valid_outdoor_lighting(*frame.lighting)) ||
+            (frame.sky && !valid_sky_scatter(*frame.sky)))
             throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
         const uint32_t flags = (frame.deformation ? has_drum : 0) | (frame.grass ? has_grass : 0) |
                                (frame.palette_offsets.empty() ? 0 : has_palette_offsets) |
                                (frame.foliage_v.empty() ? 0 : has_foliage) | (frame.grass_edge ? has_grass_edge : 0) |
-                               (frame.lighting ? has_lighting : 0);
+                               (frame.lighting ? has_lighting : 0) | (frame.sky ? has_sky : 0);
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
@@ -134,6 +137,7 @@ public:
         if (frame.grass) put(sink_, *frame.grass);
         if (frame.grass_edge) put(sink_, *frame.grass_edge);
         if (frame.lighting) put(sink_, *frame.lighting);
+        if (frame.sky) put(sink_, *frame.sky);
         put_many(sink_, std::span(frame.instances));
         put_many(sink_, std::span(frame.palette_offsets));
         put_many(sink_, std::span(frame.bone_palette));
@@ -182,7 +186,7 @@ public:
         const auto bones = take<uint32_t>(source_);
         const auto overlays = take<uint32_t>(source_);
         if (frame.id != info_.first + position_ ||
-            (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting)) ||
+            (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky)) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -195,6 +199,9 @@ public:
         frame.lighting = flags & has_lighting ? std::optional{take<OutdoorLighting>(source_)} : std::nullopt;
         if (frame.lighting && !valid_outdoor_lighting(*frame.lighting))
             throw std::invalid_argument("invalid outdoor lighting in typed frame");
+        frame.sky = flags & has_sky ? std::optional{take<SkyScatterParameters>(source_)} : std::nullopt;
+        if (frame.sky && !valid_sky_scatter(*frame.sky))
+            throw std::invalid_argument("invalid sky scattering in typed frame");
         take_many(source_, frame.instances, instances);
         take_many(source_, frame.palette_offsets, flags & has_palette_offsets ? instances : 0);
         take_many(source_, frame.bone_palette, bones);

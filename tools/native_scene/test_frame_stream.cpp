@@ -1,13 +1,36 @@
 #include "frame_stream.h"
+#include "sky_capture/native_sky_source.h"
 
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
 namespace {
 using namespace native_scene;
 constexpr std::string_view digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+void check_sky_source() {
+    constexpr uint64_t scene = 0x1000;
+    std::array<float, 15> fields{10, .0105603021f, 0, 0, -.492986143f};
+    fields[12] = -.0240002219f;
+    fields[13] = -.26224798f;
+    fields[14] = .96470201f;
+    const auto read = [&](void* out, uint64_t address, size_t size) {
+        if (address != scene + 0x2e8 || size != sizeof(fields)) return false;
+        std::memcpy(out, fields.data(), size);
+        return true;
+    };
+    const auto captured = native_sky_source::read(scene, read);
+    if (!captured || captured->scatter.atmosphere != std::array{fields[0], fields[1], fields[2], fields[3]} ||
+        captured->scatter.sun_direction != std::array{fields[12], fields[13], fields[14], 0.f} ||
+        captured->lookup_tilt != fields[4] || native_sky_source::read(scene + 1, read))
+        throw std::runtime_error("live outdoor state did not decode to the stock sky inputs");
+    fields[14] = 0;
+    if (native_sky_source::read(scene, read))
+        throw std::runtime_error("an incomplete outdoor sun direction was accepted");
+}
 
 template<class Test> void require_rejection(Test&& test) {
     try {
@@ -36,6 +59,8 @@ void check_stream() {
     frame.grass_edge = NativeSceneLiveGrassEdge{6, {10, 20, 30}, .25f};
     frame.lighting = OutdoorLighting{{1, .8f, .6f, 1}, {.3f, .4f, .5f, 1}, {.1f, .2f, .3f, 1},
                                      {0, -1, 0}, .8f, .5f};
+    const SkyScatterParameters sky{{10, .0298527f, .102947f, 0}, {0, -1, 0, 0}};
+    frame.sky = sky;
     frame.sprites = {{{5}, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, .5}}};
     frame.foliage_v = {1.2f};
     writer.append(frame);
@@ -53,6 +78,9 @@ void check_stream() {
     frame.lighting->direction = {0, 0, 0};
     require_rejection([&] { writer.append(frame); });
     frame.lighting.reset();
+    frame.sky->sun_direction[0] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
+    frame.sky.reset();
     writer.append(frame);
     writer.finish();
 
@@ -68,10 +96,10 @@ void check_stream() {
         decoded.foliage_v.at(0) != 1.2f || !decoded.grass_edge || decoded.grass_edge->texture != 6 ||
         decoded.grass_edge->eye[2] != 30 || decoded.grass_edge->ratio != .25f || !decoded.lighting ||
         decoded.lighting->direct_intensity != .8f || decoded.lighting->ground_color[1] != .2f ||
-        decoded.lighting->direction[1] != -1 || decoded.instances.capacity() != capacity)
+        decoded.lighting->direction[1] != -1 || decoded.sky != sky || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
-        decoded.grass_edge || decoded.lighting || !decoded.palette_offsets.empty() ||
+        decoded.grass_edge || decoded.lighting || decoded.sky || !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))
         throw std::runtime_error("second frame or end of stream was incorrect");
@@ -96,6 +124,7 @@ void check_stream() {
 
 int main() {
     try {
+        check_sky_source();
         check_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

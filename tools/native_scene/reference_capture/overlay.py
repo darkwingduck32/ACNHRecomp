@@ -166,6 +166,10 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
         shutil.copyfile(HERE / 'native_drum_capture.h', output / 'native_drum_capture.h')
         shutil.copyfile(HERE.parent / 'live_probe/live_render.h', output / 'live_render.h')
         shutil.copyfile(HERE.parent / 'outdoor_lighting.h', output / 'outdoor_lighting.h')
+        for name, target in (('sky_parameters.h', 'sky_parameters.h'),
+                             ('native_sky_source.h', 'sky_capture/native_sky_source.h')):
+            header = (HERE.parent / target).as_posix()
+            (output / name).write_text(f'#include "{header}"\n', encoding='ascii')
     if live_terrain_romfs is not None:
         from .live_assets import cpp_catalog, terrain_catalog
         catalog = terrain_catalog(live_terrain_romfs, river_bed=live_river_bed, field_grass=live_field_grass,

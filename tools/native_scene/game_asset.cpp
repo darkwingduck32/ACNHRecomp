@@ -1182,12 +1182,12 @@ public:
         std::string_view material_name;
     };
 
-    SurfaceSection material_surface(uint64_t model, std::span<const std::string_view> names,
-                                    bool only_shape = false) const {
+    std::vector<SurfaceSection> material_surfaces(uint64_t model, std::span<const std::string_view> names,
+                                                  bool only_shape = false) const {
         const auto count = file_.u16(model + 106);
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
-        std::optional<SurfaceSection> result;
+        std::vector<SurfaceSection> result;
         if (only_shape && count != 1) throw std::invalid_argument("expected one authored surface shape");
         for (uint64_t i = 0; i < count; ++i) {
             const auto shape = shapes + i * 96;
@@ -1195,12 +1195,19 @@ public:
             if (!file_.is(shape, "FSHP") || !material) throw std::invalid_argument("invalid authored surface shape");
             const auto name = file_.name(file_.u64(*material + 8));
             if (std::ranges::find(names, name) == names.end()) continue;
-            if (result || file_.u8(shape + 91) != 1)
+            if (file_.u8(shape + 91) != 1)
                 throw std::invalid_argument("expected one authored mesh for the surface");
-            result = SurfaceSection{shape, *material, name};
+            result.push_back({shape, *material, name});
         }
-        if (!result) throw std::invalid_argument("missing authored surface material");
-        return *result;
+        if (result.empty()) throw std::invalid_argument("missing authored surface material");
+        return result;
+    }
+
+    SurfaceSection material_surface(uint64_t model, std::span<const std::string_view> names,
+                                    bool only_shape = false) const {
+        const auto matches = material_surfaces(model, names, only_shape);
+        if (matches.size() != 1) throw std::invalid_argument("expected one authored mesh for the surface");
+        return matches.front();
     }
 
     std::vector<std::string_view> surface_textures(const SurfaceSection& surface) const {
@@ -1230,14 +1237,29 @@ public:
         return result;
     }
 
-    Mesh rigid_house_shell(uint64_t model, const SurfaceSection& surface) const {
+    bool house_root_attached(uint64_t model, uint64_t shape, size_t vertices) const {
         const auto source = file_.u64(model + 24);
         file_.bytes(source, 64);
-        const auto root_skeleton = skeleton(model, file_.u16(source + 56));
-        if (!root_skeleton || file_.name(file_.u64(file_.u64(source + 16))) != "Root" ||
-            file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90))
+        const auto bones = file_.u16(source + 56);
+        if (!skeleton(model, bones) || file_.name(file_.u64(file_.u64(source + 16))) != "Root" ||
+            file_.u16(shape + 84)) return false;
+        const auto influences = file_.u8(shape + 90);
+        if (!influences) return true;
+        if (influences != 1) return false;
+        // Some walls use the root skin matrix alongside animated fixtures in the same archive.
+        const auto bindings = matrix_bindings(source, bones);
+        const auto weights = vertex_influences(file_.u64(shape + 16), influences, bindings.size());
+        return weights.size() == vertices && std::ranges::all_of(weights, [&](const auto& vertex) {
+            const auto& bind = bindings[vertex.joints[0]];
+            return bind.bone == 0 && bind.inverse == identity_bind;
+        });
+    }
+
+    Mesh rigid_house_shell(uint64_t model, const SurfaceSection& surface) const {
+        auto mesh = geometry(surface.shape, true);
+        if (!house_root_attached(model, surface.shape, mesh.positions.size()))
             throw std::invalid_argument("expected a rigid house surface on the identity root");
-        return geometry(surface.shape, true);
+        return mesh;
     }
 
     std::optional<Mesh> house_entrance(uint64_t model) const {
@@ -1267,12 +1289,8 @@ public:
                 return shader_option(assignment, option.first) == option.second;
             })) return std::nullopt;
 
-        const auto skeleton_record = file_.u64(model + 24);
-        file_.bytes(skeleton_record, 64);
-        if (!skeleton(model, file_.u16(skeleton_record + 56)) ||
-            file_.u16(panel->shape + 84) || file_.u8(panel->shape + 90))
-            return std::nullopt;
         auto mesh = geometry(panel->shape, false);
+        if (!house_root_attached(model, panel->shape, mesh.positions.size())) return std::nullopt;
         const auto stream = vertex_stream(file_.u64(panel->shape + 16), "_c0");
         if (stream.format != VertexFormat::unorm8x4 || stream.count != mesh.positions.size())
             return std::nullopt;
@@ -2582,14 +2600,20 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
     const std::array<std::string_view, 1> shell{wall ? "mWallA" : "mRoofA"};
     const ModelFile file(model_member(archive_->members));
     const auto record = file.model_record(model);
-    const auto surface = file.material_surface(record, door ? std::span<const std::string_view>(doors) : shell);
-    const auto albedo = std::string(surface.material_name) + "_Alb";
-    const auto refs = file.surface_textures(surface);
-    if (std::ranges::find(refs, albedo) == refs.end()) throw std::invalid_argument("missing authored house albedo reference");
+    const auto surfaces = door ? std::vector{file.material_surface(record, doors)} :
+        file.material_surfaces(record, shell);
+    const auto albedo = std::string(surfaces.front().material_name) + "_Alb";
     auto color = texture(albedo);
     if (!color) throw std::invalid_argument("missing authored house albedo texture");
-    auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
-    auto scene = textured_surface(std::move(mesh), std::move(*color));
+    Scene scene;
+    scene.textures.push_back(std::move(*color));
+    for (const auto& surface : surfaces) {
+        const auto refs = file.surface_textures(surface);
+        if (std::ranges::find(refs, albedo) == refs.end()) throw std::invalid_argument("missing authored house albedo reference");
+        auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
+        mesh.texture = 0;
+        scene.meshes.push_back(std::move(mesh));
+    }
     if (wall) {
         if (auto entrance = file.house_entrance(record)) {
             entrance->texture = static_cast<uint32_t>(scene.textures.size());

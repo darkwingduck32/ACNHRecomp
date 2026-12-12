@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -72,10 +73,16 @@ inline Owner current(U actor, U type, U base) {
     return {actor, component, body, assembly, handle};
 }
 
+inline std::optional<uint32_t> house_key(const Owner& owner) {
+    uint32_t key{};
+    if (!owner.actor || !read_metadata(&key, owner.actor + 0x280, sizeof(key)) || key == UINT32_MAX) return {};
+    return key;
+}
+
 inline bool primary(const Owner& owner, U base) {
-    uint32_t key = 0, first = 0;
-    return owner.actor && read_metadata(&key, owner.actor + 0x280, sizeof(key)) &&
-           read_metadata(&first, base + 0x5536e10, sizeof(first)) && key != UINT32_MAX && key == first;
+    const auto key = house_key(owner);
+    uint32_t first{};
+    return key && read_metadata(&first, base + 0x5536e10, sizeof(first)) && *key == first;
 }
 
 struct LeafName {
@@ -165,10 +172,20 @@ struct Door {
     bool operator==(const Door&) const = default;
 };
 
+inline constexpr size_t max_houses = 18;  // Eight player homes and ten villager homes.
+
+struct HouseShell {
+    uint32_t key{};
+    Shell wall{}, roof{};
+    bool conflict{};
+    std::optional<std::array<float, 3>> door_socket;
+};
+
 struct Frame {
     U id = UINT64_MAX;
     Shell wall{}, roof{};
     Door door{};
+    std::vector<HouseShell> observed_shells;
     std::vector<Door> observed_doors;
     bool shell_conflict = false, door_conflict = false;
 };
@@ -186,8 +203,9 @@ inline Frame* slot_for(U id) {
 }
 
 inline void observe_shell(U id, const Owner& owner, U base, U matrix, bool roof) {
-    if (!owner.actor || !primary(owner, base)) return;
     const bool streamed = stream_house();
+    const auto key = house_key(owner);
+    if (!key || (!streamed && !primary(owner, base))) return;
     const auto match = streamed ? (roof ? "HouseRoof" : "HouseWall") : (roof ? roof_name : wall_name);
     const auto leaf = named_leaf(owner.assembly, match, streamed);
     if (!leaf || !matrix) return;
@@ -199,6 +217,17 @@ inline void observe_shell(U id, const Owner& owner, U base, U matrix, bool roof)
     std::lock_guard guard(lock);
     auto* slot = slot_for(id);
     if (!slot) return;
+    if (streamed) {
+        auto shell = std::ranges::find(slot->observed_shells, *key, &HouseShell::key);
+        if (shell == slot->observed_shells.end()) {
+            if (slot->observed_shells.size() >= max_houses) return;
+            shell = slot->observed_shells.insert(shell, HouseShell{*key});
+        }
+        auto& previous = roof ? shell->roof : shell->wall;
+        if (!previous.owner.actor) previous = observation;
+        else shell->conflict |= previous != observation;
+        return;
+    }
     auto& previous = roof ? slot->roof : slot->wall;
     if (!previous.owner.actor) previous = observation;
     else slot->shell_conflict |= previous != observation;
@@ -271,7 +300,7 @@ inline void observe_door(U model) {
     auto* slot = slot_for(id);
     if (!slot) return;
     if (streamed) {
-        if (slot->observed_doors.size() < 16 &&
+        if (slot->observed_doors.size() < max_houses &&
             std::ranges::find(slot->observed_doors, observation) == slot->observed_doors.end())
             slot->observed_doors.push_back(observation);
         return;
@@ -280,11 +309,10 @@ inline void observe_door(U model) {
     else slot->door_conflict |= slot->door != observation;
 }
 
-inline bool valid_shell(const Shell& shell, bool roof, U base) {
-    const bool streamed = stream_house();
+inline bool valid_shell(const Shell& shell, bool roof, U base, bool streamed) {
     const auto match = streamed ? (roof ? "HouseRoof" : "HouseWall") : (roof ? roof_name : wall_name);
     return shell.owner.actor && current(shell.owner.actor, roof ? roof_type : wall_type, base) == shell.owner &&
-           primary(shell.owner, base) && named_leaf(shell.owner.assembly, match, streamed) == shell.leaf;
+           (streamed || primary(shell.owner, base)) && named_leaf(shell.owner.assembly, match, streamed) == shell.leaf;
 }
 
 enum class PublishedHouse { none, shell, closed, articulated, streamed };
@@ -333,12 +361,70 @@ inline std::optional<float> read_window_emission(U model) {
     return {};
 }
 
-inline PublishedHouse append_streamed_house(const Frame& frame, U base,
-                                             std::vector<NativeSceneLiveInstance>& instances,
-                                             std::vector<uint32_t>& palette_offsets,
-                                             std::optional<float>& window_emission) {
-    if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4 ||
-        !rigid_basis(frame.wall.world) || !matches(frame.wall.world, frame.roof.world)) return PublishedHouse::none;
+inline std::optional<std::array<float, 3>> read_door_socket(const Shell& wall) {
+    const U resource = load<U>(wall.leaf, 0xd8);
+    const U skeleton = load<U>(resource, 24);
+    const U bones = load<U>(skeleton, 16);
+    const auto count = load<uint16_t>(skeleton, 56);
+    if (load<uint32_t>(skeleton) != 0x4c4b5346u || !bones || !count || count > 64) return {};  // FSKL.
+    const auto root = read_name(load<U>(bones));
+    if (!root || root->view() != "Root" || load<uint16_t>(bones, 42) != UINT16_MAX ||
+        load<std::array<float, 3>>(bones, 56) != std::array{1.f, 1.f, 1.f} ||
+        load<std::array<float, 4>>(bones, 68) != std::array{0.f, 0.f, 0.f, 1.f} ||
+        load<std::array<float, 3>>(bones, 84) != std::array{0.f, 0.f, 0.f}) return {};
+
+    std::optional<std::array<float, 3>> result;
+    for (uint16_t i = 1; i < count; ++i) {
+        const U bone = bones + 96 * i;
+        const auto name = read_name(load<U>(bone));
+        if (!name || name->view() != "DoorModel0") continue;
+        std::array<float, 3> offset{};
+        if (result || load<uint16_t>(bone, 40) != i || load<uint16_t>(bone, 42) != 0 ||
+            !read_metadata(offset.data(), bone + 84, sizeof(offset)) ||
+            !std::ranges::all_of(offset, [](float value) { return std::isfinite(value); })) return {};
+        std::array<float, 3> position{};
+        for (size_t row = 0; row < 3; ++row) {
+            const auto m = wall.world.data() + 4 * row;
+            position[row] = m[0] * offset[0] + m[1] * offset[1] + m[2] * offset[2] + m[3];
+        }
+        result = position;
+    }
+    return result;
+}
+
+inline bool door_at_house(const Door& door, const HouseShell& house) {
+    const auto& root = door.bones[0];
+    if (house.door_socket) {
+        const auto& socket = *house.door_socket;
+        return std::abs(root[3] - socket[0]) <= 8 * tolerance &&
+               std::abs(root[7] - socket[1]) <= 8 * tolerance &&
+               std::abs(root[11] - socket[2]) <= 8 * tolerance;
+    }
+    const auto& wall = house.wall;
+    return std::hypot(root[3] - wall.world[3], root[11] - wall.world[11]) <= 10 &&
+           std::abs(root[7] - wall.world[7]) <= 6;
+}
+
+inline PublishedHouse append_streamed_houses(Frame& frame, U base,
+                                              std::vector<NativeSceneLiveInstance>& instances,
+                                              std::vector<uint32_t>& palette_offsets,
+                                              std::optional<float>& window_emission) {
+    const auto first = instances.size();
+    auto& shells = frame.observed_shells;
+    std::erase_if(shells, [&](const HouseShell& house) {
+        return house.conflict || !valid_shell(house.wall, false, base, true) ||
+               !valid_shell(house.roof, true, base, true) ||
+               house_key(house.wall.owner) != house.key || house_key(house.roof.owner) != house.key ||
+               !rigid_basis(house.wall.world) || !matches(house.wall.world, house.roof.world);
+    });
+    std::ranges::sort(shells, {}, &HouseShell::key);
+    for (auto& house : shells) house.door_socket = read_door_socket(house.wall);
+    std::erase_if(frame.observed_doors, [&](const Door& door) {
+        return current(door.owner.actor, door_type, base) != door.owner ||
+               named_leaf(door.owner.assembly, "HouseDoor", true) != door.leaf ||
+               load<U>(door.leaf, 0x110) != door.skeleton ||
+               std::ranges::count_if(shells, [&](const HouseShell& house) { return door_at_house(door, house); }) != 1;
+    });
     const auto add = [&](U leaf, uint32_t attachment, uint32_t bones, const Affine& transform) {
         const auto name = leaf_name(leaf);
         const auto mesh = name ? native_furniture_source::house_reference(name->view(), attachment, bones) : std::nullopt;
@@ -348,33 +434,31 @@ inline PublishedHouse append_streamed_house(const Frame& frame, U base,
         instances.push_back(instance);
         palette_offsets.push_back(UINT32_MAX);
     };
-    add(frame.wall.leaf, 0, 1, frame.wall.world);
-    add(frame.roof.leaf, 0, 1, frame.roof.world);
-    const Door* nearby = nullptr;
-    for (const auto& door : frame.observed_doors) {
-        const auto& root = door.bones[0];
-        const auto& wall = frame.wall.world;
-        if (std::hypot(root[3] - wall[3], root[11] - wall[11]) > 10 ||
-            std::abs(root[7] - wall[7]) > 6 || current(door.owner.actor, door_type, base) != door.owner ||
-            named_leaf(door.owner.assembly, "HouseDoor", true) != door.leaf) continue;
-        if (nearby) return PublishedHouse::streamed;
-        nearby = &door;
-    }
-    if (nearby) {
-        window_emission = read_window_emission(nearby->leaf);
+    for (const auto& house : shells) {
+        if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4) break;
+        add(house.wall.leaf, 0, 1, house.wall.world);
+        add(house.roof.leaf, 0, 1, house.roof.world);
+        // Door actors have their own keys. The evaluated door root follows the wall's authored socket.
+        const auto matches_house = [&](const Door& door) { return door_at_house(door, house); };
+        const auto nearby = std::ranges::find_if(frame.observed_doors, matches_house);
+        if (nearby == frame.observed_doors.end() ||
+            std::find_if(std::next(nearby), frame.observed_doors.end(), matches_house) != frame.observed_doors.end())
+            continue;
+        const bool player = primary(house.wall.owner, base);
+        if (player) window_emission = read_window_emission(nearby->leaf);
         for (uint32_t bone = 1; bone < nearby->bone_count; ++bone)
             if (rigid_basis(nearby->bones[bone])) {
                 add(nearby->leaf, bone, nearby->bone_count, nearby->bones[bone]);
                 static const bool trace = std::getenv("NX_NATIVE_SCENE_HOUSE_STREAM_TRACE") != nullptr;
                 if (trace) {
                     const auto& matrix = nearby->bones[bone];
-                    std::fprintf(stderr, "live house attachment %llu %u %.6f %.6f %.6f %.6f\n",
+                    std::fprintf(stderr, "live house attachment %llu %u %.6f %.6f %.6f %.6f key=%u socket=%u\n",
                                  static_cast<unsigned long long>(frame.id), bone, matrix[0], matrix[2],
-                                 matrix[3], matrix[11]);
+                                 matrix[3], matrix[11], house.key, unsigned(house.door_socket.has_value()));
                 }
             }
     }
-    return PublishedHouse::streamed;
+    return instances.size() != first ? PublishedHouse::streamed : PublishedHouse::none;
 }
 #endif
 
@@ -390,11 +474,12 @@ inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
         std::lock_guard guard(lock);
         frame = frames[id % frames.size()];
     }
-    if (frame.id != id || frame.shell_conflict || !valid_shell(frame.wall, false, base) ||
-        !valid_shell(frame.roof, true, base)) return PublishedHouse::none;
+    if (frame.id != id) return PublishedHouse::none;
 #ifdef NX_LIVE_HOUSE_ASSETS
-    if (stream_house()) return append_streamed_house(frame, base, instances, palette_offsets, window_emission);
+    if (stream_house()) return append_streamed_houses(frame, base, instances, palette_offsets, window_emission);
 #endif
+    if (frame.shell_conflict || !valid_shell(frame.wall, false, base, false) ||
+        !valid_shell(frame.roof, true, base, false)) return PublishedHouse::none;
     const auto& m = frame.wall.world;
     const Affine saved_basis{1, 0, 0, wall_x, 0, 1, 0, m[7], 0, 0, 1, wall_z};
     if (!matches(m, saved_basis) || !matches(m, frame.roof.world)) return PublishedHouse::none;

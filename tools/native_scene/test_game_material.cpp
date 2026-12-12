@@ -434,6 +434,49 @@ void check_house_entrance(const std::filesystem::path& romfs) {
             throw std::runtime_error("The entrance lost its perspective-interpolated vertex red");
 }
 
+void check_stucco_house_wall(const std::filesystem::path& romfs) {
+    constexpr std::string_view model = "HouseWallNAStuccoA";
+    const native_scene::GameAssetArchive wall(romfs, model);
+    const auto exterior = wall.house_exterior(model, 1, 0);
+    if (exterior.meshes.size() != 3 || exterior.textures.size() != 2 ||
+        exterior.textures[0].width != 1024 || exterior.textures[0].height != 1024)
+        throw std::runtime_error("The stucco wall lost its authored wall material");
+
+    struct Section { std::string_view shape; std::size_t triangles; };
+    constexpr Section sections[]{{"DoorFrame__mWallA", 891}, {"Wall_1__mWallA", 318}};
+    for (std::size_t i = 0; i < std::size(sections); ++i) {
+        const auto& section = sections[i];
+        const auto authored = wall.mesh(model, section.shape, true);
+        const auto& mesh = exterior.meshes[i];
+        if (mesh.indices.size() != section.triangles * 3 || mesh.indices != authored.indices ||
+            mesh.positions != authored.positions || mesh.texcoords != authored.texcoords ||
+            mesh.texture != 0 || mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count)
+            throw std::runtime_error("The stucco wall lost its opaque authored geometry for " + std::string(section.shape));
+    }
+    const auto& entrance = exterior.meshes.back();
+    if (!entrance.soft_depth || !entrance.soft_depth->house_entrance || !entrance.alpha_blend ||
+        entrance.indices != wall.mesh(model, "Door_Dark__mSoftMesh", false).indices || entrance.joint_count)
+        throw std::runtime_error("The stucco wall lost its authored entrance section");
+}
+
+void check_tiled_house_roof(const std::filesystem::path& romfs) {
+    constexpr std::string_view model = "HouseRoofNATileC";
+    const native_scene::GameAssetArchive roof(romfs, model);
+    const auto exterior = roof.house_exterior(model, 1, 0);
+    constexpr std::array<std::string_view, 2> shapes{"ChimneyBase__mRoofA", "RoofTop__mRoofA"};
+    constexpr std::array<std::size_t, 2> triangles{1841, 366};
+    if (exterior.meshes.size() != shapes.size() || exterior.textures.size() != 1)
+        throw std::runtime_error("The tiled roof lost its authored roof material");
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+        const auto authored = roof.mesh(model, shapes[i], true);
+        const auto& mesh = exterior.meshes[i];
+        if (mesh.indices.size() != triangles[i] * 3 || mesh.indices != authored.indices ||
+            mesh.positions != authored.positions || mesh.texcoords != authored.texcoords || mesh.texture != 0 ||
+            mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count)
+            throw std::runtime_error("The tiled roof lost its opaque authored geometry for " + std::string(shapes[i]));
+    }
+}
+
 void check_house_window(const std::filesystem::path& romfs) {
     constexpr std::string_view model = "HouseDoorWindowAR";
     const native_scene::GameAssetArchive door(romfs, model);
@@ -573,6 +616,8 @@ int main(int argc, char** argv) {
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
             check_house_entrance(argv[1]);
+            check_stucco_house_wall(argv[1]);
+            check_tiled_house_roof(argv[1]);
             check_house_window(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

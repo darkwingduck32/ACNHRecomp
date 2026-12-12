@@ -20,6 +20,12 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
 enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 0x40 };
 enum class BillboardAlpha { multiply, subtract };
 
+struct TumblingSpark {
+    float view_origin, uv_scale;
+    uint32_t palette_colors{};
+    bool random_tile{}, red_opacity{};
+};
+
 struct AuthoredBillboard {
     uint32_t program, cells, columns, rows, width, height, scale_keys, alpha_keys;
     BillboardPattern pattern{BillboardPattern::clamped};
@@ -36,6 +42,7 @@ struct AuthoredBillboard {
     bool random_roll{};
     bool mirror_birth_yaw{};
     bool tumbling_paper{};
+    std::optional<TumblingSpark> tumbling_spark{};
 
     constexpr uint32_t material_count() const { return cells * (mirror_birth_yaw ? 2 : 1); }
 };
@@ -161,6 +168,32 @@ inline constexpr std::array effects{
              .program = 0x382, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
              .scale_keys = 4, .alpha_keys = 2, .pattern = BillboardPattern::fixed,
              .opacity_mask = true, .damped_motion = true, .tumbling_paper = true}},
+    }}},
+    Effect{"Mnp_Praise", 0x3d9, 8, 4, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xa56cf0e3, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x176, .cells = 6, .columns = 3, .rows = 2, .width = 384, .height = 256,
+             .scale_keys = 4, .alpha_keys = 3, .pattern = BillboardPattern::repeating, .color_keys = 4,
+             .opacity_mask = true, .damped_motion = true,
+             .tumbling_spark = TumblingSpark{1.7f, 1.3f, 3, true}}},
+        {.material = 6, .primitive = no_binding, .primary = 0x591cdd12, .secondary = 0xa4b2e745,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x1f3, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+             .scale_keys = 4, .alpha_keys = 3, .pattern = BillboardPattern::fixed, .color_keys = 5,
+             .opacity_mask = true, .damped_motion = true,
+             .tumbling_spark = TumblingSpark{1.7f, 1.9f, 3}}},
+        {.material = 7, .primitive = no_binding, .primary = 0xb07fef26, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x1f4, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 4, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
+             .color_keys = 3, .sampling = 0, .damped_motion = true,
+             .tumbling_spark = TumblingSpark{.view_origin = 1.7f, .uv_scale = .3f, .red_opacity = true}}},
+        {.material = 0, .primitive = no_binding, .primary = 0xa56cf0e3, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x30, .cells = 6, .columns = 3, .rows = 2, .width = 384, .height = 256,
+             .scale_keys = 4, .alpha_keys = 3, .pattern = BillboardPattern::repeating, .color_keys = 4,
+             .opacity_mask = true, .damped_motion = true,
+             .tumbling_spark = TumblingSpark{1.7f, 1.3f, 3, true}}},
     }}},
 };
 

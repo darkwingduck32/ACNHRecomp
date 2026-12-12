@@ -598,18 +598,24 @@ public:
         const auto data = emitter.section.data;
         const auto uv_offset = particle_values<4>(file_, data + 0x2c0);
         const auto uv_scale = particle_values<4>(file_, data + 0x2e0);
+        const auto& spark = profile.tumbling_spark;
         // Paper places its cutout inside the centered authored UV window.
         const auto direct_uv = profile.tumbling_paper ?
             uv_offset == std::array{0.f, .003f, 0.f, 0.f} && uv_scale == std::array{.39f, .39f, 0.f, 0.f} &&
                 particle_values<4>(file_, data + 0x2f0) == std::array{0.f, std::numbers::pi_v<float> * .5f, 0.f, 0.f} :
             uv_offset == std::array{0.f, 0.f, 0.f, 0.f} &&
-                uv_scale == std::array{profile.mirror_u ? -1.f : 1.f, 1.f, 0.f, 0.f};
+                uv_scale == std::array{spark ? spark->uv_scale : profile.mirror_u ? -1.f : 1.f,
+                                       spark ? spark->uv_scale : 1.f, 0.f, 0.f};
         if (file_.u32(data + 0x954) != profile.program ||
             particle_values<4>(file_, data + 0x2d0) != std::array{0.f, 0.f, 0.f, 0.f} || !direct_uv)
             throw std::invalid_argument("unsupported patterned billboard UV program");
         const auto grid = particle_values<2>(file_, data + 0x308);
         if (grid != std::array{float(profile.columns), float(profile.rows)})
             throw std::invalid_argument("invalid patterned billboard atlas grid");
+        if (spark && spark->random_tile) {
+            const auto delta = spark->uv_scale - 1.f;
+            return {profile.columns, profile.rows, 1.f + delta * grid[0], 1.f + delta * grid[1]};
+        }
         return {profile.columns, profile.rows, std::abs(uv_scale[0]), uv_scale[1]};
     }
 
@@ -621,6 +627,15 @@ public:
             throw std::invalid_argument("invalid soft billboard opacity data");
         return {.fade_range = range, .alpha_reference = reference, .optical_density = !unlit_pigment,
                 .unlit_pigment = unlit_pigment};
+    }
+
+    bool billboard_glow_uv(const ParticleEmitter& emitter) const {
+        const auto data = emitter.section.data;
+        return particle_values<4>(file_, data + 0x310) == std::array{0.f, 0.f, 0.f, 0.f} &&
+               particle_values<4>(file_, data + 0x320) == std::array{0.f, 0.f, 0.f, 0.f} &&
+               particle_values<4>(file_, data + 0x330) == std::array{1.f, 1.f, 0.f, 0.f} &&
+               particle_values<4>(file_, data + 0x340) == std::array{0.f, 0.f, 0.f, 0.f} &&
+               particle_values<2>(file_, data + 0x358) == std::array{1.f, 1.f};
     }
 
     std::array<std::array<float, 3>, 2> palette(const ParticleEmitter& emitter) const {
@@ -794,6 +809,30 @@ Texture particle_image(const TextureRecord& source, bool white_mask) {
         const std::array<uint8_t, 6> channels{0, 255, rgba[0], rgba[1], rgba[2], rgba[3]};
         for (size_t channel = 0; channel < mapping.size(); ++channel)
             rgba[channel] = white_mask && channel < 3 ? uint8_t{255} : channels[mapping[channel]];
+    }
+    return result;
+}
+
+Texture particle_star_glow(const Texture& star, const Texture& glow, float uv_scale) {
+    auto result = star;
+    const auto sample = [](const Texture& layer, float u, float v) {
+        const float x = std::clamp(u * layer.width - .5f, 0.f, float(layer.width - 1));
+        const float y = std::clamp(v * layer.height - .5f, 0.f, float(layer.height - 1));
+        const auto x0 = uint32_t(x), y0 = uint32_t(y);
+        const auto x1 = std::min(x0 + 1, layer.width - 1);
+        const auto y1 = std::min(y0 + 1, layer.height - 1);
+        const auto opacity = [&](uint32_t a, uint32_t b) { return float(layer.rgba[4 * (size_t(b) * layer.width + a) + 3]); };
+        return std::lerp(std::lerp(opacity(x0, y0), opacity(x1, y0), x - x0),
+                         std::lerp(opacity(x0, y1), opacity(x1, y1), x - x0), y - y0);
+    };
+    for (uint32_t y = 0; y < result.height; ++y) {
+        for (uint32_t x = 0; x < result.width; ++x) {
+            const float u = (float(x) + .5f) / result.width;
+            const float v = (float(y) + .5f) / result.height;
+            const auto core = sample(star, std::fma(u - .5f, uv_scale, .5f), std::fma(v - .5f, uv_scale, .5f));
+            // Both source masks contribute opacity in the stock fragment program.
+            result.rgba[4 * (size_t(y) * result.width + x) + 3] = uint8_t(std::lround(std::min(255.f, core + sample(glow, u, v))));
+        }
     }
     return result;
 }
@@ -2593,20 +2632,28 @@ struct GameReactionArchive::Archive {
         if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||
             material_offset >= profile.material_count())
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
-        if (profile.sampling != 0x0202 && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
+        const auto& spark = profile.tumbling_spark;
+        if (profile.sampling != 0x0202 && !spark && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
             throw std::invalid_argument("unsupported patterned billboard addressing at a visible edge");
         if (profile.uv_sway_keys && (columns != 1 || rows != 1 || !particle_sway_fits(image)))
             throw std::invalid_argument("billboard UV sway would clip visible texels");
         auto mesh = particle_quad();
         mesh.soft_depth = file.billboard_soft_depth(emitter, profile.tumbling_paper);
-        if (profile.tumbling_paper) {
-            // The thin paper has pigment on both sides as the particle turns in view space.
+        if (profile.tumbling_paper || spark) {
+            // The rotating billboard may face away during its authored tumble.
             const auto back = mesh.indices;
             for (size_t i = 0; i < back.size(); i += 3) {
                 mesh.indices.push_back(back[i]);
                 mesh.indices.push_back(back[i + 2]);
                 mesh.indices.push_back(back[i + 1]);
             }
+        }
+        if (spark && !secondary.name.empty()) {
+            const auto& glow = atlas(secondary.name, true);
+            if (columns != 1 || rows != 1 || secondary.sampling != 0x0101 || glow.width != 32 || glow.height != 32 ||
+                u_scale != v_scale || !file.billboard_glow_uv(emitter))
+                throw std::invalid_argument("unsupported authored star glow");
+            return particle_surface(std::move(mesh), particle_star_glow(image, glow, u_scale));
         }
         const auto cell = material_offset % profile.cells;
         // A half turn of this planar sprite mirrors the authored UVs without reversing the native winding.
@@ -2617,6 +2664,16 @@ struct GameReactionArchive::Archive {
             const auto v = std::fma(uv[1] - .5f, v_scale, .5f);
             uv[0] = (static_cast<float>(cell % columns) + u) / columns;
             uv[1] = (static_cast<float>(cell / columns) + v) / rows;
+        }
+        if (spark && spark->red_opacity) {
+            if (!particle_gray_alpha(file.texture(primary.name)))
+                throw std::invalid_argument("unexpected authored red-channel star mask");
+            auto mask = image;
+            for (size_t i = 0; i < mask.rgba.size(); i += 4) {
+                mask.rgba[i + 3] = mask.rgba[i];
+                std::fill_n(mask.rgba.begin() + i, 3, uint8_t{255});
+            }
+            return particle_surface(std::move(mesh), std::move(mask));
         }
         if (profile.velocity_aligned_palette) {
             if (!particle_gray_alpha(file.texture(primary.name)))

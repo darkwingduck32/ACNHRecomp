@@ -642,6 +642,20 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         cutout.width != 64 || cutout.height != 64 || cutout.srgb ||
         cutout.rgba[(32 * 64 + 32) * 4 + 3] <= cutout.rgba[3])
         throw std::runtime_error("Confetti lost its authored paper cutout, pigment, or back face");
+    for (uint32_t slot = 0; slot < 8; ++slot) {
+        const bool large_star = slot == 6;
+        const bool small_star = slot == 7;
+        const auto sparkle = reactions.decode("Mnp_Praise", slot, 0);
+        const auto& mesh = sparkle.meshes.at(0);
+        const auto& mask = sparkle.textures.at(mesh.texture.value());
+        const auto u_span = large_star ? 1.f : small_star ? .3f : 1.9f / 3.f;
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.indices.size() != 12 ||
+            mask.srgb || mask.width != (large_star ? 64 : small_star ? 128 : 384) ||
+            mask.height != (large_star ? 64 : small_star ? 128 : 256) ||
+            std::abs(mesh.texcoords[3][0] - mesh.texcoords[0][0] - u_span) > 1e-6f)
+            throw std::runtime_error("Ta-da lost its authored sparkle map, tumble faces, or depth fade");
+    }
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

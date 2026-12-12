@@ -9,7 +9,7 @@ from pathlib import Path
 from ..bfres_geometry import _Bfres, _resource_member
 from ..capture import read_capture
 from ..house_capture.live_assets import append_house_catalog, cpp_house_catalog
-from ..hud_capture.road_picker_assets import add_nook_phone, add_road_picker
+from ..hud_capture.road_picker_assets import add_nook_phone, add_reaction_wheel, add_road_picker
 from ..hud_capture.dialogue_assets import add_dialogue_catalog
 from ..model_capture import field_assets, room_assets
 from ..model_capture.stream_world_assets import world_recipes, write_world_recipes
@@ -369,8 +369,10 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         (output / 'live-dialogue-atlas.txt').unlink(missing_ok=True)
     if nook_phone:
         scene, road_metadata['nook_phone'] = add_nook_phone(scene, output)
+        scene, road_metadata['reaction_wheel'] = add_reaction_wheel(scene, output)
     else:
-        (output / 'live-nook-phone-atlas-slot.txt').unlink(missing_ok=True)
+        for name in ('nook-phone', 'reaction-wheel'):
+            (output / f'live-{name}-atlas-slot.txt').unlink(missing_ok=True)
     if expression_families:
         scene, families = append_expression_families(scene, romfs, untiler, face_metadata,
                                                       skin_metadata['skin_const_color0'])

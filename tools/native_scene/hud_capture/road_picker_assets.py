@@ -20,6 +20,14 @@ def add_nook_phone(scene, output):
     return replace(scene, textures=(*scene.textures, Texture(1, 1, b'NPH1'))), dict(texture=slot)
 
 
+def add_reaction_wheel(scene, output):
+    slot = len(scene.textures)
+    (output / 'live-reaction-wheel-atlas-slot.txt').write_text(f'{slot}\n', encoding='ascii')
+    (output / 'live_reaction_wheel_catalog.h').write_text(f'inline constexpr uint32_t atlas_texture = {slot};\n',
+                                                        encoding='ascii')
+    return replace(scene, textures=(*scene.textures, Texture(1, 1, b'RCW1'))), dict(texture=slot)
+
+
 def add_road_picker(scene, output, *, runtime=False):
     slot = len(scene.textures)
     manifest = output / 'live-road-picker-atlas-slot.txt'

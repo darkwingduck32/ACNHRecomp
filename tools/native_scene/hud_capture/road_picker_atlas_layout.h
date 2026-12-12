@@ -17,7 +17,8 @@ inline constexpr Cell label_cap_right{780, 662, 128, 128};
 inline constexpr Cell label_beak{780, 552, 170, 32};
 inline constexpr Cell guide_cap{780, 588, 48, 70};
 inline constexpr Cell guide_cap_right{920, 588, 48, 70};
-inline constexpr std::array<Cell, 2> guide_icons{{{832, 588, 40, 40}, {876, 588, 40, 40}}};
+inline constexpr std::array<Cell, 4> guide_icons{{{832, 588, 40, 40}, {876, 588, 40, 40},
+                                                {832, 800, 40, 40}, {876, 800, 40, 40}}};
 inline constexpr char16_t first_guide_icon = u'\ue0e0';
 inline constexpr size_t controls = 12, season_bands = 8;
 

@@ -10,6 +10,7 @@
 #include "room_environment.h"
 #include "television_program.h"
 #include "texture_srt.h"
+#include "hud_capture/reaction_atlas_layout.h"
 
 #include <zstd.h>
 
@@ -3310,6 +3311,53 @@ NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std
     out.icons.reserve(icons.size());
     for (const auto name : icons) out.icons.push_back(color(name));
     return out;
+}
+
+Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs) {
+    using namespace reaction_atlas;
+    Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+    const auto find = [](const std::vector<TextureRecord>& records, std::string_view name, Cell cell,
+                         uint32_t format, uint32_t channels) -> const TextureRecord& {
+        const auto match = std::ranges::find(records, name, &TextureRecord::name);
+        if (match == records.end() || match->file.u16(match->info + 0x18) != 1 ||
+            match->file.u32(match->info + 0x1c) != format || match->file.u32(match->info + 0x24) != cell.width ||
+            match->file.u32(match->info + 0x28) != cell.height || match->file.u32(match->info + 0x58) != channels)
+            throw std::invalid_argument("invalid authored reaction wheel texture " + std::string(name));
+        return *match;
+    };
+    const auto paint = [&](Cell cell, std::span<const uint8_t> pixels) {
+        for (size_t y = 0; y < cell.height; ++y) {
+            const auto source = pixels.subspan(y * cell.width * 4, cell.width * 4);
+            const auto offset = ((cell.y + y) * width + cell.x) * 4;
+            std::ranges::copy(source, atlas.rgba.begin() + offset);
+        }
+    };
+    const auto button = load_archive(romfs, "LRingMenuSignsBtn", "Layout");
+    std::vector<TextureRecord> button_textures;
+    scan_textures(layout_member(layout_member(button, "LRingMenuSignsBtn.arc"), "timg/__Combined.bntx"),
+                  button_textures);
+    const auto mask = [&](Cell cell, std::string_view name) {
+        const auto& record = find(button_textures, name, cell, 0x1d01, 0x02010101);
+        paint(cell, tint_opacity(decode_color(record, false), {1, 1, 1}).rgba);
+    };
+    mask(cloud, "RingMenuSignBase^s");
+    mask(empty, "RingMenuSignIconInv^s");
+    mask(bubble_dot, "ItemBalloonCircle^s");
+    for (unsigned reaction = 0; reaction < names.size(); ++reaction) {
+        const auto name = names[reaction];
+        if (name.empty()) continue;
+        const auto asset = load_archive(romfs, "Layout_ManpuIcon_" + std::string(name));
+        std::vector<TextureRecord> records;
+        scan_textures(model_member(archive_members(asset)), records);
+        const auto cell = icon(reaction);
+        const auto& record = find(records, name, cell, 0x2d06, 0x05040302);
+        auto [w, h, blocks] = untile_base_level(record, 4, 16);
+        std::vector<uint8_t> pixels(size_t(w) * h * 4);
+        if (nx::nvn::astc_decode_image(blocks.data(), w, h, 1, 4, 4, true, pixels.data()))
+            throw std::invalid_argument("invalid authored reaction icon ASTC block " + std::string(name));
+        paint(cell, pixels);
+    }
+    return atlas;
 }
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)

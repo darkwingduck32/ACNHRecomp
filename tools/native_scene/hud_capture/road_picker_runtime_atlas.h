@@ -79,6 +79,14 @@ inline Texture load_road_picker_atlas(const std::filesystem::path& romfs) {
     paint_mask(label_beak, art.label_beak, false, true);
     paint_mask(guide_cap, art.guide_cap);
     paint_mask(guide_cap_right, art.guide_cap, true);
+    // The three guide quads meet at the flat edge of the cap. Preserve coverage when
+    // the sprite sampler straddles the atlas cell boundary at those joins.
+    for (unsigned y = 0; y < guide_cap.height; ++y) {
+        const auto left = (size_t(guide_cap.y + y) * width + guide_cap.x + guide_cap.width - 1) * 4;
+        const auto right = (size_t(guide_cap_right.y + y) * width + guide_cap_right.x) * 4;
+        std::copy_n(atlas.rgba.begin() + left, 4, atlas.rgba.begin() + left + 4);
+        std::copy_n(atlas.rgba.begin() + right, 4, atlas.rgba.begin() + right - 4);
+    }
     clock_detail::LayoutFont button_font;
     button_font.open(read_button_guide_font(romfs), L"ParkExt");
     button_font.set_size(40);

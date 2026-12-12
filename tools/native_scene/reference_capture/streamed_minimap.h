@@ -61,7 +61,12 @@ inline void append_minimap_markers(const native_minimap_live::VisibleWindow& map
                                      static_cast<uint32_t>(marker.icon), {}, {0, 0, 1, 1}, {}};
         std::ranges::copy(marker.rectangle, sprite.rect);
         std::ranges::copy(marker.color, sprite.rgba);
-        sprites.push_back(sprite);
+        const float step = (marker.rectangle[2] - marker.rectangle[0]) / marker.repeats;
+        for (uint32_t i = 0; i < marker.repeats; ++i) {
+            sprite.rect[0] = marker.rectangle[0] + i * step;
+            sprite.rect[2] = i + 1 == marker.repeats ? marker.rectangle[2] : marker.rectangle[0] + (i + 1) * step;
+            sprites.push_back(sprite);
+        }
     }
 }
 #endif

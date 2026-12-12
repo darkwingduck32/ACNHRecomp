@@ -156,6 +156,24 @@ inline native_scene::minimap::Structure structure_part(std::string_view parent, 
     return empty;
 }
 
+inline void solved_sea_pattern(U frame, U pane, U draw_info) {
+    using namespace native_scene::minimap;
+    const auto flags = load<uint32_t>(pane, 0x58);
+    const uint32_t alpha = (flags >> 16) & 255;
+    if (!(flags & 1) || !alpha || (flags >> 24) != 8) return;
+    const U sea = load<U>(pane, 0x18), inner = load<U>(sea, 0x18), outer = load<U>(inner, 0x18);
+    if (!named(sea, "N_Sea_00") || !named(inner, "N_InOut_00") || !named(outer, "N_InOut_01") ||
+        !named(load<U>(outer, 0x18), "RootPane") || !(load<uint8_t>(sea, 0x58) & 1) ||
+        !(load<uint8_t>(inner, 0x58) & 1)) return;
+    const auto size = load<std::array<float, 2>>(pane, 0x50);
+    const auto repeats = sea_pattern_repeats(size);
+    if (!repeats) return;
+    const auto rectangle = picture_rectangle(load<std::array<float, 12>>(pane, 0x70), size, flags >> 24);
+    if (!rectangle) return;
+    native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
+        {Icon::sea_pattern, *rectangle, {1, 1, 1, float(alpha) / 255}, repeats}});
+}
+
 inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture) {
     using native_minimap_live::Icon;
     using native_scene::minimap::Structure;
@@ -204,18 +222,10 @@ inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture
         return;
     }
     if (!icon || (picture == "P_Player_00") != (*icon == Icon::player)) return;
-    if (position[1] != 0 || position[4] != 0 || position[0] <= 0 || position[5] <= 0) return;
-    const float width = size[0] * position[0], height = size[1] * position[5];
-    const uint32_t origin = flags >> 24;
-    // Nintendo pictures anchor at the center, edge, or corner of the local rectangle.
-    if (origin > 10 || (origin & 3) == 3) return;
-    const float dx = (origin & 3) == 1 ? 0 : (origin & 3) == 2 ? width : width / 2;
-    const float dy = (origin & 12) == 4 ? 0 : (origin & 12) == 8 ? height : height / 2;
-    const float left = 0.5f + (position[3] - dx) / 1920, right = left + width / 1920;
-    const float top = 0.5f - (position[7] + dy) / 1080, bottom = top + height / 1080;
-    if (!(0 <= left && left < right && right <= 1 && 0 <= top && top < bottom && bottom <= 1)) return;
+    const auto rectangle = native_scene::minimap::picture_rectangle(position, size, flags >> 24);
+    if (!rectangle) return;
     native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
-        {*icon, {left, top, right, bottom}, {1, 1, 1, float(alpha) / 255}}});
+        {*icon, *rectangle, {1, 1, 1, float(alpha) / 255}}});
 }
 #endif
 
@@ -227,8 +237,9 @@ inline void solved(U pane, U draw_info) {
 #ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
     if (native_minimap_live::observing(frame)) {
         const std::string_view picture(name.data(), std::find(name.begin(), name.end(), '\0') - name.begin());
-        if (picture == "P_Player_00" || picture == "P_Icon_00" || picture == "P_IconFrame_00" ||
-            picture == "P_pict_00") solved_marker(frame, pane, draw_info, picture);
+        if (native_scene::minimap::sea_pattern_pane(picture)) solved_sea_pattern(frame, pane, draw_info);
+        else if (picture == "P_Player_00" || picture == "P_Icon_00" || picture == "P_IconFrame_00" ||
+                 picture == "P_pict_00") solved_marker(frame, pane, draw_info, picture);
     }
 #endif
     uint32_t role = 0;

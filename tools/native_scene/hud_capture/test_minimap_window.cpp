@@ -24,12 +24,31 @@ void check_window(uint32_t key, float width, float capture_x) {
             std::lround(v0 * 966) == 322 * key + 1 && std::lround(v1 * 966) == 322 * key + 321,
             "the minimap window selected the wrong atlas bounds");
 }
+
+void check_sea_pattern() {
+    require(sea_pattern_pane("P_SeaPattern_00") && sea_pattern_pane("P_SeaPattern_05") &&
+            !sea_pattern_pane("P_SeaPattern_06") && !sea_pattern_pane("P_SeaPattern_000"),
+            "only the authored sea pattern panes should select the mask");
+    require(sea_pattern_repeats({128, 32}) == 4 && sea_pattern_repeats({64, 32}) == 2 &&
+            !sea_pattern_repeats({96, 32}) && !sea_pattern_repeats({128, 16}),
+            "the standard and hotel sea pattern extents should preserve the source tile size");
+
+    std::array<float, 12> solved{.6f, 0, 0, 903, 0, .6f, 0, -300, 0, 0, 1, 0};
+    const auto rectangle = picture_rectangle(solved, {64, 32}, 8);
+    require(rectangle && std::abs((*rectangle)[0] - (.5f + (903 - 19.2f) / 1920)) < 1e-6f &&
+            std::abs((*rectangle)[1] - (.5f + (300 - 19.2f) / 1080)) < 1e-6f &&
+            std::abs((*rectangle)[3] - (.5f + 300.f / 1080)) < 1e-6f,
+            "sea motifs should use the solved transform and bottom-centered anchor");
+    solved[1] = 1;
+    require(!picture_rectangle(solved, {64, 32}, 8), "a rotated picture was accepted as screen-aligned");
+}
 }
 
 int main() try {
     check_window(0, 380, 746);
     check_window(1, 405, 721);
     check_window(2, 405, 746);
+    check_sea_pattern();
     require(!window_rectangle(1, {746, -353}, {936, -358}, {380, 320}, {746, -353}),
             "a hotel selection accepted stale standard geometry");
     require(!window_rectangle(UINT32_MAX, {746, -353}, {936, -358}, {380, 320}, {746, -353}),

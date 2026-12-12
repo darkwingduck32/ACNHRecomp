@@ -4,8 +4,44 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace native_scene::minimap {
+
+enum class Icon : uint32_t {
+    player, information_tent, office, airport, museum, market, campsite, tailor, hotel, villager_house, player_house,
+    sea_pattern,
+};
+
+inline constexpr uint32_t sea_pattern_tile_size = 32;
+inline constexpr uint32_t sea_pattern_pane_count = 6;
+
+constexpr bool sea_pattern_pane(std::string_view name) {
+    constexpr std::string_view prefix = "P_SeaPattern_0";
+    return name.size() == prefix.size() + 1 && name.starts_with(prefix) && name.back() >= '0' &&
+           name.back() - '0' < sea_pattern_pane_count;
+}
+
+constexpr uint32_t sea_pattern_repeats(std::array<float, 2> extent) {
+    constexpr auto tile = sea_pattern_tile_size;
+    if (extent[1] != tile) return 0;
+    if (extent[0] == 4 * tile) return 4;
+    if (extent[0] == 2 * tile) return 2;
+    return 0;
+}
+
+inline std::optional<std::array<float, 4>> picture_rectangle(const std::array<float, 12>& matrix,
+                                                           std::array<float, 2> extent, uint32_t origin) {
+    if (matrix[1] != 0 || matrix[4] != 0 || matrix[0] <= 0 || matrix[5] <= 0 ||
+        origin > 10 || (origin & 3) == 3) return std::nullopt;
+    const float width = extent[0] * matrix[0], height = extent[1] * matrix[5];
+    const float dx = (origin & 3) == 1 ? 0 : (origin & 3) == 2 ? width : width / 2;
+    const float dy = (origin & 12) == 4 ? 0 : (origin & 12) == 8 ? height : height / 2;
+    const float left = 0.5f + (matrix[3] - dx) / 1920, right = left + width / 1920;
+    const float top = 0.5f - (matrix[7] + dy) / 1080, bottom = top + height / 1080;
+    if (!(0 <= left && left < right && right <= 1 && 0 <= top && top < bottom && bottom <= 1)) return std::nullopt;
+    return std::array{left, top, right, bottom};
+}
 
 struct WindowProfile {
     int width;

@@ -10,14 +10,12 @@
 namespace native_minimap_live {
 using native_capture::Row;
 using native_capture::U;
-
-enum class Icon : uint32_t {
-    player, information_tent, office, airport, museum, market, campsite, tailor, hotel, villager_house, player_house,
-};
+using native_scene::minimap::Icon;
 
 struct MarkerSprite {
     Icon icon;
     std::array<float, 4> rectangle, color;
+    uint32_t repeats{1};
 };
 
 struct Marker {
@@ -41,7 +39,7 @@ struct Frame {
     std::optional<Row> page;
     std::array<Row, 32> panes{};
     size_t count{};
-    std::array<Marker, 32> markers{};
+    std::array<Marker, 32 + native_scene::minimap::sea_pattern_pane_count> markers{};
     size_t marker_count{};
     std::array<CaptureDecoration, native_scene::minimap::Infrastructure{}.size()> decorations{};
     size_t decoration_count{};

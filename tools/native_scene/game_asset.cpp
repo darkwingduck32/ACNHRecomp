@@ -1,4 +1,5 @@
 #include "game_asset.h"
+#include "minimap_infrastructure.h"
 #include "field_model_names.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -2878,7 +2879,8 @@ GameLayoutPane GameLayout::pane(std::string_view name) const {
 Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
     const bool bell = kind == GameLayoutArt::bell;
     const bool bell_icon = bell && pane == "P_Icon_00";
-    const bool is_picture = kind == GameLayoutArt::picture || (bell && pane.starts_with("P_"));
+    const bool sea_pattern = kind == GameLayoutArt::sea_pattern;
+    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || (bell && pane.starts_with("P_"));
     const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
     if (is_picture) {
@@ -2916,6 +2918,13 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
     const auto name = layout_string(textures.bytes(start, textures.size() - start));
     if (kind == GameLayoutArt::frame && (name != "MiniMapBase^t" || !material.is(0, "W_Base_00LT")))
         throw std::invalid_argument("unexpected minimap frame material");
+    if (sea_pattern && (!minimap::sea_pattern_pane(pane) || name != "MapBGPattern00^s" || picture.u8(9) != 8 ||
+        !minimap::sea_pattern_repeats({picture.f32(76), picture.f32(80)}) || material.size() != 104 ||
+        material.u32(28) != 0x8015 || material.u8(46) != 5 || material.u8(47) != 4 ||
+        material.f32(48) != .5f || material.f32(52) != .3f || material.f32(56) != 0 ||
+        material.f32(60) != 1 || material.f32(64) != 1 || material.u32(68) != 0x400 ||
+        picture.u32(84) != UINT32_MAX || picture.u32(92) != UINT32_MAX))
+        throw std::invalid_argument("unsupported minimap sea pattern projection");
     if (bell) {
         constexpr std::array<std::pair<std::string_view, std::string_view>, 4> bindings{{
             {"P_Icon_00", "IconBell^w"}, {"P_IconBase_00", "PocketMenuIconBellBase^s"},
@@ -2953,6 +2962,27 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
         material.u8(39) != 0 || material.u8(43) != 255)
         throw std::invalid_argument("unsupported authored minimap color channels " + std::string(label));
     auto image = decode_color(*entry, false);
+    if (sea_pattern) {
+        constexpr auto tile = minimap::sea_pattern_tile_size;
+        if (format != 0x1d01 || image.width != tile || image.height != 22)
+            throw std::invalid_argument("invalid minimap sea pattern mask");
+
+        // The projected texture repeats horizontally. The bottom of the pane
+        // samples halfway down the mask, shifted by the authored V translation.
+        const float offset = image.height * (.5f + material.f32(52)) - tile;
+        Texture coverage{tile, tile, std::vector<uint8_t>(tile * tile * 4, 255)};
+        for (uint32_t y = 0; y < tile; ++y) {
+            const auto v = std::clamp(y + offset, 0.f, float(image.height - 1));
+            const auto row = static_cast<uint32_t>(v);
+            const auto next = std::min(row + 1, image.height - 1);
+            for (uint32_t x = 0; x < tile; ++x) {
+                const auto texel = [&](uint32_t line) { return image.rgba[(line * tile + x) * 4]; };
+                const auto alpha = static_cast<uint8_t>(std::lround(std::lerp(float(texel(row)), float(texel(next)), v - row)));
+                std::fill_n(coverage.rgba.begin() + (y * tile + x) * 4, 3, alpha);
+            }
+        }
+        return tint_opacity(coverage, {material.u8(40) / 255.f, material.u8(41) / 255.f, material.u8(42) / 255.f});
+    }
     if ((is_picture && (picture.f32(76) != image.width || picture.f32(80) != image.height)) ||
         (bell && !is_picture && (image.width != 128 || image.height != 128)) ||
         (kind == GameLayoutArt::bridge_cap && (picture.u16(92) != image.width || picture.u16(94) != image.width ||

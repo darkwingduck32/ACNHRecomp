@@ -468,13 +468,15 @@ const MinimapMarkers& GameMinimap::markers() {
     constexpr std::string_view parts[]{"LMapIconPlayerS", "LMapIconInfoTentS", "LMapIconOfficeS", "LMapIconAirportS",
         "LMapIconMuseumS", "LMapIconMarketS", "LMapIconCampS", "LMapIconTailorS", "LMapIconHotelS",
         "LMapIconNPCHouseS", "LMapIconPlayerHouseS"};
+    static_assert(std::size(parts) == static_cast<uint32_t>(minimap::Icon::sea_pattern));
     std::vector<Texture> icons;
+    for (const auto name : parts)
+        icons.push_back(GameLayout(state.romfs, name).art(name == parts[0] ? "P_Player_00" : "P_Icon_00"));
+    icons.push_back(GameLayout(state.romfs, "MapMini").art("P_SeaPattern_00", GameLayoutArt::sea_pattern));
     Extent stride{};
-    for (const auto name : parts) {
-        auto icon = GameLayout(state.romfs, name).art(name == parts[0] ? "P_Player_00" : "P_Icon_00");
+    for (const auto& icon : icons) {
         stride[0] = std::max(stride[0], int(icon.width) + 2);
         stride[1] = std::max(stride[1], int(icon.height) + 2);
-        icons.push_back(std::move(icon));
     }
     constexpr int columns = 4;
     const int width = columns * stride[0], height = (int(icons.size()) + columns - 1) / columns * stride[1];

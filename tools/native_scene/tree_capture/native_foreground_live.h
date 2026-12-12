@@ -13,7 +13,13 @@ namespace native_foreground_live {
 using native_foreground::Affine;
 using native_foreground::U;
 
-struct ObjectMesh { uint16_t item; uint32_t mesh; bool graded; std::string_view hanging_fruit{}; };
+struct ObjectMesh {
+    uint16_t item;
+    uint32_t mesh;
+    bool graded;
+    std::string_view hanging_fruit{}, planted_flower{};
+    float petal_row = -1.f;
+};
 #include "live_foreground_catalog.h"
 
 struct Frame {
@@ -40,14 +46,41 @@ inline const ObjectMesh* first_mesh(uint16_t id) {
                             [](const auto& mesh, uint16_t key) { return mesh.item < key; });
 }
 
+inline bool slot_model(U slot, std::string_view model) {
+    std::array<char, 32> name{};
+    native_capture::copy(name.data(), slot + 0x4c, name.size());
+    return std::string_view(name.data(), std::ranges::find(name, '\0') - name.begin()) == model;
+}
+
 inline bool hanging_fruit(const native_foreground::Registered& item, std::string_view model) {
     // The fruit registration copies its attachment index into the owner record and model slot.
     const auto index = nx::ld<uint8_t>(item.record + 0x6e);
-    if (index >= 3 || index != nx::ld<uint8_t>(item.slot + 0x119) || !(nx::ld<U>(item.slot + 0x108) & 0x100))
-        return false;
-    std::array<char, 32> name{};
-    native_capture::copy(name.data(), item.slot + 0x4c, name.size());
-    return std::string_view(name.data(), std::ranges::find(name, '\0') - name.begin()) == model;
+    return index < 3 && index == nx::ld<uint8_t>(item.slot + 0x119) &&
+           (nx::ld<U>(item.slot + 0x108) & 0x100) && slot_model(item.slot, model);
+}
+
+template<class Visit>
+inline void visit_flowers(const native_foreground::Pool& source, U stack, Visit visit) {
+    // The foreground owner's type 2 registrations index a second model pool.
+    const auto pool = nx::ld<U>(stack + 0x338);
+    if (!pool || pool == source.pool) return;
+    const auto used = nx::ld<uint32_t>(pool + 0x46790);
+    if (used > native_foreground::capacity) return;
+    std::bitset<native_foreground::capacity> included;
+    for (uint32_t i = 0; i < source.count; ++i) {
+        const auto record = source.owner + 0x278 + 0x78 * i;
+        if (nx::ld<uint32_t>(record + 0x60) != 2 || (nx::ld<uint16_t>(record + 0x68) & 0x48) != 0x48) continue;
+        const auto id = nx::ld<uint16_t>(record);
+        const auto mesh = first_mesh(id);
+        if (mesh == std::end(foreground_meshes) || mesh->item != id || mesh->planted_flower.empty()) continue;
+        const auto index = nx::ld<uint32_t>(record + 0x58);
+        if (index >= used || included.test(index)) continue;
+        const auto slot = pool + 0x278 + 0x120 * index;
+        if (nx::ld<uint32_t>(slot + 0xfc) == 4 || nx::ld<uint16_t>(slot) != id ||
+            nx::ld<U>(slot + 0xb0) != nx::ld<U>(record + 0x18) || !slot_model(slot, mesh->planted_flower)) continue;
+        included.set(index);
+        visit(slot, mesh);
+    }
 }
 
 inline void observe(U owner, U stack) {
@@ -70,10 +103,22 @@ inline void observe(U owner, U stack) {
     frame.objects = 0;
     frame.instances.clear();
     frame.grades.clear();
+    const auto emit = [&](const ObjectMesh* mesh, const Affine& matrix, float grade) {
+        ++frame.objects;
+        const auto item = mesh->item;
+        for (; mesh != std::end(foreground_meshes) && mesh->item == item; ++mesh) {
+            NativeSceneLiveInstance instance{mesh->mesh, {1, 1, 1, 1}, {}};
+            std::copy(matrix.begin(), matrix.end(), instance.model);
+            frame.instances.push_back(instance);
+            const auto row = mesh->petal_row >= 0.f ? mesh->petal_row : grade;
+            frame.grades.push_back(mesh->graded ? row : NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        }
+    };
     std::bitset<native_foreground::capacity> included;
     native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
         auto mesh = first_mesh(item.id);
-        if (mesh == std::end(foreground_meshes) || mesh->item != item.id || included.test(item.index)) return;
+        if (mesh == std::end(foreground_meshes) || mesh->item != item.id || !mesh->planted_flower.empty() ||
+            included.test(item.index)) return;
         Affine matrix{};
         std::array<float, 3> position{};
         native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
@@ -86,14 +131,14 @@ inline void observe(U owner, U stack) {
             return;
         }
         included.set(item.index);
-        ++frame.objects;
-        for (; mesh != std::end(foreground_meshes) && mesh->item == item.id; ++mesh) {
-            NativeSceneLiveInstance instance{mesh->mesh, {1, 1, 1, 1}, {}};
-            std::copy(matrix.begin(), matrix.end(), instance.model);
-            frame.instances.push_back(instance);
-            // A neutral authored atlas row until the item's seasonal or variant source is known.
-            frame.grades.push_back(mesh->graded ? 0.5f : NATIVE_SCENE_LIVE_NO_FOLIAGE);
-        }
+        // A neutral authored atlas row until the item's seasonal or variant source is known.
+        emit(mesh, matrix, 0.5f);
+    });
+    visit_flowers(source, stack, [&](U slot, const ObjectMesh* mesh) {
+        Affine matrix{};
+        native_capture::copy(matrix.data(), slot + 8, sizeof(matrix));
+        const auto grade = nx::ld<float>(slot + 0xe4);
+        if (native_foreground::rigid(matrix) && grade >= 0.f && grade <= 1.f) emit(mesh, matrix, grade);
     });
     frame.conflict |= native_capture::frame() != id;
 }

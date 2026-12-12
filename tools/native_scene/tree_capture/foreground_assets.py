@@ -1,4 +1,5 @@
 """Build authored rigid foreground meshes shared by every placed instance."""
+from collections import defaultdict
 from dataclasses import replace
 from struct import unpack_from
 
@@ -9,7 +10,7 @@ from ..bfres_geometry import GeometryError, _Bfres, _resource_member
 from ..snapshot import FoliageTextures, Mesh, Texture
 from ..model_capture.asset_recipe import PLACEHOLDER_TEXTURE, section_geometry
 from .canopy import _assignments, _dictionary_names, _untile_base, render_info
-from .selection import _ROOT, foreground_labels, foreground_parameters
+from .selection import _ROOT, foreground_parameters
 
 
 SUFFIX = '.Nin_NX_NVN.zs'
@@ -102,9 +103,13 @@ def foreground_material(asset, model, section, shape, material, assignment, text
 
 
 def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, stream=False, hanging_fruit=False):
-    labels = foreground_labels(romfs)
-    candidates = {name.casefold(): item_id for item_id, name in labels.items()
-                  if name.startswith(('Plt', 'Stone', 'Fence')) and (not keep_mature_oak or item_id != 60000)}
+    parameters = foreground_parameters(romfs)
+    candidates = defaultdict(list)
+    for item, (label, model, _) in parameters.items():
+        if label.startswith(('Plt', 'Stone', 'Fence')) and (not keep_mature_oak or item != 60000):
+            # Flower labels encode color and growth stage. The authored model is shared by its colors.
+            name = model if stream and label.startswith('PltFlw') and model.startswith('PltFlw') else label
+            candidates[name.casefold()].append(item)
     textures = list(scene.textures)
     meshes = list(scene.meshes)
     entries = {}
@@ -125,6 +130,7 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
         source = {entry.name: entry for entry in parse_bntx(asset.data, bntx)}
         slots = {}
         archive = path.name.removesuffix(SUFFIX)
+        flower = stream and archive.startswith('PltFlw')
 
         def add(name, *, gradient=False, mask=None):
             key = name, gradient, mask
@@ -140,11 +146,12 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
 
         for name in matching:
             model = asset.model(name)
-            item_id = candidates[name.casefold()]
-            if item_id in entries:
+            item_ids = candidates[name.casefold()]
+            if any(item_id in entries for item_id in item_ids):
                 raise GeometryError(f'multiple authored foreground models for {name!r}')
             first_mesh = len(meshes)
             graded = []
+            petal_heights = []
             omitted = []
             try:
                 for section, shape, material, assign in sections(asset, name):
@@ -163,6 +170,11 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
                         mesh = Mesh(positions, indices, uv,
                                     add(color, mask=opacity), cutoff)
                     graded.append(bool(gradient))
+                    if flower:
+                        # Petals select the item's palette. The stem shader uses calendar grading.
+                        options = _assignments(asset, asset.u64(assign + 48), asset.u64(assign + 56))
+                        petal = gradient and options.get('tev_tev3_texture_v_select') == '305'
+                        petal_heights.append(source[gradient].height if petal else 0)
                     if stream:
                         recipes[len(meshes)] = dict(archive=archive, model=name, shape=section.name, foreground=True,
                                                      color=(archive, color), opacity=(archive, opacity) if opacity else None,
@@ -172,8 +184,17 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
             except (GeometryError, ValueError) as error:
                 omitted.append(str(error))
             if graded:
-                entries[item_id] = dict(name=name, archive=path.name, first_mesh=first_mesh,
-                                        graded=graded, omitted_sections=omitted)
+                entry = dict(name=name, archive=path.name, first_mesh=first_mesh, graded=graded,
+                             omitted_sections=omitted)
+                for item_id in item_ids:
+                    if flower:
+                        palette = parameters[item_id][2]
+                        if any(height and palette >= height for height in petal_heights):
+                            raise GeometryError(f'flower palette {palette} lies outside {name!r}')
+                        rows = [(palette + 0.5) / height if height else None for height in petal_heights]
+                        entries[item_id] = dict(entry, planted_flower=True, petal_rows=rows)
+                    else:
+                        entries[item_id] = entry
             else:
                 skipped[name] = omitted or ['no supported rigid sections']
     if not entries:
@@ -282,7 +303,14 @@ def cpp_catalog(report):
     lines = ['inline constexpr ObjectMesh foreground_meshes[] = {']
     for item_id, entry in sorted(report['entries'].items()):
         for offset, graded in enumerate(entry['graded']):
-            binding = f', "{entry["hanging_fruit"]}"' if 'hanging_fruit' in entry else ''
+            if 'hanging_fruit' in entry:
+                binding = f', "{entry["hanging_fruit"]}"'
+            elif entry.get('planted_flower'):
+                binding = f', {{}}, "{entry["name"]}"'
+                if (row := entry['petal_rows'][offset]) is not None:
+                    binding += f', {row:.9f}f'
+            else:
+                binding = ''
             lines.append(f'    {{{item_id}, {entry["first_mesh"] + offset}, {str(graded).lower()}{binding}}},')
     lines.extend(('};', ''))
     if fences := report.get('fences'):

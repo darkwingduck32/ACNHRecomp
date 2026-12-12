@@ -26,6 +26,7 @@ enum class ScareLayer { aura, face_shade, face_strokes };
 
 inline constexpr uint32_t scare_aura_phases = 7, scare_stroke_phases = 8;
 inline constexpr uint32_t scare_aura_mirrors = 4, scare_aura_materials = scare_aura_phases * scare_aura_mirrors;
+inline constexpr uint32_t thought_cloud_phases = 8;
 
 inline constexpr uint32_t tear_seed_bands = 2, tear_age_bands = 3;
 inline constexpr float tear_age_step = 10.f / tear_age_bands;
@@ -60,8 +61,10 @@ struct AuthoredBillboard {
     bool repeat_texture{};
     std::optional<ScareLayer> scare{};
     float depth_offset{};
+    bool thought_cloud{};
 
     constexpr uint32_t material_count() const {
+        if (thought_cloud) return thought_cloud_phases;
         if (scare == ScareLayer::aura) return scare_aura_materials;
         if (scare == ScareLayer::face_strokes) return scare_stroke_phases;
         if (layered_smoke) return smoke_seed_bands * smoke_age_bands;
@@ -136,6 +139,23 @@ inline constexpr Effect face_shade(std::string_view name, uint32_t ordinal, floa
              .scale_keys = 1, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .color_keys = 4,
              .scare = ScareLayer::face_strokes, .depth_offset = offset}},
     }}};
+}
+
+inline constexpr Emitter thought_cloud(uint32_t material, bool mirror) {
+    return {.material = material, .primitive = no_binding, .primary = 0x3a5de411, .secondary = 0x5437a3ac,
+            .tertiary = 0x6590e1f2, .authored_billboard = AuthoredBillboard{
+                .program = 0x2ff, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+                .scale_keys = 1, .alpha_keys = 8, .pattern = BillboardPattern::fixed, .mirror_u = mirror,
+                .birth_roll = true, .color_keys = 3, .sampling = 0, .opacity_mask = true, .damped_motion = true,
+                .depth_offset = 4.f, .thought_cloud = true}};
+}
+
+inline constexpr Emitter thought_ring(uint32_t program) {
+    return {.material = thought_cloud_phases * 2, .primitive = no_binding, .primary = 0xb8b58200,
+            .secondary = no_binding, .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 32, .height = 32,
+                .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .birth_roll = true,
+                .sampling = 0, .opacity_mask = true, .damped_motion = true, .depth_offset = 4.f}};
 }
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
@@ -270,6 +290,10 @@ inline constexpr std::array effects{
     }}},
     face_shade("Mnp_Shem_Line", 0x3ec, 2.f),
     face_shade("Mnp_Shem_Line_Skk", 0x3ed, .2f),
+    Effect{"Mnp_AbsentMind", 0x3a7, thought_cloud_phases * 2 + 1, 6, {{
+        thought_cloud(0, false), thought_ring(0x30b), thought_ring(0x30b),
+        thought_cloud(thought_cloud_phases, true), thought_ring(0x30c), thought_ring(0x30c),
+    }}},
 };
 
 inline constexpr uint32_t max_materials = [] {

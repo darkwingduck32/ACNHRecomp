@@ -1081,6 +1081,30 @@ Texture particle_forehead_strokes(const ParticleFile& file, const ParticleEmitte
     return image;
 }
 
+Texture particle_thought_cloud(const ParticleFile& file, const ParticleEmitter& emitter, const Texture& outline,
+                               const Texture& watercolor, const Texture& noise, bool mirror, float progress, float base) {
+    const float noise_weight = particle_curve<1>(file, emitter, 0x540, 5, progress)[0];
+    const auto watercolor_scale = file.reaction_values<2>(emitter, 0x330);
+    const auto noise_scale = file.reaction_values<2>(emitter, 0x380);
+    auto result = outline;
+    for (uint32_t y = 0; y < outline.height; ++y) {
+        const float v = (float(y) + .5f) / outline.height - .5f;
+        for (uint32_t x = 0; x < outline.width; ++x) {
+            const float u = (float(x) + .5f) / outline.width - .5f;
+            const float a = particle_mask_sample(watercolor, .5f + u * watercolor_scale[0],
+                                                 .5f + v * watercolor_scale[1], false, 0);
+            const float b = particle_mask_sample(noise, .5f + u * noise_scale[0], .5f + v * noise_scale[1], false, 0);
+            const float weight = std::lerp(a, b, noise_weight) / 255.f;
+            const auto i = (size_t(y) * outline.width + x) * 4;
+            // The shader's optical palette transfer mixes around the neutral pigment in linear space.
+            std::fill_n(result.rgba.begin() + i, 3, uint8_t(std::lround((base - (1.f - base) * weight) * 255.f)));
+            const auto source_x = mirror ? outline.width - x - 1 : x;
+            result.rgba[i + 3] = outline.rgba[(size_t(y) * outline.width + source_x) * 4 + 3];
+        }
+    }
+    return result;
+}
+
 bool particle_sprite_edges(const Texture& texture) {
     const auto alpha = [&](size_t x, size_t y) { return texture.rgba[4 * (y * texture.width + x) + 3]; };
     for (size_t x = 0; x < texture.width; ++x)
@@ -3067,6 +3091,25 @@ struct GameReactionArchive::Archive {
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
+        if (profile.thought_cloud) {
+            file.billboard_atlas_grid(emitter, profile);
+            const auto& outline = atlas(primary.name, true);
+            const auto& watercolor = atlas(secondary.name);
+            const auto& noise = atlas(tertiary.name);
+            const auto base = file.reaction_values<4>(emitter, 0x3c0);
+            if (outline.width != profile.width || outline.height != profile.height ||
+                watercolor.width != 256 || watercolor.height != 256 || noise.width != 64 || noise.height != 64 ||
+                secondary.sampling != 0 || tertiary.sampling != 0 || material_offset >= profile.material_count() ||
+                !(base[0] > .5f && base[0] < 1.f) || base[0] != base[1] || base[0] != base[2])
+                throw std::invalid_argument("unexpected thought cloud masks or neutral pigment");
+            const auto progress = (float(material_offset) + .5f) / profile.material_count();
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            mesh.soft_depth->palette_terminal = base[0];
+            mesh.soft_depth->hdr_optical_density = true;
+            return particle_surface(std::move(mesh), particle_thought_cloud(file, emitter, outline, watercolor, noise,
+                                                                           profile.mirror_u, progress, base[0]));
+        }
         if (profile.tears) {
             const auto& noise = atlas(primary.name, true);
             const auto& circle = atlas(secondary.name, true);

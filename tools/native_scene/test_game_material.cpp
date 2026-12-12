@@ -3,6 +3,7 @@
 #include "game_world.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
+#include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "television_program.h"
 
@@ -925,6 +926,30 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             std::abs(strokes.texcoords[0][1] - .075f) > 1e-6f)
             throw std::runtime_error("Scare lost its fitted forehead shade or strokes");
     }
+    constexpr auto cloud_phases = native_scene::reaction_particles::thought_cloud_phases;
+    const auto left_cloud = reactions.decode("Mnp_AbsentMind", 0, 0);
+    const auto right_cloud = reactions.decode("Mnp_AbsentMind", cloud_phases, 0);
+    const auto changing_cloud = reactions.decode("Mnp_AbsentMind", 2, 0);
+    const auto& cloud_mesh = left_cloud.meshes.at(0);
+    const auto& cloud = left_cloud.textures.at(cloud_mesh.texture.value());
+    const auto& mirrored_cloud = right_cloud.textures.at(right_cloud.meshes.at(0).texture.value());
+    if (!cloud_mesh.alpha_blend || !cloud_mesh.soft_depth || !cloud_mesh.soft_depth->optical_density ||
+        !cloud_mesh.soft_depth->hdr_optical_density ||
+        cloud_mesh.soft_depth->fade_range != 1.f || cloud_mesh.soft_depth->palette_terminal != .95f ||
+        cloud.width != 128 || cloud.height != 128 || cloud.srgb || cloud.rgba == mirrored_cloud.rgba ||
+        cloud.rgba == changing_cloud.textures.at(changing_cloud.meshes.at(0).texture.value()).rgba)
+        throw std::runtime_error("Absent-Minded lost its original cloud layers or mirrored silhouette");
+    for (size_t y = 0; y < cloud.height; ++y)
+        for (size_t x = 0; x < cloud.width; ++x)
+            if (cloud.rgba[(y * cloud.width + x) * 4 + 3] !=
+                mirrored_cloud.rgba[(y * cloud.width + cloud.width - 1 - x) * 4 + 3])
+                throw std::runtime_error("Absent-Minded mirrored the animated watercolor with the cloud outline");
+    const auto bubble = reactions.decode("Mnp_AbsentMind", 2 * cloud_phases, 0);
+    const auto& bubble_mesh = bubble.meshes.at(0);
+    const auto& bubble_mask = bubble.textures.at(bubble_mesh.texture.value());
+    if (!bubble_mesh.alpha_blend || !bubble_mesh.soft_depth || !bubble_mesh.soft_depth->optical_density ||
+        bubble_mesh.soft_depth->fade_range != 1.f || bubble_mask.width != 32 || bubble_mask.height != 32)
+        throw std::runtime_error("Absent-Minded lost its original bubble outline or soft depth");
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

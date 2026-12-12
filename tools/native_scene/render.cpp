@@ -2372,7 +2372,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
             } else if (active_soft_depth->optical_density) {
-                parameters.color_mode = 1u;
+                parameters.color_mode = active_soft_depth->hdr_optical_density ? 12u : 1u;
                 parameters.effect_control = active_soft_depth->palette_terminal;
             } else if (active_soft_depth->unlit_pigment) {
                 parameters.color_mode = active_soft_depth->square_depth_fade ? 5u : 2u;
@@ -2960,6 +2960,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
+                               (mesh.soft_depth->hdr_optical_density &&
+                                (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
                                (mesh.soft_depth->fresnel_alpha_bias &&
                                 (!(*mesh.soft_depth->fresnel_alpha_bias >= 0.f && *mesh.soft_depth->fresnel_alpha_bias <= 1.f) ||
                                  !mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range != 0.f ||

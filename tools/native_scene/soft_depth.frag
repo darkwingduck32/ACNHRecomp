@@ -157,11 +157,24 @@ void main() {
     }
     vec3 display;
     float opacity = surface.a;
-    if (material.color_mode == 1u || material.color_mode == 7u) {
-        if (material.color_mode == 1u && material.effect_control >= 0.0)
+    if (material.color_mode == 1u || material.color_mode == 7u || material.color_mode == 12u) {
+        if (material.color_mode != 7u && material.effect_control >= 0.0)
             surface.rgb += material.effect_control * (vec3(1.0) - instance_color.rgb);
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
+        if (material.color_mode == 12u) {
+            float alpha = clamp(opacity, 0.0, 1.0) * intersection_fade();
+            if (alpha <= material.alpha_reference)
+                discard;
+            // The stock cloud fades in HDR before display conversion. Retain its
+            // fading light contribution on the viewer's display-space target.
+            vec3 contribution = clamp(linear_to_display(density * alpha), 0.0, 1.0);
+            float coverage = max(contribution.r, max(contribution.g, contribution.b));
+            if (coverage <= 0.0)
+                discard;
+            color = vec4(contribution / coverage, coverage);
+            return;
+        }
         display = linear_to_display(density);
     } else if (material.color_mode == 2u || material.color_mode == 5u || material.color_mode == 8u) {
         display = linear_to_display(surface.rgb);

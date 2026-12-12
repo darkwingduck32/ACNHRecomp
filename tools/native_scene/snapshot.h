@@ -162,6 +162,7 @@ struct SoftDepthMaterial {
     bool chimney_smoke{};
     bool near_surface{};
     bool multiply_tint{};
+    bool hdr_optical_density{};
 };
 
 struct Mesh {

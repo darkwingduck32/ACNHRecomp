@@ -580,23 +580,22 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
-    std::array<uint32_t, 2> billboard_atlas_grid(const ParticleEmitter& emitter) const {
+    std::array<uint32_t, 2> billboard_atlas_grid(const ParticleEmitter& emitter,
+                                                 const reaction_particles::AuthoredBillboard& profile) const {
         const auto data = emitter.section.data;
-        if (file_.u32(data + 0x954) != 0x33a ||
+        if (file_.u32(data + 0x954) != profile.program ||
             particle_values<4>(file_, data + 0x2c0) != std::array{0.f, 0.f, 0.f, 0.f} ||
             particle_values<4>(file_, data + 0x2d0) != std::array{0.f, 0.f, 0.f, 0.f} ||
             particle_values<4>(file_, data + 0x2e0) != std::array{1.f, 1.f, 0.f, 0.f})
             throw std::invalid_argument("unsupported patterned billboard UV program");
         const auto grid = particle_values<2>(file_, data + 0x308);
-        if (!std::ranges::all_of(grid, [](float value) { return value >= 1 && value <= 64 && value == std::trunc(value); }))
+        if (grid != std::array{float(profile.columns), float(profile.rows)})
             throw std::invalid_argument("invalid patterned billboard atlas grid");
-        return {static_cast<uint32_t>(grid[0]), static_cast<uint32_t>(grid[1])};
+        return {profile.columns, profile.rows};
     }
 
     SoftDepthMaterial billboard_soft_depth(const ParticleEmitter& emitter) const {
         const auto data = emitter.section.data;
-        if (file_.u32(data + 0x954) != 0x33a)
-            throw std::invalid_argument("unsupported soft billboard color program");
         const auto reference = particle_values<1>(file_, data + 0x5e8).front();
         const auto range = particle_values<1>(file_, data + 0x5f4).front();
         if (reference < 0 || reference > 1 || range <= 0)
@@ -2321,17 +2320,21 @@ struct GameReactionArchive::Archive {
         return particle_surface(particle_quad(), atlas(masks[material], true));
     }
 
-    Scene surprise(std::span<const ParticleEmitter> emitters, uint32_t cell) {
-        if (emitters.size() != 1 || emitters[0].textures[0].name != "surprisemark03" ||
-            !emitters[0].textures[1].name.empty() || !emitters[0].textures[2].name.empty() || cell >= 5)
-            throw std::invalid_argument("unexpected Surprise reaction atlas binding");
-        const auto& image = atlas("surprisemark03");
-        if (image.width != 512 || image.height != 341)
-            throw std::invalid_argument("unexpected Surprise reaction atlas dimensions");
-        const auto [columns, rows] = file.billboard_atlas_grid(emitters.front());
-        if (cell >= columns * rows) throw std::invalid_argument("Surprise tile is outside the authored atlas grid");
+    Scene patterned_billboard(std::span<const ParticleEmitter> emitters, const reaction_particles::Emitter& binding,
+                              const reaction_particles::AuthoredBillboard& profile, uint32_t cell) {
+        if (emitters.size() != 1 || emitters.front().primitive != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected patterned billboard emitter");
+        const auto& emitter = emitters.front();
+        const auto& [primary, secondary, tertiary] = emitter.textures;
+        if (primary.identifier != binding.primary || primary.sampling != 0x0202 ||
+            secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
+            throw std::invalid_argument("unexpected patterned billboard atlas binding");
+        const auto [columns, rows] = file.billboard_atlas_grid(emitter, profile);
+        const auto& image = atlas(primary.name);
+        if (image.width != profile.width || image.height != profile.height || cell >= columns * rows)
+            throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
         auto mesh = particle_quad();
-        mesh.soft_depth = file.billboard_soft_depth(emitters.front());
+        mesh.soft_depth = file.billboard_soft_depth(emitter);
         for (auto& uv : mesh.texcoords) {
             uv[0] = (static_cast<float>(cell % columns) + uv[0]) / columns;
             uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
@@ -2391,7 +2394,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
     const auto emitters = archive_->file.emitters(effect->ordinal);
     if (model == "Mnp_HappyFlower") return archive_->flower(emitters);
     if (model == "Mnp_HappyRipple") return archive_->ripple(emitters, item);
-    if (model == "Mnp_Aha") return archive_->surprise(emitters, item);
+    const auto& binding = effect->emitters.front();
+    if (binding.authored_billboard) return archive_->patterned_billboard(emitters, binding, *binding.authored_billboard, item);
     throw std::invalid_argument("unsupported live reaction effect");
 }
 

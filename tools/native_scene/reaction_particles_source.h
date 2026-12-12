@@ -46,12 +46,41 @@ inline bool read_attributes(Address emitter, size_t slot, std::span<Attribute> v
     return read(values.data(), nx::ld<Address>(emitter + slot), values.size_bytes());
 }
 
+struct BillboardCurve {
+    std::array<Attribute, 3> keys;
+    uint32_t count;
+
+    Attribute evaluate(float progress) const {
+        const auto active = std::span(keys).first(count);
+        const auto next = std::ranges::find_if(active, [&](const auto& key) { return progress <= key[3]; });
+        if (next == active.begin()) return active.front();
+        if (next == active.end()) return active.back();
+        const auto& previous = *(next - 1);
+        const float t = (progress - previous[3]) / ((*next)[3] - previous[3]);
+        return {std::lerp(previous[0], (*next)[0], t), std::lerp(previous[1], (*next)[1], t),
+                std::lerp(previous[2], (*next)[2], t), progress};
+    }
+};
+
+inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count) {
+    if (!count || count > curve.keys.size()) return false;
+    const auto keys = std::span(curve.keys).first(count);
+    if (!read(keys.data(), address, keys.size_bytes())) return false;
+    float previous_time = -1.f;
+    for (const auto& key : keys) {
+        if (key[3] <= previous_time || key[3] > 1.f ||
+            !std::ranges::all_of(key, [](float v) { return std::isfinite(v) && v >= 0; })) return false;
+        previous_time = key[3];
+    }
+    curve.count = count;
+    return true;
+}
+
 struct BillboardPlayback {
     std::array<uint32_t, 32> tiles;
     uint32_t size;
     float ticks_per_tile;
-    std::array<Attribute, 2> scale_keys;
-    std::array<Attribute, 2> alpha_keys;
+    BillboardCurve scale_curve, alpha_curve;
     Vector rgb;
     float brightness;
 
@@ -61,30 +90,23 @@ struct BillboardPlayback {
     }
 
     std::array<float, 2> half_scale(float progress) const {
-        const auto& [first, last] = scale_keys;
-        const float t = curve_fraction(first, last, progress);
+        const auto scale = scale_curve.evaluate(progress);
         // Stock generates unit-width quads. The native decoder's shared quads span two units.
-        return {0.5f * std::lerp(first[0], last[0], t), 0.5f * std::lerp(first[1], last[1], t)};
+        return {0.5f * scale[0], 0.5f * scale[1]};
     }
 
     float alpha(float progress) const {
-        const auto& [first, last] = alpha_keys;
-        return std::lerp(first[0], last[0], curve_fraction(first, last, progress));
-    }
-
-private:
-    static float curve_fraction(const Attribute& first, const Attribute& last, float progress) {
-        return std::clamp((progress - first[3]) / (last[3] - first[3]), 0.f, 1.f);
+        return alpha_curve.evaluate(progress)[0];
     }
 };
 
 inline std::optional<BillboardPlayback> read_billboard_playback(Address resource, const AuthoredBillboard& profile) {
-    // Mnp_Aha's v01396 program uses a zero pivot, lifetime-based curves, and a clamped tile pattern.
+    // These programs use a zero pivot, lifetime-based curves, and a clamped tile pattern.
     constexpr uint32_t pattern_modes = 0x020000f0, clamp_pattern = 0x20;
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         (nx::ld<uint32_t>(resource + 0x50) & pattern_modes) != clamp_pattern ||
-        nx::ld<uint32_t>(resource + 0x60) != 0 || nx::ld<uint32_t>(resource + 0x64) != 2 ||
-        nx::ld<uint32_t>(resource + 0x70) != 2 ||
+        nx::ld<uint32_t>(resource + 0x60) != 0 || nx::ld<uint32_t>(resource + 0x64) != profile.alpha_keys ||
+        nx::ld<uint32_t>(resource + 0x70) != profile.scale_keys ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
         nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != 0.f ||
         nx::ld<float>(resource + 0xd8) != 0.f || nx::ld<float>(resource + 0x308) != float(profile.columns) ||
@@ -100,17 +122,11 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (!read(result.tiles.data(), resource + 0x120, result.size * sizeof(result.tiles.front())) ||
         !std::ranges::all_of(std::span(result.tiles).first(result.size),
                             [&](uint32_t tile) { return tile < profile.cells; }) ||
-        !read(result.scale_keys.data(), resource + 0x600, sizeof(result.scale_keys)) ||
-        !read(result.alpha_keys.data(), resource + 0x440, sizeof(result.alpha_keys)) ||
+        !read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
+        !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys) ||
         !read(result.rgb.data(), resource + 0x3c0, sizeof(result.rgb))) return std::nullopt;
-    const auto valid_keys = [](const std::array<Attribute, 2>& keys) {
-        const auto& [first, last] = keys;
-        return first[3] < last[3] && last[3] <= 1.f && std::ranges::all_of(keys, [](const Attribute& key) {
-            return std::ranges::all_of(key, [](float v) { return std::isfinite(v) && v >= 0; });
-        });
-    };
-    if (!valid_keys(result.scale_keys) || !valid_keys(result.alpha_keys) ||
-        result.alpha_keys[0][0] > 1.f || result.alpha_keys[1][0] > 1.f ||
+    if (!std::ranges::all_of(std::span(result.alpha_curve.keys).first(result.alpha_curve.count),
+                             [](const Attribute& key) { return key[0] <= 1.f; }) ||
         !std::isfinite(result.brightness) || result.brightness < 0.f ||
         !std::ranges::all_of(result.rgb, [](float v) { return std::isfinite(v) && v >= 0.f; })) return std::nullopt;
     return result;
@@ -278,7 +294,8 @@ inline void observe(Address set) {
     if (!reaction_ordinal(ordinal)) return;
     const auto member = std::ranges::find(effects, ordinal, &native_scene::reaction_particles::Effect::ordinal);
     static const auto references = [] {
-        std::array<std::array<std::optional<uint32_t>, 6>, effects.size()> result{};
+        std::array<std::array<std::optional<uint32_t>, native_scene::reaction_particles::max_materials>,
+                   effects.size()> result{};
         for (size_t i = 0; i < effects.size(); ++i)
             for (uint32_t material = 0; material < effects[i].material_count; ++material)
                 result[i][material] = native_furniture_source::reaction_reference(effects[i].name, material);

@@ -415,6 +415,17 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         glyph.soft_depth->fade_range != 1.f || glyph.soft_depth->alpha_reference != 0.f ||
         glyph.texcoords.front() != std::array{1.f / 3, .5f} || glyph.texcoords[2] != std::array{2.f / 3, 1.f})
         throw std::runtime_error("Surprise lost its authored atlas cell or particle opacity program");
+    for (uint32_t cell = 0; cell < 12; ++cell) {
+        const auto question = reactions.decode("Mnp_Question", cell, 0);
+        const auto& mesh = question.meshes.at(0);
+        const auto& atlas = question.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.soft_depth->alpha_reference != 0.f ||
+            atlas.width != 576 || atlas.height != 768 ||
+            mesh.texcoords.front() != std::array{float(cell % 3) / 3, float(cell / 3) / 4} ||
+            mesh.texcoords[2] != std::array{float(cell % 3 + 1) / 3, float(cell / 3 + 1) / 4})
+            throw std::runtime_error("Curiosity lost its authored atlas cell or particle opacity program");
+    }
     struct Shell { const char* archive; uint32_t bones, shape; float range; };
     constexpr Shell fixtures[]{{"NpcSpGstB", 34, 1, 1.f}, {"NpcSpBoc", 71, 5, .5f}};
     for (const auto& fixture : fixtures) {

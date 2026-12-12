@@ -15,7 +15,7 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
 }
 
 struct AuthoredBillboard {
-    uint32_t program, cells, columns, rows;
+    uint32_t program, cells, columns, rows, width, height, scale_keys, alpha_keys;
 };
 
 struct Emitter {
@@ -51,11 +51,23 @@ inline constexpr std::array effects{
     }}},
     Effect{"Mnp_Aha", 0x3a9, 5, 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0x91c290f3, .secondary = no_binding,
-         .authored_billboard = AuthoredBillboard{0x33a, 5, 3, 2}},
+         .authored_billboard = AuthoredBillboard{0x33a, 5, 3, 2, 512, 341, 2, 2}},
+    }}},
+    Effect{"Mnp_Question", 0x3db, 12, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xd7516ed1, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{0x152, 12, 3, 4, 576, 768, 1, 3}},
     }}},
     Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
     Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},
 };
+
+inline constexpr uint32_t max_materials = [] {
+    uint32_t count{};
+    for (const auto& effect : effects)
+        if (effect.material_count > count) count = effect.material_count;
+    return count;
+}();
+static_assert(max_materials <= 32);
 
 inline constexpr uint32_t materials(std::string_view name) {
     for (const auto& effect : effects)

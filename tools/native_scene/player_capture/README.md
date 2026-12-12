@@ -104,6 +104,8 @@ The viewer can load Wisp’s independently bound albedo and Mix textures from `N
 
 The native Surprise billboard uses the original nine-entry tile sequence, scale and opacity curves, and the current emitter’s evaluated age, scale and tint. Its translucent pass reads opaque depth for the intersection fade and uses the stock particle’s optical-density color formula.
 
+The Curiosity reaction uses the same live billboard path with its 12-cell question-mark atlas, 17-tick sequence, and three authored opacity keys. The source selects the first tile on the birth frame and holds the last tile as the effect fades. The copied-save route uses the reaction wheel in both renderers and covers the full 41-frame emitter lifetime. [Stock and native motion comparison](../../../private/native-model-admission-work/curiosity-motion/evidence/curiosity-stock-native.mp4)
+
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
 ## Evaluated shape visibility

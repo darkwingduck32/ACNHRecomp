@@ -34,9 +34,9 @@ inline std::atomic<uint64_t> remake_epoch{};
 inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
-    constexpr std::array<std::string_view, 7> families{
-        "Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp", "EvtobjHarvest"};
-    return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
+    constexpr std::array<std::string_view, 4> families{"Strc", "Bridge", "Slope", "Plaza"};
+    return native_scene::event_field_model(name) ||
+           std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
 inline bool facility_model(std::string_view name) {
@@ -167,7 +167,8 @@ inline std::optional<uint32_t> enroll(const Asset& request) {
 }
 
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
-                                               std::array<uint64_t, 2> remakes, bool field = false) {
+                                               std::array<uint64_t, 2> remakes, bool field = false,
+                                               uint32_t shape_mask = 0) {
     if (!enabled() || !(field ? field_model(model) || facility_model(model) : model.starts_with("Ftr")) ||
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
@@ -186,6 +187,7 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     Asset::assign(request.model, model);
     request.bone_count = bones;
     request.kind = field ? native_scene::asset_channel::Kind::field : native_scene::asset_channel::Kind::furniture;
+    request.item_id = shape_mask;
     request.body_digest = remakes[0];
     request.fabric_digest = remakes[1];
     const auto select = [](auto& target, const auto& candidates, uint64_t digest) {

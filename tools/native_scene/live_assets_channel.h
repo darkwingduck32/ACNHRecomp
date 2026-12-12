@@ -1,6 +1,7 @@
 #pragma once
 
 #include "windows_channel.h"
+#include "field_model_names.h"
 #include "reaction_particle_profiles.h"
 
 #include <array>
@@ -192,7 +193,8 @@ struct Asset {
     bool valid() const {
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
-        const bool supported_kind = ((kind == Kind::furniture || kind == Kind::field) && !item_id) ||
+        const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+                                    (kind == Kind::field && (!item_id || event_field_model(name(model)))) ||
                                     (kind == Kind::held_tool && item_id && item_id <= 0xffffu && bone_count <= 46 &&
                                      name(archive) == "Tool" && (!body.front() || name(body).size() == 4) && !fabric.front()) ||
                                     (kind == Kind::clothing && item_id && item_id <= 0xffffu &&

@@ -1,4 +1,5 @@
 #include "game_asset.h"
+#include "field_model_names.h"
 #include "game_material.h"
 #include "game_world.h"
 #include "nvn_bc_decode.h"
@@ -793,9 +794,8 @@ bool localized_albedo(std::string_view name) {
 }
 
 bool field_resource(std::string_view name) {
-    constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp",
-                                          "EvtobjHarvest", "Idr"};
-    return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
+    constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "Idr"};
+    return event_field_model(name) || std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
 void reverse_blend_faces(std::vector<uint32_t>& indices, bool both) {
@@ -1173,14 +1173,16 @@ public:
     }
 
     std::vector<ModelSection> field_sections(uint64_t model, bool animated, bool facility,
-                                             std::optional<uint32_t> ordinal, std::string_view albedo) const {
+                                             std::optional<uint32_t> ordinal, std::string_view albedo, uint32_t mask) const {
         const auto count = file_.u16(model + 106);
+        if (mask && (count > 32 || (count < 32 && (mask >> count))))
+            throw std::invalid_argument("active field shape mask exceeds the authored sections");
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
         std::vector<ModelSection> result;
         const auto use = facility ? SectionUse::facility : SectionUse::field;
         for (uint64_t i = 0; i < count; ++i) {
-            if (ordinal && i != *ordinal) continue;
+            if ((ordinal && i != *ordinal) || (mask && !(mask & (1u << i)))) continue;
             if (auto part = section(model, shapes + i * 96, animated, use, albedo); part && !part->name.empty())
                 result.push_back(*part);
         }
@@ -2920,9 +2922,11 @@ std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view mod
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,
-                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
-    if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model)) return std::nullopt;
-    return assemble_field(model, bones, body, fabric, nullptr);
+                                                            GameMaterialVariant body, GameMaterialVariant fabric,
+                                                            uint32_t shape_mask) const {
+    if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
+        (shape_mask && !event_field_model(model))) return std::nullopt;
+    return assemble_field(model, bones, body, fabric, nullptr, shape_mask);
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
@@ -2969,13 +2973,13 @@ std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_vie
 
 std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_view model, uint32_t bones,
                                                                 GameMaterialVariant body, GameMaterialVariant fabric,
-                                                                const FieldSign* sign) const {
+                                                                const FieldSign* sign, uint32_t shape_mask) const {
     const ModelFile file(model_member(archive_->members));
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, false);
     if (!skeleton) return std::nullopt;
     const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
-        sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{});
+        sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask);
     const auto body_archive = select_variant(body, "ReBody", false);
     const auto fabric_archive = select_variant(fabric, "ReFabric", false);
     const bool indoor = archive_->name.starts_with("Idr");
@@ -2999,6 +3003,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         if (indoor) {
             if (auto found = external("IdrShareTexture", name, mask)) return found;
         } else {
+            if (event_field_model(model))
+                if (auto found = external("EvtobjShareTexture", name, mask)) return found;
             if (auto found = external("BridgeShareTexture", name, mask)) return found;
             if (auto found = external("StrcShareTexture", name, mask)) return found;
         }

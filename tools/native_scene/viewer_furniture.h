@@ -483,7 +483,7 @@ private:
             const bool sign = asset.kind == Kind::localized_sign;
             auto decoded = sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
                 archive.field_model(model, asset.bone_count, {body, asset.body_digest},
-                                    {Asset::name(asset.fabric), asset.fabric_digest});
+                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id);
             if (!decoded) throw std::runtime_error("no supported authored field sections");
             if (asset.bone_count > 1)
                 request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
@@ -496,6 +496,7 @@ private:
                 trace << "live asset decoded " << model << " body=" << (selected_body.empty() ? "-" : selected_body)
                       << " fabric=" << (selected_fabric.empty() ? "-" : selected_fabric)
                       << " meshes=" << decoded->scene.meshes.size();
+                if (asset.item_id) trace << " shapes=0x" << std::hex << asset.item_id << std::dec;
             }
             trace << " in C++\n";
             std::cout << trace.str() << std::flush;

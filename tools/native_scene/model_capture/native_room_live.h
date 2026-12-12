@@ -190,10 +190,20 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
 
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
+    uint32_t shape_mask = 0;
+    if (field && native_scene::event_field_model(evaluated.name())) {
+        uint16_t shapes{};
+        if (!native_capture::read_metadata(&shapes, evaluated.resource + 106, sizeof(shapes)) ||
+            !shapes || shapes > 32) return {};
+        const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
+        if (!visible || !visible->shapes.front()) return {};
+        shape_mask = visible->shapes.front();
+    }
     AssetPose pose{};
     if (!read_asset_world(evaluated, pose.transform, pose.palette, evaluated.bone_count > 1)) return {};
     const auto remakes = native_furniture_source::active_remakes(wrapper, evaluated.resource);
-    const auto reference = native_furniture_source::model_reference(evaluated.name(), evaluated.bone_count, remakes, field);
+    const auto reference = native_furniture_source::model_reference(evaluated.name(), evaluated.bone_count,
+                                                                  remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
     return pose;

@@ -118,6 +118,8 @@ With the live field grid and foreground streaming installed, fences load from th
 
 Generate a bootstrap with `--stream-field-props` for on-demand outdoor structures. The source discovers models in opened archives and publishes their evaluated transforms and bone palettes. The viewer loads the authored geometry, materials and bindings, including rigid sections attached to moving bones. Use `--live-field-props` with an existing player that already has the field observers to stream additional structures alongside its catalog entries.
 
+Seasonal tents, stalls, garlands and decorations use the same on-demand path. For event props the source sends the evaluated shape mask, which lets the viewer load the active sections with their own materials and bone bindings. The countdown display uses a separate LED material and still needs its own renderer.
+
 The same outdoor stream handles placed furniture absent from the bootstrap. The source verifies that the furniture actor belongs to the island's current scene and sends its placement, active recolor textures, and evaluated bones. The viewer loads the furniture directly from the game archives using the same decoder as house furniture.
 
 Localized outdoor signs use the game's active albedo binding. The viewer matches it to an authored language archive and loads that sign section separately. When the bootstrap has field shape metadata, the live sign can replace its catalog counterpart.

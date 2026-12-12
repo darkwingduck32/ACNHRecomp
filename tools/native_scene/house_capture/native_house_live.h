@@ -381,6 +381,46 @@ inline void append_porch_emission(U wall, uint32_t instance, std::vector<native_
     }
 }
 
+struct CurtainPose {
+    std::array<NativeSceneLiveBone, native_scene::asset_channel::max_house_curtain_bones> bones;
+    uint32_t count;
+};
+
+inline std::optional<CurtainPose> read_curtain_pose(const Shell& wall) {
+    const U resource = load<U>(wall.leaf, 0xd8);
+    const U authored = load<U>(resource, 24);
+    const U skeleton = load<U>(wall.leaf, 0x110);
+    const auto count = load<uint16_t>(skeleton, 0x50);
+    if (count < 4 || count > native_scene::asset_channel::max_house_curtain_bones ||
+        load<uint32_t>(authored) != 0x4c4b5346u || load<uint16_t>(authored, 56) != count) return {};  // FSKL.
+    const U labels = load<U>(authored, 16);
+    const auto root = read_name(load<U>(labels));
+    if (!root || root->view() != "Root") return {};
+    uint16_t curtain_bones = 0;
+    for (uint16_t i = 1; i < count; ++i) {
+        const auto name = read_name(load<U>(labels, 96 * i));
+        if (name && name->view().starts_with("Curtain")) ++curtain_bones;
+    }
+    if (curtain_bones < 2) return {};
+
+    std::array<std::array<float, 16>, native_scene::asset_channel::max_house_curtain_bones> source{};
+    const U address = load<U>(skeleton, 0x20);
+    if (!address || !read_metadata(source.data(), address, count * sizeof(source[0]))) return {};
+    CurtainPose pose{{}, count};
+    for (size_t i = 0; i < count; ++i) {
+        const auto& m = source[i];
+        if (!std::ranges::all_of(m, [](float value) { return std::isfinite(value); }) ||
+            m[3] != 0 || m[7] != 0 || m[11] != 0 || (m[15] != 0 && m[15] != 1)) return {};
+        for (size_t row = 0; row < 3; ++row)
+            for (size_t col = 0; col < 4; ++col)
+                pose.bones[i].model[4 * row + col] = m[4 * col + row];
+    }
+    Affine world{};
+    std::ranges::copy(pose.bones.front().model, world.begin());
+    if (!matches(world, wall.world) || load<U>(wall.leaf, 0x110) != skeleton) return {};
+    return pose;
+}
+
 inline std::optional<std::array<float, 3>> read_door_socket(const Shell& wall) {
     const U resource = load<U>(wall.leaf, 0xd8);
     const U skeleton = load<U>(resource, 24);
@@ -429,7 +469,8 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
                                               std::vector<NativeSceneLiveInstance>& instances,
                                               std::vector<uint32_t>& palette_offsets,
                                               std::optional<float>& window_emission,
-                                              std::vector<native_scene::SurfaceEmissionMotion>* surface_emission) {
+                                              std::vector<native_scene::SurfaceEmissionMotion>* surface_emission,
+                                              std::vector<NativeSceneLiveBone>* bone_palette) {
     const auto first = instances.size();
     auto& shells = frame.observed_shells;
     std::erase_if(shells, [&](const HouseShell& house) {
@@ -446,14 +487,16 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
                load<U>(door.leaf, 0x110) != door.skeleton ||
                std::ranges::count_if(shells, [&](const HouseShell& house) { return door_at_house(door, house); }) != 1;
     });
-    const auto add = [&](U leaf, uint32_t attachment, uint32_t bones, const Affine& transform) {
+    const auto add = [&](U leaf, uint32_t attachment, uint32_t bones, const Affine& transform,
+                         uint32_t palette = UINT32_MAX) {
         const auto name = leaf_name(leaf);
         const auto mesh = name ? native_furniture_source::house_reference(name->view(), attachment, bones) : std::nullopt;
-        if (!mesh) return;
+        if (!mesh) return false;
         NativeSceneLiveInstance instance{*mesh, {1, 1, 1, 1}, {}};
         std::ranges::copy(transform, instance.model);
         instances.push_back(instance);
-        palette_offsets.push_back(UINT32_MAX);
+        palette_offsets.push_back(palette);
+        return true;
     };
     for (const auto& house : shells) {
         if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4) break;
@@ -462,6 +505,14 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
         if (surface_emission && instances.size() > wall)
             append_porch_emission(house.wall.leaf, wall, *surface_emission);
         add(house.roof.leaf, 0, 1, house.roof.world);
+        if (bone_palette && instances.size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - 3) {
+            if (const auto pose = read_curtain_pose(house.wall); pose &&
+                bone_palette->size() + pose->count <= UINT16_MAX + 1u &&
+                add(house.wall.leaf, native_scene::asset_channel::house_curtain_attachment, pose->count,
+                    house.wall.world, static_cast<uint32_t>(bone_palette->size()))) {
+                bone_palette->insert(bone_palette->end(), pose->bones.begin(), pose->bones.begin() + pose->count);
+            }
+        }
         // Door actors have their own keys. The evaluated door root follows the wall's authored socket.
         const auto matches_house = [&](const Door& door) { return door_at_house(door, house); };
         const auto nearby = std::ranges::find_if(frame.observed_doors, matches_house);
@@ -492,7 +543,8 @@ inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
                              std::vector<NativeSceneLiveInstance>& instances,
                              std::vector<uint32_t>& palette_offsets,
                              [[maybe_unused]] std::optional<float>& window_emission,
-                             [[maybe_unused]] std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr) {
+                             [[maybe_unused]] std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr,
+                             [[maybe_unused]] std::vector<NativeSceneLiveBone>* bone_palette = nullptr) {
     if (!observing(id) || first_house_mesh != house_mesh_start ||
         palette_offsets.size() != instances.size() ||
         instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - house_mesh_count) return PublishedHouse::none;
@@ -503,7 +555,8 @@ inline PublishedHouse append(U id, U base, uint32_t first_house_mesh,
     }
     if (frame.id != id) return PublishedHouse::none;
 #ifdef NX_LIVE_HOUSE_ASSETS
-    if (stream_house()) return append_streamed_houses(frame, base, instances, palette_offsets, window_emission, surface_emission);
+    if (stream_house())
+        return append_streamed_houses(frame, base, instances, palette_offsets, window_emission, surface_emission, bone_palette);
 #endif
     if (frame.shell_conflict || !valid_shell(frame.wall, false, base, false) ||
         !valid_shell(frame.roof, true, base, false)) return PublishedHouse::none;

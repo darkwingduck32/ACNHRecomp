@@ -1312,6 +1312,30 @@ public:
         return result;
     }
 
+    std::optional<ModelSection> house_curtain(uint64_t model) const {
+        const auto surfaces = single_mesh_surfaces(model);
+        const auto curtain = std::ranges::find(surfaces, "mCurtain", &SurfaceSection::material_name);
+        if (curtain == surfaces.end() ||
+            std::ranges::count(surfaces, "mCurtain", &SurfaceSection::material_name) != 1) return std::nullopt;
+        const auto assignment = file_.u64(curtain->material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            render_string(curtain->material, "gsys_render_state_mode") != "opaque" ||
+            render_string(curtain->material, "gsys_alpha_test_enable") != "false" ||
+            sampler_texture(curtain->material, assignment, "_a0") != "mCurtain_Alb") return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"albed_texcoord", "0"}, {"tex_coord0_uv", "0"},
+            {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"}, {"enable_curtain_trans", "0"},
+            {"enable_drum", "1"}, {"enable_wave_simulation", "0"}
+        };
+        if (!std::ranges::all_of(options, [&](const auto& option) {
+                return shader_option(assignment, option.first) == option.second;
+            })) return std::nullopt;
+        const auto influences = file_.u8(curtain->shape + 90);
+        if (file_.u16(curtain->shape + 84) || influences < 2 || influences > 3) return std::nullopt;
+        return section(model, curtain->shape, true);
+    }
+
     std::optional<Mesh> house_entrance(uint64_t model) const {
         const auto surfaces = single_mesh_surfaces(model);
         const auto panel = std::ranges::find(surfaces, "mSoftMesh", &SurfaceSection::material_name);
@@ -2728,6 +2752,30 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
         }
     }
     return scene;
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::house_curtain(std::string_view model, uint32_t bones) const {
+    if (archive_->name != model || !model.starts_with("HouseWall") || bones < 4) return std::nullopt;
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones);
+    if (!skeleton) return std::nullopt;
+    const auto part = file.house_curtain(record);
+    if (!part || part->color != "mCurtain_Alb" || part->alpha_blend || part->alpha_cutoff)
+        return std::nullopt;
+    auto color = texture(part->color);
+    if (!color) color = GameAssetArchive(archive_->romfs, "HouseWallShareTexture").texture(part->color);
+    if (!color) return std::nullopt;
+
+    DecodedGameModel result{};
+    auto curtain = file.geometry(part->shape, true);
+    size_t authored_bindings = 0;
+    file.attach_skin(curtain, part->shape, *skeleton, result.bindings, authored_bindings);
+    curtain.joint_count = static_cast<uint32_t>(result.bindings.size());
+    curtain.rigid_wave = true;
+    result.scene = textured_surface(std::move(curtain), std::move(*color));
+    result.attachment = -1;
+    return result;
 }
 
 Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetArchive& field) const {

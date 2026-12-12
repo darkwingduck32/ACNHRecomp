@@ -520,6 +520,13 @@ private:
         const auto& asset = request.asset;
         if (asset.kind == Kind::house) {
             const auto model = Asset::name(asset.model);
+            if (asset.item_id == asset_channel::house_curtain_attachment) {
+                auto decoded = open_archive(Asset::name(asset.archive)).house_curtain(model, asset.bone_count);
+                if (!decoded) throw std::runtime_error("no supported authored house curtain");
+                request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+                std::cout << "live house curtain decoded " << model << " in C++\n" << std::flush;
+                return std::move(decoded->scene);
+            }
             auto scene = open_archive(Asset::name(asset.archive)).house_exterior(model, asset.bone_count, asset.item_id);
             std::ostringstream trace;
             trace << "live house decoded " << model << " attachment=" << asset.item_id << " in C++\n";

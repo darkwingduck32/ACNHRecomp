@@ -1279,7 +1279,7 @@ struct FramePublication {
             const auto before = instances.size();
             palette_offsets.resize(before, UINT32_MAX);
             const auto house = native_house_live::append(frame_id, module_base, native_house_live::house_mesh_start,
-                                                        instances, palette_offsets, window_emission, &emission_motion);
+                                                        instances, palette_offsets, window_emission, &emission_motion, &bones);
             using native_house_live::PublishedHouse;
             if (house != PublishedHouse::none) {
                 std::fprintf(stderr, "native scene live house: frame %llu instances %zu\n",

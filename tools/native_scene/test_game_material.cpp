@@ -508,6 +508,30 @@ void check_tiled_house_roof(const std::filesystem::path& romfs) {
     }
 }
 
+void check_house_curtain(const std::filesystem::path& romfs) {
+    constexpr std::string_view model = "HouseWallNAStuccoA";
+    const native_scene::GameAssetArchive wall(romfs, model);
+    const auto curtain = wall.house_curtain(model, 4);
+    if (!curtain || curtain->attachment != -1 || curtain->scene.meshes.size() != 1 ||
+        curtain->scene.textures.size() != 1 || wall.house_curtain(model, 3))
+        throw std::runtime_error("The house curtain lost its four-bone authored assembly");
+    const auto original = wall.mesh(model, "Curtain__mCurtain", true);
+    const auto& mesh = curtain->scene.meshes.front();
+    if (mesh.indices.size() != 170 * 3 || mesh.indices != original.indices || mesh.positions != original.positions ||
+        mesh.texcoords != original.texcoords || mesh.skin.size() != 104 || mesh.texture != 0 || !mesh.rigid_wave ||
+        mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count != curtain->bindings.size() ||
+        curtain->bindings.size() != 3 || curtain->bindings[0].bone != 1 || curtain->bindings[1].bone != 2)
+        throw std::runtime_error("The house curtain lost its original UVs, drawable geometry or curtain bones");
+    if (std::ranges::count_if(mesh.skin, [&](const auto& influence) {
+            return influence.weights[1] && influence.joints[0] != influence.joints[1] &&
+                   std::max(influence.joints[0], influence.joints[1]) == 1;
+        }) != 92)
+        throw std::runtime_error("The house curtain lost the blended weights at its fold");
+    const auto& texture = curtain->scene.textures.front();
+    if (texture.width != 128 || texture.height != 128)
+        throw std::runtime_error("The house curtain lost its original shared fabric texture");
+}
+
 void check_house_window(const std::filesystem::path& romfs) {
     constexpr std::string_view model = "HouseDoorWindowAR";
     const native_scene::GameAssetArchive door(romfs, model);
@@ -680,6 +704,7 @@ int main(int argc, char** argv) {
             check_house_entrance(argv[1]);
             check_stucco_house_wall(argv[1]);
             check_tiled_house_roof(argv[1]);
+            check_house_curtain(argv[1]);
             check_house_window(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

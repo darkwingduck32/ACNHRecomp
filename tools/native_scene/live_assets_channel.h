@@ -21,6 +21,8 @@ inline constexpr std::string_view design_easel = "FtrMydesignEasel";
 inline constexpr std::string_view ground_design_archive = "FldUnitRoadMyDesign";
 inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
 inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
+inline constexpr uint32_t house_curtain_attachment = UINT32_MAX;
+inline constexpr uint32_t max_house_curtain_bones = 10;
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
@@ -279,7 +281,11 @@ struct Asset {
                                      (name(fabric).size() == 48 || (!fabric.front() && item_id <= 15))) ||
                                     (kind == Kind::road && item_id && bone_count == 1 &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
-                                    (kind == Kind::house && item_id < bone_count && bone_count <= 3 &&
+                                    (kind == Kind::house &&
+                                     ((item_id < bone_count && bone_count <= 3) ||
+                                      (item_id == house_curtain_attachment && bone_count >= 4 &&
+                                       bone_count <= max_house_curtain_bones && name(model).starts_with("HouseWall") &&
+                                       name(model) == name(archive))) &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest);
         return supported_kind && valid_name(name(archive)) && valid_name(name(model)) && bone_count &&
                (!body.front() || valid_name(name(body))) && (!fabric.front() || valid_name(name(fabric)));

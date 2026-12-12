@@ -98,6 +98,13 @@ inline constexpr std::array effects{
     }}},
     Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
     Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},
+    Effect{"Mnp_SmugFace", 0x3f5, 6, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xa56cf0e3, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x187, .cells = 6, .columns = 3, .rows = 2, .width = 384, .height = 256,
+             .scale_keys = 1, .alpha_keys = 1, .color_keys = 2,
+             .opacity_mask = true, .damped_motion = true}},
+    }}},
     Effect{"Mnp_Sneeze", 0x3f6, 1, 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0xf66d0985, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{

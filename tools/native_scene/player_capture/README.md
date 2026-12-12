@@ -112,6 +112,8 @@ Inspiration uses a three-cell bulb atlas and two velocity-aligned spark emitters
 
 Sneezing uses the authored `circle03` opacity mask and four-key size and opacity curves. The puffs follow the drag, gravity and stretch read from the live emitter, with soft depth fade where they meet the resident. The copied-save reaction-wheel route covers all eight traced ages and the fade of both upper puffs.
 
+Smug uses the authored six-cell `twink04` opacity atlas. The live particles select their cells on a ten-tick sequence and use the original pink-to-yellow color curve. The final transparent cell ends each sparkle burst.
+
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
 ## Evaluated shape visibility

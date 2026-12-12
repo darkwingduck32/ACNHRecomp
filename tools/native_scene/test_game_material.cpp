@@ -555,6 +555,17 @@ void check_house_window(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    for (uint32_t cell = 0; cell < 6; ++cell) {
+        const auto sparkle = reactions.decode("Mnp_SmugFace", cell, 0);
+        const auto& mesh = sparkle.meshes.at(0);
+        const auto& mask = sparkle.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.soft_depth->alpha_reference != 0.f || mask.srgb ||
+            mask.width != 384 || mask.height != 256 || mask.rgba.at(0) != 255 ||
+            mesh.texcoords.front() != std::array{float(cell % 3) / 3, float(cell / 3) / 2} ||
+            mesh.texcoords[2] != std::array{float(cell % 3 + 1) / 3, float(cell / 3 + 1) / 2})
+            throw std::runtime_error("Smug lost its authored sparkle atlas or depth-fade material");
+    }
     const auto sneeze = reactions.decode("Mnp_Sneeze", 0, 0);
     const auto& puff = sneeze.meshes.at(0);
     const auto& mask = sneeze.textures.at(puff.texture.value());

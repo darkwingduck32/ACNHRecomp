@@ -352,7 +352,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
-            if (trace && i == 0)
+            if (trace && accepted == 0)
                 std::fprintf(stderr, "live reaction billboard frame=%llu elapsed=%.3f lifetime=%.3f tile=%u "
                              "dynamic_scale=%.4f/%.4f scale=%.4f/%.4f alpha=%.4f tint=%.4f/%.4f/%.4f\n",
                              static_cast<unsigned long long>(nx::g_frame.load(std::memory_order_relaxed)),

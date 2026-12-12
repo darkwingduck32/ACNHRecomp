@@ -518,6 +518,19 @@ void check_swimming_fish(const std::filesystem::path& romfs) {
     }
 }
 
+void check_diving_creatures(const std::filesystem::path& romfs) {
+    constexpr std::array creatures{std::pair{"DiveFishWakame", 5u}, std::pair{"DiveFishMizukurage", 6u}};
+    for (const auto& [model, bones] : creatures) {
+        const native_scene::GameAssetArchive asset(romfs, model);
+        const auto decoded = asset.field_model(model, bones, {}, {}, 1);
+        if (!decoded || decoded->scene.meshes.size() != 1 || decoded->scene.textures.size() != 1)
+            throw std::runtime_error("Missing authored sea creature catch model");
+        const auto& mesh = decoded->scene.meshes.front();
+        if (std::string_view(model) == "DiveFishMizukurage" && (!mesh.alpha_cutoff || mesh.skin.empty()))
+            throw std::runtime_error("Jellyfish catch lost its authored cutout or skeletal influences");
+    }
+}
+
 void check_wild_insects(const std::filesystem::path& romfs) {
     struct Insect {
         const char* model;
@@ -1333,6 +1346,7 @@ int main(int argc, char** argv) {
             check_bulletin_board_surfaces(argv[1]);
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
+            check_diving_creatures(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);

@@ -19,9 +19,13 @@ public:
 
     Texture compose(const MinimapTiles& tiles, const ShorelineAcres& acres, const minimap::Infrastructure& structures,
                     std::stop_token stop = {});
+    Texture compose_atlas(const MinimapTiles& tiles, const ShorelineAcres& acres,
+                          const minimap::Infrastructure& structures, std::stop_token stop = {});
     const MinimapMarkers& markers();
 
 private:
+    Texture compose(const MinimapTiles& tiles, const ShorelineAcres& acres, const minimap::Infrastructure& structures,
+                    bool atlas, std::stop_token stop);
     struct Resources;
     std::unique_ptr<Resources> resources_;
 };

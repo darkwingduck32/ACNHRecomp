@@ -164,7 +164,9 @@ MapLayout map_layout(const GameLayout& map, const GameLayout& terrain, const Tex
     const auto window = map.pane("W_Base_00");
     const auto capture = terrain.pane("N_Capture_00");
     const auto grid_y = terrain.pane("N_Line_00").position[1];
-    if (window.origin != 2 || window.extent[0] != 2 * frame.width || window.extent[1] != 2 * frame.height ||
+    if (window.origin != 2 || window.extent[0] != minimap::window_profiles.front().width ||
+        window.extent[1] != minimap::window_height ||
+        window.extent[0] != 2 * frame.width || window.extent[1] != 2 * frame.height ||
         capture.extent[0] <= 0 || capture.extent[1] <= 0 || capture.extent[0] > window.extent[0] ||
         capture.extent[1] > window.extent[1])
         throw std::invalid_argument("unsupported minimap layout extent");
@@ -279,6 +281,22 @@ Color mean_rgb(const Texture& texture) {
     return color;
 }
 
+Texture frame_geography(Texture frame, const Texture& geography, const MapLayout& layout, int offset_x) {
+    const auto [clip_x, clip_y] = layout.clip_origin;
+    for (int y = 0; y < layout.clip_size[1]; ++y)
+        for (int x = 0; x < layout.clip_size[0]; ++x)
+            std::ranges::copy(pixel(geography, x, y), pixel(frame, x + clip_x + offset_x, y + clip_y).begin());
+    const auto [px, py] = layout.field;
+    const int left = clip_x + px, top = clip_y + py;
+    for (int y = top; y < top + tiles_high * layout.pixels_per_tile; ++y)
+        for (int x = left; x < left + tiles_wide * layout.pixels_per_tile; ++x)
+            if (std::ranges::find(layout.columns, x) != layout.columns.end() ||
+                std::ranges::find(layout.rows, y) != layout.rows.end())
+                composite(pixel(frame, x + offset_x, y), grid_color);
+    frame.clamp = true;
+    return frame;
+}
+
 }  // namespace
 
 struct GameMinimap::Resources {
@@ -288,6 +306,7 @@ struct GameMinimap::Resources {
         const auto artwork = page.art("W_Base_00", GameLayoutArt::frame);
         layout = map_layout(page, GameLayout(romfs, "LMapMini"), artwork);
         frame = resize(artwork, layout.size[0], layout.size[1]);
+        hotel_frame = resize(artwork, minimap::window_profiles[1].width, layout.size[1]);
     }
 
     struct Road { Mesh mesh; Color color; };
@@ -326,7 +345,7 @@ struct GameMinimap::Resources {
     GameRoadResources models;
     GameShoreline shore;
     MapLayout layout{};
-    Texture frame{};
+    Texture frame, hotel_frame;
     std::optional<ShorelineAcres> coast_acres;
     MinimapCoast coast;
     std::optional<GameAssetArchive> field;
@@ -341,6 +360,16 @@ GameMinimap::~GameMinimap() = default;
 
 Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& acres,
                              const minimap::Infrastructure& structures, std::stop_token stop) {
+    return compose(tiles, acres, structures, false, stop);
+}
+
+Texture GameMinimap::compose_atlas(const MinimapTiles& tiles, const ShorelineAcres& acres,
+                                   const minimap::Infrastructure& structures, std::stop_token stop) {
+    return compose(tiles, acres, structures, true, stop);
+}
+
+Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& acres,
+                             const minimap::Infrastructure& structures, bool atlas, std::stop_token stop) {
     auto& state = *resources_;
     if (state.coast_acres != acres) {
         auto coast = state.shore.minimap(acres, stop);
@@ -410,19 +439,25 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
         else
             draw_decoration(layer, artwork, item);
     }
-    auto result = state.frame;
     for (int y = 0; y < layout.clip_size[1]; ++y)
-        for (int x = 0; x < layout.clip_size[0]; ++x) {
-            auto land = pixel(geography.surface, x, y);
-            composite(land, pixel(layer, x, y));
-            std::ranges::copy(land, pixel(result, x + layout.clip_origin[0], y + layout.clip_origin[1]).begin());
-        }
-    const int left = layout.clip_origin[0] + px, top = layout.clip_origin[1] + py;
-    for (int y = top; y < top + tiles_high * tile_size; ++y)
-        for (int x = left; x < left + tiles_wide * tile_size; ++x)
-            if (std::ranges::find(layout.columns, x) != layout.columns.end() ||
-                std::ranges::find(layout.rows, y) != layout.rows.end())
-                composite(pixel(result, x, y), grid_color);
+        for (int x = 0; x < layout.clip_size[0]; ++x)
+            composite(pixel(geography.surface, x, y), pixel(layer, x, y));
+    if (!atlas) return frame_geography(state.frame, geography.surface, layout, 0);
+
+    auto result = image(minimap::atlas_width, minimap::atlas_height);
+    for (size_t i = 0; i < minimap::window_profiles.size(); ++i) {
+        const auto [width, capture_x] = minimap::window_profiles[i];
+        // The window anchors at its right edge. The capture keeps its own origin.
+        const auto offset = width - layout.size[0] + capture_x;
+        if (layout.clip_origin[0] + offset < 0 || layout.clip_origin[0] + offset + layout.clip_size[0] > width)
+            throw std::invalid_argument("minimap profile capture falls outside its frame");
+        const auto profile = frame_geography(i ? state.hotel_frame : state.frame, geography.surface, layout, offset);
+        // Duplicate the edge pixels for linear filtering between atlas entries.
+        for (int y = -1; y <= minimap::window_height; ++y)
+            for (int x = -1; x <= width; ++x)
+                std::ranges::copy(pixel(profile, std::clamp(x, 0, width - 1), std::clamp(y, 0, minimap::window_height - 1)),
+                                  pixel(result, x + 1, int(i) * minimap::atlas_stride + y + 1).begin());
+    }
     result.clamp = true;
     return result;
 }

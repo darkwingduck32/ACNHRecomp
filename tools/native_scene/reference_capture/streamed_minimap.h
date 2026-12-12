@@ -44,11 +44,12 @@ inline uint32_t publish_island_layout(U frame_id) {
     }
 }
 
-inline void append_streamed_minimap(uint32_t revision, const std::array<float, 4>& rectangle,
+inline void append_streamed_minimap(uint32_t revision, uint32_t map_pos, const std::array<float, 4>& rectangle,
                                    std::vector<NativeSceneLiveSprite>& sprites) {
     NativeSceneLiveSprite sprite{native_scene::asset_channel::dynamic_bit | revision, {}, {0, 0, 1, 1},
                                  {1, 1, 1, 1}};
     std::ranges::copy(rectangle, sprite.rect);
+    if (map_pos) std::ranges::copy(native_scene::minimap::window_uv(map_pos), sprite.uv);
     sprites.push_back(sprite);
 }
 

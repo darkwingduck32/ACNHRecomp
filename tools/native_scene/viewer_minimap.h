@@ -91,6 +91,9 @@ public:
                 continue;
             }
             sprite.texture = texture_;
+            // Full UVs are the standard window selector used by existing producers.
+            constexpr std::array<float, 4> full_uv{0, 0, 1, 1};
+            if (std::ranges::equal(sprite.uv, full_uv)) std::ranges::copy(minimap::window_uv(0), sprite.uv);
             if (traced_map_ != map_revision_) {
                 std::cout << "live minimap placed revision=" << map_revision_ << " frame=" << frame.id << std::endl;
                 traced_map_ = map_revision_;
@@ -228,7 +231,7 @@ private:
                 }
                 if (!resources) resources.emplace(romfs_);
                 if (!has_map) {
-                    asset.texture = resources->compose(layout.tiles, layout.acres, layout.infrastructure, stop);
+                    asset.texture = resources->compose_atlas(layout.tiles, layout.acres, layout.infrastructure, stop);
                     if (stop.stop_requested()) return;
                     std::ostringstream trace;
                     trace << "live minimap decoded " << asset.key << " in C++\n";

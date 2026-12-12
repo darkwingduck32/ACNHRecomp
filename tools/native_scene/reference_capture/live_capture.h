@@ -1338,7 +1338,7 @@ struct FramePublication {
                 if (stream_minimap()) {
                     if (!layout_revision) layout_revision = publish_island_layout(frame_id);
                     if (layout_revision) {
-                        append_streamed_minimap(layout_revision, map->rectangle, sprites);
+                        append_streamed_minimap(layout_revision, map->map_pos, map->rectangle, sprites);
                         append_minimap_markers(*map, sprites);
                         appended = true;
                     }

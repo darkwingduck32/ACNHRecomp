@@ -163,10 +163,9 @@ inline bool unit_mapping(const Row& pane) {
 inline std::optional<VisibleWindow> eligible(const Frame& frame) {
     if (!frame.id || !frame.page || frame.conflict || frame.hide_requested) return std::nullopt;
     const auto& page = *frame.page;
-    // The immutable preview catalog supports the observed MapPos 0 idle endpoint.
+    const auto map_pos = page.words[0];
     if (page.frame != frame.id || !page.a || !page.b || !page.c || !page.e ||
-        page.words[0] != 0 || page.words[1] > frame.id ||
-        page.words[2] != 3 || page.words[3] != 4) return std::nullopt;
+        page.words[1] > frame.id || page.words[2] != 3 || page.words[3] != 4) return std::nullopt;
     const Row* window = nullptr;
     for (size_t i = 0; i < frame.count; ++i) {
         const Row& row = frame.panes[i];
@@ -187,16 +186,15 @@ inline std::optional<VisibleWindow> eligible(const Frame& frame) {
         pane = &row;
     }
     for (auto pane : panes) if (!pane || !unit_mapping(*pane)) return std::nullopt;
+    const auto position = [](const Row& pane) { return std::array{number(pane, 3), number(pane, 7)}; };
     if (panes[1]->e != window->e || panes[2]->a != window->b || panes[2]->e != window->f ||
-        number(*window, 3) != 936 || number(*window, 7) != -358 ||
-        number(*window, 12) != 380 || number(*window, 13) != 320 || (window->words[14] >> 24) != 2 ||
-        number(*panes[1], 3) != 746 || number(*panes[1], 7) != -353 ||
-        number(*panes[2], 3) != 746 || number(*panes[2], 7) != -353 ||
-        number(*panes[3], 3) != 746 || number(*panes[3], 7) != -353 ||
+        (window->words[14] >> 24) != 2 || position(*panes[3]) != position(*panes[1]) ||
         number(*panes[3], 12) != 354 || number(*panes[3], 13) != 290 ||
         number(*panes[4], 12) != 380 || number(*panes[4], 13) != 380) return std::nullopt;
-    VisibleWindow result{0, {0.5f + 556.f / 1920, 0.5f + 198.f / 1080,
-                             0.5f + 936.f / 1920, 0.5f + 518.f / 1080}, {}};
+    const auto rectangle = native_scene::minimap::window_rectangle(map_pos, position(*panes[2]), position(*window),
+        {number(*window, 12), number(*window, 13)}, position(*panes[3]));
+    if (!rectangle) return std::nullopt;
+    VisibleWindow result{map_pos, *rectangle, {}};
     result.markers.reserve(frame.marker_count);
     for (size_t i = 0; i < frame.marker_count; ++i) {
         const auto& marker = frame.markers[i];

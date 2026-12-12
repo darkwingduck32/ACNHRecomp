@@ -18,6 +18,15 @@ struct OutdoorSkyEnvironment {
 };
 
 template<class Reader>
+inline std::optional<float> read_night_selector(uint64_t scene, const Reader& read) {
+    // The Common shader block stores the evaluated day/night blend in row 80.w.
+    float selector{};
+    if (!scene || !read(&selector, scene + 0x704, sizeof(selector)) || !(selector >= 0.f && selector <= 1.f))
+        return std::nullopt;
+    return selector;
+}
+
+template<class Reader>
 inline std::optional<OutdoorSkyEnvironment> read_park_sky_environment(uint64_t base, uint64_t scene,
                                                                      const Reader& read) {
     const auto pointer = [&](uint64_t address) {

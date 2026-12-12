@@ -28,11 +28,8 @@ template<class Reader>
 inline std::optional<native_scene::HouseEntranceEnvironment> read_environment(uint64_t base, uint64_t scene,
                                                                              const Reader& read) {
     const auto sky = native_sky_source::read_park_sky_environment(base, scene, read);
-    if (!sky) return std::nullopt;
-    float selector{};
-    // This is the Common User0 row 80.w selector. Both day and night draws agree with the source field.
-    if (!read(&selector, scene + 0x704, sizeof(selector)) || !(selector >= 0.f && selector <= 1.f))
-        return std::nullopt;
+    const auto selector = native_sky_source::read_night_selector(scene, read);
+    if (!sky || !selector) return std::nullopt;
 
     const auto pointer = [&](uint64_t address) {
         uint64_t result{};
@@ -66,7 +63,7 @@ inline std::optional<native_scene::HouseEntranceEnvironment> read_environment(ui
     const float inverse_range = 1.f / (far_distance - near_distance);
     environment.dark_fog_color[3] = dark_enabled ? intensity : 0.f;
     environment.dark_fog_plane = {0.f, 0.f, -1.f, -near_distance * inverse_range};
-    environment.fog_controls = {inverse_range, selector};
+    environment.fog_controls = {inverse_range, *selector};
     environment.sun_direction = {sky->direction[0], sky->direction[1], sky->direction[2], 0.f};
     environment.sun_color = sky->light;
     environment.scatter_range = {sky->transition[1], sky->transition[2], 0.f, 0.f};

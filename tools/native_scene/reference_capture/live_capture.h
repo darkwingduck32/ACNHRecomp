@@ -1303,6 +1303,13 @@ struct FramePublication {
         }
 #endif
         std::vector<native_scene::SurfaceEmissionMotion> emission_motion;
+        [[maybe_unused]] U outdoor_scene = 0;
+#ifdef NX_COMPILED_NATIVE_PRESENT
+        if (native_presentation::external_scene_requested()) {
+            const auto services = pointer_at(pointer_at(module_base, 0x4ab2200), 0);
+            outdoor_scene = pointer_at(pointer_at(services, 0x50), 0x88);
+        }
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_ROOM
         if (native_room_live::field_enabled() && live_mode() == LiveMode::terrain) {
             const auto before = instances.size();
@@ -1310,7 +1317,9 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_PRESENT
             if (native_presentation::enabled() || native_presentation::external_scene_requested()) motion = &emission_motion;
 #endif
-            const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones, motion);
+            const auto night = motion ? native_sky_source::read_night_selector(outdoor_scene, read_metadata) : std::nullopt;
+            const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones,
+                                                        motion, night.value_or(0.f));
             if (field.objects) {
                 if (bones.empty()) palette_offsets.clear();
                 std::fprintf(stderr, "native scene live field models: frame %llu objects %zu instances %zu skinned %zu\n",
@@ -1374,8 +1383,7 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
-            const auto services = pointer_at(pointer_at(module_base, 0x4ab2200), 0);
-            const auto scene = pointer_at(pointer_at(services, 0x50), 0x88);
+            const auto scene = outdoor_scene;
             park_sky = native_sky_source::read_park_sky_atmosphere(module_base, scene, read_metadata);
             if (park_sky)
                 sky = park_sky->scatter;

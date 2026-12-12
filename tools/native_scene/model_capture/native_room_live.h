@@ -87,6 +87,7 @@ struct AssetPose {
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
+    bool night_emission{};
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -263,13 +264,23 @@ inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_
     return motion;
 }
 
-inline std::optional<native_scene::SurfaceEmissionMotion> find_event_emission_motion(
-    const native_models::EvaluatedModel& evaluated, U wrapper, uint32_t shape_mask) {
-    const auto name = evaluated.name();
-    const bool stall = name == "EvtobjCountdownStall";
-    if ((!stall && name != "EvtobjLamp") || evaluated.bone_count != 1) return {};
-    const uint32_t shape = stall ? 3u : 0u;
-    if (!(shape_mask & (1u << shape))) return {};
+inline void attach_event_emission_motion(AssetPose& pose, const native_models::EvaluatedModel& evaluated,
+                                         U wrapper, uint32_t shape_mask) {
+    struct Recipe {
+        std::string_view model, material;
+        uint16_t bones, shape;
+        bool night;
+    };
+    constexpr Recipe recipes[]{
+        {"EvtobjCountdownStall", "mEvtCountdownDenshoku", 1, 3, false},
+        {"EvtobjLamp", "mReBody", 1, 0, false},
+        {"EvtobjChristmasGarland", "mBody", 4, 0, true},
+        {"EvtobjChristmasDecorations", "mBody", 1, 1, true},
+    };
+    const auto recipe = std::ranges::find(recipes, evaluated.name(), &Recipe::model);
+    if (recipe == std::end(recipes) || evaluated.bone_count != recipe->bones) return;
+    const auto shape = recipe->shape;
+    if (!(shape_mask & (1u << shape))) return;
 
     U shapes{}, materials{};
     uint32_t magic{};
@@ -278,9 +289,12 @@ inline std::optional<native_scene::SurfaceEmissionMotion> find_event_emission_mo
         !read(magic, shapes + 96 * shape) || magic != 0x50485346 ||  // FSHP
         !read(slot, shapes + 96 * shape + 82) || slot != 0 ||
         !read(material_count, evaluated.resource + 108) || slot >= material_count ||
-        !read(materials, wrapper + 0x120) || !materials) return {};
-    return read_surface_emission_motion(materials + 0x80 * slot, shape, stall ? "mEvtCountdownDenshoku" : "mReBody",
-                                        EmissionAlpha::none);
+        !read(materials, wrapper + 0x120) || !materials) return;
+    if (const auto motion = read_surface_emission_motion(materials + 0x80 * slot, shape, recipe->material,
+                                                          EmissionAlpha::none)) {
+        pose.surface_emission.push_back(*motion);
+        pose.night_emission = recipe->night;
+    }
 }
 
 inline bool emission_color_option(U material, std::string_view expected) {
@@ -376,8 +390,7 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     if (!reference) return {};
     pose.mesh = *reference;
     if (shape_mask) {
-        if (const auto motion = find_event_emission_motion(evaluated, wrapper, shape_mask))
-            pose.surface_emission.push_back(*motion);
+        attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
     }
@@ -976,7 +989,8 @@ struct RoomCounts {
 
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
                          std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
-                         std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr) {
+                         std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr,
+                         [[maybe_unused]] float night_selector = 0.f) {
     std::array<float, 3> eye{};
     if (view)
         for (size_t col = 0; col < 3; ++col)
@@ -1083,6 +1097,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                 for (auto motion : asset.surface_emission) {
                     if (surface_emission->size() >= native_scene::max_surface_emission_motion) break;
                     motion.instance = static_cast<uint32_t>(instances.size());
+                    if (asset.night_emission) motion.intensity *= night_selector;
                     surface_emission->push_back(motion);
                 }
             }

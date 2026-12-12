@@ -144,7 +144,7 @@ Texture pack_garment_opacity(Texture albedo, const Texture& opacity) {
     return apply_opacity(std::move(albedo), opacity);
 }
 
-Texture tint_headwear_hair(Texture gray, const std::array<float, 3>& tint) {
+Texture tint_hair_albedo(Texture gray, const std::array<float, 3>& tint) {
     std::array<std::array<uint8_t, 256>, 3> table{};
     for (size_t channel = 0; channel < tint.size(); ++channel)
         for (size_t value = 0; value < table[channel].size(); ++value)
@@ -155,6 +155,21 @@ Texture tint_headwear_hair(Texture gray, const std::array<float, 3>& tint) {
             gray.rgba[i + channel] = table[channel][intensity];
     }
     return gray;
+}
+
+Texture blend_scalp_albedo(Texture albedo, const std::array<float, 3>& primary,
+                           const std::array<float, 3>& secondary) {
+    const auto& linear = linear_channels();
+    for (size_t i = 0; i < albedo.rgba.size(); i += 4) {
+        const double ratio = double(albedo.rgba[i + 3]) / 255;
+        for (size_t channel = 0; channel < primary.size(); ++channel) {
+            const double tint = primary[channel] * (1 - ratio) + secondary[channel] * ratio;
+            albedo.rgba[i + channel] = srgb_byte(linear[albedo.rgba[i + channel]] * tint);
+        }
+        // The texture alpha mixes dye colors. The vertex channels supply the cutout.
+        albedo.rgba[i + 3] = 255;
+    }
+    return albedo;
 }
 
 Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,

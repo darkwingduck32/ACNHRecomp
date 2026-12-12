@@ -120,6 +120,8 @@ public:
                                              uint64_t body, uint64_t fabric) const;
     std::optional<DecodedGameModel> wearable(std::string_view model, uint32_t bones,
                                              std::string_view hair_color) const;
+    DecodedGameModel resident_hair(uint32_t bones, uint32_t coverage, std::string_view hair_color,
+                                   std::string_view scalp_colors) const;
     std::optional<DecodedGameModel> garment(std::string_view model, uint32_t bones, std::string_view material,
                                             std::string_view texture_archive, std::span<const uint8_t> design = {}) const;
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,

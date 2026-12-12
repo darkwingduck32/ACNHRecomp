@@ -15,6 +15,7 @@ from ..tree_capture.canopy import _assignments, _dictionary_names, _untile_base,
 
 
 RGBA = Struct('<4B')
+RGBA_HALF = Struct('<4e')
 ALPHA_PARAMETERS = {'material_force_alpha': 4, 'gsys_alpha_test_ref_value': 4, 'gsys_xlu_zprepass_alpha': 16}
 
 
@@ -140,9 +141,14 @@ def decode(romfs, untiler, cache, name, bones, mask, color_bits, scalp_bits=''):
                 bindings = matrix_bindings(asset, skeleton)
             influences = vertex_influences(asset, shape, len(bindings))
         samples = asset.vertex_stream(asset.u64(shape + 16), vertex_region[0], formats, '_c0',
-                                      'hair coverage', {0x010b: (RGBA, None)}, 4)
-        coverage = tuple(sum(value for index, value in enumerate(pixel) if coverage_mask & (1 << index)) / 255
+                                      'hair coverage', {0x010b: (RGBA, None), 0x0515: (RGBA_HALF, None)}, 4)
+        divisor = 255 if isinstance(samples[0][0], int) else 1
+        if divisor == 1 and any(not 0 <= channel <= 4 for sample in samples for channel in sample):
+            raise GeometryError('invalid authored hair coverage channels')
+        coverage = tuple(sum(value for index, value in enumerate(pixel) if coverage_mask & (1 << index)) / divisor
                          for pixel in samples)
+        if any(value > 4 for value in coverage):
+            raise GeometryError('authored hair coverage exceeds the renderer range')
         geometry = asset.decode(name, section.name, 0, with_texcoords=True)
         meshes.append(Mesh(geometry.positions, geometry.indices, geometry.texcoords, texture_slots[section.material],
                            hair_alpha_cutoff(asset, material),

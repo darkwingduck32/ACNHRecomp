@@ -467,6 +467,17 @@ private:
             std::cout << "live face paint decoded in C++\n" << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::hair) {
+            const auto name = Asset::name(asset.model);
+            auto decoded = open_archive(name).resident_hair(asset.bone_count, asset.item_id, Asset::name(asset.body),
+                                                            Asset::name(asset.fabric));
+            std::ostringstream trace;
+            trace << "live hair decoded " << name << " coverage=" << asset.item_id << " joints=" << decoded.bindings.size()
+                  << " in C++\n";
+            request.pose = Pose{asset.bone_count, decoded.attachment, std::move(decoded.bindings)};
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded.scene);
+        }
         if (asset.kind == Kind::resident_detail) {
             const auto shape = Asset::name(asset.model);
             auto scene = open_archive("PlayerBody").resident_detail(shape, asset.item_id, Asset::name(asset.body),
@@ -692,7 +703,6 @@ private:
         }
         if (asset.kind == asset_channel::Kind::reaction_particle)
             command += L" --reaction-particle " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
@@ -721,7 +731,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
+        if (equipment || outfit || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
             ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::room_surface) &&
              asset.bone_count > 1))

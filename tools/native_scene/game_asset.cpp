@@ -477,6 +477,11 @@ struct ModelSection {
     bool alpha_blend{};
 };
 
+struct HairSection {
+    Mesh mesh;
+    std::string_view albedo;
+};
+
 enum class BlendFaces { none, front, back, both };
 enum class SectionUse { standard, field, facility };
 
@@ -603,6 +608,49 @@ public:
 
         if (material_name == "mPaint") mesh.alpha_cutoff = resident_paint_cutoff(*material);
         return mesh;
+    }
+
+    std::vector<HairSection> hair_sections(uint64_t model, uint64_t skeleton, uint32_t coverage, bool has_scalp_colors,
+                                          std::vector<GameSkinBinding>& bindings) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::vector<HairSection> sections;
+        sections.reserve(count);
+        bool has_scalp = false;
+        size_t authored_bindings = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto shape = shapes + 96 * i;
+            const auto material = material_record(model, shape);
+            if (!material || !file_.is(shape, "FSHP") || file_.u8(shape + 91) != 1)
+                throw std::invalid_argument("invalid authored hair section");
+            const auto name = file_.name(file_.u64(*material + 8));
+            const bool scalp = name == "mHairSkin";
+            if (!scalp && name != "mHair") throw std::invalid_argument("unsupported authored hair section");
+            has_scalp |= scalp;
+            const auto mask = scalp ? coverage >> 4 : coverage & 15;
+            if (!mask) continue;
+            if (file_.u16(shape + 84) || render_string(*material, "gsys_render_state_display_face") != "front" ||
+                render_string(*material, "gsys_render_state_mode") != "mask" ||
+                render_string(*material, "gsys_alpha_test_func") != "gequal")
+                throw std::invalid_argument("unsupported authored hair coverage or attachment");
+
+            const auto albedo = scalp ? scalp_albedo(*material) : "mHair_AlbGry";
+            auto mesh = geometry(shape, true);
+            mesh.alpha_cutoff = vertex_alpha_cutoff(*material);
+            mesh.front_faces_only = true;
+            mesh.vertex_coverage = hair_coverage(file_.u64(shape + 16), mask, mesh.positions.size());
+            attach_skin(mesh, shape, skeleton, bindings, authored_bindings);
+            sections.push_back({std::move(mesh), albedo});
+        }
+        if (has_scalp != has_scalp_colors || sections.empty())
+            throw std::invalid_argument("authored hair sections differ from live hair coverage");
+        for (auto& section : sections) {
+            if (bindings.empty() != section.mesh.skin.empty())
+                throw std::invalid_argument("mixed rigid and skinned hair sections");
+            section.mesh.joint_count = static_cast<uint32_t>(bindings.size());
+        }
+        return sections;
     }
 
     uint64_t model_record(std::string_view name) const {
@@ -1204,13 +1252,49 @@ private:
             shader_entry(choices, keys, "albed_texcoord") != "0" ||
             shader_entry(choices, keys, "tex_coord0_uv") != "0")
             throw std::invalid_argument("unsupported authored resident face paint material");
+        return vertex_alpha_cutoff(material);
+    }
+
+    float vertex_alpha_cutoff(uint64_t material) const {
         const auto force = file_.f32(material_parameter(material, "material_force_alpha", 0x0c, 4));
         const auto cutoff = file_.f32(material_parameter(material, "gsys_alpha_test_ref_value", 0x0c, 4));
         const auto prepass = file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 0x0f, 16));
         if (!std::isfinite(force) || force <= 0 || !std::isfinite(cutoff) || cutoff <= 0 || cutoff > 1 ||
             !std::isfinite(prepass) || prepass <= 0)
-            throw std::invalid_argument("invalid authored resident face paint cutoff");
+            throw std::invalid_argument("invalid authored alpha cutoff");
         return cutoff;
+    }
+
+    std::string_view scalp_albedo(uint64_t material) const {
+        const auto assignment = file_.u64(material + 32);
+        if (!assignment || shader_option(assignment, "material_diffuse_color") != "200" ||
+            shader_option(assignment, "albed_texcoord") != "0")
+            throw std::invalid_argument("unsupported scalp albedo assignment");
+        const auto blend = shader_option(assignment, "tev_tev0_calc_mode");
+        if (blend == "7") return "mHairSkin_AlbGry";
+        if (blend == "12" && shader_option(assignment, "tev_tev0_color_c_channel") == "6") return "mHairSkin_Alb";
+        throw std::invalid_argument("unsupported scalp dye blend");
+    }
+
+    std::vector<float> hair_coverage(uint64_t vertex, uint32_t mask, size_t vertices) const {
+        const auto stream = vertex_stream(vertex, "_c0");
+        const bool bytes = stream.format == VertexFormat::unorm8x4;
+        if ((!bytes && stream.format != VertexFormat::half4) || stream.count != vertices)
+            throw std::invalid_argument("unsupported authored hair coverage stream");
+        std::vector<float> result(stream.count);
+        for (uint64_t i = 0; i < stream.count; ++i) {
+            const auto offset = stream.offset + i * stream.stride;
+            double sum = 0;
+            for (uint32_t channel = 0; channel < 4; ++channel) {
+                const double value = bytes ? file_.u8(offset + channel) : half(file_.u16(offset + 2 * channel));
+                if (!bytes && (value < 0 || value > 4))
+                    throw std::invalid_argument("invalid authored half-float hair coverage");
+                if (mask & (1u << channel)) sum += value;
+            }
+            if (!bytes && sum > 4) throw std::invalid_argument("authored hair coverage exceeds the renderer range");
+            result[i] = static_cast<float>(bytes ? sum / 255 : sum);
+        }
+        return result;
     }
 
     std::string_view render_string(uint64_t material, std::string_view key) const {
@@ -2069,6 +2153,49 @@ Scene GameAssetArchive::resident_face_paint(std::span<const uint8_t> pixels) con
     return textured_surface(file.resident_head_mesh("Paint__mPaint", 0, "mPaint"), design_texture(pixels));
 }
 
+DecodedGameModel GameAssetArchive::resident_hair(uint32_t bones, uint32_t coverage, std::string_view hair_color,
+                                                std::string_view scalp_colors) const {
+    constexpr std::string_view prefix = "PlayerHair";
+    if (!archive_->name.starts_with(prefix) || archive_->name.size() == prefix.size() ||
+        !bones || bones > 46 || !coverage || coverage > 255 ||
+        (scalp_colors.empty() ? coverage > 15 : scalp_colors.size() != 48))
+        throw std::invalid_argument("invalid live hair request");
+    const auto hair = packed_linear_rgb(hair_color);
+    if (!hair) throw std::invalid_argument("invalid live hair dye");
+    std::array<float, 3> primary{}, secondary{};
+    if (!scalp_colors.empty()) {
+        const auto first = packed_linear_rgb(scalp_colors.substr(0, 24));
+        const auto second = packed_linear_rgb(scalp_colors.substr(24));
+        if (!first || !second) throw std::invalid_argument("invalid live scalp dyes");
+        primary = *first;
+        secondary = *second;
+    }
+
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(archive_->name);
+    const auto skeleton = file.skeleton(model, bones, false);
+    if (!skeleton) throw std::invalid_argument("live hair skeleton differs from the authored model");
+    DecodedGameModel result{};
+    auto sections = file.hair_sections(model, *skeleton, coverage, !scalp_colors.empty(), result.bindings);
+    std::map<std::string_view, uint32_t> textures;
+    for (auto& section : sections) {
+        const auto [slot, fresh] = textures.try_emplace(section.albedo, static_cast<uint32_t>(textures.size()));
+        if (fresh) {
+            const auto* source = archive_->texture(section.albedo);
+            const bool blend = section.albedo == "mHairSkin_Alb";
+            if (!source || (!blend && source->file.u32(source->info + 0x1c) != 0x1d01))
+                throw std::invalid_argument("missing or unsupported authored hair albedo");
+            auto color = decode_color(*source, false);
+            result.scene.textures.push_back(blend ? blend_scalp_albedo(std::move(color), primary, secondary) :
+                tint_hair_albedo(std::move(color), section.albedo == "mHair_AlbGry" ? *hair : primary));
+        }
+        section.mesh.texture = slot->second;
+        result.scene.meshes.push_back(std::move(section.mesh));
+    }
+    result.attachment = result.bindings.empty() ? 0 : -1;
+    return result;
+}
+
 Scene GameAssetArchive::resident_detail(std::string_view shape, uint32_t selector, std::string_view skin_color,
                                        std::string_view cheek_color) const {
     const auto skin = packed_linear_rgb(skin_color);
@@ -2632,7 +2759,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                 const auto* source = archive_->texture(section->color);
                 if (!hair || !color || !source || source->file.u32(source->info + 0x1c) != 0x1d01 ||
                     !file.tinted_headwear(record, *section)) return std::nullopt;
-                color = tint_headwear_hair(std::move(*color), *hair);
+                color = tint_hair_albedo(std::move(*color), *hair);
             }
             if (!section->opacity.empty()) {
                 const auto opacity = resolve(section->opacity, true);

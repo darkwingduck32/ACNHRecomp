@@ -8,7 +8,9 @@ namespace native_scene {
 Texture apply_opacity(Texture color, const Texture& opacity);
 Texture tint_opacity(const Texture& opacity, const std::array<float, 3>& tint);
 Texture pack_garment_opacity(Texture albedo, const Texture& opacity);
-Texture tint_headwear_hair(Texture gray, const std::array<float, 3>& tint);
+Texture tint_hair_albedo(Texture gray, const std::array<float, 3>& tint);
+Texture blend_scalp_albedo(Texture albedo, const std::array<float, 3>& primary,
+                           const std::array<float, 3>& secondary);
 
 Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,
                                  const std::optional<std::array<float, 3>>& iris);

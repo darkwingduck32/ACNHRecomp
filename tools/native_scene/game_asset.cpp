@@ -2569,7 +2569,7 @@ struct GameReactionArchive::Archive {
         if (primary.identifier != binding.primary || primary.sampling != profile.sampling ||
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
-        const auto [columns, rows] = file.billboard_atlas_grid(emitter, profile);
+        const auto [columns, rows, u_scale, v_scale] = file.billboard_atlas_grid(emitter, profile);
         const auto& image = atlas(primary.name, profile.opacity_mask);
         if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||
             material_offset >= profile.material_count())

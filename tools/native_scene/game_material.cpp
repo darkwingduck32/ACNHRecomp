@@ -89,6 +89,7 @@ void resize_albedo(Texture& color, uint32_t width, uint32_t height) {
     color.rgba.resize(pixels.size() * 4);
     for (size_t i = 0; i < pixels.size(); ++i) {
         const auto& pixel = pixels[i];
+        color.rgba[i * 4 + 3] = pixel[3];
         for (size_t channel = 0; channel < 3; ++channel) {
             const int value = pixel[3] ? std::min(255, 255 * pixel[channel] / pixel[3]) : pixel[channel];
             color.rgba[i * 4 + channel] = static_cast<uint8_t>(value);
@@ -138,6 +139,24 @@ Texture tint_opacity(const Texture& opacity, const std::array<float, 3>& tint) {
     return apply_opacity(std::move(color), opacity);
 }
 
+Texture pack_garment_opacity(Texture albedo, const Texture& opacity) {
+    for (size_t i = 3; i < albedo.rgba.size(); i += 4) albedo.rgba[i] = 255;
+    return apply_opacity(std::move(albedo), opacity);
+}
+
+Texture tint_headwear_hair(Texture gray, const std::array<float, 3>& tint) {
+    std::array<std::array<uint8_t, 256>, 3> table{};
+    for (size_t channel = 0; channel < tint.size(); ++channel)
+        for (size_t value = 0; value < table[channel].size(); ++value)
+            table[channel][value] = srgb_byte(double(value) * tint[channel] / 255);
+    for (size_t i = 0; i < gray.rgba.size(); i += 4) {
+        const auto intensity = gray.rgba[i];
+        for (size_t channel = 0; channel < tint.size(); ++channel)
+            gray.rgba[i + channel] = table[channel][intensity];
+    }
+    return gray;
+}
+
 Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::array<float, 3>& skin,
                                  const std::optional<std::array<float, 3>>& iris) {
     if (albedo.width != mix.width || albedo.height != mix.height ||
@@ -170,6 +189,20 @@ Texture tint_resident_skin(Texture albedo, const std::array<float, 3>& skin) {
         for (size_t channel = 0; channel < skin.size(); ++channel)
             albedo.rgba[i + channel] = tinted[channel][albedo.rgba[i + channel]];
     return albedo;
+}
+
+Texture compose_resident_socks(Texture bare, Texture garment) {
+    resize_albedo(bare, garment.width, garment.height);
+    const auto& linear = linear_channels();
+    for (size_t i = 0; i < garment.rgba.size(); i += 4) {
+        const double coverage = double(garment.rgba[i + 3]) / 255;
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const auto at = i + channel;
+            garment.rgba[at] = srgb_byte(linear[garment.rgba[at]] * coverage + linear[bare.rgba[at]] * (1 - coverage));
+        }
+        garment.rgba[i + 3] = 255;
+    }
+    return garment;
 }
 
 }  // namespace native_scene

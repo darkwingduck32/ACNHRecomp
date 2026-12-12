@@ -326,10 +326,57 @@ private:
         return result;
     }
 
+    std::optional<Scene> fetch_wardrobe(Result& request) {
+        using asset_channel::Asset;
+        constexpr std::pair<std::string_view, std::string_view> wearables[]{
+            {"cap", "Cap"}, {"accessory", "Accessory"}, {"shoes", "Shoes"}, {"bag", "Bag"},
+        };
+        const auto& asset = request.asset;
+        const bool custom = asset.kind == asset_channel::Kind::custom_shirt;
+        const auto model = Asset::name(asset.model);
+        const auto category = Asset::name(asset.archive);
+        std::string_view resource = "TopsTexTopYshirtsmydesignNNormal";
+        std::optional<design_channel::Pixels> design;
+        if (custom) {
+            design = design_channel::read(channel_, asset.body_digest);
+            if (!design) throw std::runtime_error("missing live design pixels");
+        } else {
+            if (!item_resources_) item_resources_.emplace(romfs_);
+            resource = item_resources_->name(asset.item_id);
+        }
+        std::optional<DecodedGameModel> decoded;
+        if (category == "tops" || category == "bottoms") {
+            const auto material = category == "tops" ? "mTops" : "mBottoms";
+            decoded = GameAssetArchive(romfs_, model).garment(model, asset.bone_count, material, resource,
+                design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{});
+        } else {
+            const auto category_entry = std::ranges::find_if(wearables, [&](const auto& entry) {
+                return entry.first == category;
+            });
+            if (category_entry == std::end(wearables) || resource != model || !model.starts_with(category_entry->second))
+                return std::nullopt;
+            decoded = GameAssetArchive(romfs_, model).wearable(model, asset.bone_count, Asset::name(asset.body));
+        }
+        if (!decoded) return std::nullopt;
+        std::ostringstream trace;
+        trace << "live " << (custom ? "custom shirt" : "clothing") << " decoded " << model << " item=" << asset.item_id
+              << " archive=" << resource << " joints=" << decoded->bindings.size() << " in C++\n";
+        request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+        std::cout << trace.str() << std::flush;
+        return std::move(decoded->scene);
+    }
+
     Scene fetch(Result& request, std::stop_token stop) {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::clothing || asset.kind == asset_channel::Kind::custom_shirt) {
+            try {
+                if (auto scene = fetch_wardrobe(request)) return std::move(*scene);
+            } catch (const std::exception& error) {
+                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
+            }
+        }
         if (asset.kind == asset_channel::Kind::held_tool) {
             const auto model = Asset::name(asset.model);
             const auto active_shapes = Asset::name(asset.body);
@@ -365,9 +412,24 @@ private:
                 std::cerr << "live native asset decoder " << model << ' ' << error.what() << std::endl;
             }
         }
-        if (asset.kind == asset_channel::Kind::face || asset.kind == asset_channel::Kind::resident_skin) {
+        if (asset.kind == asset_channel::Kind::face || asset.kind == asset_channel::Kind::resident_skin ||
+            asset.kind == asset_channel::Kind::socks) {
             try {
                 if (!player_body_) player_body_.emplace(romfs_, "PlayerBody");
+                if (asset.kind == asset_channel::Kind::socks) {
+                    const auto item = asset.item_id & 0xffff;
+                    std::string_view resource;
+                    if (item) {
+                        if (!item_resources_) item_resources_.emplace(romfs_);
+                        resource = item_resources_->name(item);
+                    }
+                    auto scene = player_body_->resident_socks(asset.item_id >> 16, resource);
+                    std::ostringstream trace;
+                    trace << "live socks decoded item=" << item << " archive="
+                          << (resource.empty() ? "PlayerBody" : resource) << " in C++\n";
+                    std::cout << trace.str() << std::flush;
+                    return scene;
+                }
                 if (asset.kind == asset_channel::Kind::resident_skin) {
                     auto scene = player_body_->resident_skin(asset.item_id);
                     std::cout << "live resident skin decoded selector=" << asset.item_id << " in C++" << std::endl;

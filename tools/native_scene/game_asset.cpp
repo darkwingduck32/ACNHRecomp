@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <map>
@@ -65,6 +66,21 @@ private:
 bool archive_name(std::string_view name) {
     constexpr std::string_view allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
     return !name.empty() && name.size() <= 95 && name.find_first_not_of(allowed) == std::string_view::npos;
+}
+
+std::optional<std::array<float, 3>> linear_hair_color(std::string_view bits) {
+    if (bits.size() != 24 || bits.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        return std::nullopt;
+    std::array<float, 3> result{};
+    for (size_t i = 0; i < result.size(); ++i) {
+        const auto* start = bits.data() + i * 8;
+        uint32_t encoded{};
+        const auto parsed = std::from_chars(start, start + 8, encoded, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != start + 8) return std::nullopt;
+        result[i] = std::bit_cast<float>(encoded);
+        if (!std::isfinite(result[i]) || result[i] < 0 || result[i] > 1) return std::nullopt;
+    }
+    return result;
 }
 
 class BcsvTable {
@@ -587,7 +603,47 @@ public:
         return file_.u8(shape + 90) ? std::nullopt : std::optional{file_.u16(shape + 84)};
     }
 
+    bool single_mesh(const ModelSection& part) const { return file_.u8(part.shape + 91) == 1; }
+
+    bool tinted_headwear(uint64_t model, const ModelSection& part) const {
+        const auto material = material_record(model, part.shape);
+        if (!material) return false;
+        const auto assignment = file_.u64(*material + 32);
+        return sampler_texture(*material, assignment, "_a0") == part.color &&
+               part.color == std::string(part.material) + "_AlbGry" &&
+               shader_option(assignment, "material_diffuse_color") == "201" &&
+               shader_option(assignment, "albed_texcoord") == "0";
+    }
+
+    std::optional<ModelSection> garment_section(uint64_t model, std::string_view material_name, bool design) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::optional<ModelSection> result;
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto shape = shapes + i * 96;
+            if (!file_.is(shape, "FSHP")) return std::nullopt;
+            const auto material = material_record(model, shape);
+            if (!material) return std::nullopt;
+            if (file_.name(file_.u64(*material + 8)) != material_name) continue;
+            if (result || file_.u8(shape + 91) != 1 || !file_.u8(shape + 90)) return std::nullopt;
+            result = section(model, shape, true);
+            if (!result || result->name.empty() || !masked_garment_material(*material, *result, design))
+                return std::nullopt;
+        }
+        return result;
+    }
+
 private:
+    std::optional<uint64_t> material_record(uint64_t model, uint64_t shape) const {
+        const auto id = file_.u16(shape + 82), count = file_.u16(model + 108);
+        const auto table = file_.u64(model + 56);
+        file_.bytes(table, uint64_t{count} * 168);
+        if (id >= count) return std::nullopt;
+        const auto material = table + uint64_t{id} * 168;
+        return file_.is(material, "FMAT") ? std::optional{material} : std::nullopt;
+    }
+
     // A missing result requires the general decoder. An empty section is
     // filtered by both the native and the reference paths.
     std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated) const {
@@ -597,12 +653,9 @@ private:
         const auto mesh = file_.u64(shape + 24);
         file_.bytes(mesh, 56);
         if (!file_.u32(mesh + 44)) return ModelSection{};
-        const auto material_id = file_.u16(shape + 82), materials = file_.u16(model + 108);
-        const auto table = file_.u64(model + 56);
-        file_.bytes(table, uint64_t{materials} * 168);
-        if (material_id >= materials) return std::nullopt;
-        const auto material = table + uint64_t{material_id} * 168;
-        if (!file_.is(material, "FMAT")) return std::nullopt;
+        const auto entry = material_record(model, shape);
+        if (!entry) return std::nullopt;
+        const auto material = *entry;
         const auto material_name = file_.name(file_.u64(material + 8));
         if (material_name == "mShadow" || material_name == "mOutside" || material_name == "mDummyCeling")
             return ModelSection{};
@@ -678,6 +731,62 @@ private:
 
     std::string_view shader_alias(uint64_t assignment, std::string_view key) const {
         return shader_entry(file_.u64(assignment + 32), file_.u64(assignment + 40), key);
+    }
+
+    std::string_view shader_option(uint64_t assignment, std::string_view key) const {
+        return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
+    }
+
+    std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role) const {
+        const auto alias = shader_alias(assignment, role);
+        const auto dictionary = file_.u64(material + 72);
+        if (alias.empty() || !dictionary) return {};
+        const auto count = file_.u8(material + 157);
+        if (file_.u32(dictionary + 4) != count) return {};
+        const auto index = dictionary_index(dictionary, alias);
+        if (!index) return {};
+        const auto textures = file_.u64(material + 48);
+        file_.bytes(textures, uint64_t{count} * 8);
+        return file_.name(file_.u64(textures + *index * 8));
+    }
+
+    bool masked_garment_material(uint64_t material, const ModelSection& part, bool design) const {
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "mask"}, {"gsys_render_state_display_face", "both"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"},
+            {"gsys_alpha_test_enable", "true"}, {"gsys_alpha_test_func", "gequal"},
+        };
+        if (part.alpha_cutoff != 0.5f ||
+            !std::ranges::all_of(state, [&](const auto& field) {
+                return render_string(material, field.first) == field.second;
+            })) return false;
+        const auto assignment = file_.u64(material + 32);
+        const std::string name(part.material);
+        if (part.color != name + "_Alb" || part.opacity != name + "_OP" ||
+            sampler_texture(material, assignment, "_a0") != part.color ||
+            sampler_texture(material, assignment, "_op0") != part.opacity ||
+            shader_option(assignment, "tex_coord0_uv") != "0" ||
+            shader_option(assignment, "opacity_texcoord") != "0" ||
+            shader_option(assignment, "albed_texcoord") != (design ? "1" : "0")) return false;
+        if (!design) return true;
+        if (shader_option(assignment, "tex_coord1_uv") != "0" || shader_option(assignment, "tex_coord1_mtx") != "1")
+            return false;
+        const auto count = file_.u16(material + 158);
+        const auto parameters = file_.u64(material + 80), values = file_.u64(material + 96);
+        file_.bytes(parameters, uint64_t{count} * 32);
+        file_.bytes(values, 1);
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto record = parameters + 32 * i;
+            if (file_.name(file_.u64(record + 8)) != "tex_srt1") continue;
+            if (file_.u8(record + 16) != 30 || file_.u8(record + 17) != 24) return false;
+            const auto start = values + file_.u16(record + 18);
+            file_.bytes(start, 24);
+            return std::array{file_.f32(start), file_.f32(start + 4), file_.f32(start + 8),
+                              file_.f32(start + 12), file_.f32(start + 16), file_.f32(start + 20)} ==
+                std::array{0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+        }
+        return false;
     }
 
     std::optional<std::array<float, 3>> constant_tint(uint64_t material, uint64_t assignment) const {
@@ -1042,6 +1151,25 @@ Scene GameAssetArchive::resident_skin(uint32_t selector) const {
     return scene;
 }
 
+Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_archive) const {
+    if (archive_->name != "PlayerBody" || skin > 0xff ||
+        (!texture_archive.empty() && !texture_archive.starts_with("SocksTex")))
+        throw std::invalid_argument("invalid resident socks request");
+    auto source = texture("mSocks_AlbOry");
+    if (!source) throw std::invalid_argument("resident body lacks authored leg albedo");
+    auto bare = tint_resident_skin(std::move(*source), resident_skin_rgb(archive_->romfs, skin));
+    if (!texture_archive.empty()) {
+        auto garment = GameAssetArchive(archive_->romfs, texture_archive).texture("mSocks_Alb");
+        if (!garment) throw std::invalid_argument("resident socks lack authored albedo");
+        bare = compose_resident_socks(std::move(bare), std::move(*garment));
+    }
+    const ModelFile file(model_member(archive_->members));
+    Scene scene{};
+    scene.textures.push_back(std::move(bare));
+    scene.meshes.push_back(file.resident_mesh("mSocks"));
+    return scene;
+}
+
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                              std::string_view finish) const {
     if (!model.starts_with("RoomMdl") || (!finish.empty() && !finish.starts_with("RoomTex")))
@@ -1097,14 +1225,59 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
 std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,
                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
-    return assemble_model(model, bones, std::nullopt, body, fabric);
+    return assemble_model(model, bones, {ModelUse::furniture, 0, body, fabric});
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,
                                                            uint16_t shape_mask, uint64_t body, uint64_t fabric) const {
     if (!archive_->name.starts_with("Tool") || !bones || bones > 46 || (!shape_mask && (body || fabric)))
         return std::nullopt;
-    return assemble_model(model, bones, shape_mask, {{}, body}, {{}, fabric});
+    return assemble_model(model, bones, {ModelUse::tool, shape_mask, {{}, body}, {{}, fabric}});
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::wearable(std::string_view model, uint32_t bones,
+                                                          std::string_view hair_color) const {
+    if (model != archive_->name || !bones || bones > 46 ||
+        !(model.starts_with("Cap") || model.starts_with("Shoes") || model.starts_with("Bag") ||
+          (model.starts_with("Accessory") && bones == 1))) return std::nullopt;
+    return assemble_model(model, bones, {.use = ModelUse::wearable, .hair_color = hair_color});
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model, uint32_t bones,
+                                                         std::string_view material, std::string_view texture_archive,
+                                                         std::span<const uint8_t> design) const {
+    constexpr uint32_t design_side = 32;
+    const bool custom = !design.empty();
+    if (model != archive_->name || (material != "mTops" && material != "mBottoms") || !bones || bones > 46 ||
+        (custom && (design.size() != design_side * design_side * 4 || material != "mTops" || bones != 18 ||
+                    model != "PlayerTopsTopYshirtsmydesignN" || texture_archive != "TopsTexTopYshirtsmydesignNNormal")))
+        return std::nullopt;
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones, false);
+    if (!skeleton) return std::nullopt;
+    const auto section = file.garment_section(record, material, custom);
+    if (!section) return std::nullopt;
+
+    const GameAssetArchive maps(archive_->romfs, texture_archive);
+    const auto* mask = maps.archive_->texture(section->opacity);
+    if (!mask || mask->file.u32(mask->info + 0x1c) != 0x1d01) return std::nullopt;
+    auto color = custom ? std::optional{Texture{design_side, design_side, {design.begin(), design.end()}}}
+                        : maps.texture(section->color);
+    if (!color) return std::nullopt;
+
+    DecodedGameModel result{};
+    auto mesh = file.geometry(section->shape, true);
+    size_t authored_bindings = 0;
+    file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+    if (mesh.skin.empty() || result.bindings.size() > 30) return std::nullopt;
+    mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+    mesh.texture = 0;
+    mesh.alpha_cutoff = section->alpha_cutoff;
+    result.attachment = -1;
+    result.scene.meshes.push_back(std::move(mesh));
+    result.scene.textures.push_back(pack_garment_opacity(std::move(*color), decode_color(*mask, true)));
+    return result;
 }
 
 std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVariant request, std::string_view tag,
@@ -1144,19 +1317,23 @@ std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVar
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_view model, uint32_t bones,
-                                                                std::optional<uint16_t> tool_shapes,
-                                                                GameMaterialVariant body, GameMaterialVariant fabric) const {
-    const auto mask = tool_shapes.value_or(0);
-    const bool is_tool = tool_shapes.has_value(), legacy_tool = is_tool && !mask;
+                                                                const Assembly& assembly) const {
+    const auto mask = assembly.mask;
+    const bool is_tool = assembly.use == ModelUse::tool, legacy_tool = is_tool && !mask;
+    const bool is_wearable = assembly.use == ModelUse::wearable;
+    const bool headwear = is_wearable && model.starts_with("Cap");
     const ModelFile file(model_member(archive_->members));
     if (is_tool && !file.tool_assembly(archive_->name, model, mask != 0)) return std::nullopt;
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, !is_tool);
     if (!skeleton) return std::nullopt;
     const auto sections = file.sections(record, is_tool || bones > 1, mask);
-    if (std::ranges::any_of(sections, [is_tool](const auto& section) {
-        return !section || (is_tool && section->name.empty()) || (section->alpha_blend && section->opacity.empty());
+    if (std::ranges::any_of(sections, [&](const auto& section) {
+        return !section || ((is_tool || is_wearable) && section->name.empty()) ||
+               (is_wearable && !file.single_mesh(*section)) ||
+               (section->alpha_blend && section->opacity.empty());
     })) return std::nullopt;
+    auto body = assembly.body;
     std::string legacy_variant;
     if (legacy_tool) {
         if (sections.size() != 1 || !file.legacy_tool_part(*sections.front())) return std::nullopt;
@@ -1166,7 +1343,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         }
     }
     const auto body_archive = select_variant(body, "ReBody", is_tool);
-    const auto fabric_archive = select_variant(fabric, "ReFabric", is_tool);
+    const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool);
     bool used_body = false, used_fabric = false;
     const auto resolve = [&](std::string_view name, bool mask) {
         if (body_archive && name.starts_with("mReBody_")) {
@@ -1189,6 +1366,14 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         if (added) {
             auto color = section->color.empty() ? std::nullopt : resolve(section->color, false);
             if (!color && !section->tint) return std::nullopt;
+            if (headwear && section->material == "mCapHairSkin") return std::nullopt;
+            if (headwear && (section->material == "mCapHair" || section->material == "mCap1")) {
+                const auto hair = linear_hair_color(assembly.hair_color);
+                const auto* source = archive_->texture(section->color);
+                if (!hair || !color || !source || source->file.u32(source->info + 0x1c) != 0x1d01 ||
+                    !file.tinted_headwear(record, *section)) return std::nullopt;
+                color = tint_headwear_hair(std::move(*color), *hair);
+            }
             if (!section->opacity.empty()) {
                 const auto opacity = resolve(section->opacity, true);
                 if (!opacity) return std::nullopt;
@@ -1214,7 +1399,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||
         (legacy_tool && result.bindings.size() > 30))
         return std::nullopt;
-    if (is_tool && !result.bindings.empty() &&
+    if ((is_tool || is_wearable) && !result.bindings.empty() &&
         std::ranges::any_of(result.scene.meshes, [](const auto& mesh) { return mesh.skin.empty(); })) {
         const auto root = std::ranges::find_if(result.bindings, [](const auto& bind) {
             return bind.bone == 0 && bind.inverse == identity_bind;

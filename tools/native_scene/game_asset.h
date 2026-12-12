@@ -54,15 +54,26 @@ public:
                                               GameMaterialVariant fabric) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
                                              uint64_t body, uint64_t fabric) const;
+    std::optional<DecodedGameModel> wearable(std::string_view model, uint32_t bones,
+                                             std::string_view hair_color) const;
+    std::optional<DecodedGameModel> garment(std::string_view model, uint32_t bones, std::string_view material,
+                                            std::string_view texture_archive, std::span<const uint8_t> design = {}) const;
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
                                                           std::string_view observed_archive, uint64_t albedo_binding,
                                                           uint64_t mix_binding) const;
     Scene resident_skin(uint32_t selector) const;
+    Scene resident_socks(uint32_t skin, std::string_view texture_archive) const;
 
 private:
+    enum class ModelUse { furniture, tool, wearable };
+    struct Assembly {
+        ModelUse use;
+        uint16_t mask{};
+        GameMaterialVariant body{}, fabric{};
+        std::string_view hair_color{};
+    };
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
-                                                  std::optional<uint16_t> tool_shapes,
-                                                  GameMaterialVariant body, GameMaterialVariant fabric) const;
+                                                  const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,
                                                   bool first_match) const;
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;

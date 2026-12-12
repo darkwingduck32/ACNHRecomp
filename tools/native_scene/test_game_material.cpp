@@ -6,6 +6,8 @@ int main() {
     using native_scene::Texture;
     using native_scene::apply_opacity;
     using native_scene::bake_resident_expression;
+    using native_scene::compose_resident_socks;
+    using native_scene::pack_garment_opacity;
     using native_scene::tint_resident_skin;
 
     const Texture color{2, 1, {255, 0, 0, 255, 0, 0, 255, 0}};
@@ -13,6 +15,11 @@ int main() {
     const Texture expected{4, 1, {255, 0, 0, 76, 255, 0, 0, 150, 255, 0, 0, 29, 0, 0, 0, 0}};
     if (apply_opacity(color, mask) != expected) {
         std::cerr << "Bilinear cutout samples lost the original RGB or mask values\n";
+        return 1;
+    }
+    const Texture garment{4, 1, {255, 0, 0, 76, 191, 0, 64, 150, 64, 0, 191, 29, 0, 0, 255, 0}};
+    if (pack_garment_opacity(color, mask) != garment) {
+        std::cerr << "Garment color was filtered using its unused alpha channel\n";
         return 1;
     }
 
@@ -35,6 +42,12 @@ int main() {
         bake_resident_expression(albedo, mix, skin, std::nullopt) != mouth ||
         tint_resident_skin(albedo, skin) != tinted) {
         std::cerr << "Resident eye, mouth, or skin lost its authored color inputs\n";
+        return 1;
+    }
+    const Texture pixels{2, 1, {0, 255, 0, 255, 255, 0, 0, 0}};
+    const Texture socks{2, 1, {0, 255, 0, 255, 0, 0, 255, 255}};
+    if (compose_resident_socks(albedo, pixels) != socks) {
+        std::cerr << "Sock composition lost the skin beneath transparent texels\n";
         return 1;
     }
     return 0;

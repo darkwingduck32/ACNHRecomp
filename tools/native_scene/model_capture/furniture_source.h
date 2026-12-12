@@ -36,7 +36,7 @@ inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
     constexpr std::array<std::string_view, 4> families{"Strc", "Bridge", "Slope", "Plaza"};
-    return native_scene::event_field_model(name) || native_scene::bulletin_bird_model(name) ||
+    return native_scene::field_model_visibility(name) ||
            std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 

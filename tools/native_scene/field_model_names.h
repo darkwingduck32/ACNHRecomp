@@ -19,8 +19,14 @@ inline constexpr bool bulletin_bird_model(std::string_view name) {
            name == "BbsBirdNight" || name == "BbsBirdNightWherearen";
 }
 
+inline constexpr bool wild_insect_model(std::string_view name) {
+    return name.starts_with("Insect") && name.size() > 6 && !name.ends_with("Museum") &&
+           name != "InsectShareTexture" && name != "InsectAutumnLeaf" && !name.starts_with("InsectFeather") &&
+           name != "InsectSakurapetal" && !name.starts_with("InsectSnowCrystal") && name != "InsectYutaroWisp";
+}
+
 inline constexpr bool field_model_visibility(std::string_view name) {
-    return event_field_model(name) || bulletin_bird_model(name);
+    return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name);
 }
 
 inline constexpr bool countdown_locale(std::string_view name) {

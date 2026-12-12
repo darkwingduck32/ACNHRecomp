@@ -1052,7 +1052,7 @@ bool localized_albedo(std::string_view name) {
 
 bool field_resource(std::string_view name) {
     constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "Idr"};
-    return event_field_model(name) || bulletin_bird_model(name) ||
+    return field_model_visibility(name) ||
            std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
@@ -4627,7 +4627,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // The countdown display and pinned notes sit close to their backing geometry.
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
-                ((hall_decoration_assembly(model) || bulletin_bird_model(model)) && file.drum_without_wave(record, section.shape));
+                ((hall_decoration_assembly(model) || bulletin_bird_model(model) || wild_insect_model(model)) &&
+                 file.drum_without_wave(record, section.shape));
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

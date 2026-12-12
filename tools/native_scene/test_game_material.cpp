@@ -430,6 +430,40 @@ void check_bulletin_birds(const std::filesystem::path& romfs) {
     }
 }
 
+void check_wild_insects(const std::filesystem::path& romfs) {
+    struct Insect {
+        const char* model;
+        unsigned bones, shapes;
+        bool front_only, has_cutouts;
+    };
+    constexpr Insect insects[]{
+        {"InsectMonshirocho", 7, 1, true, true}, {"InsectAosujiageha", 7, 1, false, true},
+        {"InsectAgehacho", 7, 1, false, true}, {"InsectShoryobatta", 12, 2, false, true},
+        {"InsectFunamushiField", 7, 1, false, false}, {"InsectDangomushi", 9, 1, false, false},
+    };
+    for (const auto& insect : insects) {
+        const native_scene::GameAssetArchive archive(romfs, insect.model);
+        const auto full = archive.field_model(insect.model, insect.bones, {}, {}, (1u << insect.shapes) - 1);
+        const auto body = archive.field_model(insect.model, insect.bones, {}, {}, 1);
+        if (!full || !body || full->scene.meshes.size() != insect.shapes || body->scene.meshes.size() != 1 ||
+            full->bindings.empty() || body->scene.meshes.front().indices != full->scene.meshes.front().indices)
+            throw std::runtime_error(std::string("Wild insect lost its bone bindings or live shape mask for ") + insect.model);
+        for (const auto& mesh : full->scene.meshes) {
+            if (!mesh.texture || mesh.alpha_cutoff != 0.5f || mesh.alpha_blend || !mesh.rigid_wave ||
+                mesh.front_faces_only != insect.front_only || mesh.skin.size() != mesh.positions.size())
+                throw std::runtime_error(std::string("Wild insect lost its authored cutout state for ") + insect.model);
+            const auto& texels = full->scene.textures.at(*mesh.texture).rgba;
+            bool covered = false, cutout = false;
+            for (size_t pixel = 3; pixel < texels.size(); pixel += 4) {
+                covered |= texels[pixel] >= 128;
+                cutout |= texels[pixel] < 128;
+            }
+            if (!covered || (insect.has_cutouts && !cutout))
+                throw std::runtime_error(std::string("Wild insect lost its opacity map for ") + insect.model);
+        }
+    }
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -1016,6 +1050,7 @@ int main(int argc, char** argv) {
             check_festive_bulb_emission(argv[1]);
             check_bulletin_board_surfaces(argv[1]);
             check_bulletin_birds(argv[1]);
+            check_wild_insects(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);
             check_insect_cages(argv[1]);

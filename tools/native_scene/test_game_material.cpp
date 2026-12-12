@@ -474,6 +474,19 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             mesh.texcoords[2] != std::array{float(cell % 3 + 1) / 3, float(cell / 3 + 1) / 4})
             throw std::runtime_error("Curiosity lost its authored atlas cell or particle opacity program");
     }
+    for (uint32_t cell = 0; cell < 6; ++cell) {
+        const auto laugh = reactions.decode("Mnp_Laugh", cell, 0);
+        const auto& mesh = laugh.meshes.at(0);
+        const auto& atlas = laugh.textures.at(mesh.texture.value());
+        const float left = cell < 3 ? 0.f : 1.f;
+        const uint32_t row = cell % 3;
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != .5f || mesh.soft_depth->alpha_reference != 0.f ||
+            atlas.width != 128 || atlas.height != 225 ||
+            mesh.texcoords.front() != std::array{left, float(row) / 3} ||
+            mesh.texcoords[2] != std::array{1.f - left, float(row + 1) / 3})
+            throw std::runtime_error("Laughing lost its authored mirror, atlas cell or particle opacity program");
+    }
     struct Shell { const char* archive; uint32_t bones, shape; float range; };
     constexpr Shell fixtures[]{{"NpcSpGstB", 34, 1, 1.f}, {"NpcSpBoc", 71, 5, .5f}};
     for (const auto& fixture : fixtures) {

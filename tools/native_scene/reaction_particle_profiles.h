@@ -14,8 +14,15 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
 
+enum class BillboardPattern : uint32_t { clamped = 0x20, repeating = 0x40 };
+enum class BillboardAlpha { multiply, subtract };
+
 struct AuthoredBillboard {
     uint32_t program, cells, columns, rows, width, height, scale_keys, alpha_keys;
+    BillboardPattern pattern{BillboardPattern::clamped};
+    BillboardAlpha alpha{BillboardAlpha::multiply};
+    bool mirror_u{};
+    bool birth_roll{};
 };
 
 struct Emitter {
@@ -56,6 +63,18 @@ inline constexpr std::array effects{
     Effect{"Mnp_Question", 0x3db, 12, 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0xd7516ed1, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{0x152, 12, 3, 4, 576, 768, 1, 3}},
+    }}},
+    Effect{"Mnp_Laugh", 0x3cf, 6, 2, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xe5d5c260, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x2c7, .cells = 3, .columns = 1, .rows = 3, .width = 128, .height = 225,
+             .scale_keys = 1, .alpha_keys = 1, .pattern = BillboardPattern::repeating,
+             .alpha = BillboardAlpha::subtract, .birth_roll = true}},
+        {.material = 3, .primitive = no_binding, .primary = 0xe5d5c260, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x2d0, .cells = 3, .columns = 1, .rows = 3, .width = 128, .height = 225,
+             .scale_keys = 1, .alpha_keys = 1, .pattern = BillboardPattern::repeating,
+             .alpha = BillboardAlpha::subtract, .mirror_u = true, .birth_roll = true}},
     }}},
     Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
     Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},

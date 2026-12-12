@@ -873,6 +873,28 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         smoke_atlas.rgba == scrolled_atlas.rgba || smoke_atlas.rgba[3] != 0 ||
         smoke_atlas.rgba[(size_t(smoke_atlas.width) * (smoke_atlas.height / 2) + smoke_atlas.width / 2) * 4 + 3] == 0)
         throw std::runtime_error("Sighing lost its layered smoke opacity or animated mask");
+    const auto aura_first = reactions.decode("Mnp_AddScaring", 0, 0);
+    const auto aura_held = reactions.decode("Mnp_AddScaring", 5, 0);
+    const auto& aura = aura_held.meshes.at(0);
+    const auto& aura_mask = aura_held.textures.at(aura.texture.value());
+    if (!aura.alpha_blend || !aura.soft_depth || !aura.soft_depth->unlit_pigment || aura.soft_depth->near_surface ||
+        !aura.soft_depth->multiply_tint || aura.indices.size() != 6 ||
+        aura.soft_depth->fade_range != 1.f || aura_mask.width != 128 || aura_mask.height != 128 ||
+        aura_mask.rgba == aura_first.textures.at(aura_first.meshes.at(0).texture.value()).rgba)
+        throw std::runtime_error("Scare lost its three-texture aura and evolving cutout");
+    for (const auto name : {"Mnp_Shem_Line", "Mnp_Shem_Line_Skk"}) {
+        const auto tint = reactions.decode(name, 0, 0);
+        const auto lines = reactions.decode(name, 3, 0);
+        const auto& shade = tint.meshes.at(0);
+        const auto& strokes = lines.meshes.at(0);
+        if (!shade.alpha_blend || !shade.soft_depth || !shade.soft_depth->optical_density ||
+            !shade.soft_depth->near_surface || shade.soft_depth->fade_range != 4.f ||
+            !strokes.alpha_blend || !strokes.soft_depth || !strokes.soft_depth->unlit_pigment ||
+            !strokes.soft_depth->near_surface || !strokes.soft_depth->multiply_tint || strokes.soft_depth->fade_range != 5.f ||
+            std::abs(shade.texcoords[0][1] + 1.7f) > 1e-6f ||
+            std::abs(strokes.texcoords[0][1] - .075f) > 1e-6f)
+            throw std::runtime_error("Scare lost its fitted forehead shade or strokes");
+    }
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

@@ -40,8 +40,9 @@ vec4 fireplace_surface() {
 
 float intersection_fade() {
     float background = subpassLoad(scene_depth).r;
+    bool near_surface = material.color_mode == 7u || material.color_mode == 8u || material.color_mode == 11u;
     if (background >= 1.0 || depth_view.valid == 0u || material.fade_range == 0.0)
-        return 1.0;
+        return near_surface ? 0.0 : 1.0;
     float distance_behind;
     if (depth_view.orthographic_scale > 0.0) {
         distance_behind = (background - gl_FragCoord.z) * depth_view.orthographic_scale;
@@ -49,10 +50,12 @@ float intersection_fade() {
         vec2 ndc = gl_FragCoord.xy * depth_view.inverse_extent * 2.0 - 1.0;
         float back_w = dot(depth_view.clip_to_world_w, vec4(ndc, background, 1.0));
         if (back_w <= 0.0 || gl_FragCoord.w <= 0.0)
-            return 1.0;
+            return near_surface ? 0.0 : 1.0;
         // Reciprocal clip W is interpolated for the particle and recovered from the opaque depth.
         distance_behind = 1.0 / back_w - 1.0 / gl_FragCoord.w;
     }
+    if (near_surface)
+        return abs(distance_behind) < material.fade_range ? 1.0 : 0.0;
     float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;
     return clamp((distance_behind - fade_start) / material.fade_range, 0.0, 1.0);
 }
@@ -94,15 +97,23 @@ void main() {
     }
     vec4 texel = texture(albedo, uv);
     vec4 surface = texel * instance_color;
+    if (material.color_mode == 10u || material.color_mode == 11u) {
+        float alpha = clamp(surface.a, 0.0, 1.0) * intersection_fade();
+        if (alpha <= material.alpha_reference)
+            discard;
+        // The stock white base is neutral under multiplicative compositing.
+        color = vec4(mix(vec3(1.0), clamp(surface.rgb, vec3(0.0), vec3(1.0)), alpha), 1.0);
+        return;
+    }
     vec3 display;
     float opacity = surface.a;
-    if (material.color_mode == 1u) {
-        if (material.effect_control >= 0.0)
+    if (material.color_mode == 1u || material.color_mode == 7u) {
+        if (material.color_mode == 1u && material.effect_control >= 0.0)
             surface.rgb += material.effect_control * (vec3(1.0) - instance_color.rgb);
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         display = linear_to_display(density);
-    } else if (material.color_mode == 2u || material.color_mode == 5u) {
+    } else if (material.color_mode == 2u || material.color_mode == 5u || material.color_mode == 8u) {
         display = linear_to_display(surface.rgb);
     } else if (material.color_mode == 4u) {
         // The authored front glass adds cubic grazing opacity to its texture mask.

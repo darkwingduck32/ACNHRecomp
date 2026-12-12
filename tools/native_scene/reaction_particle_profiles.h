@@ -20,6 +20,10 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
 enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 0x40 };
 enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
+enum class ScareLayer { aura, face_shade, face_strokes };
+
+inline constexpr uint32_t scare_aura_phases = 7, scare_stroke_phases = 8;
+inline constexpr uint32_t scare_aura_mirrors = 4, scare_aura_materials = scare_aura_phases * scare_aura_mirrors;
 
 inline constexpr uint32_t tear_seed_bands = 2, tear_age_bands = 3;
 inline constexpr float tear_age_step = 10.f / tear_age_bands;
@@ -52,8 +56,12 @@ struct AuthoredBillboard {
     std::optional<TearMotion> tears{};
     bool layered_smoke{};
     bool repeat_texture{};
+    std::optional<ScareLayer> scare{};
+    float depth_offset{};
 
     constexpr uint32_t material_count() const {
+        if (scare == ScareLayer::aura) return scare_aura_materials;
+        if (scare == ScareLayer::face_strokes) return scare_stroke_phases;
         if (layered_smoke) return smoke_seed_bands * smoke_age_bands;
         if (tears) return tear_seed_bands * (*tears == TearMotion::falling ? tear_age_bands : 1);
         return cells * (mirror_birth_yaw ? 2 : 1);
@@ -110,6 +118,21 @@ inline constexpr Effect sorrow(std::string_view name, uint32_t ordinal, TearMoti
     return {name, ordinal, profile.material_count(), 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0x2041f8bc, .secondary = 0xf1bc8dea,
          .authored_billboard = profile},
+    }}};
+}
+
+inline constexpr Effect face_shade(std::string_view name, uint32_t ordinal, float offset) {
+    return {name, ordinal, 1 + scare_stroke_phases, 2, {{
+        {.material = 0, .primitive = no_binding, .primary = 0x321eb708, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x523, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .opacity_mask = true,
+             .scare = ScareLayer::face_shade, .depth_offset = offset}},
+        {.material = 1, .primitive = no_binding, .primary = 0xdffd0bd5, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x460, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 1, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .color_keys = 4,
+             .scare = ScareLayer::face_strokes, .depth_offset = offset}},
     }}};
 }
 
@@ -236,6 +259,15 @@ inline constexpr std::array effects{
              .scale_keys = 3, .alpha_keys = 2, .pattern = BillboardPattern::fixed,
              .damped_motion = true, .layered_smoke = true}},
     }}},
+    Effect{"Mnp_AddScaring", 0x3a8, scare_aura_materials, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0x1adbd3eb, .secondary = 0x87bfc6dd, .tertiary = 0x6590e1f2,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x36, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 4, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = 4,
+             .sampling = 0x0101, .opacity_mask = true, .scare = ScareLayer::aura, .depth_offset = -4.f}},
+    }}},
+    face_shade("Mnp_Shem_Line", 0x3ec, 2.f),
+    face_shade("Mnp_Shem_Line_Skk", 0x3ed, .2f),
 };
 
 inline constexpr uint32_t max_materials = [] {

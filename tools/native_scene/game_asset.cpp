@@ -641,6 +641,28 @@ public:
                 .unlit_pigment = unlit_pigment};
     }
 
+    template <size_t Size>
+    std::array<float, Size> reaction_values(const ParticleEmitter& emitter, uint32_t offset) const {
+        return particle_values<Size>(file_, emitter.section.data + offset);
+    }
+
+    SoftDepthMaterial scare_material(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) const {
+        using reaction_particles::ScareLayer;
+        if (file_.u32(emitter.section.data + 0x954) != profile.program ||
+            reaction_values<1>(emitter, 0xdc).front() != profile.depth_offset)
+            throw std::invalid_argument("unexpected scare billboard program or depth offset");
+        if (profile.scare == ScareLayer::aura) {
+            auto material = billboard_soft_depth(emitter, true);
+            material.multiply_tint = true;
+            return material;
+        }
+        const auto range = reaction_values<1>(emitter, 0x5e0).front();
+        const bool optical = profile.scare == ScareLayer::face_shade;
+        if (range <= 0.f || range > 8.f) throw std::invalid_argument("invalid forehead overlay distance");
+        return {.fade_range = range, .alpha_reference = 0.f, .optical_density = optical,
+                .unlit_pigment = !optical, .near_surface = true, .multiply_tint = !optical};
+    }
+
     bool billboard_glow_uv(const ParticleEmitter& emitter) const {
         const auto data = emitter.section.data;
         return particle_values<4>(file_, data + 0x310) == std::array{0.f, 0.f, 0.f, 0.f} &&
@@ -959,6 +981,89 @@ Texture particle_smoke_mask(const Texture& smoke, const Texture& circle,
         }
     }
     return result;
+}
+
+template <size_t Size>
+auto particle_curve(const ParticleFile& file, const ParticleEmitter& emitter, uint32_t offset,
+                    uint32_t keys, float age) {
+    const auto evaluate = [&](uint32_t key) { return file.reaction_values<4>(emitter, offset + key * 16); };
+    auto before = evaluate(0);
+    for (uint32_t key = 1; key < keys && age > before[3]; ++key) {
+        const auto after = evaluate(key);
+        if (age < after[3]) {
+            if (!(after[3] > before[3])) throw std::invalid_argument("invalid scare curve time");
+            const float t = (age - before[3]) / (after[3] - before[3]);
+            for (size_t channel = 0; channel < Size; ++channel)
+                before[channel] = std::lerp(before[channel], after[channel], t);
+            break;
+        }
+        before = after;
+    }
+    return before;
+}
+
+Texture particle_scare_aura(const ParticleFile& file, const ParticleEmitter& emitter, const Texture& smoke,
+                            const Texture& splash, const Texture& noise, uint32_t material) {
+    using namespace reaction_particles;
+    const float progress = (float(material / scare_aura_mirrors) + .5f) / scare_aura_phases;
+    const auto mirrors = material % scare_aura_mirrors;
+    const bool mirror_u = mirrors & 1u;
+    const bool mirror_v = mirrors & 2u;
+    const float seed_u = mirror_u ? .75f : .25f;
+    auto result = smoke;
+    const float first = particle_curve<1>(file, emitter, 0x440, 4, progress)[0];
+    const float second = particle_curve<1>(file, emitter, 0x540, 4, progress)[0];
+    const float gain = particle_curve<1>(file, emitter, 0x680, 4, progress)[0];
+    const auto splash_scale = file.reaction_values<2>(emitter, 0x330);
+    const auto splash_scale_rate = file.reaction_values<2>(emitter, 0x328);
+    const auto splash_scroll = file.reaction_values<2>(emitter, 0x310);
+    const auto splash_spin = file.reaction_values<4>(emitter, 0x340);
+    const auto noise_scale = file.reaction_values<2>(emitter, 0x380);
+    const auto noise_offset = file.reaction_values<4>(emitter, 0x360);
+    const auto noise_range_and_rate = file.reaction_values<4>(emitter, 0x370);
+    // The live Scare action overrides the emitter's template lifetime to 65 ticks.
+    const float ticks = progress * 65.f;
+    const float angle = -std::fma(ticks, splash_spin[0], std::fma(seed_u + 1.f, splash_spin[2], splash_spin[1]));
+    const float sine = std::sin(angle), cosine = std::cos(angle);
+    const auto splash_u = std::fma(ticks, splash_scale_rate[0], splash_scale[0]);
+    const auto splash_v = std::fma(ticks, splash_scale_rate[1], splash_scale[1]);
+    const auto noise_u = std::fma(ticks, noise_range_and_rate[2], noise_scale[0]);
+    const auto noise_v = std::fma(ticks, noise_range_and_rate[3], noise_scale[1]);
+    const float noise_x = .5f - noise_offset[2] - ticks * noise_offset[0];
+    const float noise_y = .5f + noise_offset[3] + ticks * noise_offset[1] + (1.f - 2.f * seed_u) * noise_range_and_rate[1];
+    for (uint32_t y = 0; y < result.height; ++y) {
+        const float v = .5f - (float(y) + .5f) / result.height;
+        for (uint32_t x = 0; x < result.width; ++x) {
+            const float u = (float(x) + .5f) / result.width - .5f;
+            const float outer = particle_mask_sample(splash, .5f + (u * cosine - v * sine) * splash_u - ticks * splash_scroll[0],
+                                                     .5f - (u * sine + v * cosine) * splash_v + ticks * splash_scroll[1]) / 255.f;
+            const float inner = particle_mask_sample(noise, noise_x + u * noise_u, noise_y - v * noise_v, true) / 255.f;
+            const size_t alpha = 4 * (size_t(y) * result.width + x) + 3;
+            const float coverage = particle_mask_sample(smoke, .5f + (mirror_u ? -u : u), .5f + (mirror_v ? v : -v)) / 255.f;
+            // The original white-base transfer leaves uncovered pixels unchanged. Use its colored
+            // contribution as native coverage, preserving the two independently thresholded masks.
+            const float shade = coverage - std::clamp((outer - first) * 3.f, 0.f, 1.f) -
+                                std::clamp((inner - second) * 3.f, 0.f, 1.f);
+            result.rgba[alpha] = uint8_t(std::lround(std::clamp(shade * gain, 0.f, 1.f) * 255.f));
+        }
+    }
+    return result;
+}
+
+Texture particle_forehead_strokes(const ParticleFile& file, const ParticleEmitter& emitter,
+                                  const Texture& source, float progress) {
+    auto image = source;
+    const auto color = particle_curve<3>(file, emitter, 0x3c0, 4, progress);
+    const float threshold = particle_curve<1>(file, emitter, 0x440, 2, progress)[0];
+    const float gain = particle_curve<1>(file, emitter, 0x540, 2, progress)[0];
+    for (size_t i = 0; i < image.rgba.size(); i += 4) {
+        const float pigment = float(source.rgba[i]) / 255.f;
+        const float opacity = std::clamp((float(source.rgba[i + 3]) / 255.f * gain) - threshold, 0.f, 1.f);
+        for (size_t channel = 0; channel < 3; ++channel)
+            image.rgba[i + channel] = uint8_t(std::lround(std::clamp(std::lerp(1.f, color[channel], pigment), 0.f, 1.f) * 255.f));
+        image.rgba[i + 3] = uint8_t(std::lround(opacity * 255.f));
+    }
+    return image;
 }
 
 bool particle_sprite_edges(const Texture& texture) {
@@ -2910,6 +3015,33 @@ struct GameReactionArchive::Archive {
         return particle_surface(particle_quad(), atlas(masks[material], true));
     }
 
+    Scene scare_billboard(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile,
+                          uint32_t material_offset) {
+        using reaction_particles::ScareLayer;
+        auto mesh = particle_quad();
+        mesh.soft_depth = file.scare_material(emitter, profile);
+        const auto& [primary, secondary, tertiary] = emitter.textures;
+        const auto& image = atlas(primary.name, profile.opacity_mask);
+        if (image.width != profile.width || image.height != profile.height || material_offset >= profile.material_count())
+            throw std::invalid_argument("unexpected scare atlas size or phase");
+        const float progress = (float(material_offset) + .5f) / profile.material_count();
+        if (profile.scare == ScareLayer::aura) {
+            if (secondary.sampling != 0x0202 || tertiary.sampling != 0x0101)
+                throw std::invalid_argument("unexpected aura texture addressing");
+            return particle_surface(std::move(mesh), particle_scare_aura(file, emitter, image,
+                                      atlas(secondary.name, true), atlas(tertiary.name, true), material_offset));
+        }
+        const auto scale = file.reaction_values<2>(emitter, 0x2e0);
+        const auto offset = file.reaction_values<2>(emitter, 0x2c8);
+        for (auto& uv : mesh.texcoords) {
+            uv[0] = std::fma(uv[0] - .5f, scale[0], .5f - offset[0]);
+            uv[1] = std::fma(uv[1] - .5f, scale[1], .5f + offset[1]);
+        }
+        if (profile.scare == ScareLayer::face_strokes)
+            return particle_surface(std::move(mesh), particle_forehead_strokes(file, emitter, image, progress));
+        return particle_surface(std::move(mesh), image);
+    }
+
     Scene patterned_billboard(const ParticleEmitter& emitter, const reaction_particles::Emitter& binding,
                               const reaction_particles::AuthoredBillboard& profile, uint32_t material_offset) {
         if (emitter.primitive != reaction_particles::no_binding)
@@ -2918,6 +3050,7 @@ struct GameReactionArchive::Archive {
         if (primary.identifier != binding.primary || primary.sampling != profile.sampling ||
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
+        if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.tears) {
             const auto& noise = atlas(primary.name, true);
             const auto& circle = atlas(secondary.name, true);

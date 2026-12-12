@@ -24,6 +24,9 @@ using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
 using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
+using native_scene::reaction_particles::ScareLayer;
+using native_scene::reaction_particles::scare_aura_mirrors;
+using native_scene::reaction_particles::scare_aura_phases;
 using native_scene::reaction_particles::smoke_age_bands;
 using native_scene::reaction_particles::smoke_age_step;
 using native_scene::reaction_particles::smoke_seed_bands;
@@ -202,6 +205,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
         nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
         nx::ld<float>(resource + 0xd8) != (spark ? spark->view_origin : 0.f) ||
+        (profile.scare && nx::ld<float>(resource + 0xdc) != profile.depth_offset) ||
         nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     BillboardPlayback result{};
@@ -399,12 +403,14 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool random_tile = playback && playback->random_tile;
     const auto tears = binding.authored_billboard ? binding.authored_billboard->tears : std::nullopt;
     const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
+    const bool scare_aura = binding.authored_billboard && binding.authored_billboard->scare == ScareLayer::aura;
+    const auto scare_mirror = scare_aura ? nx::ld<uint32_t>(resource + 0x50) & 0x180000u : 0u;
     const bool has_roll = billboard_roll || angular || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile || tears) &&
+    if ((roll_variance || angular || random_tile || tears || scare_aura) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -445,6 +451,16 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             if (!(seed >= 0.f && seed <= 1.f)) continue;
             const auto age = uint32_t(std::min(elapsed / smoke_age_step, float(smoke_age_bands - 1)));
             material += age * smoke_seed_bands + std::min(uint32_t(seed * smoke_seed_bands), smoke_seed_bands - 1);
+        } else if (scare_aura) {
+            const auto& seed = random[i];
+            if (!(seed[0] >= 0.f && seed[0] <= 1.f && seed[1] >= 0.f && seed[1] <= 1.f)) continue;
+            const bool mirror_x = (scare_mirror & 0x80000u) && seed[0] > .5f;
+            const bool mirror_y = (scare_mirror & 0x100000u) && seed[1] > .5f;
+            const auto phase = std::min(uint32_t(progress * scare_aura_phases), scare_aura_phases - 1);
+            material += phase * scare_aura_mirrors + uint32_t(mirror_x) + 2u * uint32_t(mirror_y);
+        } else if (binding.authored_billboard && binding.authored_billboard->scare) {
+            const auto phases = binding.authored_billboard->material_count();
+            material += std::min(uint32_t(progress * phases), phases - 1);
         }
         if (billboard_roll) {
             if (rotations[i][0] != 0.f) continue;
@@ -494,6 +510,11 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
+            if (const auto layer = binding.authored_billboard->scare) {
+                item.view_offset = binding.authored_billboard->depth_offset;
+                if (layer != ScareLayer::face_shade) item.rgba[3] = billboard_frame.alpha;
+                if (layer == ScareLayer::face_strokes) std::fill_n(item.rgba.begin(), 3, 1.f);
+            }
             if (const auto& spark = binding.authored_billboard->tumbling_spark)
                 item.view_offset = .5f * spark->view_origin;
             if (angular) {
@@ -729,7 +750,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row] = x * uv_cosine + y * uv_sine;
                 instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
-                instance.model[4 * row + 3] += y * particle.origin_y;
+                instance.model[4 * row + 3] += y * particle.origin_y + facing[row] * particle.view_offset;
             }
             if (particle.billboard_stretch != Vector{}) {
                 const auto axis = unit_axis(particle.billboard_stretch);

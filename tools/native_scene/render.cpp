@@ -796,6 +796,7 @@ private:
     Pipeline skinned_resident_face_;
     Pipeline soft_depth_;
     Pipeline skinned_soft_depth_;
+    Pipeline soft_depth_multiply_;
     Pipeline house_entrance_;
     bool house_entrance_ready_{};
     Pipeline house_window_;
@@ -963,6 +964,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
         destroy_pipeline(skinned_soft_depth_);
+        destroy_pipeline(soft_depth_multiply_);
         destroy_pipeline(house_entrance_);
         destroy_pipeline(house_window_);
         destroy_pipeline(room_environment_);
@@ -2059,7 +2061,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         rgba.dstAlphaBlendFactor = sprite ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ZERO;
         rgba.alphaBlendOp = VK_BLEND_OP_ADD;
     }
-    if (shadow_apply) {
+    if (shadow_apply || multiply_tint) {
         rgba.blendEnable = VK_TRUE;
         rgba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
         rgba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
@@ -2242,6 +2244,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &room_environment_;
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
+                offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
             if (surface_binding->edge_textures)
@@ -2355,7 +2358,11 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
             SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference, 0u, 0.f};
-            if (active_soft_depth->fireplace) {
+            if (active_soft_depth->multiply_tint) {
+                parameters.color_mode = active_soft_depth->near_surface ? 11u : 10u;
+            } else if (active_soft_depth->near_surface) {
+                parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
+            } else if (active_soft_depth->fireplace) {
                 parameters.color_mode = 6u;
             } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
@@ -2959,6 +2966,15 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                (mesh.soft_depth->fireplace &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade)) ||
+                               (mesh.soft_depth->near_surface &&
+                                (!(mesh.soft_depth->unlit_pigment || mesh.soft_depth->optical_density) ||
+                                 mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->fade_start != 0.f ||
+                                 mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade ||
+                                 mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->fireplace)) ||
+                               (mesh.soft_depth->multiply_tint &&
+                                (!mesh.soft_depth->unlit_pigment || mesh.joint_count || mesh.soft_depth->house_entrance ||
+                                 mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade ||
+                                 mesh.soft_depth->fade_start != 0.f || mesh.soft_depth->fireplace)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
@@ -3099,6 +3115,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             if (!soft_depth_layout_) create_soft_depth_resources();
             if (mesh.soft_depth->house_entrance)
                 ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
+            else if (mesh.soft_depth->multiply_tint)
+                ensure_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
             else
                 ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
             if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);

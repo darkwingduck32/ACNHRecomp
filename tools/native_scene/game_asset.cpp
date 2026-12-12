@@ -319,18 +319,29 @@ uint64_t texture_fingerprint(Bytes bytes) {
     return hash;
 }
 
-bool matches_face_binding(const TextureRecord& texture, uint32_t format, uint32_t width,
-                          uint16_t levels, uint64_t fingerprint) {
+uint64_t face_binding(const TextureRecord& texture, uint32_t format, bool eye) {
     const auto& [file, info, name] = texture;
+    const uint32_t width = eye ? 256 : 128;
     if (file.u32(info + 0x1c) != format || file.u32(info + 0x24) != width ||
-        file.u32(info + 0x28) != 128 || file.u16(info + 0x16) != levels ||
+        file.u32(info + 0x28) != 128 || file.u16(info + 0x16) != (eye ? 9 : 8) ||
         file.u16(info + 0x12) != 0 || file.u32(info + 0x2c) != 1 ||
-        file.u32(info + 0x30) != 1 || file.u16(info + 0x18) != 1) return false;
+        file.u32(info + 0x30) != 1 || file.u16(info + 0x18) != 1) return 0;
     // The face observation fingerprints only the authored base mip. Furniture
     // recolors fingerprint the full tiled payload, including the remaining levels.
     const size_t size = width * (format == 0x1a06 ? 64 : 128);
     const auto payload = texture_payload(texture);
-    return payload.size() >= size && texture_fingerprint(payload.first(size)) == fingerprint;
+    return payload.size() >= size ? texture_fingerprint(payload.first(size)) : 0;
+}
+
+bool face_archive(std::string_view name, bool eye) {
+    const std::string_view prefix = !eye ? "PlayerMouth" : name.starts_with("PlayerEyeBite") ?
+        "PlayerEyeBite" : "PlayerEye";
+    return name.starts_with(prefix) && name.size() == prefix.size() + 2 &&
+           name.substr(prefix.size()).find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+bool face_variant(std::string_view name) {
+    return !name.empty() && name.size() <= 2 && name.find_first_not_of("0123456789") == std::string_view::npos;
 }
 
 struct TextureBaseLevel {
@@ -2709,67 +2720,79 @@ std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::str
                                                                         std::string_view observed_archive,
                                                                         uint64_t albedo_binding,
                                                                         uint64_t mix_binding) const {
-    if (archive_->name != "PlayerBody" || selectors > 0xffff || !albedo_binding || !mix_binding)
-        return std::nullopt;
-    const auto end = expression.find('_');
-    if (end == std::string_view::npos) return std::nullopt;
-    const auto material = expression.substr(0, end), variant = expression.substr(end + 1);
-    const bool eye = material == "mEye";
-    constexpr std::string_view digits = "0123456789";
-    if ((!eye && material != "mMouth") || variant.empty() || variant.size() > 2 ||
-        variant.find_first_not_of(digits) != std::string_view::npos) return std::nullopt;
-    const auto valid_archive = [&](std::string_view name) {
-        const std::string_view prefix = !eye ? "PlayerMouth" : name.starts_with("PlayerEyeBite") ?
-            "PlayerEyeBite" : "PlayerEye";
-        if (!name.starts_with(prefix)) return false;
-        name.remove_prefix(prefix.size());
-        return name.size() == 2 && name.find_first_not_of(digits) == std::string_view::npos;
-    };
-    const auto albedo_name = std::string(material) + "_Alb." + std::string(variant);
-    const auto mix_name = std::string(material) + "_Mix." + std::string(variant);
-    const uint32_t width = eye ? 256 : 128;
-    const uint16_t levels = eye ? 9 : 8;
-    const uint32_t albedo_format = eye ? 0x2006 : 0x1a06;
-    struct Pair { Texture albedo, mix; std::string archive; };
-    const auto decode_pair = [&](std::string_view name) -> std::optional<Pair> {
-        const GameAssetArchive candidate(archive_->romfs, name);
-        const auto* albedo = candidate.archive_->texture(albedo_name);
-        const auto* mix = candidate.archive_->texture(mix_name);
-        if (!albedo || !mix || !matches_face_binding(*albedo, albedo_format, width, levels, albedo_binding) ||
-            !matches_face_binding(*mix, 0x2001, width, levels, mix_binding)) return std::nullopt;
-        return Pair{decode_color(*albedo, false), decode_color(*mix, false), std::string(name)};
+    constexpr std::string_view eye_prefix = "mEye_", mouth_prefix = "mMouth_";
+    const bool eye = expression.starts_with(eye_prefix);
+    if (archive_->name != "PlayerBody" || selectors > 0xffff || !albedo_binding || !mix_binding ||
+        (!eye && !expression.starts_with(mouth_prefix)) ||
+        !face_variant(expression.substr((eye ? eye_prefix : mouth_prefix).size()))) return std::nullopt;
+    const auto decode = [&](std::string_view name) -> std::optional<ResidentExpression> {
+        auto scene = resident_expression_from(GameAssetArchive(archive_->romfs, name), expression,
+                                               selectors, albedo_binding, mix_binding);
+        if (!scene) return std::nullopt;
+        return ResidentExpression{std::move(*scene), std::string(name)};
     };
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     const auto directory = archive_->romfs / "Model";
-    std::optional<Pair> pair;
-    if (valid_archive(observed_archive) &&
-        std::filesystem::is_regular_file(directory / (std::string(observed_archive) + std::string(suffix))))
-        pair = decode_pair(observed_archive);
-    if (!pair) {
-        std::vector<std::string> candidates;
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            const auto filename = entry.path().filename().string();
-            if (!filename.ends_with(suffix)) continue;
-            const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
-            if (name != observed_archive && valid_archive(name)) candidates.emplace_back(name);
-        }
-        std::ranges::sort(candidates);
-        for (const auto& name : candidates) {
-            pair = decode_pair(name);
-            if (pair) break;
-        }
+    if (face_archive(observed_archive, eye) &&
+        std::filesystem::is_regular_file(directory / (std::string(observed_archive) + std::string(suffix)))) {
+        if (auto result = decode(observed_archive)) return result;
     }
-    if (!pair) return std::nullopt;
+    std::vector<std::string> candidates;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto filename = entry.path().filename().string();
+        if (!filename.ends_with(suffix)) continue;
+        const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+        if (name != observed_archive && face_archive(name, eye)) candidates.emplace_back(name);
+    }
+    std::ranges::sort(candidates);
+    for (const auto& name : candidates) {
+        if (auto result = decode(name)) return result;
+    }
+    return std::nullopt;
+}
+
+std::vector<ResidentExpressionBinding> GameAssetArchive::resident_expression_bindings(bool eye) const {
+    std::vector<ResidentExpressionBinding> result;
+    if (!face_archive(archive_->name, eye)) return result;
+    const std::string_view material = eye ? "mEye" : "mMouth";
+    const auto prefix = std::string(material) + "_Alb.";
+    for (const auto& albedo : archive_->texture_records()) {
+        if (!albedo.name.starts_with(prefix)) continue;
+        const auto variant = albedo.name.substr(prefix.size());
+        if (!face_variant(variant)) continue;
+        const auto* mix = archive_->texture(std::string(material) + "_Mix." + std::string(variant));
+        if (!mix) continue;
+        const auto albedo_digest = face_binding(albedo, eye ? 0x2006 : 0x1a06, eye);
+        const auto mix_digest = face_binding(*mix, 0x2001, eye);
+        if (albedo_digest && mix_digest)
+            result.push_back({std::string(material) + "_" + std::string(variant), albedo_digest, mix_digest});
+    }
+    return result;
+}
+
+std::optional<Scene> GameAssetArchive::resident_expression_from(const GameAssetArchive& textures,
+                                                               std::string_view expression, uint32_t selectors,
+                                                               uint64_t albedo_binding, uint64_t mix_binding) const {
+    const auto separator = expression.find('_');
+    if (separator == std::string_view::npos || archive_->name != "PlayerBody" || selectors > 0xffff ||
+        !albedo_binding || !mix_binding) return std::nullopt;
+    const auto material = expression.substr(0, separator), variant = expression.substr(separator + 1);
+    const bool eye = material == "mEye";
+    if ((!eye && material != "mMouth") || !face_variant(variant) || !face_archive(textures.archive_->name, eye))
+        return std::nullopt;
+    const auto* albedo = textures.archive_->texture(std::string(material) + "_Alb." + std::string(variant));
+    const auto* mix = textures.archive_->texture(std::string(material) + "_Mix." + std::string(variant));
+    if (!albedo || !mix || face_binding(*albedo, eye ? 0x2006 : 0x1a06, eye) != albedo_binding ||
+        face_binding(*mix, 0x2001, eye) != mix_binding) return std::nullopt;
 
     const auto skin = resident_skin_rgb(archive_->romfs, selectors & 0xff);
     std::optional<std::array<float, 3>> iris;
     if (eye) iris = resident_preset(archive_->romfs / "Bcsv/CharaMakeEyeColorParam.bcsv", selectors >> 8,
                                    {0xa05e5f9f, 0x085e476d, 0x68bed0ef});
     const ModelFile file(model_member(archive_->members));
-    ResidentExpression result{};
-    result.texture_archive = std::move(pair->archive);
-    result.scene.textures.push_back(bake_resident_expression(std::move(pair->albedo), pair->mix, skin, iris));
-    result.scene.meshes.push_back(file.resident_mesh(material));
+    Scene result{};
+    result.textures.push_back(bake_resident_expression(decode_color(*albedo, false), decode_color(*mix, false), skin, iris));
+    result.meshes.push_back(file.resident_mesh(material));
     return result;
 }
 

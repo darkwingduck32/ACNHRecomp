@@ -8,14 +8,17 @@
 
 #include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <iostream>
 #include <list>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 namespace native_scene {
 
@@ -33,13 +36,22 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (ready_.empty()) return;
-            auto next = std::ranges::find_if(ready_, [&](const Result& asset) { return first_view_[asset.index]; });
+            auto next = std::ranges::find_if(ready_, [&](const Result& asset) {
+                return !asset.warm && first_view_[asset.index];
+            });
+            if (next == ready_.end()) next = std::ranges::find_if(ready_, [](const Result& asset) { return !asset.warm; });
             if (next == ready_.end()) next = ready_.begin();
             result = std::move(*next);
             ready_.erase(next);
             changed_.notify_one();
         }
-        resident_[result.index].finished = true;
+        const auto kind = result.asset.kind;
+        if (!result.warm) {
+            resident_[result.index].finished = true;
+            if (kind == asset_channel::Kind::face && reuse_face(result.index, result.asset)) return;
+        } else if (prepared_faces_.contains(face_key(result.asset))) {
+            return;
+        }
         if (!result.scene) return;
         uint32_t first = 0;
         try {
@@ -53,7 +65,12 @@ public:
         if (first != meshes.size()) throw std::logic_error("live furniture mesh IDs are misaligned");
         const auto uses = mesh_uses(result.scene->meshes);
         meshes.insert(meshes.end(), uses.begin(), uses.end());
-        const auto kind = result.asset.kind;
+        if (kind == asset_channel::Kind::face) prepared_faces_.emplace(face_key(result.asset), first);
+        if (result.warm) {
+            if (face_trace_) std::cout << "live face warmed " << asset_channel::Asset::name(result.asset.model)
+                                       << " archive=" << asset_channel::Asset::name(result.asset.body) << '\n';
+            return;
+        }
         resident_[result.index] = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
                                    kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
                                    kind == asset_channel::Kind::resident_skin ||
@@ -103,6 +120,7 @@ public:
         if (!references) return;
         const bool live_skin = requested[skin_slot] != missing_asset;
         const auto appearance = live_skin ? resident_appearance(requested) : requested;
+        ResidentParts drawn = empty_resident;
         size_t remaining = NATIVE_SCENE_LIVE_MAX_INSTANCES - (frame.instances.size() - references);
         instances_.clear();
         palettes_.clear();
@@ -162,6 +180,7 @@ public:
                 throw std::invalid_argument("rigid live furniture supplied a bone palette");
             }
             remaining -= range.count;
+            if (face_trace_ && resident_slots_[id] != no_resident_slot) drawn[resident_slots_[id]] = id;
             if (!last_placement_[id] || frame.id > last_placement_[id] + 30) {
                 std::cout << "live asset " << (last_placement_[id] ? "reused" : "placed") << " id=" << id
                           << " frame=" << frame.id << std::endl;
@@ -181,6 +200,13 @@ public:
                 instances_.push_back(section);
                 palettes_.push_back(skinned ? palette_start : UINT32_MAX);
                 foliage_.push_back(no_foliage);
+            }
+        }
+        if (face_trace_) {
+            for (const auto slot : {eyes_slot, mouth_slot}) {
+                if (requested[slot] == missing_asset) continue;
+                std::cout << "live face frame=" << frame.id << " requested=" << requested[slot]
+                          << " drawn=" << drawn[slot] << '\n';
             }
         }
         instances_.swap(frame.instances);
@@ -265,6 +291,20 @@ private:
         return ViewRole::background;
     }
 
+    using FaceKey = std::tuple<std::array<char, 64>, uint32_t, uint64_t, uint64_t>;
+
+    static FaceKey face_key(const asset_channel::Asset& asset) {
+        return {asset.model, asset.item_id, asset.body_digest, asset.fabric_digest};
+    }
+
+    bool reuse_face(uint32_t index, const asset_channel::Asset& asset) {
+        const auto found = prepared_faces_.find(face_key(asset));
+        if (found == prepared_faces_.end()) return false;
+        resident_[index] = {found->second, 1, {}, true, true};
+        std::cout << "live face ready " << asset_channel::Asset::name(asset.model) << " id=" << index << " from cache\n";
+        return true;
+    }
+
     void collect_requests() {
         const auto count = registry_.size();
         if (requests_ >= count) return;
@@ -278,6 +318,10 @@ private:
             }
             resident_slots_[requests_] = resident_slot(asset);
             view_roles_[requests_] = view_role(asset, resident_slots_[requests_]);
+            if (asset.kind == asset_channel::Kind::face && reuse_face(requests_, asset)) {
+                ++requests_;
+                continue;
+            }
             if (asset.kind == asset_channel::Kind::villager) {
                 const auto key = std::pair{asset.archive, asset.item_id};
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, requests_);
@@ -337,6 +381,7 @@ private:
         asset_channel::Asset asset;
         std::optional<Scene> scene;
         std::optional<Pose> pose;
+        bool warm{};
     };
     struct Range {
         uint32_t first{}, count{};
@@ -429,6 +474,24 @@ private:
         request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->model.scene);
+    }
+
+    void queue_expression_family(const asset_channel::Asset& active, const std::string& archive) {
+        // Bound speculative uploads across resident appearance changes.
+        constexpr size_t warm_limit = 50;
+        if (warm_scheduled_ >= warm_limit || !expression_families_.emplace(archive, active.item_id).second) return;
+        using asset_channel::Asset;
+        const auto textures = open_archive(archive);
+        for (const auto& binding : textures.resident_expression_bindings(Asset::name(active.model).starts_with("mEye_"))) {
+            auto asset = active;
+            Asset::assign(asset.model, binding.expression);
+            Asset::assign(asset.body, archive);
+            asset.body_digest = binding.albedo;
+            asset.fabric_digest = binding.mix;
+            if (asset.same_registration(active)) continue;
+            face_warm_queue_.push_back({0, asset, {}, {}, true});
+            if (++warm_scheduled_ == warm_limit) break;
+        }
     }
 
     Scene fetch(Result& request) {
@@ -607,6 +670,13 @@ private:
                 return scene;
             }
             const auto expression = Asset::name(asset.model);
+            if (request.warm) {
+                const auto textures = open_archive(Asset::name(asset.body));
+                auto scene = player_body.resident_expression_from(textures, expression, asset.item_id,
+                                                                 asset.body_digest, asset.fabric_digest);
+                if (!scene) throw std::runtime_error("authored resident expression pair changed during preload");
+                return std::move(*scene);
+            }
             auto decoded = player_body.resident_expression(expression, asset.item_id, Asset::name(asset.body),
                                                             asset.body_digest, asset.fabric_digest);
             if (!decoded) throw std::runtime_error("unsupported authored resident expression");
@@ -614,6 +684,11 @@ private:
             trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
                   << ".Nin_NX_NVN in C++\n";
             std::cout << trace.str() << std::flush;
+            try {
+                queue_expression_family(asset, decoded->texture_archive);
+            } catch (const std::exception& error) {
+                std::cerr << "live face preload unavailable " << decoded->texture_archive << ' ' << error.what() << '\n';
+            }
             return std::move(decoded->scene);
         }
         const bool room = asset.kind == Kind::room_surface;
@@ -672,7 +747,9 @@ private:
             Result result;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return !scene_queue_.empty() || !queue_.empty(); })) return;
+                if (!changed_.wait(lock, stop, [&] {
+                        return !scene_queue_.empty() || !queue_.empty() || !face_warm_queue_.empty();
+                    })) return;
                 const auto urgent = [&](const Result& asset) { return first_view_[asset.index]; };
                 const auto scene_next = std::ranges::find_if(scene_queue_, urgent);
                 const auto background_next = std::ranges::find_if(queue_, urgent);
@@ -683,7 +760,7 @@ private:
                     result = std::move(*background_next);
                     queue_.erase(background_next);
                 } else {
-                    auto& pending = scene_queue_.empty() ? queue_ : scene_queue_;
+                    auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ : queue_;
                     result = std::move(pending.front());
                     pending.pop_front();
                 }
@@ -711,6 +788,11 @@ private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;
+    std::deque<Result> face_warm_queue_;
+    std::set<std::pair<std::string, uint32_t>> expression_families_;
+    size_t warm_scheduled_{};
+    std::map<FaceKey, uint32_t> prepared_faces_;
+    const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
     std::array<bool, asset_channel::capacity> first_view_{};
     std::vector<std::string> outfit_archives_;
     uint32_t requests_{};

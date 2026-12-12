@@ -86,6 +86,8 @@ The optional `face_mix_probe.generate()` composes after the face albedo probe on
 
 ## Live expression families
 
+The C++ viewer warms the eye and mouth families after a live binding confirms each original archive. First-view and requested assets take priority, and the viewer uploads at most one queued asset per poll. A warmed expression matches the game’s selected name, skin and iris selectors, and both tiled base-mip fingerprints before it is drawn. Each draw still uses the current frame’s evaluated pose. `NX_NATIVE_SCENE_FACE_TRACE=1` records requested and drawn asset IDs for cadence checks.
+
 Pass `--expression-families` to `tools.native_scene.player_capture.live_assets` alongside `--skin-base` and the existing eye or mouth capture options. The catalog includes the authored Albedo and Mix pairs in each witnessed archive. Pairs with identical tiled base mips share a mesh and texture. The manifest lists those aliases and the corresponding mesh and texture indices.
 
 The live collector checks the selected resident, skin and iris, then matches the two currently bound texture/view pairs to entries in the loaded archive. The catalog selects the expression mesh by both base-mip fingerprints. Each expression uses the evaluated body palette on the same 30 Hz scene frame. Profiles built without `--expression-families` keep their base binding checks.

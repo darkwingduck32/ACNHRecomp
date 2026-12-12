@@ -7,6 +7,34 @@
 
 namespace {
 
+void check_resident_preload(const std::filesystem::path& romfs) {
+    const native_scene::GameAssetArchive player(romfs, "PlayerBody");
+    struct Fixture {
+        std::string_view archive, expression;
+        size_t variants;
+        uint64_t albedo, mix;
+        bool eye;
+    };
+    constexpr Fixture fixtures[]{
+        {"PlayerEye16", "mEye_5", 16, 0xbcaec22d1e4da649ull, 0xf62b3630190dc422ull, true},
+        {"PlayerMouth03", "mMouth_1", 9, 0x3aea1880862642a3ull, 0xe68c31149b71aaebull, false},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive textures(romfs, fixture.archive);
+        const auto family = textures.resident_expression_bindings(fixture.eye);
+        const auto binding = std::ranges::find(family, fixture.expression, &native_scene::ResidentExpressionBinding::expression);
+        if (family.size() != fixture.variants || binding == family.end() ||
+            binding->albedo != fixture.albedo || binding->mix != fixture.mix)
+            throw std::runtime_error("Resident preload did not fingerprint the original expression family");
+        const auto active = player.resident_expression(fixture.expression, 1, fixture.archive, fixture.albedo, fixture.mix);
+        const auto prepared = player.resident_expression_from(textures, fixture.expression, 1, binding->albedo, binding->mix);
+        if (!active || !prepared || prepared->textures != active->scene.textures || prepared->meshes.size() != 1 ||
+            prepared->meshes.front().positions != active->scene.meshes.front().positions ||
+            player.resident_expression_from(textures, fixture.expression, 1, fixture.albedo, fixture.mix ^ 1))
+            throw std::runtime_error("Resident preload differed from exact live expression decoding");
+    }
+}
+
 void check_surface_emission(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, image;
@@ -194,6 +222,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2) {
         try {
+            check_resident_preload(argv[1]);
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
         } catch (const std::exception& error) {

@@ -76,6 +76,11 @@ struct ResidentExpression {
     std::string texture_archive;
 };
 
+struct ResidentExpressionBinding {
+    std::string expression;
+    uint64_t albedo, mix;
+};
+
 class GameReactionArchive {
 public:
     explicit GameReactionArchive(const std::filesystem::path& romfs);
@@ -138,6 +143,9 @@ public:
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
                                                           std::string_view observed_archive, uint64_t albedo_binding,
                                                           uint64_t mix_binding) const;
+    std::vector<ResidentExpressionBinding> resident_expression_bindings(bool eye) const;
+    std::optional<Scene> resident_expression_from(const GameAssetArchive& textures, std::string_view expression,
+                                                   uint32_t selectors, uint64_t albedo, uint64_t mix) const;
     Scene resident_skin(uint32_t selector) const;
     Scene resident_socks(uint32_t skin, std::string_view texture_archive) const;
     Scene resident_face_paint(std::span<const uint8_t> pixels) const;

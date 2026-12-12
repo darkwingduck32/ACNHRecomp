@@ -31,15 +31,6 @@ vec2 rotate_water(vec2 value, vec2 direction) {
     return mat2(direction.x, direction.y, -direction.y, direction.x) * value;
 }
 
-float thickness(vec2 uv, float depth) {
-    if (view.valid_view == 0.0)
-        return 0.0;
-    if (view.orthographic_scale > 0.0)
-        return (depth - gl_FragCoord.z) * view.orthographic_scale;
-    float background_w = dot(view.clip_to_world_w, vec4(2.0 * uv - 1.0, depth, 1.0));
-    return background_w > 0.0 ? 1.0 / background_w - 1.0 / gl_FragCoord.w : 0.0;
-}
-
 void main() {
     const vec2 first_direction = vec2(-0.3746066, -0.9271839);
     const vec2 second_direction = vec2(-0.2588190, -0.9659258);
@@ -57,13 +48,13 @@ void main() {
     vec3 sight = normalize(view.eye.xyz - view.eye.w * world_position);
     vec3 surface = normalize(normal + normalize(tangent) * waves.x + normalize(bitangent) * waves.y);
     surface = faceforward(surface, -sight, surface);
-    float depth = thickness(uv, texture(opaque_depth, uv).r);
+    float depth = water_scene_thickness(uv, texture(opaque_depth, uv).r);
     vec2 offset = vec2(surface.x, -surface.z) * (min(max(depth, 0.0), 20.0) * 7.0) * view.inverse_extent;
     vec2 warped = clamp(uv + offset, 0.0, 1.0);
-    float warped_depth = thickness(warped, texture(opaque_depth, warped).r);
+    float warped_depth = water_scene_thickness(warped, texture(opaque_depth, warped).r);
     float falloff = clamp(warped_depth / max(depth, 1e-5), 0.5, 1.0);
     vec2 refracted_uv = warped_depth >= 0.0 ? clamp(uv + offset * falloff, 0.0, 1.0) : uv;
-    float refraction_depth = thickness(refracted_uv, texture(opaque_depth, refracted_uv).r);
+    float refraction_depth = water_scene_thickness(refracted_uv, texture(opaque_depth, refracted_uv).r);
 
     float grazing = 1.0 - clamp(dot(surface, sight), 0.0, 1.0);
     float fresnel = 0.06 + 0.94 * grazing * grazing * grazing * grazing * grazing;

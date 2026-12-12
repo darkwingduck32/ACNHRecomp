@@ -1511,6 +1511,26 @@ void check_television_program(const std::filesystem::path& romfs) {
     if (!differs) throw std::runtime_error("The television atlas lost the authored frame animation");
 }
 
+void check_shoreline_seabed(const std::filesystem::path& romfs) {
+    native_scene::ShorelineAcres acres{};
+    acres[0] = 289;  // FldOutMidSea00
+    acres[1] = 40;   // FldOutSRiver00
+    acres[2] = 51;   // FldOutSeaS00
+    const native_scene::GameShoreline shoreline(romfs);
+    const auto scene = shoreline.compose(acres);
+    if (std::ranges::count_if(scene.meshes, &native_scene::Mesh::seabed) != 5)
+        throw std::runtime_error("The shoreline lost an authored seabed or underside");
+    for (const auto& mesh : scene.meshes) {
+        if (!mesh.seabed) continue;
+        if (!mesh.texture || *mesh.texture >= scene.textures.size() || !mesh.front_faces_only ||
+            mesh.alpha_cutoff != 0.f || mesh.vertex_coverage.size() != mesh.positions.size())
+            throw std::runtime_error("An authored seabed lost its texture or facing");
+        const auto& mask = scene.textures[*mesh.texture];
+        if (mask.width != 128 || mask.height != 128)
+            throw std::runtime_error("The shoreline admitted the wrong seabed mask");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1584,6 +1604,7 @@ int main(int argc, char** argv) {
             check_seasonal_collectibles(argv[1]);
             check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);
+            check_shoreline_seabed(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);

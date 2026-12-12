@@ -8,3 +8,12 @@ layout(set = 2, binding = 2, std140) uniform WaterView {
     vec4 layer_origin;
     vec4 impact;
 } view;
+
+float water_scene_thickness(vec2 uv, float depth) {
+    if (view.valid_view == 0.0)
+        return 0.0;
+    if (view.orthographic_scale > 0.0)
+        return (depth - gl_FragCoord.z) * view.orthographic_scale;
+    float background_w = dot(view.clip_to_world_w, vec4(2.0 * uv - 1.0, depth, 1.0));
+    return background_w > 0.0 ? 1.0 / background_w - 1.0 / gl_FragCoord.w : 0.0;
+}

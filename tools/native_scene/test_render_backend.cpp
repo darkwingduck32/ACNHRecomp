@@ -507,6 +507,35 @@ void test_swimming_fish_water_mask() {
             "a fish mask persisted after the actor left the frame");
 }
 
+void test_ocean_refraction_uses_opaque_scene_depth() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -.05f, 0, .5f,
+        0, 0, 0, 1,
+    };
+    Mesh ocean{{{-.8f, 0, -.8f}, {.8f, 0, -.8f}, {-.8f, 0, .8f}, {.8f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
+    ocean.water = native_scene::WaterSurface::ocean;
+    Mesh object{{{-.26f, 0, -.26f}, {.26f, 0, -.26f}, {-.26f, 0, .26f}, {.26f, 0, .26f}}, {0, 2, 1, 1, 2, 3}};
+    const std::array meshes{ocean, object};
+    OffscreenRenderer renderer(128, 96, meshes);
+    auto submerged = place(1, red, 0, 0);
+    submerged.model[7] = -4.f;
+    std::array instances{place(0, {30, 83, 120, 255}, 0, 0), submerged};
+    const auto bare = renderer.render(top_down, std::span(instances).first(1));
+    const auto through = renderer.render(top_down, instances);
+    require(pixel(through, 64, 48)[0] > pixel(bare, 64, 48)[0] &&
+            pixel(through, 64, 48) != red, "ocean lost the submerged opaque object or its refraction tint");
+    require(pixel(through, 28, 48) == pixel(bare, 28, 48),
+            "ocean refraction affected uncovered water");
+    instances[1].model[7] = 4.f;
+    require(pixel(renderer.render(top_down, instances), 64, 48) == red,
+            "ocean refraction covered an opaque foreground object");
+    std::swap(instances[0], instances[1]);
+    require(pixel(renderer.render(top_down, instances), 64, 48) == red,
+            "ocean transparency depended on input draw ordering");
+}
+
 void test_directional_shadows() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0,
@@ -1173,6 +1202,7 @@ int main() {
         test_grass_material();
         test_water_material();
         test_swimming_fish_water_mask();
+        test_ocean_refraction_uses_opaque_scene_depth();
         test_directional_shadows();
 #ifdef _WIN32
         test_streamed_rigid_geometry();

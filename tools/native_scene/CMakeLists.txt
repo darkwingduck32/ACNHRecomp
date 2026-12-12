@@ -68,6 +68,20 @@ add_custom_command(OUTPUT "${water_fish_depth_vert}"
             "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"
     VERBATIM)
 list(APPEND shader_headers "${water_fish_frag}" "${water_fish_depth_vert}")
+foreach(ocean_shader IN ITEMS ocean ocean_fish)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${ocean_shader}_frag_spv.h")
+    set(ocean_defines -DNATIVE_SCENE_OCEAN_REFRACTION=1)
+    if(ocean_shader STREQUAL "ocean_fish")
+        list(APPEND ocean_defines -DNATIVE_SCENE_WATER_FISH=1)
+    endif()
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${ocean_defines}
+                --vn "${ocean_shader}_frag_spv" -o "${header}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water_view.glsl" ${lighting_deps}
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
 set(furnishing_water_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_water_frag_spv.h")
 add_custom_command(OUTPUT "${furnishing_water_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_water_frag_spv
@@ -85,6 +99,14 @@ add_custom_command(OUTPUT "${masked_header}"
     DEPENDS "${masked_source}" ${lighting_deps}
     VERBATIM)
 list(APPEND shader_headers "${masked_header}")
+
+set(seabed_frag "${CMAKE_CURRENT_BINARY_DIR}/seabed_frag_spv.h")
+add_custom_command(OUTPUT "${seabed_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn seabed_frag_spv
+            -o "${seabed_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${seabed_frag}")
 
 set(emissive_frag "${CMAKE_CURRENT_BINARY_DIR}/emissive_frag_spv.h")
 add_custom_command(OUTPUT "${emissive_frag}"

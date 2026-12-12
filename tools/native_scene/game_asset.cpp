@@ -4901,7 +4901,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         WaterSurface water{WaterSurface::none};
         std::array<uint8_t, 4> map_shade{};
     };
-    constexpr std::array<float, 4> ocean{0.12f, 0.42f, 0.62f, 1};
+    constexpr std::array<float, 4> ocean{0.17f, 0.64f, 1.f, 1.f};
+    constexpr std::string_view seabed = "mSeabedSand";
     constexpr Material materials[]{
         {"mSand", "mSand_Alb", {1, 1, 1, 1}, {}, {236, 218, 157, 2}},
         {"mBeach", "mSand_Alb", {1, 1, 1, 1}, {}, {230, 218, 163, 3}},
@@ -4910,6 +4911,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         {"mFldoutReef", "mFldoutReef_Alb", {1, 1, 1, 1}, {}, {104, 115, 124, 5}},
         {"mFldoutSeaReef", "mFldoutSeaReef_Alb"},
         {"mFldOutBridge", "mFldOutBridge_Alb", {1, 1, 1, 1}, {}, {167, 137, 101, 6}},
+        {seabed, "mSeabedSand_AlbGry"},
         {"mSeaWave", "", ocean, WaterSurface::ocean}, {"mSeaWaveXlu", "", ocean, WaterSurface::ocean},
     };
     struct Surface {
@@ -4957,6 +4959,13 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                     }
                     auto mesh = file.geometry(section.shape, textured);
                     mesh.water = material->water;
+                    if (section.material_name == seabed) {
+                        // SeaBack faces down from the surface. SeaFloor faces up beneath it.
+                        mesh.seabed = true;
+                        mesh.front_faces_only = true;
+                        mesh.alpha_cutoff = 0.f;
+                        mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+                    }
                     part.surfaces.push_back({std::move(mesh), material});
                 }
             } catch (...) {

@@ -208,6 +208,7 @@ struct Mesh {
     float aquarium_back_reflectance{};
     bool water_mask{};
     std::optional<FurnishingWaterMaterial> furnishing_water;
+    bool seabed{};
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {

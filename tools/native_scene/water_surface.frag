@@ -2,6 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "outdoor_lighting.glsl"
 
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+#include "furnishing_water_view.glsl"
+layout(set = 2, binding = 0) uniform sampler2D opaque_color;
+#endif
+
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) flat in vec3 water_view;
@@ -49,6 +54,30 @@ vec3 waterfall_light(float time) {
     return mix(water, vec3(0.62, 0.82, 0.9), foam * 0.8) * diffusion;
 }
 
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+vec3 through_ocean(vec3 surface, vec2 gradient) {
+    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
+    float scene_depth = texture(opaque_depth, uv).r;
+    float depth = water_scene_thickness(uv, scene_depth);
+    if (scene_depth >= 1.0 || depth <= 0.0)
+        return surface;
+
+    // The original sea material caps the offset depth at 20 world units and
+    // checks the displaced depth to keep foreground silhouettes out of the water.
+    vec2 offset = -gradient * (min(depth, 20.0) * 7.0) * view.inverse_extent;
+    vec2 warped = clamp(uv + offset, 0.0, 1.0);
+    float warped_depth = water_scene_thickness(warped, texture(opaque_depth, warped).r);
+    vec2 refracted = warped_depth >= 0.0 ?
+        clamp(uv + offset * clamp(warped_depth / depth, 0.5, 1.0), 0.0, 1.0) : uv;
+    vec3 background = display_to_linear(texture(opaque_color, refracted).rgb);
+    // The open-sea material uses const_color4 for transmission and a
+    // squared depth fade across its authored water fog limits.
+    vec3 transmitted = background * vec3(0.3, 0.89, 1.0);
+    float fog = clamp((depth - 50.0) / (103.0 - 50.0), 0.0, 1.0);
+    return surface + transmitted * (1.0 - fog * fog);
+}
+#endif
+
 void main() {
     if (material.water_kind == 3u) {
         color = vec4(linear_to_display(max(waterfall_light(material.water_phase), vec3(0.0))), instance_color.a);
@@ -76,7 +105,8 @@ void main() {
     // The water body scatters light with its own tint. The reflected lobe
     // carries the outdoor palette at a lower chroma than opaque lighting.
     vec3 body = display_to_linear(instance_color.rgb);
-    body = mix(body, dot(body, luma_weights) * vec3(0.60, 0.92, 1.10), 0.50);
+    if (!ocean)
+        body = mix(body, dot(body, luma_weights) * vec3(0.60, 0.92, 1.10), 0.50);
     vec3 reflected = diffuse * vec3(0.15, 0.23, 0.28) + sky * 0.25;
     float grazing = 1.0 - clamp(dot(normal, water_view), 0.0, 1.0);
     float fresnel = 0.06 + 0.48 * pow(grazing, 3.0);
@@ -87,6 +117,9 @@ void main() {
 #ifdef NATIVE_SCENE_WATER_FISH
     // The stock mask absorbs green and adds a slight blue tint relative to the lit water.
     linear = mix(linear, linear * vec3(0.75, 0.39, 1.11), fish_coverage());
+#endif
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+    linear = through_ocean(linear, wave.xy);
 #endif
     color = vec4(linear_to_display(max(linear, vec3(0.0))), instance_color.a);
 }

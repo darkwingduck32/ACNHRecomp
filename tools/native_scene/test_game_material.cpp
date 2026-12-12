@@ -1258,6 +1258,30 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Outraged lost the normal-mapped steam frame or palette");
         }
     }
+    for (uint32_t material = 0; material < 16; ++material) {
+        const auto heart = reactions.decode("Mnp_BrokenHeart", material, 0);
+        const auto& mesh = heart.meshes.at(0);
+        const auto& texture = heart.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.positions.size() != 4)
+            throw std::runtime_error("Broken Heart lost its authored soft-depth particle");
+        if (material < 12) {
+            const auto tile = material < 9 ? material : material - 9;
+            if (texture.width != 768 || texture.height != (material < 9 ? 768u : 256u) ||
+                mesh.texcoords.front()[0] != float(tile % 3) / 3.f)
+                throw std::runtime_error("Broken Heart lost an intact or crack atlas cell");
+        } else if (material < 14) {
+            if (texture.width != 32 || texture.height != 32)
+                throw std::runtime_error("Broken Heart lost the splinter mask");
+        } else if (texture.width != 512 || texture.height != 256 ||
+                   mesh.texcoords.front()[0] != float(material - 14) / 2.f) {
+            throw std::runtime_error("Broken Heart lost one of its halves");
+        }
+    }
+    const auto first_splinter = reactions.decode("Mnp_BrokenHeart", 12, 0);
+    const auto second_splinter = reactions.decode("Mnp_BrokenHeart", 13, 0);
+    if (first_splinter.textures.at(0).rgba == second_splinter.textures.at(0).rgba)
+        throw std::runtime_error("Broken Heart collapsed the paired splinter palettes");
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

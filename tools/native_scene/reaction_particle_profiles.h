@@ -77,8 +77,11 @@ struct AuthoredBillboard {
     std::optional<FishingParticle> fishing{};
     float fishing_surface_offset{};
     std::optional<AngryLayer> angry{};
+    float origin_x{};
+    uint32_t palette_pairs{};
 
     constexpr uint32_t material_count() const {
+        if (palette_pairs) return palette_pairs;
         if (thought_cloud) return thought_cloud_phases;
         if (scare == ScareLayer::aura) return scare_aura_materials;
         if (scare == ScareLayer::face_strokes) return scare_stroke_phases;
@@ -210,6 +213,21 @@ inline constexpr Emitter angry_steam(uint32_t program, uint32_t scale_keys) {
                 .scale_keys = scale_keys, .alpha_keys = 3, .birth_roll = true, .sampling = 0,
                 .random_roll = true, .depth_offset = 2.f, .angry = AngryLayer::steam}};
 }
+
+inline constexpr Emitter broken_heart_half(float origin) {
+    return {.material = 14, .primitive = no_binding, .primary = 0x4eaa6702, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = 0x23c, .cells = 2, .columns = 2, .rows = 1, .width = 512, .height = 256,
+                .scale_keys = 4, .alpha_keys = 6, .birth_roll = true, .color_keys = 4, .origin_y = .5f,
+                .depth_offset = 4.f, .origin_x = origin}};
+}
+
+inline constexpr Emitter broken_heart_splinter{
+    .material = 12, .primitive = no_binding, .primary = no_binding, .secondary = 0xb66b2404,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x147, .cells = 1, .columns = 1, .rows = 1, .width = 32, .height = 32,
+        .scale_keys = 1, .alpha_keys = 1, .pattern = BillboardPattern::fixed, .birth_roll = true,
+        .color_keys = 2, .sampling = 0, .random_roll = true, .depth_offset = 4.f, .palette_pairs = 2}};
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
 // Multiple emitters can share the same uploaded material.
@@ -346,6 +364,17 @@ inline constexpr std::array effects{
     Effect{"Mnp_AbsentMind", 0x3a7, thought_cloud_phases * 2 + 1, 6, {{
         thought_cloud(0, false), thought_ring(0x30b), thought_ring(0x30b),
         thought_cloud(thought_cloud_phases, true), thought_ring(0x30c), thought_ring(0x30c),
+    }}},
+    Effect{"Mnp_BrokenHeart", 0x3b4, 16, 6, {{
+        {.material = 0, .primitive = no_binding, .primary = 0x36e5b999, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x29d, .cells = 9, .columns = 3, .rows = 3, .width = 768, .height = 768,
+             .scale_keys = 1, .alpha_keys = 1, .sampling = 0x0101, .repeat_texture = true, .depth_offset = 4.f}},
+        {.material = 9, .primitive = no_binding, .primary = 0xa9081b6b, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x2c6, .cells = 3, .columns = 3, .rows = 1, .width = 768, .height = 256,
+             .scale_keys = 1, .alpha_keys = 1, .sampling = 0x0101, .repeat_texture = true, .depth_offset = 4.f}},
+        broken_heart_splinter, broken_heart_splinter, broken_heart_half(-.5f), broken_heart_half(.5f),
     }}},
     Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{

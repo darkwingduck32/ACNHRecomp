@@ -3430,6 +3430,26 @@ struct GameReactionArchive::Archive {
         if (profile.fishing) return fishing_particle(emitter, profile);
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.angry) return angry_billboard(emitter, profile, material_offset);
+        if (profile.palette_pairs) {
+            if (primary.identifier != reaction_particles::no_binding || secondary.sampling != 0x0202 ||
+                material_offset >= profile.palette_pairs || !file.billboard_glow_uv(emitter))
+                throw std::invalid_argument("unexpected paired billboard palette binding");
+            file.billboard_atlas_grid(emitter, profile);
+            auto image = atlas(secondary.name);
+            const auto primary_color = file.reaction_values<3>(emitter, 0x3c0 + material_offset * 16);
+            const auto secondary_color = file.reaction_values<3>(emitter, 0x4c0 + material_offset * 16);
+            const auto unit = [](float channel) { return channel >= 0.f && channel <= 1.f; };
+            if (image.width != profile.width || image.height != profile.height || image.srgb ||
+                !std::ranges::all_of(primary_color, unit) || !std::ranges::all_of(secondary_color, unit))
+                throw std::invalid_argument("unexpected paired billboard palette");
+            for (size_t i = 0; i < image.rgba.size(); i += 4)
+                for (size_t channel = 0; channel < primary_color.size(); ++channel)
+                    image.rgba[i + channel] = uint8_t(std::lround(255.f * std::lerp(
+                        secondary_color[channel], primary_color[channel], image.rgba[i + channel] / 255.f)));
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            return particle_surface(std::move(mesh), std::move(image));
+        }
         if (profile.thought_cloud) {
             file.billboard_atlas_grid(emitter, profile);
             const auto& outline = atlas(primary.name, true);

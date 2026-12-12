@@ -49,7 +49,7 @@ struct ParticlePlacement {
     bool billboard;
     Vector billboard_direction{};
     Vector billboard_stretch{};
-    float origin_y{}, uv_roll{};
+    float origin_y{}, uv_roll{}, origin_x{};
     std::optional<Vector> billboard_rotation;
     float view_offset{};
     float distance_limit{};
@@ -214,7 +214,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         (profile.color_keys && color_duration != 0.f &&
          (profile.fishing != FishingParticle::ring || !(color_duration > 0.f && color_duration <= 3600.f))) ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
-        nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
+        nx::ld<float>(resource + 0xd0) != profile.origin_x || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
         nx::ld<float>(resource + 0xd8) != (spark ? spark->view_origin : profile.fishing_surface_offset) ||
         (profile.depth_offset != 0.f && nx::ld<float>(resource + 0xdc) != profile.depth_offset) ||
         nx::ld<float>(resource + 0x308) != float(profile.columns) ||
@@ -284,8 +284,15 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     }
     result.brightness = nx::ld<float>(resource + 0x3b0);
     if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
-        !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys) ||
-        !read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) return std::nullopt;
+        !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys)) return std::nullopt;
+    if (profile.palette_pairs) {
+        // These records are discrete colors indexed by one seed, rather than age keys.
+        if (nx::ld<uint32_t>(resource + 0x68) != profile.palette_pairs) return std::nullopt;
+        result.color_curve.keys[0] = {1.f, 1.f, 1.f, 0.f};
+        result.color_curve.count = 1;
+    } else if (!read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) {
+        return std::nullopt;
+    }
     if (profile.thought_cloud) {
         result.thought_base = result.color_curve.keys.front()[0];
         const auto base = result.thought_base;
@@ -355,6 +362,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
     if (profile.thought_cloud && dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f}) return std::nullopt;
+    if (profile.palette_pairs && !std::ranges::equal(std::span(dynamic[1]).first<3>(), rgb)) return std::nullopt;
     if (profile.angry == AngryLayer::steam) {
         Vector live{}, authored{};
         if (!read(live.data(), resource + 0x4c0, sizeof(live)) ||
@@ -452,6 +460,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto rotation_stream = position_stream + 0x28;
     const auto* angular = playback && playback->angular_motion ? &*playback->angular_motion : nullptr;
     const bool random_tile = playback && playback->random_tile;
+    const auto palette_pairs = binding.authored_billboard ? binding.authored_billboard->palette_pairs : 0u;
     const auto tears = binding.authored_billboard ? binding.authored_billboard->tears : std::nullopt;
     const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
     const bool scare_aura = binding.authored_billboard && binding.authored_billboard->scare == ScareLayer::aura;
@@ -462,7 +471,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile || tears || scare_aura) &&
+    if ((roll_variance || angular || random_tile || tears || scare_aura || palette_pairs) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -492,7 +501,11 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (!(tile_seed >= 0.f && tile_seed <= 1.f)) continue;
         const auto cell = playback ? playback->tile(elapsed, tile_seed) : 0u;
         auto material = binding.material + cell;
-        if (tears) {
+        if (palette_pairs) {
+            const auto seed = random[i][0];
+            if (!(seed >= 0.f && seed <= 1.f)) continue;
+            material += std::min(uint32_t(seed * palette_pairs), palette_pairs - 1);
+        } else if (tears) {
             const auto seed = random[i][0];
             if (!(seed >= 0.f && seed <= 1.f)) continue;
             const auto age = *tears == TearMotion::falling
@@ -546,6 +559,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
         if (playback) {
+            item.origin_x = binding.authored_billboard->origin_x;
             item.origin_y = binding.authored_billboard->origin_y;
             item.view_offset = binding.authored_billboard->depth_offset;
             if (playback->uv_sway.count) {
@@ -674,6 +688,7 @@ inline const Emitter* emitter_binding(const Effect& effect, Address emitter, siz
         if (!binding.authored_billboard || binding.authored_billboard->program != program || binding.primary != texture)
             return false;
         const auto& profile = *binding.authored_billboard;
+        if (nx::ld<float>(resource + 0xd0) != profile.origin_x) return false;
         // The cloud's two emitters share a program and texture bindings. The resource UV scale identifies the mirror.
         return !profile.thought_cloud || nx::ld<float>(resource + 0x2e0) == (profile.mirror_u ? -1.f : 1.f);
     });
@@ -979,7 +994,8 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row] = x * uv_cosine + y * uv_sine;
                 instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
-                instance.model[4 * row + 3] += y * particle.origin_y + facing[row] * particle.view_offset;
+                instance.model[4 * row + 3] += x * particle.origin_x + y * particle.origin_y +
+                                                facing[row] * particle.view_offset;
             }
             if (particle.billboard_stretch != Vector{}) {
                 const auto axis = unit_axis(particle.billboard_stretch);

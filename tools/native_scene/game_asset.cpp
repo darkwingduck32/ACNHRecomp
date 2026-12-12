@@ -966,6 +966,16 @@ struct ModelSection {
     uint32_t ordinal{};
 };
 
+struct AquariumWater {
+    std::array<float, 3> fog_color;
+    float fog_start, fog_end, fog_alpha;
+};
+
+struct AquariumGlass {
+    std::array<float, 3> diffuse;
+    float fresnel_alpha_bias;
+};
+
 struct SurfaceEmissionSource {
     std::string_view name, normal;
     SurfaceEmission material;
@@ -977,7 +987,7 @@ struct HairSection {
 };
 
 enum class BlendFaces { none, front, back, both };
-enum class SectionUse { standard, field, facility };
+enum class SectionUse { standard, field, facility, aquarium };
 enum class SamplerAddress : uint8_t { repeat = 0, clamp = 2, unchecked = 255 };
 
 bool localized_albedo(std::string_view name) {
@@ -1679,7 +1689,8 @@ public:
     }
 
     std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint32_t mask,
-                                                       std::string_view embedded_alpha = {}) const {
+                                                       std::string_view embedded_alpha = {},
+                                                       SectionUse use = SectionUse::standard) const {
         const auto count = file_.u16(model + 106);
         if (count < 32 && (mask >> count)) throw std::invalid_argument("shape mask exceeds the model");
         const auto shapes = file_.u64(model + 40);
@@ -1688,11 +1699,69 @@ public:
         sections.reserve(count);
         for (uint64_t i = 0; i < count; ++i) {
             if (mask && (i >= 32 || !(mask & (1u << i)))) continue;
-            auto part = section(model, shapes + i * 96, animated, SectionUse::standard, {}, embedded_alpha);
+            auto part = section(model, shapes + i * 96, animated, use, {}, embedded_alpha);
             if (part) part->ordinal = static_cast<uint32_t>(i);
             sections.push_back(std::move(part));
         }
         return sections;
+    }
+
+    std::optional<AquariumWater> aquarium_water(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != "mWater") return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            render_string(*material, "gsys_render_state_mode") != "custom" ||
+            render_string(*material, "gsys_render_state_display_face") != "front" ||
+            sampler_texture(*material, assignment, "_n0") != "Water_Nrm" ||
+            sampler_texture(*material, assignment, "_ex2") != "Water_Nrm2" ||
+            shader_option(assignment, "enable_water_depth_fog") != "1" ||
+            shader_option(assignment, "water_depth_fog_color") != "201") return {};
+        const auto fog_color = material_parameter(*material, "const_color1", 15, 16);
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        const AquariumWater result{{file_.f32(fog_color), file_.f32(fog_color + 4), file_.f32(fog_color + 8)},
+                                   scalar("water_fog_start_depth"), scalar("water_fog_limit_depth"),
+                                   scalar("water_fog_limit_alpha")};
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        if (!std::ranges::all_of(result.fog_color, unit) || !unit(result.fog_alpha) ||
+            !std::isfinite(result.fog_end) || !(result.fog_start >= 0.f && result.fog_start < result.fog_end)) return {};
+        return result;
+    }
+
+    std::optional<AquariumGlass> aquarium_glass(uint64_t model, const ModelSection& section) const {
+        if (section.material != "mGlass" || !section.alpha_blend || section.opacity.empty()) return {};
+        const auto material = material_record(model, section.shape);
+        if (!material) return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            shader_option(assignment, "material_diffuse_color") != "201" ||
+            shader_option(assignment, "material_alpha") != "200" ||
+            shader_option(assignment, "tev_tev0_calc_mode") != "11" ||
+            sampler_texture(*material, assignment, "_op0") != section.opacity)
+            return {};
+        const auto color0 = material_parameter(*material, "const_color0", 15, 16);
+        const auto color1 = material_parameter(*material, "const_color1", 15, 16);
+        const AquariumGlass result{{file_.f32(color1), file_.f32(color1 + 4), file_.f32(color1 + 8)}, file_.f32(color0 + 12)};
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        if (!std::ranges::all_of(result.diffuse, unit) || !unit(result.fresnel_alpha_bias) ||
+            file_.f32(color1 + 12) != 1.f || file_.f32(material_parameter(*material, "material_force_alpha", 12, 4)) != 1.f)
+            return {};
+        return result;
+    }
+
+    std::string_view aquarium_back_mix(uint64_t model, const ModelSection& section) const {
+        if (section.material != "mGlassBack" || section.alpha_blend || section.color != "mGlassBack_Alb") return {};
+        const auto material = material_record(model, section.shape);
+        if (!material) return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            shader_option(assignment, "material_select_metalness") != "2" ||
+            shader_option(assignment, "enable_ibl_specular") != "1") return {};
+        const auto mix = sampler_texture(*material, assignment, "_s0");
+        return mix == "mGlassBack_Mix" ? mix : std::string_view{};
     }
 
     std::optional<ModelSection> room_section(uint64_t model, uint32_t ordinal, bool animated) const {
@@ -2020,8 +2089,8 @@ private:
         const auto material_name = file_.name(file_.u64(material + 8));
         if (material_name == "mShadow" || material_name == "mOutside" || material_name == "mDummyCeling")
             return ModelSection{};
-        if (use != SectionUse::standard && (material_name == "mDummy" || material_name == "mCapVis" ||
-                                            material_name == "mWinterSnow"))
+        const bool field = use == SectionUse::field || use == SectionUse::facility;
+        if (field && (material_name == "mDummy" || material_name == "mCapVis" || material_name == "mWinterSnow"))
             return ModelSection{};
         if (use == SectionUse::facility && (material_name == "mAirportMap" || material_name == "mOfficeMap" ||
                                              material_name == "mTailorMap" || material_name == "mWallMap"))
@@ -2030,11 +2099,13 @@ private:
         file_.bytes(assignment, 64);
         if (!assignment || !file_.u64(assignment + 40) || !file_.u64(assignment + 56)) return ModelSection{};
         const auto mode = render_string(material, "gsys_render_state_mode");
+        if (use == SectionUse::aquarium && mode == "custom" && aquarium_water(model, shape))
+            return ModelSection{.shape = shape, .name = file_.name(file_.u64(shape + 8)), .material = material_name};
         const bool blend = mode == "translucent" && alpha_faces(material) == BlendFaces::front;
         if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
         const bool authored_front = render_string(material, "gsys_render_state_display_face") == "front";
         const bool bulletin_bird = use == SectionUse::field && bulletin_bird_model(file_.name(file_.u64(model + 8)));
-        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" && (bulletin_bird ||
+        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" && (bulletin_bird || use == SectionUse::aquarium ||
             (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
@@ -2066,7 +2137,7 @@ private:
             if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
         } else if (front_only) {
             cutoff = 0.0f;
-        } else if (use == SectionUse::standard && !opacity.empty() && !blend) {
+        } else if (!field && !opacity.empty() && !blend) {
             cutoff = 0.5f;
         }
         return ModelSection{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
@@ -4576,10 +4647,12 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const bool headwear = is_wearable && model.starts_with("Cap");
     const ModelFile file(model_member(archive_->members));
     if (is_tool && !file.tool_assembly(archive_->name, model, mask != 0)) return std::nullopt;
+    const bool aquarium = assembly.use == ModelUse::furniture && model == archive_->name && model.starts_with("FtrFish");
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, !is_tool);
     if (!skeleton) return std::nullopt;
-    const auto sections = file.sections(record, is_tool || bones > 1, mask);
+    const auto sections = file.sections(record, is_tool || bones > 1, mask, {},
+                                        aquarium ? SectionUse::aquarium : SectionUse::standard);
     if (std::ranges::any_of(sections, [&](const auto& section) {
         return !section || ((is_tool || is_wearable) && section->name.empty()) ||
                (is_wearable && !file.single_mesh(*section)) ||
@@ -4650,11 +4723,29 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
+        if (aquarium && section->material == "mWater") {
+            const auto water = file.aquarium_water(record, section->shape);
+            if (!water) return {};
+            auto mesh = file.geometry(section->shape, true);
+            file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+            const auto byte = [](float value) { return static_cast<uint8_t>(std::lround(value * 255.f)); };
+            mesh.alpha_blend = true;
+            mesh.texture = static_cast<uint32_t>(result.scene.textures.size());
+            mesh.soft_depth = SoftDepthMaterial{.fade_range = water->fog_end - water->fog_start,
+                                                .alpha_reference = 0.f, .unlit_pigment = true,
+                                                .fade_start = water->fog_start, .square_depth_fade = true};
+            result.scene.textures.push_back({.width = 1, .height = 1,
+                .rgba = {byte(water->fog_color[0]), byte(water->fog_color[1]), byte(water->fog_color[2]), byte(water->fog_alpha)}});
+            result.scene.meshes.push_back(std::move(mesh));
+            continue;
+        }
+        const auto glass = aquarium ? file.aquarium_glass(record, *section) : std::nullopt;
+        const auto tint = glass ? std::optional{glass->diffuse} : section->tint;
         const auto [material, added] = materials.try_emplace(
-            std::tuple{section->color, section->opacity, section->tint}, static_cast<uint32_t>(result.scene.textures.size()));
+            std::tuple{section->color, section->opacity, tint}, static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
-            auto color = section->color.empty() ? std::nullopt : resolve(section->color, false);
-            if (!color && !section->tint) return std::nullopt;
+            auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
+            if (!color && !tint) return std::nullopt;
             if (headwear && section->material == "mCapHairSkin") return std::nullopt;
             if (headwear && (section->material == "mCapHair" || section->material == "mCap1")) {
                 const auto hair = packed_linear_rgb(assembly.hair_color);
@@ -4666,7 +4757,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             if (!section->opacity.empty()) {
                 const auto opacity = resolve(section->opacity, true);
                 if (!opacity) return std::nullopt;
-                color = section->tint ? tint_opacity(*opacity, *section->tint) : apply_opacity(std::move(*color), *opacity);
+                color = tint ? tint_opacity(*opacity, *tint) : apply_opacity(std::move(*color), *opacity);
             }
             result.scene.textures.push_back(std::move(*color));
         }
@@ -4683,6 +4774,17 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.alpha_cutoff = section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
+        if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
+                                                      .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};
+        const auto back_mix = aquarium ? file.aquarium_back_mix(record, *section) : std::string_view{};
+        if (!back_mix.empty()) {
+            const auto mix = resolve(back_mix, false);
+            if (!mix || mix->rgba.size() < 4 || mix->srgb) return {};
+            const auto reflectance = mix->rgba[1];
+            for (size_t i = 5; i < mix->rgba.size(); i += 4)
+                if (mix->rgba[i] != reflectance) return {};
+            mesh.aquarium_back_reflectance = reflectance / 255.f;
+        }
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
         if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section);
         result.scene.meshes.push_back(std::move(mesh));

@@ -37,6 +37,7 @@ struct MeshUse {
     bool grass;
     bool foliage;
     uint32_t surface_emission_shape = UINT32_MAX;
+    float aquarium_back_reflectance{};
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -44,7 +45,7 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     result.reserve(meshes.size());
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
-                          surface_emission_shape(mesh)});
+                          surface_emission_shape(mesh), mesh.aquarium_back_reflectance});
     return result;
 }
 

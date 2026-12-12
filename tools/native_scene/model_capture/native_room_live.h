@@ -206,6 +206,28 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
     return true;
 }
 
+inline void aquarium_reflection(AssetPose& pose, U base) {
+    // The room hemisphere in scene environment bank zero supplies the stock pane's lower light.
+    const auto pointer = [](U address) { U value{}; return address && read(value, address) ? value : 0; };
+    const U services = pointer(pointer(base + 0x4ab2200));
+    const U environment = services ? pointer(services + 0x58) : 0;
+    const U bank = environment ? pointer(environment + 0xe88) : 0;
+    if (!bank) return;
+    uint32_t count{};
+    const U entries = pointer(bank + 0x4f28), objects = pointer(bank + 0x4f38);
+    constexpr uint64_t hemisphere_id = 2;
+    std::array<uint16_t, 2> entry{};
+    if (!entries || !objects || !read(count, bank + 0x4f20) || count <= hemisphere_id || count > 4096 ||
+        !read(entry, entries + 4 * hemisphere_id) || !entry[1] || entry[0] >= 4096) return;
+    const U light = pointer(objects + 8 * entry[0]);
+    std::array<float, 4> lower{};
+    float power{};
+    if (!light || !read(lower, light + 0x150) || !read(power, light + 0x178) || !(power >= 0.f && power <= 16.f) ||
+        !std::ranges::all_of(lower, [](float value) { return value >= 0.f && value <= 16.f; })) return;
+    for (size_t channel = 0; channel < 3; ++channel)
+        pose.instance_parameters[channel] = lower[channel] * power;
+}
+
 inline bool material_name(U label, std::string_view expected) {
     uint16_t length{};
     std::array<char, 32> name{};
@@ -1050,7 +1072,11 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                                   evaluated->name() == native_scene::room_environment::archive;
     if (field_asset || room_environment || (ordinary_furniture && ((enabled() && !room) || furniture_heap))) {
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
-        if (furniture) furniture->scene_heap = furniture_heap;
+        if (furniture) {
+            furniture->scene_heap = furniture_heap;
+            if (!field_asset && base && evaluated->name().starts_with("FtrFish"))
+                aquarium_reflection(*furniture, base);
+        }
     }
     if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
         !island_heap && streamed_shell.empty())

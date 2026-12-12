@@ -565,7 +565,7 @@ static_assert(sizeof(ResidentFaceConstants) == 48);
 struct SoftDepthConstants {
     float fade_range, alpha_reference;
     uint32_t color_mode;
-    float palette_terminal;
+    float effect_control;
 };
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
@@ -2288,9 +2288,17 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         }
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
-            const uint32_t color_mode = active_soft_depth->optical_density ? 1u : active_soft_depth->unlit_pigment ? 2u : 0u;
-            const SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference,
-                                                color_mode, active_soft_depth->palette_terminal};
+            SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference, 0u, 0.f};
+            if (active_soft_depth->fresnel_alpha_bias) {
+                parameters.color_mode = 4u;
+                parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
+            } else if (active_soft_depth->optical_density) {
+                parameters.color_mode = 1u;
+                parameters.effect_control = active_soft_depth->palette_terminal;
+            } else if (active_soft_depth->unlit_pigment) {
+                parameters.color_mode = active_soft_depth->square_depth_fade ? 5u : 2u;
+                parameters.effect_control = active_soft_depth->fade_start;
+            }
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
         }
@@ -2834,6 +2842,15 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
+                               (mesh.soft_depth->fresnel_alpha_bias &&
+                                (!(*mesh.soft_depth->fresnel_alpha_bias >= 0.f && *mesh.soft_depth->fresnel_alpha_bias <= 1.f) ||
+                                 !mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range != 0.f ||
+                                 mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade)) ||
+                               (mesh.soft_depth->square_depth_fade &&
+                                (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
+                                 mesh.soft_depth->house_entrance)) ||
+                               !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
+                               (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
                                mesh.soft_depth->alpha_reference > 1.f ||
                                (mesh.soft_depth->palette_terminal != -1.f &&
@@ -3398,6 +3415,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     house_entrance_ready_ = false;
     if (soft_depth_mapping_) {
         SoftDepthView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height}};
+        view.eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f});
         if (const auto clip_to_world = inverse(camera)) {
             const auto& inverse = *clip_to_world;
             std::copy_n(inverse.begin() + 12, 4, view.clip_to_world_w.begin());

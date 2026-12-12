@@ -281,6 +281,48 @@ void check_bulletin_board_surfaces(const std::filesystem::path& romfs) {
     }
 }
 
+void check_aquarium(const std::filesystem::path& romfs) {
+    struct Fixture {
+        const char* model;
+        uint32_t joints, meshes, blended;
+        float fog_start;
+        uint8_t fog_alpha;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrFishKoi", 6, 5, 2, 0.8f, 117},
+        {"FtrFishKingyo", 5, 4, 1, 0.f, 255},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto asset = archive.furniture(fixture.model, fixture.joints, {}, {});
+        if (!asset || asset->scene.meshes.size() != fixture.meshes || asset->attachment != -1 || asset->bindings.empty())
+            throw std::runtime_error(std::string("Missing aquarium geometry or evaluated-joint bindings for ") + fixture.model);
+        const auto& meshes = asset->scene.meshes;
+        if (!meshes.front().alpha_cutoff || !meshes.front().front_faces_only || meshes.front().skin.empty() ||
+            std::ranges::count_if(meshes, &native_scene::Mesh::alpha_blend) != fixture.blended ||
+            !std::ranges::all_of(meshes, [&](const auto& mesh) {
+                return !mesh.skin.empty() && mesh.joint_count == asset->bindings.size();
+            }))
+            throw std::runtime_error(std::string("Missing aquarium fish cutout, transparent sections or rigid tank joint for ") + fixture.model);
+        const auto water = std::ranges::find_if(meshes, [](const auto& mesh) {
+            return mesh.soft_depth && mesh.soft_depth->square_depth_fade;
+        });
+        if (water == meshes.end() || !water->texture || !water->alpha_blend ||
+            !water->soft_depth->unlit_pigment || water->soft_depth->fade_start != fixture.fog_start ||
+            water->soft_depth->fade_range != 10.f - fixture.fog_start ||
+            asset->scene.textures.at(*water->texture).rgba != std::vector<uint8_t>{128, 128, 128, fixture.fog_alpha})
+            throw std::runtime_error(std::string("Aquarium water lost its authored fog recipe for ") + fixture.model);
+        const auto glass = std::ranges::find_if(meshes, [](const auto& mesh) {
+            return mesh.soft_depth && mesh.soft_depth->fresnel_alpha_bias;
+        });
+        if (fixture.blended == 2 && (glass == meshes.end() || *glass->soft_depth->fresnel_alpha_bias != 0.1f))
+            throw std::runtime_error(std::string("Aquarium glass lost its authored Fresnel alpha for ") + fixture.model);
+        const auto rear = std::ranges::find_if(meshes, [](const auto& mesh) { return mesh.aquarium_back_reflectance > 0.f; });
+        if (fixture.blended == 2 && (rear == meshes.end() || rear->aquarium_back_reflectance != 77.f / 255.f))
+            throw std::runtime_error(std::string("Aquarium rear glass lost its authored mix map for ") + fixture.model);
+    }
+}
+
 void check_resident_services_decorations(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -910,6 +952,7 @@ int main(int argc, char** argv) {
             check_bulletin_board_surfaces(argv[1]);
             check_bulletin_birds(argv[1]);
             check_resident_services_decorations(argv[1]);
+            check_aquarium(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

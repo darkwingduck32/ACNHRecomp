@@ -155,6 +155,9 @@ struct SoftDepthMaterial {
     std::optional<HouseEntranceMaterial> house_entrance;
     float palette_terminal{-1.f};  // Optical density palette's final gray, blended by instance RGB.
     bool unlit_pigment{};
+    float fade_start{};
+    std::optional<float> fresnel_alpha_bias;
+    bool square_depth_fade{};
 };
 
 struct Mesh {
@@ -181,6 +184,7 @@ struct Mesh {
     std::optional<HouseWindowMaterial> house_window;
     uint32_t house_window_shape = UINT32_MAX;
     bool room_environment{};
+    float aquarium_back_reflectance{};
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {

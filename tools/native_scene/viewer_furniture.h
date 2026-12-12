@@ -7,6 +7,7 @@
 #include "viewer_playback.h"
 
 #include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -80,6 +81,8 @@ public:
                                    kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
                                    kind == asset_channel::Kind::resident_skin ||
                                    (kind == asset_channel::Kind::resident_detail && result.asset.bone_count == 30), true};
+        resident_[result.index].aquarium = kind == asset_channel::Kind::furniture &&
+            asset_channel::Asset::name(result.asset.model).starts_with("FtrFish");
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -195,6 +198,17 @@ public:
             for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
                 section.mesh = range.first + offset;
+                if (range.aquarium) {
+                    const float reflection = meshes[section.mesh].aquarium_back_reflectance;
+                    std::fill_n(section.rgba, 3, 1.f);
+                    if (reflection > 0.f) {
+                        for (size_t axis = 0; axis < 3; ++axis) {
+                            const float linear = std::clamp(item.rgba[axis] * reflection, 0.f, 1.f);
+                            section.rgba[axis] = linear <= 0.0031308f ? 12.92f * linear :
+                                1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
+                        }
+                    }
+                }
                 const bool skinned = meshes[section.mesh].joints != 0;
                 if (!material_motion.empty())
                     place_surface_emission_motion(surface_emission_motion_, material_motion, meshes[section.mesh],
@@ -415,6 +429,7 @@ private:
         std::optional<Pose> pose;
         bool shared_palette{};
         bool finished{};
+        bool aquarium{};
     };
 
     Scene fetch_wardrobe(Result& request) {

@@ -34,7 +34,8 @@ float intersection_fade() {
         // Reciprocal clip W is interpolated for the particle and recovered from the opaque depth.
         distance_behind = 1.0 / back_w - 1.0 / gl_FragCoord.w;
     }
-    return clamp(distance_behind / material.fade_range, 0.0, 1.0);
+    float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;
+    return clamp((distance_behind - fade_start) / material.fade_range, 0.0, 1.0);
 }
 
 void main() {
@@ -63,20 +64,32 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
-    vec4 surface = texture(albedo, uv) * instance_color;
+    vec4 texel = texture(albedo, uv);
+    vec4 surface = texel * instance_color;
     vec3 display;
+    float opacity = surface.a;
     if (material.color_mode == 1u) {
-        if (material.palette_terminal >= 0.0)
-            surface.rgb += material.palette_terminal * (vec3(1.0) - instance_color.rgb);
+        if (material.effect_control >= 0.0)
+            surface.rgb += material.effect_control * (vec3(1.0) - instance_color.rgb);
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         display = linear_to_display(density);
-    } else if (material.color_mode == 2u) {
+    } else if (material.color_mode == 2u || material.color_mode == 5u) {
         display = linear_to_display(surface.rgb);
+    } else if (material.color_mode == 4u) {
+        // The authored front glass adds cubic grazing opacity to its texture mask.
+        vec3 view = normalize(depth_view.eye.xyz - depth_view.eye.w * light_position);
+        vec3 normal = cross(dFdy(light_position), dFdx(light_position));
+        normal *= inversesqrt(max(dot(normal, normal), 1e-20));
+        float grazing = 1.0 - clamp(dot(normal, view), 0.0, 1.0);
+        opacity = instance_color.a * clamp(texel.a + max(grazing * grazing * grazing - material.effect_control, 0.0), 0.0, 1.0);
+        display = light_surface(surface.rgb, light_position);
     } else {
         display = light_surface(surface.rgb, light_position);
     }
-    float alpha = clamp(surface.a, 0.0, 1.0) * intersection_fade();
+    float alpha = clamp(opacity, 0.0, 1.0) * intersection_fade();
+    if (material.color_mode == 5u)
+        alpha *= alpha;
     if (alpha <= material.alpha_reference)
         discard;
     color = vec4(display, alpha);

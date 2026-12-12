@@ -430,30 +430,68 @@ void check_insect_cages(const std::filesystem::path& romfs) {
 
 void check_resident_services_decorations(const std::filesystem::path& romfs) {
     using namespace native_scene;
+    struct Shape {
+        std::string_view name;
+        std::array<size_t, 4> bone_vertices;
+        bool cutout;
+    };
+    constexpr Shape readiness[]{
+        {"Ball10_1__mLeaf", {}, true},
+        {"Ball1_1__mBody", {}, false},
+        {"Leaf3_1__mLeaf", {}, true},
+    };
+    constexpr Shape toy_day[]{
+        {"Ball1__mBody", {0, 2078, 0, 0}, false},
+        {"EvtobjChristmasDecorations_Ball10_1__mLeaf", {0, 897, 0, 0}, true},
+        {"EvtobjChristmasDecorations_Leaf3_1__mLeaf", {0, 80, 0, 0}, true},
+        {"LineL__mEvtobjChristmasKazari", {0, 521, 0, 0}, false},
+        {"nukiL__mEvtobjChristmasGarland", {0, 20, 12, 8}, true},
+    };
+    constexpr Shape door[]{{"DoorL__mDoor", {0, 618, 618, 0}, false}};
     struct Fixture {
         std::string_view archive, model;
-        uint32_t bones, sections;
-        size_t cutouts;
+        uint32_t bones;
+        std::span<const Shape> shapes;
     };
-    constexpr Fixture fixtures[]{
-        {"EvtobjChristmasDecorations", "EvtobjChristmasDecorations", 1, 3, 2},
-        {"EvtobjChristmasGarland", "EvtobjChristmasGarland", 4, 5, 3},
-        {"StrcOfficeA01", "StrcOfficeA01Door0", 3, 1, 0},
+    const Fixture fixtures[]{
+        {"EvtobjChristmasDecorations", "EvtobjChristmasDecorations", 1, readiness},
+        {"EvtobjChristmasGarland", "EvtobjChristmasGarland", 4, toy_day},
+        {"StrcOfficeA01", "StrcOfficeA01Door0", 3, door},
     };
+    constexpr BoneMatrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     for (const auto& fixture : fixtures) {
         const GameAssetArchive asset(romfs, fixture.archive);
-        const auto decoded = asset.field_model(fixture.model, fixture.bones, {}, {});
-        if (!decoded || decoded->scene.meshes.size() != fixture.sections)
-            throw std::runtime_error("Missing Resident Services sections for " + std::string(fixture.model));
-        size_t cutouts = 0;
-        for (const auto& mesh : decoded->scene.meshes) {
-            if (!mesh.rigid_wave || mesh.alpha_blend || (mesh.alpha_cutoff && mesh.alpha_cutoff != 0.5f))
+        const auto check_shape = [&](const Shape& shape, const DecodedGameModel& model, size_t index) {
+            const auto& mesh = model.scene.meshes[index];
+            const auto original = asset.mesh(fixture.model, shape.name, true);
+            if (mesh.positions != original.positions || mesh.indices != original.indices ||
+                (fixture.bones == 1 ? !mesh.skin.empty() : mesh.skin.size() != original.positions.size()))
+                throw std::runtime_error("Resident Services geometry lost its authored placement for " + std::string(shape.name));
+            std::array<size_t, 4> bone_vertices{};
+            for (const auto& vertex : mesh.skin) {
+                const auto& binding = model.bindings.at(vertex.joints.front());
+                if (vertex.weights.front() != 255 || binding.inverse != identity)
+                    throw std::runtime_error("Resident Services geometry lost its direct bone attachment for " + std::string(shape.name));
+                ++bone_vertices.at(binding.bone);
+            }
+            if (bone_vertices != shape.bone_vertices)
+                throw std::runtime_error("Resident Services geometry uses different placement bones for " + std::string(shape.name));
+            const auto cutoff = shape.cutout ? std::optional{0.5f} : std::nullopt;
+            if (!mesh.rigid_wave || mesh.alpha_blend || mesh.alpha_cutoff != cutoff)
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
-                                         std::string(fixture.model));
-            if (mesh.alpha_cutoff) ++cutouts;
+                                         std::string(shape.name));
+        };
+        const auto decoded = asset.field_model(fixture.model, fixture.bones, {}, {});
+        if (!decoded || decoded->scene.meshes.size() != fixture.shapes.size())
+            throw std::runtime_error("Missing Resident Services sections for " + std::string(fixture.model));
+        for (size_t i = 0; i < fixture.shapes.size(); ++i) check_shape(fixture.shapes[i], *decoded, i);
+        if (fixture.model == "EvtobjChristmasGarland") {
+            constexpr size_t ribbon_index = 3;
+            const auto ribbon = asset.field_model(fixture.model, fixture.bones, {}, {}, 1u << ribbon_index);
+            if (!ribbon || ribbon->scene.meshes.size() != 1)
+                throw std::runtime_error("Resident Services visibility mask lost the Toy Day ribbon");
+            check_shape(toy_day[ribbon_index], *ribbon, 0);
         }
-        if (cutouts != fixture.cutouts)
-            throw std::runtime_error("Resident Services cutout count differs for " + std::string(fixture.model));
     }
 
     const WorldMeshRecipe facade{
@@ -957,16 +995,20 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
     constexpr std::string_view festive = "FtrDoorOrnamentXmasWreath";
     constexpr std::string_view baubles = "FtrDoorOrnamentWreathOrnament";
-    const auto wreath = GameAssetArchive(romfs, festive).furniture(festive, 1, {}, {});
-    const auto ornament = GameAssetArchive(romfs, baubles).furniture(baubles, 1, {"FtrDoorOrnamentWreathOrnamentReBody0"}, {});
+    const GameAssetArchive wreath_archive(romfs, festive), ornament_archive(romfs, baubles);
+    const auto wreath = wreath_archive.furniture(festive, 1, {}, {});
+    const auto ornament = ornament_archive.furniture(baubles, 1, {"FtrDoorOrnamentWreathOrnamentReBody0"}, {});
     if (!wreath || wreath->scene.meshes.size() != 2 || !ornament || ornament->scene.meshes.size() != 1)
         throw std::runtime_error("Missing original door ornament sections");
-    const auto matches = [](const auto& mesh, std::optional<float> cutoff) {
-        return mesh.rigid_wave && mesh.texture && !mesh.alpha_blend && mesh.alpha_cutoff == cutoff;
+    const auto matches = [](const auto& mesh, const auto& original, std::optional<float> cutoff) {
+        return mesh.positions == original.positions && mesh.indices == original.indices &&
+               mesh.texcoords == original.texcoords && mesh.rigid_wave && mesh.texture &&
+               !mesh.alpha_blend && mesh.alpha_cutoff == cutoff;
     };
-    if (!matches(wreath->scene.meshes[0], std::nullopt) || !matches(wreath->scene.meshes[1], 0.5f) ||
-        !matches(ornament->scene.meshes.front(), std::nullopt))
-        throw std::runtime_error("Door ornaments lost their authored wave or cutout setting");
+    if (!matches(wreath->scene.meshes[0], wreath_archive.mesh(festive, "A_low__mBody", true), std::nullopt) ||
+        !matches(wreath->scene.meshes[1], wreath_archive.mesh(festive, "BlueBall_low11__mLeaf", true), 0.5f) ||
+        !matches(ornament->scene.meshes.front(), ornament_archive.mesh(baubles, "Bone__mReBody", true), std::nullopt))
+        throw std::runtime_error("Door ornaments lost their authored geometry, UVs, wave or cutout setting");
 }
 
 void check_furnishing_water(const std::filesystem::path& romfs) {

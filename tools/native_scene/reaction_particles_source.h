@@ -785,9 +785,20 @@ inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
     return placement;
 }
 
+}  // namespace native_reaction_particles
+
+#include "furnishing_flow_source.h"
+
+namespace native_reaction_particles {
+
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    for (const auto& effect : native_scene::furnishing_flow::effects) {
+        if (ordinal != effect.ordinal) continue;
+        observe_furnishing_flow(set, effect);
+        return;
+    }
     if (ordinal == native_scene::chimney_smoke::ordinal) {
         observe_chimney(nx::ld<Address>(set + 0x160), nx::g_frame.load(std::memory_order_relaxed));
         return;

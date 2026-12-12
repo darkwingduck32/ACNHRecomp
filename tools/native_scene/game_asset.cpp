@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
+#include "furnishing_flow.h"
 #include "game_material.h"
 #include "game_world.h"
 #include "nvn_astc.h"
@@ -537,6 +538,7 @@ public:
         }
         texture_names(textures->second);
         if (const auto primitive = top.find("PRMA"); primitive != top.end()) primitives_ = primitive->second;
+        if (const auto models = top.find("G3PR"); models != top.end()) primitive_models_ = models->second;
         const auto library = textures->second;
         if (library.data < library.offset + particle_section_bytes || library.data >= library.end ||
             !file_.is(library.data, "BNTX"))
@@ -587,6 +589,35 @@ public:
 
     std::array<float, 2> origin(const ParticleEmitter& emitter) const {
         return particle_values<2>(file_, emitter.section.data + 0xd0);
+    }
+
+    Bytes furnishing_flow_model(const ParticleEmitter& emitter, const furnishing_flow::Effect& effect) const {
+        const auto origin = emitter.section.data;
+        if (!primitive_models_ || primitive_models_->count != 1 ||
+            emitter.primitive != reaction_particles::no_binding || file_.u64(origin + 0x910) != effect.model_id ||
+            file_.u32(origin + 0x954) != furnishing_flow::program)
+            throw std::invalid_argument("unexpected furnishing flow particle model");
+        for (size_t slot = 0; slot < emitter.textures.size(); ++slot) {
+            const auto& texture = emitter.textures[slot];
+            if (texture.name != furnishing_flow::textures[slot] || texture.identifier != furnishing_flow::texture_ids[slot] ||
+                texture.sampling != furnishing_flow::sampling[slot])
+                throw std::invalid_argument("unexpected furnishing flow particle texture");
+        }
+        const auto& models = *primitive_models_;
+        const auto table = section_at(models.offset + models.child, models.end);
+        const auto member = models.data;
+        if (!file_.is(table.offset, "G3NT") || table.data != table.offset + particle_section_bytes ||
+            table.child != no_particle_section || table.end + particle_section_bytes > member ||
+            !file_.is(member, "FRES") || file_.size() - member < 0xde)
+            throw std::invalid_argument("invalid particle model library");
+        const auto size = file_.u32(member + 0x1c);
+        const auto model_count = file_.u16(member + 0xdc);
+        const auto entry = table.data + static_cast<uint64_t>(effect.model_index) * 24;
+        if (size < 0xde || member + size != models.offset + models.next || effect.model_index >= model_count ||
+            table.end + particle_section_bytes - table.data != 24ull * model_count ||
+            file_.u64(entry) != effect.model_id || file_.u32(entry + 8) != 24 || file_.u32(entry + 12) != 8)
+            throw std::invalid_argument("furnishing flow model does not match its authored binding");
+        return file_.bytes(member, size);
     }
 
     void validate_chimney_smoke(const ParticleEmitter& emitter) const {
@@ -883,6 +914,7 @@ private:
     std::map<uint64_t, std::string_view> texture_names_;
     std::vector<TextureRecord> textures_;
     std::optional<ParticleSection> primitives_;
+    std::optional<ParticleSection> primitive_models_;
 };
 
 bool particle_opacity_mask(const TextureRecord& texture) {
@@ -1240,7 +1272,8 @@ float component(const BinaryView& file, VertexFormat format, uint64_t offset, ui
         case VertexFormat::float2: return file.f32(offset + 4 * channel);
         case VertexFormat::half4:
         case VertexFormat::half2: return half(file.u16(offset + 2 * channel));
-        case VertexFormat::unorm8x2: return file.u8(offset + channel) / 255.0f;
+        case VertexFormat::unorm8x2:
+        case VertexFormat::unorm8x4: return file.u8(offset + channel) / 255.0f;
         case VertexFormat::unorm16x2: return file.u16(offset + 2 * channel) / 65535.0f;
         case VertexFormat::snorm8x2:
         case VertexFormat::snorm8x4:
@@ -1393,6 +1426,27 @@ public:
         const auto model = model_record(model_name);
         const auto shape = shape_record(model, shape_name);
         return geometry(shape, texcoords);
+    }
+
+    Mesh furnishing_flow_mesh(const furnishing_flow::Effect& effect) const {
+        const auto model = file_.u64(0x28) + 120ull * effect.model_index;
+        if (model != model_record(effect.model) || file_.u16(model + 106) != 1)
+            throw std::invalid_argument("unexpected furnishing flow model layout");
+        const auto shape = shape_record(model, effect.shape);
+        auto mesh = geometry(shape, true);
+        const auto vertex = file_.u64(shape + 16);
+        const auto color = vertex_stream(vertex, "_c0");
+        const auto normal = vertex_stream(vertex, "_n0");
+        const auto tangent = vertex_stream(vertex, "_t0");
+        if (mesh.indices.size() != effect.index_count || color.format != VertexFormat::unorm8x4 ||
+            normal.format != VertexFormat::snorm10x3 || tangent.format != VertexFormat::snorm8x4)
+            throw std::invalid_argument("unsupported furnishing flow vertex streams");
+        mesh.surface_normals = attributes<3>(normal);
+        mesh.surface_tangents = attributes<4>(tangent);
+        const auto colors = attributes<4>(color);
+        mesh.vertex_coverage.reserve(colors.size());
+        for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
+        return mesh;
     }
 
     Mesh geometry(uint64_t shape, bool texcoords, std::string_view uv_attribute = "_u0") const {
@@ -3412,6 +3466,40 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (const auto* effect = furnishing_flow::find(model); effect && !item && !texture) {
+        const auto& file = archive_->file;
+        if (file.name(effect->ordinal) != effect->name) throw std::invalid_argument("missing furnishing flow particle set");
+        const auto emitters = file.emitters(effect->ordinal);
+        if (emitters.empty()) throw std::invalid_argument("missing furnishing flow particle emitter");
+        const auto& emitter = emitters.front();
+        auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect)).furnishing_flow_mesh(*effect);
+        const auto& sphere = archive_->atlas(furnishing_flow::textures[0]);
+        const auto& normal = file.texture(furnishing_flow::textures[1]);
+        if (!particle_gray_alpha(file.texture(furnishing_flow::textures[0])) ||
+            normal.file.u32(normal.info + 0x1c) != 0x1e02 || normal.file.u32(normal.info + 0x58) != 0x01000302)
+            throw std::invalid_argument("unexpected furnishing flow texture encodings");
+        const auto [width, height, blocks] = untile_base_level(normal, 4, 16);
+        if (sphere.width != 128 || sphere.height != 128 || width != 256 || height != 256)
+            throw std::invalid_argument("unexpected furnishing flow texture extents");
+        std::vector<uint8_t> signed_normal(size_t{width} * height * 2);
+        nx::nvn::bc_decode(0x4c, blocks.data(), width, height, 1, signed_normal.data());
+        Texture atlas{.width = 388, .height = 258, .rgba = std::vector<uint8_t>(388 * 258 * 4), .clamp = true};
+        for (unsigned y = 0; y < 130; ++y) for (unsigned x = 0; x < 130; ++x) {
+            const auto source = 4u * (128 * ((y + 127) % 128) + (x + 127) % 128);
+            const auto dest = 4u * (atlas.width * y + x);
+            std::copy_n(sphere.rgba.begin() + source, 4, atlas.rgba.begin() + dest);
+        }
+        for (unsigned y = 0; y < 258; ++y) for (unsigned x = 0; x < 258; ++x) {
+            const auto source = 2u * (256 * ((y + 255) % 256) + (x + 255) % 256);
+            const auto dest = 4u * (atlas.width * y + x + 130);
+            for (unsigned channel = 0; channel < 2; ++channel)
+                atlas.rgba[dest + channel] = static_cast<uint8_t>(128 + std::bit_cast<int8_t>(signed_normal[source + channel]));
+        }
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
+                                            .unlit_pigment = true, .furnishing_flow = true};
+        mesh.rigid_wave = true;
+        return particle_surface(std::move(mesh), std::move(atlas));
+    }
     if (model == chimney_smoke::name && !item && !texture) {
         using namespace chimney_smoke;
         const auto& file = archive_->file;

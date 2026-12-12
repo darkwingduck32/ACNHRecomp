@@ -170,6 +170,7 @@ struct SoftDepthMaterial {
     bool near_surface{};
     bool multiply_tint{};
     bool hdr_optical_density{};
+    bool furnishing_flow{};
 };
 
 struct Mesh {
@@ -208,7 +209,8 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only;
-    if (!mesh.texture || !mesh.alpha_cutoff || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
+    const bool flow = mesh.soft_depth && mesh.soft_depth->furnishing_flow;
+    if (!mesh.texture || (!mesh.alpha_cutoff && !flow) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
     for (float value : mesh.vertex_coverage)
         if (!(value >= 0 && value <= 4)) return false;
     return true;

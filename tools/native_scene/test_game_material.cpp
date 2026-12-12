@@ -962,6 +962,16 @@ void check_furnishing_water(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    for (const auto& [name, indices] : {std::pair{"Ftr_BathHinoki", 480u}, std::pair{"Ftr_BambooSomen", 1296u}}) {
+        const auto flow = reactions.decode(name, 0, 0);
+        const auto& mesh = flow.meshes.at(0);
+        const auto& atlas = flow.textures.at(mesh.texture.value());
+        if (mesh.indices.size() != indices || !mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->furnishing_flow ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            !native_scene::valid_vertex_coverage(mesh) || mesh.vertex_coverage.size() != mesh.positions.size() ||
+            atlas.width != 388 || atlas.height != 258 || atlas.srgb)
+            throw std::runtime_error("Furnishing flow lost its original particle model, masks or normals");
+    }
     const auto fire = reactions.fireplace();
     const auto& flame = fire.meshes.at(0);
     const auto& flame_atlas = fire.textures.at(flame.texture.value());

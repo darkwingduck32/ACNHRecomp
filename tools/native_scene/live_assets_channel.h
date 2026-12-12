@@ -2,6 +2,7 @@
 
 #include "windows_channel.h"
 #include "field_model_names.h"
+#include "furnishing_flow.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "television_program.h"
@@ -256,7 +257,8 @@ struct Asset {
                                      !body.front() && !fabric.front() && body_digest && !fabric_digest) ||
                                     (kind == Kind::reaction_particle && bone_count == 1 && name(archive) == "Park_Static" &&
                                      !body.front() && !fabric.front() && !fabric_digest &&
-                                     ((!body_digest && item_id < reaction_particles::materials(name(model))) ||
+                                     ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
+                                                       (!item_id && furnishing_flow::find(name(model))))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&

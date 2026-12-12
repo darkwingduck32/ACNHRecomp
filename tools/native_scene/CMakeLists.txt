@@ -124,6 +124,14 @@ add_custom_command(OUTPUT "${soft_depth_frag}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps} "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
     VERBATIM)
 list(APPEND shader_headers "${soft_depth_frag}")
+set(furnishing_flow_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_flow_frag_spv.h")
+add_custom_command(OUTPUT "${furnishing_flow_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_flow_frag_spv
+            -o "${furnishing_flow_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag" "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
+    VERBATIM)
+list(APPEND shader_headers "${furnishing_flow_frag}")
 
 function(compile_native_scene_shader source name)
     cmake_parse_arguments(PARSE_ARGV 2 shader "" "" "DEFINES;INCLUDES")

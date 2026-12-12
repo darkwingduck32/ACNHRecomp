@@ -13,6 +13,7 @@ layout(location = 3) out vec3 light_position;
 layout(location = 4) out vec3 normal;
 layout(location = 5) out vec3 tangent;
 layout(location = 6) out vec3 bitangent;
+layout(location = 7) out float vertex_coverage;
 
 vec3 surface_direction(vec3 local_direction) {
 #ifdef NATIVE_SCENE_SKINNING
@@ -33,6 +34,7 @@ void main() {
     gl_Position = transform_clip_position(camera.camera_rows, light_position);
     instance_color = color;
     uv = texcoord_coverage.xy;
+    vertex_coverage = texcoord_coverage.z;
 
     // The stock vertex rotates the basis by the Drum angle at the posed position.
     float angle = radians((waved_position.z + camera.drum.y) * camera.drum.x) / 160.0;

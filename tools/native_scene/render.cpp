@@ -35,6 +35,7 @@
 #include "water_surface_frag_spv.h"
 #include "water_fish_frag_spv.h"
 #include "furnishing_water_frag_spv.h"
+#include "furnishing_flow_frag_spv.h"
 #include "water_fish_depth_vert_spv.h"
 #include "water_surface_vert_spv.h"
 #include "terrain_grass_vert_spv.h"
@@ -352,7 +353,8 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, fish_mask, furnishing_water
+    soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, fish_mask, furnishing_water,
+    furnishing_flow
 };
 
 struct Pipeline {
@@ -794,6 +796,7 @@ private:
     Pipeline water_fish_;
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
+    Pipeline furnishing_flow_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
     Image furnishing_color_, furnishing_depth_;
     VkDescriptorSetLayout furnishing_layout_{};
@@ -1002,6 +1005,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(fish_mask_);
         destroy_pipeline(furnishing_water_);
         destroy_pipeline(skinned_furnishing_water_);
+        destroy_pipeline(furnishing_flow_);
         vkDestroyDescriptorPool(device_, furnishing_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, furnishing_layout_, nullptr);
         vkDestroySampler(device_, furnishing_depth_sampler_, nullptr);
@@ -2013,12 +2017,13 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool furnishing_water = material == MaterialPass::furnishing_water;
-    const bool surface_basis = surface_edge || resident_face || furnishing_water;
+    const bool furnishing_flow = material == MaterialPass::furnishing_flow;
+    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
-    const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance;
+    const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
@@ -2043,6 +2048,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     auto fragment_code = sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
+                                     furnishing_flow ? Bytecode(furnishing_flow_frag_spv) :
                                      grass_edge ? Bytecode(terrain_grass_edge_frag_spv) :
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
@@ -2164,6 +2170,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = alpha_blend || surface_basis || house_window || room_environment ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    if (furnishing_flow) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = caster;
@@ -2380,6 +2387,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
+                offsets.soft_depth->furnishing_flow ? &furnishing_flow_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
             if (surface_binding->edge_textures)
@@ -3147,6 +3155,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
                                  mesh.soft_depth->fresnel_alpha_bias)) ||
+                               (mesh.soft_depth->furnishing_flow &&
+                                (mesh.joint_count || !valid_surface_basis(mesh) || mesh.soft_depth->house_entrance ||
+                                 mesh.soft_depth->fade_range != 0.f || !mesh.soft_depth->unlit_pigment ||
+                                 mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
@@ -3235,7 +3247,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
-    const auto surface_bytes = surface_map_count ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
+    const bool surface_basis = surface_map_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
+        return mesh.soft_depth && mesh.soft_depth->furnishing_flow;
+    });
+    const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
     const auto vertex_bytes = position_bytes + uv_bytes + skin_bytes + surface_bytes;
     const auto geometry_bytes = vertex_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
     if (texture_bytes + geometry_bytes > (64ull << 20) ||
@@ -3308,6 +3323,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             if (!soft_depth_layout_) create_soft_depth_resources();
             if (mesh.soft_depth->house_entrance)
                 ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
+            else if (mesh.soft_depth->furnishing_flow)
+                ensure_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
             else if (mesh.soft_depth->multiply_tint)
                 ensure_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
             else
@@ -3349,7 +3366,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
-        if (mesh.resident_face || mesh.furnishing_water || (mesh.surface_emission && mesh.surface_emission->edge)) {
+        if (mesh.resident_face || mesh.furnishing_water || (mesh.surface_emission && mesh.surface_emission->edge) ||
+            (mesh.soft_depth && mesh.soft_depth->furnishing_flow)) {
             auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
             for (size_t j = 0; j < mesh.positions.size(); ++j)
                 basis[j] = {mesh.surface_normals[j], mesh.surface_tangents[j]};

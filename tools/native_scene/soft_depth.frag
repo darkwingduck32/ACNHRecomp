@@ -157,9 +157,20 @@ void main() {
     }
     vec3 display;
     float opacity = surface.a;
-    if (material.color_mode == 1u || material.color_mode == 7u || material.color_mode == 12u) {
-        if (material.color_mode != 7u && material.effect_control >= 0.0)
+    if (material.color_mode == 1u || material.color_mode == 7u || material.color_mode == 12u || material.color_mode == 13u) {
+        if (material.color_mode == 13u) {
+            const uint packed = floatBitsToUint(material.effect_control);
+            vec3 shadow = vec3(uvec3(packed, packed >> 10u, packed >> 20u) & 1023u) / 1023.0;
+            vec2 normal_xy = clamp((texel.gb * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+            float normal_z = sqrt(max(0.0, 1.0 - dot(normal_xy, normal_xy)));
+            // The stock camera-relative light has no horizontal component.
+            vec2 up_uv = vec2(normalize(vec2(dFdx(uv.x), -dFdy(uv.x))).y,
+                              normalize(vec2(-dFdx(uv.y), dFdy(uv.y))).y);
+            float lighting = clamp(dot(up_uv, normal_xy) * 0.8944272 + normal_z * 0.4472136, 0.0, 1.0);
+            surface.rgb = mix(shadow, instance_color.rgb, mix(texel.r, 1.0, lighting));
+        } else if (material.color_mode != 7u && material.effect_control >= 0.0) {
             surface.rgb += material.effect_control * (vec3(1.0) - instance_color.rgb);
+        }
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         if (material.color_mode == 12u) {

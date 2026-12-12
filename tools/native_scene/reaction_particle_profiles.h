@@ -30,6 +30,7 @@ enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
 enum class FishingParticle { ring, splash, droplet };
+enum class AngryLayer { steam_start, steam };
 
 inline constexpr uint32_t scare_aura_phases = 7, scare_stroke_phases = 8;
 inline constexpr uint32_t scare_aura_mirrors = 4, scare_aura_materials = scare_aura_phases * scare_aura_mirrors;
@@ -72,6 +73,7 @@ struct AuthoredBillboard {
 
     std::optional<FishingParticle> fishing{};
     float fishing_surface_offset{};
+    std::optional<AngryLayer> angry{};
 
     constexpr uint32_t material_count() const {
         if (thought_cloud) return thought_cloud_phases;
@@ -182,6 +184,21 @@ inline constexpr Emitter thought_ring(uint32_t program) {
                 .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 32, .height = 32,
                 .scale_keys = 1, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .birth_roll = true,
                 .sampling = 0, .opacity_mask = true, .damped_motion = true, .depth_offset = 4.f}};
+}
+
+inline constexpr Emitter angry_steam_start{
+    .material = 0, .primitive = no_binding, .primary = 0xdf148548, .secondary = 0x321eb708,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x311, .cells = 1, .columns = 1, .rows = 1, .width = 256, .height = 256,
+        .scale_keys = 3, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .birth_roll = true,
+        .depth_offset = 2.f, .angry = AngryLayer::steam_start}};
+
+inline constexpr Emitter angry_steam(uint32_t program, uint32_t scale_keys) {
+    return {.material = 1, .primitive = no_binding, .primary = 0xb40c5c21, .secondary = 0xb689563d,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 4, .columns = 4, .rows = 1, .width = 256, .height = 64,
+                .scale_keys = scale_keys, .alpha_keys = 3, .birth_roll = true, .sampling = 0,
+                .random_roll = true, .depth_offset = 2.f, .angry = AngryLayer::steam}};
 }
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
@@ -320,6 +337,10 @@ inline constexpr std::array effects{
         thought_cloud(0, false), thought_ring(0x30b), thought_ring(0x30b),
         thought_cloud(thought_cloud_phases, true), thought_ring(0x30c), thought_ring(0x30c),
     }}},
+    Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{
+        angry_steam_start, angry_steam(0x31c, 3), angry_steam_start, angry_steam(0x31e, 3),
+    }}},
+    Effect{"Mnp_AngrySmokeLow", 0x3ac, 5, 2, {{angry_steam_start, angry_steam(0x31d, 5)}}},
     Effect{"Fish_FloatIn", fishing_cast_ordinal, 3, 3, {{
         fishing_ring(9, 0x22358290, 3, .3f),
         {.material = 1, .primitive = no_binding, .primary = 0x7eaa7482, .secondary = 0x1be03f71,

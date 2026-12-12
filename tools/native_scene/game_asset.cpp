@@ -1137,6 +1137,27 @@ Texture particle_thought_cloud(const ParticleFile& file, const ParticleEmitter& 
     return result;
 }
 
+Texture particle_normal_atlas(const Texture& pigment, const TextureRecord& normal_record) {
+    const auto normal = decode_surface_normal(normal_record);
+    if (!normal || normal->width != pigment.width * 2 || normal->height != pigment.height * 2)
+        throw std::invalid_argument("unexpected steam normal atlas");
+    const auto width = normal->width, height = normal->height;
+    std::vector<uint8_t> signed_normals(size_t{width} * height * 2);
+    nx::nvn::bc_decode(0x4c, normal->rgba.data(), width, height, 1, signed_normals.data());
+    Texture atlas{.width = width, .height = height, .rgba = std::vector<uint8_t>(size_t{width} * height * 4), .clamp = true};
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const auto i = size_t{y} * width + x;
+            const float u = (float(x) + .5f) / width, v = (float(y) + .5f) / height;
+            atlas.rgba[i * 4] = uint8_t(std::lround(particle_mask_sample(pigment, u, v, false, 0)));
+            atlas.rgba[i * 4 + 1] = uint8_t(std::bit_cast<int8_t>(signed_normals[i * 2]) + 128);
+            atlas.rgba[i * 4 + 2] = uint8_t(std::bit_cast<int8_t>(signed_normals[i * 2 + 1]) + 128);
+            atlas.rgba[i * 4 + 3] = uint8_t(std::lround(particle_mask_sample(pigment, u, v)));
+        }
+    }
+    return atlas;
+}
+
 bool particle_sprite_edges(const Texture& texture) {
     const auto alpha = [&](size_t x, size_t y) { return texture.rgba[4 * (y * texture.width + x) + 3]; };
     for (size_t x = 0; x < texture.width; ++x)
@@ -3275,6 +3296,41 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), std::move(mask));
     }
 
+    Scene angry_billboard(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile,
+                          uint32_t cell) {
+        using reaction_particles::AngryLayer;
+        const auto& [primary, secondary, unused] = emitter.textures;
+        const auto& source = atlas(primary.name);
+        if (source.width != profile.width || source.height != profile.height)
+            throw std::invalid_argument("unexpected Outraged particle texture dimensions");
+        auto mesh = particle_quad();
+        mesh.soft_depth = file.billboard_soft_depth(emitter);
+        const auto [columns, rows, u_scale, v_scale] = file.billboard_atlas_grid(emitter, profile);
+        if (profile.angry == AngryLayer::steam_start) {
+            const auto& glow = atlas(secondary.name);
+            if (secondary.sampling != 0x0202 || glow.width != 128 || glow.height != 128)
+                throw std::invalid_argument("unexpected starter steam glow");
+            const float shift = file.reaction_values<1>(emitter, 0x31c).front();
+            auto mask = source;
+            for (uint32_t y = 0; y < mask.height; ++y) {
+                for (uint32_t x = 0; x < mask.width; ++x) {
+                    const auto i = 4 * (size_t{y} * mask.width + x);
+                    const float u = (float(x) + .5f) / mask.width, v = (float(y) + .5f) / mask.height;
+                    mask.rgba[i + 3] = uint8_t(std::lround(mask.rgba[i + 3] * particle_mask_sample(glow, u, v - shift) / 255.f));
+                    std::fill_n(mask.rgba.begin() + i, 3, uint8_t{255});
+                }
+            }
+            return particle_surface(std::move(mesh), std::move(mask));
+        }
+        if (secondary.sampling != 0 || cell >= columns || rows != 1 || u_scale != 1.f || v_scale != 1.f ||
+            file.reaction_values<2>(emitter, 0x358) != std::array{float(columns), 1.f})
+            throw std::invalid_argument("unexpected steam normal grid or cell");
+        mesh.soft_depth->normal_billboard_shadow = file.reaction_values<3>(emitter, 0xa00);
+        for (auto& uv : mesh.texcoords)
+            uv[0] = (uv[0] + float(cell)) / float(columns);
+        return particle_surface(std::move(mesh), particle_normal_atlas(source, file.texture(secondary.name)));
+    }
+
     Scene patterned_billboard(const ParticleEmitter& emitter, const reaction_particles::Emitter& binding,
                               const reaction_particles::AuthoredBillboard& profile, uint32_t material_offset) {
         if (emitter.primitive != reaction_particles::no_binding)
@@ -3285,6 +3341,7 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
         if (profile.fishing) return fishing_particle(emitter, profile);
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
+        if (profile.angry) return angry_billboard(emitter, profile, material_offset);
         if (profile.thought_cloud) {
             file.billboard_atlas_grid(emitter, profile);
             const auto& outline = atlas(primary.name, true);

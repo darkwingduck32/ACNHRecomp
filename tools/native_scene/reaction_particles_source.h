@@ -14,6 +14,7 @@ namespace native_reaction_particles {
 using Address = uint64_t;
 using Attribute = std::array<float, 4>;
 using Vector = std::array<float, 3>;
+using native_scene::reaction_particles::AngryLayer;
 using native_scene::reaction_particles::AuthoredBillboard;
 using native_scene::reaction_particles::BillboardAlpha;
 using native_scene::reaction_particles::BillboardPattern;
@@ -351,6 +352,13 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
     if (profile.thought_cloud && dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f}) return std::nullopt;
+    if (profile.angry == AngryLayer::steam) {
+        Vector live{}, authored{};
+        if (!read(live.data(), resource + 0x4c0, sizeof(live)) ||
+            !read(authored.data(), resource + 0xa00, sizeof(authored)) || live != authored ||
+            !std::ranges::all_of(std::span(dynamic[1]).first<3>(), [](float v) { return v == 1.f; }))
+            return std::nullopt;
+    }
     const float subframe = dynamic[2][3];
     if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
     return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y}, rgb, subframe};
@@ -399,6 +407,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (!std::isfinite(billboard_frame.age)) return 0;
 
     const auto fishing = binding.authored_billboard ? binding.authored_billboard->fishing : std::nullopt;
+    const auto angry = binding.authored_billboard ? binding.authored_billboard->angry : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
     const bool billboard = binding.primitive == no_binding && !water_ring;
     const bool layered = billboard && binding.tertiary != no_binding;
@@ -588,8 +597,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             item.rgba[3] *= ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         }
         Vector displacement{velocities[i][0] * elapsed, velocities[i][1] * elapsed, velocities[i][2] * elapsed};
-        // Cast particles already contain their stepped positions. Reel droplets retain their births here.
-        if (fishing) displacement = {};
+        // Cast and steam particles already contain their stepped positions. Reel droplets retain their births here.
+        if (fishing || angry) displacement = {};
         Vector stretch{};
         if (playback && playback->motion) {
             const auto& motion = *playback->motion;

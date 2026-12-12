@@ -170,6 +170,7 @@ struct SoftDepthMaterial {
     bool near_surface{};
     bool multiply_tint{};
     bool hdr_optical_density{};
+    std::optional<std::array<float, 3>> normal_billboard_shadow;
     bool furnishing_flow{};
 };
 

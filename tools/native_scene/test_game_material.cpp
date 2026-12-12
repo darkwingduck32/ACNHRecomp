@@ -1099,6 +1099,19 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     if (!bubble_mesh.alpha_blend || !bubble_mesh.soft_depth || !bubble_mesh.soft_depth->optical_density ||
         bubble_mesh.soft_depth->fade_range != 1.f || bubble_mask.width != 32 || bubble_mask.height != 32)
         throw std::runtime_error("Absent-Minded lost its original bubble outline or soft depth");
+    for (const auto name : {"Mnp_AngrySmokeHigh", "Mnp_AngrySmokeLow"}) {
+        const auto starter = reactions.decode(name, 0, 0);
+        if (starter.textures.at(starter.meshes.at(0).texture.value()).width != 256)
+            throw std::runtime_error("Outraged lost the starter steam cutout");
+        for (uint32_t cell = 0; cell < 4; ++cell) {
+            const auto smoke = reactions.decode(name, cell + 1, 0);
+            const auto& steam = smoke.meshes.at(0);
+            const auto& map = smoke.textures.at(steam.texture.value());
+            if (!steam.soft_depth || steam.soft_depth->normal_billboard_shadow != std::array{.75f, .75f, .67f} ||
+                steam.texcoords.front()[0] != float(cell) / 4.f || map.width != 512 || map.height != 128 || map.srgb)
+                throw std::runtime_error("Outraged lost the normal-mapped steam frame or palette");
+        }
+    }
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -2528,6 +2529,11 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
+            } else if (active_soft_depth->normal_billboard_shadow) {
+                const auto& shadow = *active_soft_depth->normal_billboard_shadow;
+                const auto pack = [](float channel) { return uint32_t(std::lround(channel * 1023.f)); };
+                parameters.color_mode = 13u;
+                parameters.effect_control = std::bit_cast<float>(pack(shadow[0]) | pack(shadow[1]) << 10 | pack(shadow[2]) << 20);
             } else if (active_soft_depth->optical_density) {
                 parameters.color_mode = active_soft_depth->hdr_optical_density ? 12u : 1u;
                 parameters.effect_control = active_soft_depth->palette_terminal;
@@ -3132,6 +3138,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
+                               (mesh.soft_depth->normal_billboard_shadow &&
+                                (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface ||
+                                 mesh.soft_depth->hdr_optical_density ||
+                                 !std::ranges::all_of(*mesh.soft_depth->normal_billboard_shadow,
+                                                       [](float value) { return value >= 0.f && value <= 1.f; }))) ||
                                (mesh.soft_depth->fresnel_alpha_bias &&
                                 (!(*mesh.soft_depth->fresnel_alpha_bias >= 0.f && *mesh.soft_depth->fresnel_alpha_bias <= 1.f) ||
                                  !mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range != 0.f ||

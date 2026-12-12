@@ -28,7 +28,7 @@ Install the discovery hooks on a composed exclusive player overlay before relink
 python -m tools.native_scene.model_capture.furniture_overlay private/my-exclusive-player
 ```
 
-Pass `--asset-untiler <tiling_test.exe>` to the managed launcher. The viewer reads loose archives from the prepared game's `romfs/Model` directory. It decodes on a worker, registers Vulkan meshes and textures on the viewer thread, and stores decoded assets under the copied session's `furniture-cache`. Source archive contents and observed texture bindings identify cache entries. New furniture requires no change to the bootstrap catalog or its hash.
+Pass `--live-assets` to the managed launcher to enable on-demand furniture and equipment with a static bootstrap. Streaming profiles enable it automatically. When running the viewer directly, pass `--game-assets <romfs>` with `--follow`. The C++ worker reads and decodes the original game archives. The viewer thread uploads the meshes and textures to Vulkan and retains them for reuse during the session.
 
 The live path handles rigid and skinned furniture in player houses. The source publishes evaluated bone transforms for furniture with an articulated skeleton. The viewer loads the authored weights and inverse binds, and uses the same palette for the color and shadow passes. New instances can arrive before the worker finishes, so the viewer presents the surrounding scene while it waits for the asset. The live asset registry travels beside the frame channel. Recorded streams still require their fixed catalog.
 
@@ -36,7 +36,7 @@ Recolor selection compares the evaluated material's active texture and view with
 
 Held tools use the live held-slot item ID, visible shapes and evaluated skeleton to select the local model. The decoder matches the bound recolor textures to the authored archives and loads each visible section with its own material and bone attachment. The viewer uses the source frame's bone transforms for both rigid attachments and skinned sections. Fishing bobbers and slingshot pellets use the evaluated poses of their own actors, linked to the active tool by the game's actor handles. Paired tools such as the festival maracas use the second actor's own pose and shape visibility when it belongs to the same resident and item. Single-section companion meshes and pooled pellets can load before the action makes them visible. These models can load with no tool meshes in the bootstrap catalog. Rebuild both the viewer and the source when installing the asset registry for held tools.
 
-Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. In a session launched with `--asset-untiler`, the game reports the equipped cap, top, bottoms, face accessories, shoes and bag by slot, item ID and evaluated model. Their local geometry, color and opacity textures, and authored skin bindings load through the same registry as held tools. Eyewear and mouth accessories can appear together and follow their own evaluated attachments. Glasses can use separate opaque frames and straight-alpha lenses, and supported masks use their authored cutout threshold. Shoes and bags use their own evaluated bones for both color and shadows.
+Use `--stream-clothing` when creating the player bootstrap to omit its worn meshes. The game reports the equipped cap, top, bottoms, face accessories, shoes and bag by slot, item ID and evaluated model. Their local geometry, color and opacity textures, and authored skin bindings load through the same registry as held tools. Eyewear and mouth accessories can appear together and follow their own evaluated attachments. Glasses can use separate opaque frames and straight-alpha lenses, and supported masks use their authored cutout threshold. Shoes and bags use their own evaluated bones for both color and shadows.
 
 Basic Custom Designs worn as a top use the design's current 32×32 colors. The source pairs the completed design with the texture and view bound to the worn shirt. The viewer loads the shirt's authored mesh and opacity mask, applies the evaluated skeleton, and caches the combined material by the design pixels and game archive contents. Reinstall the furniture discovery hooks and rebuild the source and viewer to enable this path.
 
@@ -50,7 +50,7 @@ The resident's leg mesh shares the body skeleton. The worker resolves the active
 
 The live hair slot reports the evaluated hair model, bone transforms, base color and hat coverage for each material. The worker loads the matching hairstyle from the game archives. Scalp materials use their own live hair and skin tints and the authored color blend. The viewer interpolates vertex coverage on the animated mesh and applies the same front-face cutout in color and shadows.
 
-Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers. Use `--asset-untiler` when launching this profile.
+Use `--stream-faces` to load the resident's body skin, eyes and mouth on demand. The source uses one live skin selector for the body, facial materials and legs. It also sends the active eye and mouth albedo and Mix fingerprints with the iris selector. The worker reads `PlayerBody` and the matching facial archives, and each section uses the resident's palette from that frame. The viewer keeps the previous appearance visible while decoding a new skin tone. The bootstrap keeps the actor and bind identifiers.
 
 During reactions, the worker tries the eye or mouth archive most recently opened by the game. Both active texture fingerprints must match. If the archive is missing or either fingerprint differs, the worker searches the corresponding facial archive family. Active expressions take priority over queued scene assets.
 
@@ -74,9 +74,9 @@ To run without a baked minimap, omit `--minimap-from` when generating the bootst
 python -m tools.native_scene.hud_capture.stream_minimap_overlay private/my-exclusive-player
 ```
 
-On the managed launcher use `--live-minimap` alongside `--asset-untiler`.
+On the managed launcher use `--live-minimap`.
 
-To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline` alongside `--asset-untiler`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore. The live terrain, shoreline, and minimap can use the same build across islands. A catalog with a prebuilt shoreline still uses `--live-field-from` to verify the copied layout.
+To load the coast from live exterior acres, omit `--shoreline-from` from the bootstrap and launch with `--live-shoreline`. The viewer loads the authored shore and ocean for those acres. Inland tile changes keep the uploaded shore in use, while a change to the exterior acreage requests a new shore. The live terrain, shoreline, and minimap can use the same build across islands. A catalog with a prebuilt shoreline still uses `--live-field-from` to verify the copied layout.
 
 To stream the primary house, leave `--house-from` out of the bootstrap and install the house observers on the composed scene before generating the exclusive player.
 
@@ -84,7 +84,7 @@ To stream the primary house, leave `--house-from` out of the bootstrap and insta
 python -m tools.native_scene.house_capture.stream_house_overlay private/my-composed-scene
 ```
 
-Launch with `--live-house` and `--asset-untiler`. The wall and roof use the primary house actor's evaluated transforms. Each rigid door section uses its evaluated hinge or knob transform from the same source frame.
+Launch with `--live-house`. The wall and roof use the primary house actor's evaluated transforms. Each rigid door section uses its evaluated hinge or knob transform from the same source frame.
 
 Use `--stream-terrain` to generate a bootstrap with lightweight terrain identifiers and the shared material inputs. The viewer requests only the geometry referenced by the current scene and reads those BFRES sections from the game. The existing native grass, cliff, water and shadow passes use the same material inputs when the geometry arrives.
 
@@ -94,7 +94,7 @@ Basic Custom Designs displayed on the ground use a separate layer in the live is
 
 ## Room, facility, and outdoor models
 
-Use `--stream-rooms` and omit `--room-from` to load house interiors as you visit them. Launch with `--asset-untiler`. The source sends the evaluated shell shapes and the flooring, wallpaper, stair, curtain, and trim textures bound to each surface. The viewer reads the original archives, applies the evaluated curtain bones, and keeps the camera-facing wall cutaway. Furniture in these rooms uses the same on-demand path as before.
+Use `--stream-rooms` and omit `--room-from` to load house interiors as you visit them. The source sends the evaluated shell shapes and the flooring, wallpaper, stair, curtain, and trim textures bound to each surface. The viewer reads the original archives, applies the evaluated curtain bones, and keeps the camera-facing wall cutaway.
 
 The viewer keeps the loading card up on startup and at scene changes while it finishes the room shell, the resident's visible appearance, and furnishings near the entrance view. It gives those requests priority using the first live camera and resumes ordinary background loading when the first view is ready.
 
@@ -106,7 +106,7 @@ Outdoor special characters with `NpcSp` body archives use the same on-demand pat
 
 Public interiors use the current facility shell and the actors' shared scene heap to admit character bodies and expressions. Separately evaluated garments join the wearer by authored character identity and current root position. With `--stream-world-models`, those meshes and textures load directly from the game archives. The decoder matches shirts and bottoms to the live color and opacity fingerprints. Shoes use the textures embedded in the authored model.
 
-Use `--stream-facilities` and omit `--facility-from` to discover the airport, shop, tailor, Resident Services and studio room shells during play. Launch with `--asset-untiler`. The source checks that each fixture belongs to the active shell's allocation group and sends evaluated bones for moving parts. The viewer loads their meshes and supported opaque, cutout and straight-alpha materials from the game archives.
+Use `--stream-facilities` and omit `--facility-from` to discover the airport, shop, tailor, Resident Services and studio room shells during play. The source checks that each fixture belongs to the active shell's allocation group and sends evaluated bones for moving parts. The viewer loads their meshes and supported opaque, cutout and straight-alpha materials from the game archives.
 
 Villager shirts and dresses use the evaluated garment skeleton. The source reports the bound albedo and opacity fingerprints, and the worker matches them to a `TopsTex` archive opened by the game. The native color and shadow passes use the garment's authored alpha cutoff. A new outfit can load during play with the same bootstrap.
 
@@ -116,7 +116,7 @@ Combine `--foreground` with `--stream-world-models` to load supported plants and
 
 With the live field grid and foreground streaming installed, fences load from the current island item layers. The renderer uses the field's world origin and terrain elevation to place each segment. When the game adds or removes a fence, neighbors on the same level and in the same authored family select the new end, straight, corner, three-way, or four-way mesh. Painted variants share the model and select their color from the authored gradient. The current materials cover the regular fence surfaces. Winter snow caps are still pending.
 
-Generate a bootstrap with `--stream-field-props` and launch with `--asset-untiler` for on-demand outdoor structures. The source discovers models in opened archives and publishes their evaluated transforms and bone palettes. The viewer loads the authored geometry, materials and bindings, including rigid sections attached to moving bones. Use `--live-field-props` with an existing player that already has the field observers to stream additional structures alongside its catalog entries.
+Generate a bootstrap with `--stream-field-props` for on-demand outdoor structures. The source discovers models in opened archives and publishes their evaluated transforms and bone palettes. The viewer loads the authored geometry, materials and bindings, including rigid sections attached to moving bones. Use `--live-field-props` with an existing player that already has the field observers to stream additional structures alongside its catalog entries.
 
 The same outdoor stream handles placed furniture absent from the bootstrap. The source verifies that the furniture actor belongs to the island's current scene and sends its placement, active recolor textures, and evaluated bones. The viewer loads the furniture directly from the game archives using the same decoder as house furniture.
 
@@ -130,9 +130,9 @@ Supported furniture glass can use an authored constant tint and a separate opaci
 
 ## Reaction particle assets
 
-The particle asset reader opens the original `Park_Static` and `Park_Idr` archives. It resolves texture IDs in emitter order, preserves the packed sampling fields for each binding, and decodes the authored color and mask channels. A desktop reaction trace matched the primary texture IDs for `Mnp_HappyFlower` and `Mnp_HappyRipple` against the outdoor archive.
+The live particle reader opens the original outdoor `Park_Static` archive. It resolves texture IDs in emitter order, reads sampling fields for each binding, and decodes the authored color and mask channels.
 
-Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` and `--asset-untiler` to use the experimental native reaction particles.
+Install the reaction observer on a composed player and relink. Launch with `--reaction-particles` to enable the native effects.
 
 ```powershell
 python -m tools.native_scene.reaction_particles_overlay private/my-exclusive-player
@@ -140,6 +140,6 @@ python -m tools.native_scene.reaction_particles_overlay private/my-exclusive-pla
 
 When the game opens the effect archive, the viewer loads the flower primitive and primary color texture, the ripple's glow and ring masks, and the five authored frames of the Surprise exclamation mark. The observer checks the live emitter bindings and reads per-particle birth positions, velocities, sizes, and lifetimes. World-space particles use the birth transform. Local billboards follow the emitter's current transform. Surprise advances through the sprite atlas on the 30 Hz source clock and holds the last frame until the particle fades.
 
-The same archive load resolves standard single-texture billboards and caches the qualified assets. These requests identify the emitter set and the live texture binding. Fixed-UV sprites use their authored origin and particle birth rotation. The viewer reads qualified snapshots directly from the archive-keyed cache so short effects can appear before they expire.
+The worker reads standard single-texture billboards by emitter set and live texture binding. Fixed-UV sprites use their authored origin and particle birth rotation. The viewer reuses uploaded textures and geometry during the session.
 
-The left and right shock effects use the authored sprite offset and individual birth rotations to fan three lines around the live emitter anchor. The native material uses the line silhouette for coverage and varies the authored yellows with the watercolor and gradation maps. Both sides reuse the decoded texture on disk. Exact stock shader blending for the shock lines, the ripple's noise-driven refraction, and the flower's auxiliary material layers remain open.
+The left and right shock effects use the authored sprite offset and individual birth rotations to fan three lines around the live emitter anchor. The native material uses the line silhouette for coverage and varies the authored yellows with the watercolor and gradation maps. Both sides reuse the decoded pixels in memory. Exact stock shader blending for the shock lines, the ripple's noise-driven refraction, and the flower's auxiliary material layers remain open.

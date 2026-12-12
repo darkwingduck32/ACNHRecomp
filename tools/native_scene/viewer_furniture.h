@@ -1,6 +1,5 @@
 #pragma once
 
-#include "asset_decoder_process.h"
 #include "design_channel.h"
 #include "game_asset.h"
 #include "live_assets_channel.h"
@@ -11,7 +10,6 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <list>
 #include <map>
@@ -23,10 +21,8 @@ namespace native_scene {
 
 class LiveFurniture {
 public:
-    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, std::filesystem::path cache,
-                  std::filesystem::path python, std::filesystem::path untiler)
-        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), cache_(std::move(cache)),
-          python_(std::move(python)), untiler_(std::move(untiler)),
+    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs)
+        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)),
           worker_([this](std::stop_token stop) { decode(stop); }) {
         villager_neutral_.fill(UINT32_MAX);
     }
@@ -302,29 +298,7 @@ private:
         bool finished{};
     };
 
-    static Pose read_asset_pose(const std::filesystem::path& path, const Scene& scene, uint32_t source_bones) {
-        static_assert(sizeof(Bind) == 52);
-        std::ifstream input(path, std::ios::binary);
-        uint32_t count{};
-        int32_t attachment{};
-        if (!input.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
-            !input.read(reinterpret_cast<char*>(&attachment), sizeof(attachment)) ||
-            count > 256 || std::ranges::any_of(scene.meshes, [count](const Mesh& mesh) {
-                return mesh.joint_count && mesh.joint_count != count;
-            }) || (count && std::ranges::none_of(scene.meshes, [](const Mesh& mesh) { return mesh.joint_count != 0; })) ||
-            (count && attachment != -1) || (!count && (attachment < 0 || uint32_t(attachment) >= source_bones)))
-            throw std::invalid_argument("invalid cached asset skeleton");
-        Pose result{source_bones, attachment, std::vector<Bind>(count)};
-        for (auto& bind : result.binds)
-            if (!input.read(reinterpret_cast<char*>(&bind), sizeof(bind)) || bind.bone >= source_bones ||
-                !finite_frame_values(bind.inverse))
-                throw std::invalid_argument("invalid cached equipment binding");
-        if (input.peek() != std::istream::traits_type::eof())
-            throw std::invalid_argument("trailing cached equipment data");
-        return result;
-    }
-
-    std::optional<Scene> fetch_wardrobe(Result& request) {
+    Scene fetch_wardrobe(Result& request) {
         using asset_channel::Asset;
         constexpr std::pair<std::string_view, std::string_view> wearables[]{
             {"cap", "Cap"}, {"accessory", "Accessory"}, {"shoes", "Shoes"}, {"bag", "Bag"},
@@ -345,17 +319,17 @@ private:
         std::optional<DecodedGameModel> decoded;
         if (category == "tops" || category == "bottoms") {
             const auto material = category == "tops" ? "mTops" : "mBottoms";
-            decoded = GameAssetArchive(romfs_, model).garment(model, asset.bone_count, material, resource,
+            decoded = open_archive(model).garment(model, asset.bone_count, material, resource,
                 design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{});
         } else {
             const auto category_entry = std::ranges::find_if(wearables, [&](const auto& entry) {
                 return entry.first == category;
             });
             if (category_entry == std::end(wearables) || resource != model || !model.starts_with(category_entry->second))
-                return std::nullopt;
-            decoded = GameAssetArchive(romfs_, model).wearable(model, asset.bone_count, Asset::name(asset.body));
+                throw std::invalid_argument("invalid wardrobe resource");
+            decoded = open_archive(model).wearable(model, asset.bone_count, Asset::name(asset.body));
         }
-        if (!decoded) return std::nullopt;
+        if (!decoded) throw std::runtime_error("unsupported authored wardrobe sections");
         std::ostringstream trace;
         trace << "live " << (custom ? "custom shirt" : "clothing") << " decoded " << model << " item=" << asset.item_id
               << " archive=" << resource << " joints=" << decoded->bindings.size() << " in C++\n";
@@ -384,7 +358,7 @@ private:
         return archive;
     }
 
-    std::optional<Scene> fetch_actor(Result& request) {
+    Scene fetch_actor(Result& request) {
         using asset_channel::Asset;
         const auto& asset = request.asset;
         const auto name = Asset::name(asset.model);
@@ -398,7 +372,7 @@ private:
         const auto archive = open_archive(Asset::name(asset.archive));
         auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
                                               asset.fabric_digest, opened});
-        if (!decoded) return std::nullopt;
+        if (!decoded) throw std::runtime_error("unsupported authored actor section");
         const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
             kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";
         std::ostringstream trace;
@@ -410,8 +384,7 @@ private:
         return std::move(decoded->model.scene);
     }
 
-    Scene fetch(Result& request, std::stop_token stop) {
-        namespace fs = std::filesystem;
+    Scene fetch(Result& request) {
         using asset_channel::Asset;
         using asset_channel::Kind;
         const auto& asset = request.asset;
@@ -528,121 +501,95 @@ private:
             std::cout << trace.str() << std::flush;
             return std::move(decoded->scene);
         }
-        if (asset.kind == asset_channel::Kind::villager || asset.kind == asset_channel::Kind::villager_outfit ||
-            asset.kind == asset_channel::Kind::npc_attachment) {
-            try {
-                if (auto scene = fetch_actor(request)) return std::move(*scene);
-            } catch (const std::exception& error) {
-                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
-            }
-        }
-        if (asset.kind == asset_channel::Kind::clothing || asset.kind == asset_channel::Kind::custom_shirt) {
-            try {
-                if (auto scene = fetch_wardrobe(request)) return std::move(*scene);
-            } catch (const std::exception& error) {
-                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
-            }
-        }
-        if (asset.kind == asset_channel::Kind::held_tool) {
+        if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit || asset.kind == Kind::npc_attachment)
+            return fetch_actor(request);
+        if (asset.kind == Kind::clothing || asset.kind == Kind::custom_shirt)
+            return fetch_wardrobe(request);
+        if (asset.kind == Kind::held_tool) {
             const auto model = Asset::name(asset.model);
             const auto active_shapes = Asset::name(asset.body);
-            try {
-                uint16_t mask = 0;
-                if (!active_shapes.empty()) {
-                    const auto* end = active_shapes.data() + active_shapes.size();
-                    const auto parsed = std::from_chars(active_shapes.data(), end, mask, 16);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || !mask)
-                        throw std::invalid_argument("invalid held-tool shape mask");
-                }
-                if (!item_resources_) item_resources_.emplace(romfs_);
-                const auto resource = item_resources_->name(asset.item_id);
-                const GameAssetArchive archive(romfs_, resource);
-                if (auto decoded = archive.held_tool(model, asset.bone_count, mask, asset.body_digest,
-                                                     asset.fabric_digest)) {
-                    const auto& [body, fabric] = decoded->variants;
-                    std::ostringstream trace;
-                    trace << "live tool decoded " << model << " item=" << asset.item_id << " archive=";
-                    if (body.empty() && fabric.empty()) trace << resource;
-                    else {
-                        trace << (body.empty() ? fabric : body);
-                        if (!body.empty() && !fabric.empty()) trace << '+' << fabric;
-                    }
-                    trace << " joints=" << decoded->bindings.size();
-                    if (!active_shapes.empty()) trace << " shapes=" << active_shapes;
-                    trace << " in C++\n";
-                    request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
-                    std::cout << trace.str() << std::flush;
-                    return std::move(decoded->scene);
-                }
-            } catch (const std::exception& error) {
-                std::cerr << "live native asset decoder " << model << ' ' << error.what() << std::endl;
+            uint16_t mask = 0;
+            if (!active_shapes.empty()) {
+                const auto* end = active_shapes.data() + active_shapes.size();
+                const auto parsed = std::from_chars(active_shapes.data(), end, mask, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || !mask)
+                    throw std::invalid_argument("invalid held-tool shape mask");
             }
-        }
-        if (asset.kind == asset_channel::Kind::face || asset.kind == asset_channel::Kind::resident_skin ||
-            asset.kind == asset_channel::Kind::socks) {
-            try {
-                if (!player_body_) player_body_.emplace(romfs_, "PlayerBody");
-                if (asset.kind == asset_channel::Kind::socks) {
-                    const auto item = asset.item_id & 0xffff;
-                    std::string_view resource;
-                    if (item) {
-                        if (!item_resources_) item_resources_.emplace(romfs_);
-                        resource = item_resources_->name(item);
-                    }
-                    auto scene = player_body_->resident_socks(asset.item_id >> 16, resource);
-                    std::ostringstream trace;
-                    trace << "live socks decoded item=" << item << " archive="
-                          << (resource.empty() ? "PlayerBody" : resource) << " in C++\n";
-                    std::cout << trace.str() << std::flush;
-                    return scene;
-                }
-                if (asset.kind == asset_channel::Kind::resident_skin) {
-                    auto scene = player_body_->resident_skin(asset.item_id);
-                    std::cout << "live resident skin decoded selector=" << asset.item_id << " in C++" << std::endl;
-                    return scene;
-                }
-                const auto expression = Asset::name(asset.model);
-                if (auto decoded = player_body_->resident_expression(expression, asset.item_id, Asset::name(asset.body),
-                                                                    asset.body_digest, asset.fabric_digest)) {
-                    std::ostringstream trace;
-                    trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
-                          << ".Nin_NX_NVN in C++\n";
-                    std::cout << trace.str() << std::flush;
-                    return std::move(decoded->scene);
-                }
-            } catch (const std::exception& error) {
-                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
+            if (!item_resources_) item_resources_.emplace(romfs_);
+            const auto resource = item_resources_->name(asset.item_id);
+            auto decoded = open_archive(resource).held_tool(model, asset.bone_count, mask, asset.body_digest,
+                                                            asset.fabric_digest);
+            if (!decoded) throw std::runtime_error("unsupported authored held-tool sections");
+            const auto& [body, fabric] = decoded->variants;
+            std::ostringstream trace;
+            trace << "live tool decoded " << model << " item=" << asset.item_id << " archive=";
+            if (body.empty() && fabric.empty()) trace << resource;
+            else {
+                trace << (body.empty() ? fabric : body);
+                if (!body.empty() && !fabric.empty()) trace << '+' << fabric;
             }
+            trace << " joints=" << decoded->bindings.size();
+            if (!active_shapes.empty()) trace << " shapes=" << active_shapes;
+            trace << " in C++\n";
+            request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded->scene);
         }
-        const bool room = asset.kind == asset_channel::Kind::room_surface;
-        if (room || asset.kind == asset_channel::Kind::furniture) {
+        if (asset.kind == Kind::face || asset.kind == Kind::resident_skin || asset.kind == Kind::socks) {
+            const auto player_body = open_archive("PlayerBody");
+            if (asset.kind == Kind::socks) {
+                const auto item = asset.item_id & 0xffff;
+                std::string_view resource;
+                if (item) {
+                    if (!item_resources_) item_resources_.emplace(romfs_);
+                    resource = item_resources_->name(item);
+                }
+                auto scene = player_body.resident_socks(asset.item_id >> 16, resource);
+                std::ostringstream trace;
+                trace << "live socks decoded item=" << item << " archive="
+                      << (resource.empty() ? "PlayerBody" : resource) << " in C++\n";
+                std::cout << trace.str() << std::flush;
+                return scene;
+            }
+            if (asset.kind == Kind::resident_skin) {
+                auto scene = player_body.resident_skin(asset.item_id);
+                std::cout << "live resident skin decoded selector=" << asset.item_id << " in C++" << std::endl;
+                return scene;
+            }
+            const auto expression = Asset::name(asset.model);
+            auto decoded = player_body.resident_expression(expression, asset.item_id, Asset::name(asset.body),
+                                                            asset.body_digest, asset.fabric_digest);
+            if (!decoded) throw std::runtime_error("unsupported authored resident expression");
+            std::ostringstream trace;
+            trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
+                  << ".Nin_NX_NVN in C++\n";
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded->scene);
+        }
+        const bool room = asset.kind == Kind::room_surface;
+        if (room || asset.kind == Kind::furniture) {
             const auto model = Asset::name(asset.model);
             const auto body = Asset::name(asset.body);
             const auto fabric = Asset::name(asset.fabric);
-            try {
-                const GameAssetArchive archive(romfs_, Asset::name(asset.archive));
-                auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body) :
-                    archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest});
-                if (decoded) {
-                    if (asset.bone_count > 1)
-                        request.pose = Pose{asset.bone_count, decoded->bindings.empty() ? 0 : -1, std::move(decoded->bindings)};
-                    std::ostringstream trace;
-                    if (room) {
-                        trace << "live room surface decoded " << model << " shape=" << asset.item_id
-                              << " finish=" << (body.empty() ? "-" : body);
-                    } else {
-                        const auto& [selected_body, selected_fabric] = decoded->variants;
-                        trace << "live asset decoded " << model << " body=" << (selected_body.empty() ? "-" : selected_body)
-                              << " fabric=" << (selected_fabric.empty() ? "-" : selected_fabric)
-                              << " meshes=" << decoded->scene.meshes.size();
-                    }
-                    trace << " in C++\n";
-                    std::cout << trace.str() << std::flush;
-                    return std::move(decoded->scene);
-                }
-            } catch (const std::exception& error) {
-                std::cerr << "live native asset decoder " << model << ' ' << error.what() << std::endl;
+            const auto archive = open_archive(Asset::name(asset.archive));
+            auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body) :
+                archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest});
+            if (!decoded) throw std::runtime_error("unsupported authored room or furniture sections");
+            if (asset.bone_count > 1)
+                request.pose = Pose{asset.bone_count, decoded->bindings.empty() ? 0 : -1, std::move(decoded->bindings)};
+            std::ostringstream trace;
+            if (room) {
+                trace << "live room surface decoded " << model << " shape=" << asset.item_id
+                      << " finish=" << (body.empty() ? "-" : body);
+            } else {
+                const auto& [selected_body, selected_fabric] = decoded->variants;
+                trace << "live asset decoded " << model << " body=" << (selected_body.empty() ? "-" : selected_body)
+                      << " fabric=" << (selected_fabric.empty() ? "-" : selected_fabric)
+                      << " meshes=" << decoded->scene.meshes.size();
             }
+            trace << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded->scene);
         }
         if (asset.kind == Kind::reaction_particle) {
             if (!reactions_) reactions_.emplace(romfs_);
@@ -659,77 +606,7 @@ private:
             std::cout << trace.str() << std::flush;
             return scene;
         }
-        fs::create_directories(cache_);
-        const auto result = cache_ / (L"job-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
-                                      std::to_wstring(request.index) + L".txt");
-        struct Cleanup {
-            fs::path result, sources;
-            ~Cleanup() {
-                std::error_code error;
-                fs::remove(result, error);
-                if (!sources.empty()) fs::remove(sources, error);
-            }
-        } cleanup{result, {}};
-        const auto text = [](const auto& field) {
-            const auto name = Asset::name(field);
-            return name.empty() ? std::wstring(L"-") : std::wstring(name.begin(), name.end());
-        };
-        std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.stream_furniture";
-        const auto path = [&](std::wstring_view flag, const fs::path& value) {
-            command += L" " + std::wstring(flag) + L" \"" + value.wstring() + L"\"";
-        };
-        path(L"--romfs", romfs_);
-        path(L"--untiler", untiler_);
-        path(L"--cache", cache_);
-        path(L"--result", result);
-        const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
-        const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
-                               asset.kind == asset_channel::Kind::clothing;
-        const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
-        if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt) {
-            const auto pattern = design_channel::read(channel_, asset.body_digest);
-            if (!pattern) throw std::runtime_error("missing live design pixels");
-            cleanup.sources = fs::path(result).replace_extension(L".rgba");
-            std::ofstream pixels(cleanup.sources, std::ios::binary | std::ios::trunc);
-            if (!pixels.write(reinterpret_cast<const char*>(pattern->data()), pattern->size()).flush())
-                throw std::runtime_error("could not pass the live design to the decoder");
-            path(L"--design", cleanup.sources);
-        }
-        if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::npc_attachment) command += L" --npc-attachment " + std::to_wstring(asset.item_id);
-        if (outfit) {
-            std::vector<std::string> opened;
-            {
-                std::lock_guard lock(mutex_);
-                opened = outfit_archives_;
-            }
-            cleanup.sources = fs::path(result).replace_extension(L".sources");
-            std::ofstream list(cleanup.sources, std::ios::binary | std::ios::trunc);
-            for (const auto& name : opened) list << name << '\n';
-            if (!list.flush()) throw std::runtime_error("could not pass outfit texture archives to the decoder");
-            command += L" --villager-outfit " + std::to_wstring(asset.item_id);
-            path(L"--outfit-sources", cleanup.sources);
-        }
-        if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);
-        command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
-                   L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
-                   L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
-        run_asset_decoder(python_, std::move(command), stop);
-        std::ifstream input(result);
-        std::string digest;
-        if (!(input >> digest) || !frame_stream::valid_digest(digest))
-            throw std::runtime_error("furniture decoder did not return a cache key");
-        auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || outfit || asset.kind == asset_channel::Kind::villager ||
-            asset.kind == asset_channel::Kind::npc_attachment ||
-            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::room_surface) &&
-             asset.bone_count > 1))
-            request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
-        return scene;
+        throw std::invalid_argument("unknown live asset kind");
     }
 
     void decode(std::stop_token stop) {
@@ -762,7 +639,7 @@ private:
                 }
             }
             try {
-                result.scene.emplace(fetch(result, stop));
+                result.scene.emplace(fetch(result));
             } catch (const std::exception& error) {
                 std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                           << " " << error.what() << std::endl;
@@ -775,8 +652,7 @@ private:
 
     asset_channel::Registry registry_;
     std::wstring channel_;
-    std::filesystem::path romfs_, cache_, python_, untiler_;
-    std::optional<GameAssetArchive> player_body_;
+    std::filesystem::path romfs_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;

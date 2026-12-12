@@ -1,6 +1,6 @@
 """Play an isolated save in the Windows native Vulkan viewer."""
 
-from argparse import ArgumentParser
+from argparse import ArgumentParser, SUPPRESS
 from configparser import ConfigParser
 from contextlib import contextmanager
 import ctypes
@@ -12,7 +12,6 @@ import mmap
 import os
 from pathlib import Path
 import subprocess
-import sys
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -221,7 +220,7 @@ def supervise(player, command, env, logs, channel):
 
 
 def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False,
-         furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False,
+         live_assets=False, furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False,
          live_house=False, live_field_props=False, reaction_particles=False):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
@@ -230,11 +229,6 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     if any(not (game / folder).is_dir() for folder in GAME_DIRECTORIES) or any(
             not (game / name).is_file() for name in ('game.ini', 'users.txt')):
         raise ValueError('Choose a prepared game directory with local assets and an account')
-    if (live_minimap or live_shoreline or live_roads or live_house or live_field_props or
-            reaction_particles) and furniture_untiler is None:
-        raise ValueError('Use --asset-untiler for streamed island and reaction assets')
-    if furniture_untiler is not None and (not furniture_untiler.is_file() or not (game / 'romfs/Model').is_dir()):
-        raise ValueError('Live furniture requires loose Model archives and the local texture untiler')
     if not viewer.is_file():
         raise ValueError('Choose a built native scene viewer')
     verify_inputs(game / 'exefs/main', game / 'analysis/main.bin')
@@ -243,8 +237,10 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     marker = session / SESSION_FILE
     streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props',
                  'stream_facilities', 'stream_rooms')
-    if any(profile.get(flag) for flag in streaming) and furniture_untiler is None:
-        raise ValueError('Use --asset-untiler for a bootstrap with streamed player assets')
+    stream_assets = (live_assets or furniture_untiler is not None or any(profile.get(flag) for flag in streaming) or
+                     live_minimap or live_shoreline or live_roads or live_house or live_field_props or reaction_particles)
+    if stream_assets and not (game / 'romfs/Model').is_dir():
+        raise ValueError('Live asset loading requires loose game Model archives')
     terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None
     if terrain_manifest is not None:
         with terrain_manifest.open('rb') as input:
@@ -276,9 +272,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if deadlines:
             command.extend(('--deadline-trace', str(logs / 'viewer-deadlines.bin')))
         env = source_environment(session, logs, profile, channel, mute=mute, deadlines=deadlines)
-        if furniture_untiler is not None:
-            command.extend(('--furniture', str(game / 'romfs'), str(session / 'furniture-cache'),
-                            sys.executable, str(furniture_untiler)))
+        if stream_assets:
+            command.extend(('--game-assets', str(game / 'romfs')))
             env['NX_NATIVE_SCENE_FURNITURE'] = env['NX_NATIVE_SCENE_HELD_TOOLS'] = '1'
             env['NX_NATIVE_SCENE_CLOTHING'] = '1'
         if live_minimap:
@@ -312,8 +307,8 @@ def main():
     parser.add_argument('--clock', type=datetime.fromisoformat, help='Freeze the local game clock when creating the session')
     parser.add_argument('--mute', action='store_true', help='Run without audio output')
     parser.add_argument('--deadline-trace', action='store_true', help='Save source and viewer timing traces')
-    parser.add_argument('--asset-untiler', '--furniture-untiler', dest='furniture_untiler', type=Path,
-                        help='Enable on-demand furniture and held tools with this local texture untiler')
+    parser.add_argument('--live-assets', action='store_true', help='Enable on-demand loading from the game archives')
+    parser.add_argument('--asset-untiler', '--furniture-untiler', dest='furniture_untiler', type=Path, help=SUPPRESS)
     parser.add_argument('--live-minimap', action='store_true', help='Build the minimap from the active island layout')
     parser.add_argument('--live-shoreline', action='store_true', help='Load the shore from the active exterior acres')
     parser.add_argument('--live-roads', action='store_true', help='Load standard path models from live field cells')
@@ -325,7 +320,7 @@ def main():
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
              args.player.resolve(), args.viewer.resolve(), args.assets.resolve(),
              clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
-             furniture_untiler=args.furniture_untiler.resolve() if args.furniture_untiler else None,
+             live_assets=args.live_assets, furniture_untiler=args.furniture_untiler,
              live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_roads=args.live_roads,
              live_house=args.live_house, live_field_props=args.live_field_props, reaction_particles=args.reaction_particles)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

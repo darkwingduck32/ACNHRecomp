@@ -28,7 +28,9 @@ namespace {
 using namespace native_scene;
 constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
-constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] [--furniture <romfs> <cache> <python> <untiler> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>] [--live-world-models <manifest>]] [--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
+constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] "
+    "[--game-assets <romfs> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>] [--live-world-models <manifest>]] "
+    "[--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
 uint64_t performance_counter_ns() {
@@ -586,7 +588,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         std::optional<std::filesystem::path> stream_path;
         std::optional<std::filesystem::path> terrain_manifest, world_manifest;
-        std::optional<std::array<std::filesystem::path, 4>> furniture_paths;
+        std::optional<std::filesystem::path> game_assets;
         std::optional<std::filesystem::path> deadline_path;
         std::optional<std::filesystem::path> stages_path;
         std::optional<std::filesystem::path> camera_path;
@@ -605,9 +607,12 @@ int wmain(int argc, wchar_t** argv) {
                 shadows = true;
             else if (flag == L"--input" && !input_enabled)
                 input_enabled = true;
-            else if (flag == L"--furniture" && !furniture_paths && index + 4 < argc) {
-                furniture_paths.emplace();
-                for (auto& path : *furniture_paths) path = std::filesystem::absolute(argv[++index]);
+            else if (flag == L"--game-assets" && !game_assets && index + 1 < argc)
+                game_assets = std::filesystem::absolute(argv[++index]);
+            else if (flag == L"--furniture" && !game_assets && index + 4 < argc) {
+                // Older launchers still supply the three arguments used by the external decoder.
+                game_assets = std::filesystem::absolute(argv[++index]);
+                index += 3;
             }
             else if (flag == L"--live-minimap" && !live_minimap)
                 live_minimap = true;
@@ -634,8 +639,8 @@ int wmain(int argc, wchar_t** argv) {
                 return 2;
             }
         }
-        if (((input_enabled || deadline_path || camera_path || furniture_paths) && !channel_name) ||
-            ((live_minimap || live_shoreline || terrain_manifest || world_manifest) && !furniture_paths) ||
+        if (((input_enabled || deadline_path || camera_path || game_assets) && !channel_name) ||
+            ((live_minimap || live_shoreline || terrain_manifest || world_manifest) && !game_assets) ||
             (camera_path && (camera_path == deadline_path || camera_path == stages_path)) ||
             (stages_path && (!deadline_path || *stages_path == *deadline_path))) {
             std::cerr << usage;
@@ -700,15 +705,12 @@ int wmain(int argc, wchar_t** argv) {
                                     .shadows = shadows});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
-        if (world_manifest) world_models.emplace((*furniture_paths)[0], *world_manifest, live_meshes.size(), true);
-        if (terrain_manifest) terrain.emplace((*furniture_paths)[0], *terrain_manifest, live_meshes.size());
+        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true);
+        if (terrain_manifest) terrain.emplace(*game_assets, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
-            island_layout.emplace(*channel_name, (*furniture_paths)[0], live_minimap, live_shoreline);
-        if (furniture_paths) {
-            const auto& [romfs, cache, python, untiler] = *furniture_paths;
-            furniture.emplace(*channel_name, romfs, cache, python, untiler);
-        }
+            island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
+        if (game_assets) furniture.emplace(*channel_name, *game_assets);
         std::cout << "device=" << renderer.device_name() << std::endl;
         std::uint64_t frames = 0;
         std::uint64_t recovered_scene_frames = 0;

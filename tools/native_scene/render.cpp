@@ -17,6 +17,7 @@
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
+#include "emissive_frag_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -281,6 +282,8 @@ struct MeshOffsets {
     bool alpha_blend;
     uint32_t geometry_batch{};
     bool front_faces_only{};
+    std::optional<EmissiveMaterial> emissive;
+    bool rigid_wave{};
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -295,7 +298,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply
+    water, sprite, shadow_apply, emissive
 };
 
 struct Pipeline {
@@ -308,6 +311,10 @@ struct Pipeline {
 struct VertexConstants {
     std::array<float, 16> camera;
     DrumParameters deformation;
+
+    VertexConstants without_wave() const {
+        return {camera, {{}, deformation.drum}};
+    }
 };
 
 using Matrix = std::array<float, 16>;
@@ -490,6 +497,12 @@ Point normalized(Point point) {
 }
 
 using LightConstants = std::array<uint32_t, 4>;
+struct EmissionConstants {
+    std::array<float, 4> static_uv;
+    std::array<float, 3> glow;
+    uint32_t animated_mask;
+};
+static_assert(sizeof(EmissionConstants) == 32);
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
 constexpr uint32_t light_offset = 112;
 
@@ -601,7 +614,7 @@ private:
                   const LightConstants& lighting, float water_phase, uint32_t opaque_count,
                   const std::optional<VertexConstants>& shadow, RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
-                        std::optional<uint32_t> edge_texture, RenderReport& report);
+                        std::optional<uint32_t> edge_texture, const LightConstants& lighting, RenderReport& report);
     void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
     std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
@@ -634,6 +647,7 @@ private:
     Pipeline textured_;
     Pipeline masked_;
     Pipeline alpha_blend_;
+    Pipeline emissive_;
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -747,6 +761,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_textured_);
         destroy_pipeline(masked_);
         destroy_pipeline(alpha_blend_);
+        destroy_pipeline(emissive_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -1075,6 +1090,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
+        if (mesh.emissive) throw std::invalid_argument("emissive material requires a streamed asset");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
         has_water_ |= mesh.water != WaterSurface::none;
@@ -1084,7 +1100,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         offsets_.push_back({static_cast<std::int32_t>(vertex_count), static_cast<std::uint32_t>(index_count),
                             static_cast<std::uint32_t>(mesh.indices.size()), mesh.texture, mesh.alpha_cutoff,
                             mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend, 0,
-                            mesh.front_faces_only});
+                            mesh.front_faces_only, {}, mesh.rigid_wave});
         vertex_count += mesh.positions.size();
         index_count += mesh.indices.size();
         if (needs_bounds) {
@@ -1515,7 +1531,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     using Bytecode = std::span<const std::uint32_t>;
     const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage;
     const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
-    const bool alpha_blend = material == MaterialPass::alpha_blend;
+    const bool emissive = material == MaterialPass::emissive;
+    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
@@ -1535,6 +1552,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
+                                     emissive ? Bytecode(emissive_frag_spv) :
                                      textured ? Bytecode(terrain_textured_frag_spv) : Bytecode(terrain_frag_spv);
     if (caster) {
         vertex_code = skinned ? (masked ? Bytecode(shadow_skin_mask_vert_spv) : Bytecode(shadow_skin_vert_spv))
@@ -1651,7 +1669,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (sprite || alpha_blend) {
         rgba.blendEnable = VK_TRUE;
         rgba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        rgba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        rgba.dstColorBlendFactor = emissive ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         rgba.colorBlendOp = VK_BLEND_OP_ADD;
         rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         rgba.dstAlphaBlendFactor = sprite ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ZERO;
@@ -1680,6 +1698,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array set_layouts{texture_layout_, palette_layout_};
     const std::array grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_};
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
+    const std::array emissive_layouts{texture_layout_, texture_layout_};
     if (shadow_apply) {
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &shadow_layout_;
@@ -1689,6 +1708,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (foliage) {
         layout.setLayoutCount = static_cast<std::uint32_t>(foliage_layouts.size());
         layout.pSetLayouts = foliage_layouts.data();
+    } else if (emissive) {
+        layout.setLayoutCount = static_cast<std::uint32_t>(emissive_layouts.size());
+        layout.pSetLayouts = emissive_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -1753,7 +1775,7 @@ void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass ma
 void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                              std::span<const Instance> instances, uint32_t first_instance,
                                              std::optional<uint32_t> edge_texture,
-                                             RenderReport& report) {
+                                             const LightConstants& lighting, RenderReport& report) {
     uint32_t geometry_batch = UINT32_MAX;
     const Pipeline* active = nullptr;
     std::optional<std::uint32_t> active_texture;
@@ -1762,6 +1784,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     std::optional<GrassTextures> active_grass;
     std::optional<FoliageTextures> active_foliage;
     WaterSurface active_water{};
+    const auto rigid = constants.without_wave();
+    std::optional<bool> rigid_wave;
     for (std::uint32_t first = 0; first < instances.size();) {
         const std::uint32_t mesh_index = instances[first].mesh;
         // Preserve submission order for sections that overlap at the same depth.
@@ -1780,6 +1804,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         }
         else if (offsets.foliage)
             selected = offsets.alpha_cutoff ? &masked_foliage_ : &foliage_;
+        else if (offsets.emissive)
+            selected = &emissive_;
         else if (offsets.alpha_blend)
             selected = offsets.joint_count ? &skinned_alpha_blend_ : &alpha_blend_;
         else if (offsets.alpha_cutoff)
@@ -1791,8 +1817,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         const Pipeline& program = *selected;
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
-            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants),
-                               &constants);
+            if (active == &emissive_)
+                vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
+                                   sizeof(lighting), &lighting);
             if (offsets.joint_count)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &palette_set_, 0, nullptr);
@@ -1802,6 +1829,12 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_front_faces_only.reset();
             active_grass.reset();
             active_foliage.reset();
+            rigid_wave.reset();
+        }
+        if (rigid_wave != offsets.rigid_wave) {
+            const auto& draw = offsets.rigid_wave ? rigid : constants;
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(draw), &draw);
+            rigid_wave = offsets.rigid_wave;
         }
         if (offsets.grass && offsets.grass != active_grass) {
             const auto normal = offsets.grass->normal;
@@ -1823,6 +1856,13 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                     &texture_sets_[*offsets.texture], 0, nullptr);
             active_texture = offsets.texture;
+        }
+        if (const auto& emission = offsets.emissive) {
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                                    &texture_sets_[emission->mask], 0, nullptr);
+            const EmissionConstants parameters{emission->static_uv, emission->glow, emission->animated_mask};
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(parameters), &parameters);
         }
         const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
         if (cutoff && cutoff != active_cutoff) {
@@ -2011,6 +2051,8 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
     }
     uint32_t geometry_batch = UINT32_MAX;
     const Pipeline* active = nullptr;
+    const auto rigid = constants.without_wave();
+    std::optional<bool> rigid_wave;
     for (uint32_t first = 0; first < shadow_casters_.size();) {
         const auto mesh_index = shadow_casters_[first].mesh;
         uint32_t end = first + 1;
@@ -2024,11 +2066,16 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
                                                    : (mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_);
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
-            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
             if (mesh.joint_count)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &palette_set_, 0, nullptr);
             active = &program;
+            rigid_wave.reset();
+        }
+        if (rigid_wave != mesh.rigid_wave) {
+            const auto& draw = mesh.rigid_wave ? rigid : constants;
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(draw), &draw);
+            rigid_wave = mesh.rigid_wave;
         }
         if (mesh.alpha_cutoff) {
             const uint32_t texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
@@ -2083,7 +2130,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         if (has_water_)
             vkCmdPushConstants(commands_, water_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
                                sizeof(water_phase), &water_phase);
-        draw_instances(constants, instances.first(opaque_count), 0, edge_texture, report);
+        draw_instances(constants, instances.first(opaque_count), 0, edge_texture, lighting, report);
     }
     if (options_.shadows) {
         vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
@@ -2095,7 +2142,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         }
     }
     if (opaque_count != instances.size())
-        draw_instances(constants, instances.subspan(opaque_count), opaque_count, std::nullopt, report);
+        draw_instances(constants, instances.subspan(opaque_count), opaque_count, std::nullopt, lighting, report);
     if (!sprites.empty())
         draw_sprites(sprites, report);
     vkCmdEndRenderPass(commands_);
@@ -2285,9 +2332,16 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             foliage->gradient += first_texture;
             if (foliage->opacity) *foliage->opacity += first_texture;
         }
+        auto emissive = mesh.emissive;
+        if (emissive) {
+            if (resident_materials || !mesh.alpha_blend || mesh.joint_count || emissive->mask >= texture_limit ||
+                !finite<4>(emissive->static_uv) || !finite<3>(emissive->glow))
+                throw std::invalid_argument("invalid streamed emissive material");
+            emissive->mask += first_texture;
+        }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
-                           mesh.alpha_blend, batch, mesh.front_faces_only});
+                           mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2334,6 +2388,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             }
         } else if (!mesh.texture) {
             continue;
+        } else if (mesh.emissive) {
+            ensure_pipeline(emissive_, MaterialPass::emissive);
         } else if (mesh.alpha_blend) {
             ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
         } else {
@@ -2590,6 +2646,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
     if (has_alpha_blend_) {
+        const auto rigid = constants.without_wave();
         ordered_instances_.clear();
         ordered_instances_.reserve(instances.size());
         blended_placements_.clear();
@@ -2602,7 +2659,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             Bounds local = bounds_[instance.mesh];
             if (mesh.joint_count)
                 local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count));
-            blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance), constants)});
+            const auto& projection = mesh.rigid_wave ? rigid : constants;
+            blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance), projection)});
         }
         opaque_count = static_cast<uint32_t>(ordered_instances_.size());
         std::ranges::stable_sort(blended_placements_, std::greater{}, &BlendedPlacement::depth);

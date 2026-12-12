@@ -4,11 +4,21 @@
 
 namespace native_scene {
 
+inline constexpr std::string_view countdown_board = "EvtobjCountdownBoard";
+inline constexpr unsigned countdown_sections = 10;
+inline constexpr bool countdown_animated_mask(unsigned shape) { return shape == 0; }
+
 inline constexpr bool event_field_model(std::string_view name) {
-    // The countdown display has a separate animated LED material. The radio
-    // position models and VR overlay are helpers rather than outdoor geometry.
-    return name.starts_with("Evtobj") && name != "EvtobjCountdownBoard" && name != "EvtobjBlackVR" &&
+    // The LED display registers its own sections with live texture transforms.
+    return name.starts_with("Evtobj") && name != countdown_board && name != "EvtobjBlackVR" &&
            !name.starts_with("EvtobjRadioPosition") && name != "EvtobjShareTexture" && !name.ends_with("_pbc");
+}
+
+inline constexpr bool countdown_locale(std::string_view name) {
+    if (!name.starts_with(countdown_board) || name.size() != countdown_board.size() + 5) return false;
+    const auto suffix = name.substr(countdown_board.size());
+    return suffix[0] == '_' && suffix[1] >= 'A' && suffix[1] <= 'Z' && suffix[2] >= 'A' && suffix[2] <= 'Z' &&
+           suffix[3] >= 'a' && suffix[3] <= 'z' && suffix[4] >= 'a' && suffix[4] <= 'z';
 }
 
 }  // namespace native_scene

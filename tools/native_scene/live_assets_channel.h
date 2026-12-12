@@ -26,7 +26,7 @@ enum class Kind : uint32_t {
     field = 6, socks = 7, hair = 8, resident_skin = 9, villager = 10,
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
-    resident_detail = 21, face_paint = 22, reaction_particle = 23,
+    resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24,
 };
 
 inline constexpr bool resident_nose(std::string_view model) {
@@ -195,6 +195,10 @@ struct Asset {
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
                                     (kind == Kind::field && (!item_id || event_field_model(name(model)))) ||
+                                    (kind == Kind::countdown && name(archive) == countdown_board &&
+                                     name(model) == countdown_board && bone_count == 1 && item_id < countdown_sections &&
+                                     (!body.front() || countdown_locale(name(body))) &&
+                                     !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::held_tool && item_id && item_id <= 0xffffu && bone_count <= 46 &&
                                      name(archive) == "Tool" && (!body.front() || name(body).size() == 4) && !fabric.front()) ||
                                     (kind == Kind::clothing && item_id && item_id <= 0xffffu &&

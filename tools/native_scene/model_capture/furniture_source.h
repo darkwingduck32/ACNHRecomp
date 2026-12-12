@@ -108,7 +108,8 @@ inline void opened_archive(std::string_view path) {
         Asset::assign(opened_face_textures[eye ? 0 : 1], name);
         return;
     }
-    const auto localized = native_scene::asset_channel::localized_structure(name);
+    const auto localized = native_scene::countdown_locale(name) ? native_scene::countdown_board :
+        native_scene::asset_channel::localized_structure(name);
     if (!localized.empty()) {
         std::lock_guard guard(lock);
         opened[std::string(localized)].locales.emplace(name);
@@ -196,6 +197,20 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     };
     if (!select(request.body, match->second.body, request.body_digest) ||
         !select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
+    return enroll(request);
+}
+
+inline std::optional<uint32_t> countdown_reference(uint32_t shape) {
+    Asset request;
+    Asset::assign(request.archive, native_scene::countdown_board);
+    Asset::assign(request.model, native_scene::countdown_board);
+    request.kind = native_scene::asset_channel::Kind::countdown;
+    request.bone_count = 1;
+    request.item_id = shape;
+    std::lock_guard guard(lock);
+    const auto found = opened.find(native_scene::countdown_board);
+    if (found != opened.end() && found->second.locales.size() == 1)
+        Asset::assign(request.body, *found->second.locales.begin());
     return enroll(request);
 }
 

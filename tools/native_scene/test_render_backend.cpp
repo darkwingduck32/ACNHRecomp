@@ -557,6 +557,41 @@ void test_streamed_rigid_geometry() {
             "streamed glass did not blend against the opaque mesh");
 }
 
+void test_streamed_emissive_atlas() {
+    const Mesh background{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&background, 1), std::span(&white, 1), {.shadows = true});
+    const auto blue_background = place(0, blue, 0, .4f);
+    native_scene::Scene asset;
+    auto display = background;
+    display.indices = {0, 1, 2, 0, 2, 1};
+    display.texcoords.assign(3, {0, 0});
+    display.texture = 0;
+    display.alpha_blend = true;
+    display.emissive = native_scene::EmissiveMaterial{1, {1, 1, .25f, .5f}, {.25f, 0, 0}};
+    asset.meshes = {display};
+    asset.textures = {Texture{2, 1, {255, 0, 0, 255, 0, 0, 0, 255}, false, true},
+                      Texture{2, 1, {255, 0, 0, 255, 0, 0, 0, 255}, false, true}};
+    auto digits = place(renderer.register_asset(asset), red, 0, .2f);
+    digits.rgba = {1, 1, .25f, .5f};
+    const auto lit = pixel(renderer.render(identity, std::array{blue_background, digits}), 64, 48);
+    require(lit[0] >= 136 && lit[0] <= 138 && lit[1] == 0 && lit[2] == 255,
+            "emission did not add to the opaque scene color");
+    digits.rgba[2] = .75f;
+    const Rgba transparent_blue{0, 0, 255, 0};
+    require(pixel(renderer.render(identity, std::array{blue_background, digits}), 64, 48) == transparent_blue,
+            "the evaluated atlas offset did not select the next glyph");
+    asset.meshes.front().emissive->animated_mask = true;
+    digits.mesh = renderer.register_asset(asset);
+    digits.rgba = {.75f, .25f, 0, 0};
+    require(pixel(renderer.render(identity, std::array{blue_background, digits}), 64, 48) == transparent_blue,
+            "the LED mask did not suppress emission");
+    digits.rgba = {.25f, 0, .25f, 0};
+    const auto pulse = pixel(renderer.render(identity, std::array{blue_background, digits}), 64, 48);
+    require(pulse[0] == 0 && pulse[1] >= 136 && pulse[1] <= 138 && pulse[2] == 255,
+            "the ring did not use its current mask offset and glow color");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -644,6 +679,7 @@ int main() {
         test_directional_shadows();
 #ifdef _WIN32
         test_streamed_rigid_geometry();
+        test_streamed_emissive_atlas();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

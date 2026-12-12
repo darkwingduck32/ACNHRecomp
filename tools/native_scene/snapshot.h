@@ -106,6 +106,13 @@ inline bool valid_palette_offset(uint32_t offset, uint32_t joints, std::size_t m
 
 enum class WaterSurface : uint32_t { none, river, ocean, waterfall };
 
+struct EmissiveMaterial {
+    uint32_t mask;
+    std::array<float, 4> static_uv;
+    std::array<float, 3> glow;
+    bool animated_mask{};
+};
+
 struct Mesh {
     std::vector<std::array<float, 3>> positions;
     std::vector<uint32_t> indices;
@@ -120,6 +127,8 @@ struct Mesh {
     bool alpha_blend{};
     std::vector<float> vertex_coverage;
     bool front_faces_only{};
+    std::optional<EmissiveMaterial> emissive;
+    bool rigid_wave{};
 };
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {

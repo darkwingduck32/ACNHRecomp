@@ -41,6 +41,7 @@ def generate_live(exefs, analysis, overlay, catalog):
     publisher.write_text('#include "native_room_live.h"\n' + text, encoding='utf-8')
     for name in ('native_models.h', 'native_room_live.h'):
         shutil.copyfile(Path(__file__).with_name(name), overlay / name)
+    shutil.copyfile(Path(__file__).parents[1] / 'texture_srt.h', overlay / 'texture_srt.h')
     shutil.copyfile(catalog, overlay / 'live_room_catalog.h')
 
 

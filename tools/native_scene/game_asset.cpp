@@ -5,6 +5,7 @@
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
 #include "reaction_particle_profiles.h"
+#include "texture_srt.h"
 
 #include <zstd.h>
 
@@ -345,9 +346,9 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
     const auto encoding = file.u32(info + 0x1c);
     if (mask && (file.u16(info + 0x18) != 1 || (encoding != 0x1d01 && encoding != 0x0b06)))
         throw std::invalid_argument("unsupported BNTX opacity layout " + std::string(name));
-    const bool rgba = encoding == 0x0b06;
-    const auto format = rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
-    const auto block = rgba ? 1u : 4u;
+    const bool rgba = encoding == 0x0b06, red = encoding == 0x0201;
+    const auto format = red ? AlbedoFormat{0, 1} : rgba ? AlbedoFormat{0, 4} : albedo_format(encoding);
+    const auto block = rgba || red ? 1u : 4u;
     const auto mips = file.u64(info + 0x70);
     file.bytes(mips, uint64_t{levels} * 8);
     const auto start = file.u64(mips);
@@ -367,6 +368,14 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
     nx::nvn::deswizzle_block_linear(tiled.data(), linear.data(), bw, bh, 1, format.bytes, gob_height, 1);
     if (rgba) return Texture{width, height, std::move(linear)};
     Texture result{width, height, std::vector<uint8_t>(pixels * 4)};
+    if (red) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const auto value = linear[i];
+            const std::array<uint8_t, 4> pixel{value, value, value, 255};
+            std::ranges::copy(pixel, result.rgba.begin() + 4 * i);
+        }
+        return result;
+    }
     const auto channels = nx::nvn::bc_decoded_bytes(format.nvn);
     if (channels == 4) {
         nx::nvn::bc_decode(format.nvn, linear.data(), width, height, 1, result.rgba.data());
@@ -828,6 +837,11 @@ bool numbered_texture(std::string_view name, std::string_view suffix) {
 
 constexpr BoneMatrix identity_bind{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
+struct EmissiveSection {
+    Mesh mesh;
+    std::string_view atlas, mask;
+};
+
 class ModelFile {
 public:
     explicit ModelFile(Bytes data) : file_(data) {
@@ -865,6 +879,45 @@ public:
         result.indices = triangles(mesh_record, result.positions.size());
         if (texcoords) result.texcoords = attributes<2>(vertex_record, "_u0");
         return result;
+    }
+
+    EmissiveSection countdown_section(uint32_t ordinal) const {
+        const auto model = model_record(countdown_board);
+        if (!skeleton(model, 1) || file_.u16(model + 106) != countdown_sections || ordinal >= countdown_sections)
+            throw std::invalid_argument("invalid countdown board layout");
+        const auto shape = file_.u64(model + 40) + 96ull * ordinal;
+        const auto material = material_record(model, shape);
+        if (!file_.is(shape, "FSHP") || !material || file_.u8(shape + 90) || file_.u8(shape + 91) != 1)
+            throw std::invalid_argument("invalid countdown display section");
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "translucent"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "color"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_write", "false"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_color_blend_rgb_op", "add"}, {"gsys_color_blend_rgb_src_func", "src_alpha"},
+            {"gsys_color_blend_rgb_dst_func", "one"}, {"gsys_color_blend_alpha_op", "add"},
+            {"gsys_color_blend_alpha_src_func", "one"}, {"gsys_color_blend_alpha_dst_func", "zero"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) {
+            return render_string(*material, entry.first) == entry.second;
+        })) throw std::invalid_argument("unsupported countdown blend state");
+        const auto assignment = file_.u64(*material + 32);
+        const auto atlas = sampler_texture(*material, assignment, "_ex0");
+        const auto mask = sampler_texture(*material, assignment, "_e0");
+        if (atlas.empty() || mask.empty()) throw std::invalid_argument("missing countdown display textures");
+        const bool animated_mask = countdown_animated_mask(ordinal);
+        const auto offset = material_parameter(*material, animated_mask ? "tex_srt0" : "tex_srt1", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        const auto static_uv = axis_aligned_texture_transform(srt);
+        if (!static_uv) throw std::invalid_argument("unsupported countdown texture transform");
+        const auto tint = material_parameter(*material, "const_color0", 15, 16);
+        if (file_.f32(tint + 12) != 1.0f) throw std::invalid_argument("unsupported countdown emission alpha");
+        const std::array glow{file_.f32(tint), file_.f32(tint + 4), file_.f32(tint + 8)};
+        auto mesh = geometry(shape, true);
+        mesh.alpha_blend = true;
+        mesh.emissive = EmissiveMaterial{1, *static_uv, glow, animated_mask};
+        mesh.rigid_wave = true;
+        return {std::move(mesh), atlas, mask};
     }
 
     Mesh resident_mesh(std::string_view material) const {
@@ -2128,6 +2181,21 @@ Scene GameAssetArchive::design_easel(uint32_t shapes, std::span<const uint8_t> p
     return result;
 }
 
+Scene GameAssetArchive::countdown_section(uint32_t shape, std::string_view locale) const {
+    if (archive_->name != countdown_board || (!locale.empty() && !countdown_locale(locale)))
+        throw std::invalid_argument("invalid countdown board archive");
+    const ModelFile file(model_member(archive_->members));
+    auto part = file.countdown_section(shape);
+    auto atlas = texture(part.atlas);
+    if (!atlas && !locale.empty()) atlas = GameAssetArchive(archive_->romfs, locale).texture(part.atlas);
+    auto mask = texture(part.mask);
+    if (!atlas || !mask) throw std::invalid_argument("missing countdown atlas or LED mask");
+    atlas->clamp = true;
+    auto result = textured_surface(std::move(part.mesh), std::move(*atlas));
+    result.textures.push_back(std::move(*mask));
+    return result;
+}
+
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {
     const auto* found = archive_->texture(name);
     return found ? std::optional{decode_color(*found, mask)} : std::nullopt;
@@ -3044,6 +3112,9 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             mesh.alpha_blend = section.alpha_blend;
             mesh.front_faces_only = section.front_faces_only;
             if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+            // The display planes sit just in front of the cabinet. The field wave bends their
+            // differently tessellated surfaces apart, so draw the set with the same drum bend only.
+            mesh.rigid_wave = model == "EvtobjCountdownStall";
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

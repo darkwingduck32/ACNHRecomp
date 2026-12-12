@@ -476,6 +476,8 @@ private:
             std::cout << trace.str() << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::countdown)
+            return open_archive(countdown_board).countdown_section(asset.item_id, Asset::name(asset.body));
         if (asset.kind == Kind::field || asset.kind == Kind::localized_sign) {
             const auto model = Asset::name(asset.model);
             const auto archive = open_archive(Asset::name(asset.archive));

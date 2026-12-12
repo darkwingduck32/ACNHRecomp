@@ -4,6 +4,7 @@
 #include "native_models.h"
 #include "live_render.h"
 #include "live_window.h"
+#include "texture_srt.h"
 
 #include <algorithm>
 #include <cmath>
@@ -82,6 +83,7 @@ struct AssetPose {
     std::vector<NativeSceneLiveBone> palette;
     U scene_heap{};
     U scene_parent{};
+    std::array<float, 4> instance_parameters{1, 1, 1, 1};
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -110,6 +112,7 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
+    std::multimap<U, AssetPose> countdown;
     std::map<U, RoomShellPose> room_shells, field_signs;
     std::map<U, VillagerPose> villagers;
     U island_heap{};
@@ -163,6 +166,10 @@ inline bool world_affine(const WorldColumns& columns, Affine& matrix) {
     return true;
 }
 
+template<class T> inline bool read(T& value, U address) {
+    return native_capture::read_metadata(&value, address, sizeof(value));
+}
+
 #ifdef NX_LIVE_FURNITURE
 inline U scene_heap_parent(U heap) {
     U parent{}, owner{};
@@ -208,6 +215,64 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     pose.mesh = *reference;
     return pose;
 }
+
+template<class T>
+inline bool read_countdown_parameter(T& value, U param, U values, std::string_view expected, uint8_t kind) {
+    U label{};
+    uint16_t length{}, offset{};
+    std::array<char, 16> name{};
+    uint8_t type{}, size{};
+    return read(label, param + 8) && label && read(length, label) && length == expected.size() && length <= name.size() &&
+           native_capture::read_metadata(name.data(), label + 2, length) && std::string_view(name.data(), length) == expected &&
+           read(type, param + 16) && type == kind && read(size, param + 17) && size == sizeof(T) &&
+           read(offset, param + 18) && native_capture::read_metadata(&value, values + offset, sizeof(T));
+}
+
+inline std::optional<std::array<float, 4>> countdown_material_state(U material, bool animated_mask) {
+    U header{}, parameters{}, values{};
+    uint16_t count{};
+    uint32_t magic{};
+    if (!read(header, material) || !header || !read(magic, header) || magic != 0x54414d46 ||
+        !read(parameters, header + 80) || !parameters || !read(count, header + 158) || count < 3 || count > 256 ||
+        !read(values, material + 0x48) || !values) return {};
+    native_scene::TextureSrt transform{};
+    const auto param = parameters + 32 * (count - (animated_mask ? 2 : 3));
+    if (!read_countdown_parameter(transform, param, values, animated_mask ? "tex_srt1" : "tex_srt0", 30)) return {};
+    const auto uv = native_scene::axis_aligned_texture_transform(transform);
+    if (!uv || !animated_mask) return uv;
+
+    // The circle animates only the mask's horizontal offset and its glow color.
+    std::array<float, 4> glow{};
+    if ((*uv)[0] != 1 || (*uv)[1] != 1 || (*uv)[3] != 0 || count <= 52 ||
+        !read_countdown_parameter(glow, parameters + 32 * 52, values, "const_color0", 15) || glow[3] != 1 ||
+        !std::ranges::all_of(glow, [](float value) { return std::isfinite(value); })) return {};
+    return std::array{(*uv)[2], glow[0], glow[1], glow[2]};
+}
+
+inline std::vector<AssetPose> find_countdown(const native_models::EvaluatedModel& model, U wrapper) {
+    const auto visible = native_models::read_visibility(wrapper, model.resource, native_scene::countdown_sections);
+    U shapes{}, materials{};
+    uint16_t material_count{};
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    if (!visible || model.bone_count != 1 || !read(shapes, model.resource + 40) || !shapes ||
+        !read(materials, wrapper + 0x120) || !materials || !read(material_count, model.resource + 108) ||
+        material_count != native_scene::countdown_sections || !read_asset_world(model, transform, unused, false)) return {};
+    std::vector<AssetPose> sections;
+    for (uint32_t i = 0; i < native_scene::countdown_sections; ++i) {
+        if (!visible->visible(i)) continue;
+        uint16_t slot{};
+        if (!read(slot, shapes + 96 * i + 82) || slot >= material_count) continue;
+        const auto state = countdown_material_state(materials + 0x80 * slot, native_scene::countdown_animated_mask(i));
+        if (!state) continue;
+        if (const auto reference = native_furniture_source::countdown_reference(i)) {
+            AssetPose pose{*reference, transform, {}};
+            pose.instance_parameters = *state;
+            sections.push_back(std::move(pose));
+        }
+    }
+    return sections;
+}
 #endif
 
 inline bool copy_pose(const native_models::EvaluatedModel& evaluated, Pose& pose) {
@@ -246,10 +311,6 @@ inline std::optional<Pose> find_pose(const native_models::EvaluatedModel& evalua
     Pose pose{&*model, evaluated.resource, {}, {}};
     if (!copy_pose(evaluated, pose)) return std::nullopt;
     return pose;
-}
-
-template<class T> inline bool read(T& value, U address) {
-    return native_capture::read_metadata(&value, address, sizeof(value));
 }
 
 using native_models::read_visibility;
@@ -585,6 +646,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     }
 #ifdef NX_LIVE_FURNITURE
     std::optional<AssetPose> furniture, facility_asset;
+    const bool countdown_model = field_enabled() && native_furniture_source::stream_field() &&
+                                 evaluated->name() == native_scene::countdown_board;
+    auto countdown = countdown_model ? find_countdown(*evaluated, wrapper) : std::vector<AssetPose>{};
     auto flag = field_enabled() ? find_island_flag(*evaluated, wrapper) : std::nullopt;
     const bool design_easel = evaluated->name() == native_scene::asset_channel::design_easel;
     auto easel = design_easel && scene_owner && scene_owner(wrapper, component, assembly, base)
@@ -654,7 +718,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
         if (furniture) furniture->scene_heap = furniture_heap;
     }
-    if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display &&
+    if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
         !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -676,6 +740,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
 #ifdef NX_LIVE_FURNITURE
         frame.furniture.clear();
         frame.field_assets.clear();
+        frame.countdown.clear();
         frame.facility_assets.clear();
         frame.field_designs.clear();
         frame.placed_designs.clear();
@@ -702,6 +767,10 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.island_heap = island_heap;
     }
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
+    if (countdown_model) {
+        frame.countdown.erase(wrapper);
+        for (auto& pose : countdown) frame.countdown.emplace(wrapper, std::move(pose));
+    }
     if (flag) frame.field_designs.insert_or_assign(wrapper, std::move(*flag));
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
     if (display) frame.placed_designs.insert_or_assign(wrapper, std::move(*display));
@@ -836,6 +905,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
             if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return false;
             if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
             NativeSceneLiveInstance instance{asset.mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(asset.instance_parameters, instance.rgba);
             std::ranges::copy(asset.transform, instance.model);
             if (asset.palette.size() > UINT32_MAX - bones.size()) return false;
             palette_offsets.push_back(asset.palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
@@ -845,7 +915,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
         return true;
     };
-    if (!append_assets(dynamic) || (!view && !append_assets(frame.field_designs)) ||
+    if (!append_assets(dynamic) || (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown))) ||
         (!view && frame.island_heap && !frame.conflicting_island_heaps &&
          !append_assets(frame.furniture, frame.island_heap)) ||
         ((!view || frame.floor) && !append_assets(frame.placed_designs))) return restore();

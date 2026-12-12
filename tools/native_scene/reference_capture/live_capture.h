@@ -1311,7 +1311,12 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_FOREGROUND
         if (native_foreground_live::enabled() && live_mode() == LiveMode::terrain) {
             const auto before = instances.size();
+#ifdef NX_LIVE_EQUIPMENT_ASSETS
+            const auto objects = native_foreground_live::append(frame_id, instances, foliage_v,
+                native_furniture_source::winter_plant_reference);
+#else
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v);
+#endif
             if (objects) {
                 if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
                 std::fprintf(stderr, "native scene live foreground: frame %llu objects %zu instances %zu\n",

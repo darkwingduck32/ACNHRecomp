@@ -111,6 +111,21 @@ inline std::optional<uint32_t> fence_snow_reference(std::string_view archive, st
     return enroll(request);
 }
 
+inline std::optional<uint32_t> winter_plant_reference(std::string_view model) {
+    const auto family = native_scene::winter_plant_family(model);
+    if (!enabled() || family.empty()) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::winter_plant;
+    request.bone_count = 1;
+    if (!Asset::assign(request.archive, std::string(family) + "Snow") || !Asset::assign(request.model, model)) return {};
+    const auto reference = enroll(request);
+    if (reference) registered.emplace(model, *reference);
+    return reference;
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";

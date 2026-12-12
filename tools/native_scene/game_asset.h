@@ -142,6 +142,8 @@ public:
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
+    Scene house_snow(std::string_view model) const;
+    Scene winter_plant(std::string_view model) const;
     Scene fence_snow(std::string_view model) const;
     std::optional<DecodedGameModel> house_curtain(std::string_view model, uint32_t bones) const;
     Scene road_surface(const GameRoadModel& road, const GameAssetArchive& field) const;

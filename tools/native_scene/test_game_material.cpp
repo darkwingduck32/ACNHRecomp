@@ -781,6 +781,54 @@ void check_tiled_house_roof(const std::filesystem::path& romfs) {
     }
 }
 
+void check_house_snow(const std::filesystem::path& romfs) {
+    constexpr std::array cases{
+        std::pair{"HouseRoofPA00StandardC", "Snow__mWinterSnow"},
+        std::pair{"HouseRoofNASlateH", "Snow__mWinterSnow"},
+        std::pair{"HouseRoofNAMetalB", "Snow__mWinterSnow"},
+        std::pair{"HouseWallPA00StandardA", "Snow3__mWinterSnow"},
+    };
+    for (const auto& [model, shape] : cases) {
+        const native_scene::GameAssetArchive asset(romfs, model);
+        const auto snow = asset.house_snow(model);
+        const auto authored = asset.mesh(model, shape, true);
+        if (snow.meshes.size() != 1 || snow.textures.size() != 1 || snow.textures[0].width != 256 ||
+            snow.textures[0].height != 256)
+            throw std::runtime_error("Missing authored house snow surface or shared texture");
+        const auto& mesh = snow.meshes[0];
+        if (mesh.positions != authored.positions || mesh.indices != authored.indices ||
+            mesh.texcoords != authored.texcoords || mesh.alpha_cutoff || mesh.alpha_blend ||
+            mesh.texture != 0 || !mesh.rigid_wave)
+            throw std::runtime_error("House snow lost its original opaque section or wave setting");
+    }
+}
+
+void check_winter_plants(const std::filesystem::path& romfs) {
+    constexpr std::array families{
+        std::pair{"PltTreeOakSnow", "PltTreeOak4Snow"},
+        std::pair{"PltTreeCedarSnow", "PltTreeCedar4Snow"},
+        std::pair{"PltTreePalmSnow", "PltTreePalm4Snow"},
+        std::pair{"PltTreeBambooSnow", "PltTreeBamboo4Snow"},
+        std::pair{"PltTreeCedarDecoSnow", "PltTreeCedarDecoASnow"},
+        std::pair{"PltBushAzaleaSnow", "PltBushAzalea2Snow"},
+        std::pair{"PltBushCamelliaSnow", "PltBushCamellia4Snow"},
+        std::pair{"PltBushHibiscusSnow", "PltBushHibiscus2Snow"},
+        std::pair{"PltBushHollySnow", "PltBushHolly4Snow"},
+        std::pair{"PltBushHydrangeaSnow", "PltBushHydrangea2Snow"},
+        std::pair{"PltBushOsmanthusSnow", "PltBushOsmanthus2Snow"},
+        std::pair{"PltBushPlumeriaSnow", "PltBushPlumeria2Snow"},
+    };
+    for (const auto& [archive, model] : families) {
+        const auto plant = native_scene::GameAssetArchive(romfs, archive).winter_plant(model);
+        if (plant.meshes.size() < 2 || plant.textures.size() != plant.meshes.size() ||
+            !std::ranges::any_of(plant.meshes, [](const auto& mesh) { return mesh.alpha_cutoff == .5f; }) ||
+            !std::ranges::any_of(plant.meshes, [&](const auto& mesh) {
+                return !mesh.alpha_cutoff && !mesh.alpha_blend && mesh.rigid_wave && mesh.texture &&
+                    plant.textures[*mesh.texture].rgba == std::vector<uint8_t>{179, 182, 191, 255};
+            })) throw std::runtime_error("Winter plant lost its authored cutout or snow geometry for " + std::string(model));
+    }
+}
+
 void check_house_curtain(const std::filesystem::path& romfs) {
     constexpr std::string_view model = "HouseWallNAStuccoA";
     const native_scene::GameAssetArchive wall(romfs, model);
@@ -1298,6 +1346,8 @@ int main(int argc, char** argv) {
             check_house_entrance(argv[1]);
             check_stucco_house_wall(argv[1]);
             check_tiled_house_roof(argv[1]);
+            check_house_snow(argv[1]);
+            check_winter_plants(argv[1]);
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);

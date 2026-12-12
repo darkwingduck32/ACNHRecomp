@@ -61,9 +61,11 @@ inline void observe(U owner, U stack) {
     frame.count = 0;
     frame.conflict = false;
     std::bitset<native_foreground::capacity> included;
+    const bool winter_plants = native_foreground::winter_plants_enabled();
     native_foreground::visit(source, [](uint16_t item) {
         return std::ranges::find(mature_oaks, item) != mature_oaks.end();
     }, [&](const auto& item) {
+        if (winter_plants && native_foreground::winter_plant(item.slot).front()) return;
         if (included.test(item.index)) {
             frame.conflict = true;
             return;

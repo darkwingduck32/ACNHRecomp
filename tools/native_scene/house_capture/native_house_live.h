@@ -3,6 +3,9 @@
 #include "live_window.h"
 #include "native_capture.h"
 #include "surface_emission_motion.h"
+#ifdef NX_LIVE_HOUSE_ASSETS
+#include "native_models.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -380,6 +383,29 @@ inline void append_material_emission(U model, uint32_t instance, const HouseEmis
     }
 }
 
+inline bool snow_visible(U model) {
+    const U resource = load<U>(model, 0xd8);
+    const U shapes = load<U>(resource, 40);
+    const U materials = load<U>(resource, 56);
+    const uint16_t shape_count = load<uint16_t>(resource, 106);
+    const uint16_t material_count = load<uint16_t>(resource, 108);
+    if (!shapes || !materials || !material_count) return false;
+    const auto visible = native_models::read_visibility(model, resource, shape_count);
+    if (!visible) return false;
+    for (uint16_t i = 0; i < shape_count; ++i) {
+        if (!visible->visible(i)) continue;
+        const U shape = shapes + 96 * i;
+        if (load<uint32_t>(shape) != 0x50485346u) continue;  // FSHP.
+        const auto index = load<uint16_t>(shape, 82);
+        if (index >= material_count) continue;
+        const U material = materials + 168 * index;
+        if (load<uint32_t>(material) != 0x54414d46u) continue;  // FMAT.
+        const auto name = read_name(load<U>(material, 8));
+        if (name && name->view() == "mWinterSnow") return true;
+    }
+    return false;
+}
+
 struct CurtainPose {
     std::array<NativeSceneLiveBone, native_scene::asset_channel::max_house_curtain_bones> bones;
     uint32_t count;
@@ -504,6 +530,11 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
             if (const auto lamp = read_material_emission(house.wall.leaf, "mLamp"))
                 append_material_emission(house.wall.leaf, wall, *lamp, *surface_emission);
         add(house.roof.leaf, 0, 1, house.roof.world);
+        for (const auto* shell : {&house.wall, &house.roof}) {
+            if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES - 2) break;
+            if (snow_visible(shell->leaf))
+                add(shell->leaf, native_scene::asset_channel::house_snow_attachment, 1, shell->world);
+        }
         if (bone_palette && instances.size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - 3) {
             if (const auto pose = read_curtain_pose(house.wall); pose &&
                 bone_palette->size() + pose->count <= UINT16_MAX + 1u &&

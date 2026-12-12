@@ -4,6 +4,16 @@
 
 namespace native_scene {
 
+inline std::string_view winter_plant_family(std::string_view model) {
+    if (model == "PltTreeCedarDecoASnow" || model == "PltTreeCedarDecoBSnow") return "PltTreeCedarDeco";
+    if (!model.starts_with("PltTree") && !model.starts_with("PltBush")) return {};
+    const auto stage = model.find_first_of("01234", 7);
+    if (stage == std::string_view::npos) return {};
+    const auto suffix = model.substr(stage + 1);
+    return suffix == "Snow" || suffix == "StumpSnow" ? model.substr(0, stage) : std::string_view{};
+}
+
+
 inline constexpr std::string_view countdown_board = "EvtobjCountdownBoard";
 inline constexpr unsigned countdown_sections = 10;
 inline constexpr bool countdown_animated_mask(unsigned shape) { return shape == 0; }

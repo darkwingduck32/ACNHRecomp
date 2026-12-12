@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 
 namespace native_foreground {
 using native_capture::U;
@@ -47,6 +49,23 @@ struct Registered {
     uint16_t id;
     uint32_t index, state;
 };
+
+inline bool winter_plants_enabled() {
+    static const bool enabled = [] {
+        const auto* foreground = std::getenv("NX_NATIVE_SCENE_LIVE_FOREGROUND");
+        const auto* registry = std::getenv("NX_NATIVE_SCENE_FURNITURE");
+        return foreground && std::string_view(foreground) == "1" && registry && std::string_view(registry) == "1";
+    }();
+    return enabled;
+}
+
+inline std::array<char, 33> winter_plant(U slot) {
+    std::array<char, 33> name{};
+    native_capture::copy(name.data(), slot + 0x4c, name.size() - 1);
+    const std::string_view model(name.data());
+    if (!model.ends_with("Snow") || (!model.starts_with("PltTree") && !model.starts_with("PltBush"))) name[0] = '\0';
+    return name;
+}
 
 template<class Filter, class Visit>
 inline void visit(const Pool& pool, Filter include, Visit visit_registered, uint16_t status = 8) {

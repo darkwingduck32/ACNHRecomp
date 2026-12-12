@@ -1,6 +1,7 @@
 """Install the primary-house observers without compiling its meshes into the bootstrap."""
 from argparse import ArgumentParser
 from pathlib import Path
+from shutil import copyfile
 
 from ..reference_capture.overlay import ROOT
 from .overlay import generate_live
@@ -20,7 +21,9 @@ def install(scene, game, generated):
         'inline constexpr float wall_x = 0, wall_z = 0;\n'
         'inline constexpr Affine closed_socket{}, closed_door{}, closed_knob{};\n', encoding='ascii')
     generate_live(game/'exefs/main', game/'analysis/main.bin', generated, scene, catalog)
-    registry = (ROOT/'tools/native_scene/model_capture/furniture_source.h').as_posix()
+    model_capture = ROOT/'tools/native_scene/model_capture'
+    copyfile(model_capture/'native_models.h', scene/'native_models.h')
+    registry = (model_capture/'furniture_source.h').as_posix()
     text = header.read_text(encoding='utf-8')
     header.write_text(f'#define NX_LIVE_HOUSE_ASSETS 1\n#include "{registry}"\n' + text, encoding='utf-8')
     publisher = scene / 'live_capture.h'

@@ -6,6 +6,7 @@
 
 #include <bitset>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -29,6 +30,11 @@ struct CropMesh {
 };
 #include "live_foreground_catalog.h"
 
+struct WinterPlant {
+    std::array<char, 33> name;
+    Affine matrix;
+};
+
 struct Frame {
     U id = UINT64_MAX, owner = 0, pool = 0;
     bool conflict = false;
@@ -39,6 +45,7 @@ struct Frame {
 
 inline std::mutex lock;
 inline std::array<Frame, 3> frames;
+inline std::array<std::vector<WinterPlant>, frames.size()> winter_frames;
 
 inline bool enabled() {
     static const bool value = [] {
@@ -110,6 +117,8 @@ inline void observe(U owner, U stack) {
     frame.objects = 0;
     frame.instances.clear();
     frame.grades.clear();
+    auto& winter = winter_frames[id % frames.size()];
+    winter.clear();
     const auto append_section = [&](uint32_t mesh, const Affine& matrix, float grade) {
         NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
         std::copy(matrix.begin(), matrix.end(), instance.model);
@@ -125,10 +134,24 @@ inline void observe(U owner, U stack) {
         }
     };
     std::bitset<native_foreground::capacity> included;
+    const bool winter_plants = native_foreground::winter_plants_enabled();
     native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
+        if (included.test(item.index)) return;
+        if (winter_plants) {
+            const auto model = native_foreground::winter_plant(item.slot);
+            if (model.front()) {
+                Affine matrix{};
+                native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
+                if (native_foreground::rigid(matrix)) {
+                    included.set(item.index);
+                    ++frame.objects;
+                    winter.push_back({model, matrix});
+                    return;
+                }
+            }
+        }
         auto mesh = first_mesh(item.id);
-        if (mesh == std::end(foreground_meshes) || mesh->item != item.id || !mesh->planted_flower.empty() ||
-            included.test(item.index)) return;
+        if (mesh == std::end(foreground_meshes) || mesh->item != item.id || !mesh->planted_flower.empty()) return;
         Affine matrix{};
         std::array<float, 3> position{};
         native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
@@ -179,7 +202,10 @@ inline void observe(U owner, U stack) {
     frame.conflict |= native_capture::frame() != id;
 }
 
-inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std::vector<float>& grades) {
+using WinterReference = std::optional<uint32_t>(*)(std::string_view);
+
+inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std::vector<float>& grades,
+                     WinterReference winter_reference = nullptr) {
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
     if (frame.id != id || frame.conflict || !frame.objects ||
@@ -187,6 +213,15 @@ inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std:
     grades.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
     grades.insert(grades.end(), frame.grades.begin(), frame.grades.end());
     instances.insert(instances.end(), frame.instances.begin(), frame.instances.end());
+    if (winter_reference) for (const auto& plant : winter_frames[id % frames.size()]) {
+        if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) break;
+        if (const auto mesh = winter_reference(plant.name.data())) {
+            NativeSceneLiveInstance instance{*mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(plant.matrix, instance.model);
+            instances.push_back(instance);
+            grades.push_back(NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        }
+    }
     return frame.objects;
 }
 }

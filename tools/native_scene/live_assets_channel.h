@@ -25,6 +25,7 @@ inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
 inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
 inline constexpr std::string_view fireplace_effect = "Ftr_Fireplace";
 inline constexpr uint32_t house_curtain_attachment = UINT32_MAX;
+inline constexpr uint32_t house_snow_attachment = UINT32_MAX - 1;
 inline constexpr uint32_t max_house_curtain_bones = 10;
 enum class Kind : uint32_t {
     furniture = 0, held_tool = 1, clothing = 2, face = 3, road = 4, house = 5,
@@ -32,7 +33,7 @@ enum class Kind : uint32_t {
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
-    television = 26, fireplace = 27, fence_snow = 28,
+    television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
 };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
@@ -40,6 +41,11 @@ inline bool fence_snow_model(std::string_view archive, std::string_view model) {
     const auto base = archive == "FenceIkegakiSnow" ? std::string_view{"FenceIkegaki"} : archive;
     return model.size() == base.size() + 2 && model.starts_with(base) &&
            model[base.size()] == '_' && std::string_view{"ABCDGH"}.find(model.back()) != std::string_view::npos;
+}
+
+inline bool winter_plant_model(std::string_view archive, std::string_view model) {
+    const auto family = winter_plant_family(model);
+    return !family.empty() && archive.starts_with(family) && archive.substr(family.size()) == "Snow";
 }
 
 inline constexpr bool resident_nose(std::string_view model) {
@@ -259,6 +265,9 @@ struct Asset {
                                     (kind == Kind::fence_snow && !item_id && bone_count == 1 &&
                                      fence_snow_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
+                                    (kind == Kind::winter_plant && !item_id && bone_count == 1 &&
+                                     winter_plant_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
+                                     !body_digest && !fabric_digest) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&
                                      (!body.front() || localized_structure(name(body)) == name(model)) &&
@@ -310,6 +319,8 @@ struct Asset {
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::house &&
                                      ((item_id < bone_count && bone_count <= 3) ||
+                                      (item_id == house_snow_attachment && bone_count == 1 && name(model) == name(archive) &&
+                                       (name(model).starts_with("HouseRoof") || name(model).starts_with("HouseWall"))) ||
                                       (item_id == house_curtain_attachment && bone_count >= 4 &&
                                        bone_count <= max_house_curtain_bones && name(model).starts_with("HouseWall") &&
                                        name(model) == name(archive))) &&

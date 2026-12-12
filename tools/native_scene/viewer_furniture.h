@@ -555,6 +555,11 @@ private:
         const auto& asset = request.asset;
         if (asset.kind == Kind::house) {
             const auto model = Asset::name(asset.model);
+            if (asset.item_id == asset_channel::house_snow_attachment) {
+                auto scene = open_archive(model).house_snow(model);
+                std::cout << "live house snow decoded " << model << " in C++\n" << std::flush;
+                return scene;
+            }
             if (asset.item_id == asset_channel::house_curtain_attachment) {
                 auto decoded = open_archive(Asset::name(asset.archive)).house_curtain(model, asset.bone_count);
                 if (!decoded) throw std::runtime_error("no supported authored house curtain");
@@ -819,6 +824,12 @@ private:
             const auto model = Asset::name(asset.model);
             auto scene = open_archive(Asset::name(asset.archive)).fence_snow(model);
             std::cout << "live fence snow decoded " << model << " in C++\n" << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::winter_plant) {
+            const auto model = Asset::name(asset.model);
+            auto scene = open_archive(Asset::name(asset.archive)).winter_plant(model);
+            std::cout << "live winter plant decoded " << model << " in C++\n" << std::flush;
             return scene;
         }
         if (asset.kind == Kind::reaction_particle) {

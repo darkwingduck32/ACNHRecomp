@@ -1728,6 +1728,33 @@ public:
         return mesh;
     }
 
+    Texture winter_snow_color(const SurfaceSection& surface, std::string_view diffuse) const {
+        const auto assignment = file_.u64(surface.material + 32);
+        if (!assignment || shader_option(assignment, "material_diffuse_color") != diffuse ||
+            render_string(surface.material, "gsys_render_state_mode") != "opaque" ||
+            render_string(surface.material, "gsys_depth_test_write") != "true")
+            throw std::invalid_argument("unexpected authored snow material");
+        const auto pigment = material_parameter(surface.material, "const_color0", 15, 16);
+        Texture color{1, 1, {0, 0, 0, 255}};
+        for (size_t i = 0; i < 3; ++i) {
+            const float linear = file_.f32(pigment + i * 4);
+            if (!(linear >= 0.f && linear <= 1.f)) throw std::invalid_argument("invalid snow pigment");
+            const float display = linear <= .0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
+            color.rgba[i] = static_cast<uint8_t>(std::lround(display * 255.f));
+        }
+        return color;
+    }
+
+    bool rigid_plant_root(uint64_t model) const {
+        const auto source = file_.u64(model + 24);
+        file_.bytes(source, 64);
+        return skeleton(model, file_.u16(source + 56)).has_value();
+    }
+
+    bool root_surface(uint64_t shape) const {
+        return file_.u16(shape + 84) == 0 && file_.u8(shape + 90) == 0;
+    }
+
     Scene fence_snow(uint64_t model) const {
         constexpr std::array<std::string_view, 1> materials{"mWinterSnow"};
         const auto surfaces = material_surfaces(model, materials);
@@ -1740,23 +1767,11 @@ public:
         for (size_t i = 0; i < transform.size(); ++i)
             if (file_.f32(bone + 56 + i * 4) != transform[i])
                 throw std::invalid_argument("unexpected fence snow root transform");
-        const auto assignment = file_.u64(surface.material + 32);
-        if (file_.u16(bone + 48) != 0xffffu || file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90) ||
-            !assignment || shader_option(assignment, "material_diffuse_color") != "200" ||
-            render_string(surface.material, "gsys_render_state_mode") != "opaque" ||
-            render_string(surface.material, "gsys_depth_test_write") != "true")
-            throw std::invalid_argument("unexpected authored fence snow material");
-        const auto pigment = material_parameter(surface.material, "const_color0", 15, 16);
-        Texture color{1, 1, {0, 0, 0, 255}};
-        for (size_t i = 0; i < 3; ++i) {
-            const float linear = file_.f32(pigment + i * 4);
-            if (!(linear >= 0.f && linear <= 1.f)) throw std::invalid_argument("invalid fence snow pigment");
-            const float display = linear <= .0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
-            color.rgba[i] = static_cast<uint8_t>(std::lround(display * 255.f));
-        }
+        if (file_.u16(bone + 48) != 0xffffu || file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90))
+            throw std::invalid_argument("unexpected authored fence snow attachment");
         auto mesh = geometry(surface.shape, true);
         mesh.rigid_wave = drum_without_wave(model, surface.shape);
-        return textured_surface(std::move(mesh), std::move(color));
+        return textured_surface(std::move(mesh), winter_snow_color(surface, "200"));
     }
 
     std::vector<ModelSection> house_wall_fixtures(uint64_t model) const {
@@ -3625,6 +3640,75 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
                 scene.meshes.push_back(std::move(*pane));
             }
         }
+    }
+    return scene;
+}
+
+Scene GameAssetArchive::house_snow(std::string_view model) const {
+    const bool wall = model.starts_with("HouseWall");
+    if (archive_->name != model || (!wall && !model.starts_with("HouseRoof")))
+        throw std::invalid_argument("invalid live house snow archive");
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    constexpr std::array<std::string_view, 1> materials{"mWinterSnow"};
+    const auto surfaces = file.material_surfaces(record, materials);
+    constexpr std::string_view albedo = "mWinterSnow_Alb";
+    auto color = texture(albedo);
+    if (!color) {
+        const auto shared = wall ? "HouseWallShareTexture" : "HouseRoofShareTexture";
+        color = GameAssetArchive(archive_->romfs, shared).texture(albedo);
+    }
+    if (!color) throw std::invalid_argument("missing authored house snow albedo");
+    Scene scene;
+    scene.textures.push_back(std::move(*color));
+    for (const auto& surface : surfaces) {
+        const auto refs = file.surface_textures(surface);
+        if (std::ranges::find(refs, albedo) == refs.end())
+            throw std::invalid_argument("missing authored house snow albedo reference");
+        auto mesh = file.rigid_house_shell(record, surface);
+        mesh.rigid_wave = file.drum_without_wave(record, surface.shape);
+        mesh.texture = 0;
+        scene.meshes.push_back(std::move(mesh));
+    }
+    return scene;
+}
+
+Scene GameAssetArchive::winter_plant(std::string_view model) const {
+    const auto family = winter_plant_family(model);
+    if (family.empty() || !archive_->name.starts_with(family) || archive_->name.substr(family.size()) != "Snow")
+        throw std::invalid_argument("invalid winter plant archive");
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    if (!file.rigid_plant_root(record)) throw std::invalid_argument("missing identity root on a winter plant");
+    Scene scene;
+    const auto add = [&](Mesh mesh, Texture texture) {
+        mesh.texture = static_cast<uint32_t>(scene.textures.size());
+        scene.textures.push_back(std::move(texture));
+        scene.meshes.push_back(std::move(mesh));
+    };
+    for (const auto& section : file.field_sections(record, false, false, {}, {}, 0)) {
+        if (section.material == "mShadowShake" || section.alpha_blend) continue;
+        auto color = texture(section.color);
+        if (!color) throw std::invalid_argument("missing winter plant albedo");
+        if (!section.opacity.empty()) {
+            auto mask = texture(section.opacity, true);
+            if (!mask) throw std::invalid_argument("missing winter plant cutout");
+            color = apply_opacity(std::move(*color), *mask);
+        }
+        auto mesh = file.geometry(section.shape, true);
+        mesh.rigid_wave = file.drum_without_wave(record, section.shape);
+        mesh.alpha_cutoff = section.alpha_cutoff;
+        mesh.front_faces_only = section.front_faces_only;
+        if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+        add(std::move(mesh), std::move(*color));
+    }
+    if (scene.meshes.empty()) throw std::invalid_argument("missing winter plant geometry");
+    for (const auto& surface : file.single_mesh_surfaces(record)) {
+        if (surface.material_name != "mWinterSnow") continue;
+        if (!file.root_surface(surface.shape)) throw std::invalid_argument("expected a rigid winter plant cover");
+        auto mesh = file.geometry(surface.shape, true);
+        mesh.rigid_wave = file.drum_without_wave(record, surface.shape);
+        add(std::move(mesh), file.winter_snow_color(surface, "100"));
     }
     return scene;
 }

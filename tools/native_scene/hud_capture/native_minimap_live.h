@@ -16,6 +16,7 @@ struct MarkerSprite {
     Icon icon;
     std::array<float, 4> rectangle, color;
     uint32_t repeats{1};
+    uint32_t type{};
 };
 
 struct Marker {

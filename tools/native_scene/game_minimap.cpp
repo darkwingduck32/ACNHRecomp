@@ -465,14 +465,18 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
 const MinimapMarkers& GameMinimap::markers() {
     auto& state = *resources_;
     if (state.marker_atlas) return *state.marker_atlas;
-    constexpr std::string_view parts[]{"LMapIconPlayerS", "LMapIconInfoTentS", "LMapIconOfficeS", "LMapIconAirportS",
-        "LMapIconMuseumS", "LMapIconMarketS", "LMapIconCampS", "LMapIconTailorS", "LMapIconHotelS",
-        "LMapIconNPCHouseS", "LMapIconPlayerHouseS"};
-    static_assert(std::size(parts) == static_cast<uint32_t>(minimap::Icon::sea_pattern));
-    std::vector<Texture> icons;
-    for (const auto name : parts)
-        icons.push_back(GameLayout(state.romfs, name).art(name == parts[0] ? "P_Player_00" : "P_Icon_00"));
-    icons.push_back(GameLayout(state.romfs, "MapMini").art("P_SeaPattern_00", GameLayoutArt::sea_pattern));
+    using minimap::Icon;
+    std::array<Texture, minimap::marker_count> icons;
+    icons[minimap::marker_texture(Icon::player)] = GameLayout(state.romfs, minimap::marker_art[0].part).art("P_Player_00");
+    for (uint32_t index = 1; index < minimap::marker_art.size(); ++index) {
+        const auto& source = minimap::marker_art[index];
+        const GameLayout part(state.romfs, source.part);
+        for (uint32_t type = 0; type < source.type_count; ++type)
+            icons[minimap::marker_texture(static_cast<Icon>(index), type)] =
+                part.art("P_Icon_00", GameLayoutArt::minimap_marker, type);
+    }
+    icons[minimap::marker_texture(Icon::sea_pattern)] =
+        GameLayout(state.romfs, "MapMini").art("P_SeaPattern_00", GameLayoutArt::sea_pattern);
     Extent stride{};
     for (const auto& icon : icons) {
         stride[0] = std::max(stride[0], int(icon.width) + 2);

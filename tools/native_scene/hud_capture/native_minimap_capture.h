@@ -156,6 +156,26 @@ inline native_scene::minimap::Structure structure_part(std::string_view parent, 
     return empty;
 }
 
+inline std::optional<uint32_t> solved_marker_type(native_scene::minimap::Icon icon, U pane) {
+    using native_scene::minimap::Icon;
+    if (icon == Icon::player) return 0;
+
+    // The Type animation changes the picture's material texture map before the
+    // pane transform is solved. The bound TextureInfo refers to its live BRTI.
+    const U material = load<U>(pane, 0xd8);
+    if ((load<uint32_t>(material, 0x14) & 3) != 1) return std::nullopt;
+    const U texture_info = load<U>(load<U>(material, 0x18), 8);
+    const U texture = load<U>(texture_info, 0x10);
+    if (load<uint32_t>(texture) != 0x49545242 || load<uint32_t>(texture, 0x1c) != 0x1e01)
+        return std::nullopt;
+    const U name = load<U>(texture, 0x60);
+    const auto size = load<uint16_t>(name);
+    std::array<char, 32> text{};
+    if (!size || size >= text.size() || !read_metadata(text.data(), name + 2, size + 1) || text[size] != '\0')
+        return std::nullopt;
+    return native_scene::minimap::marker_type(icon, {text.data(), size});
+}
+
 inline void solved_sea_pattern(U frame, U pane, U draw_info) {
     using namespace native_scene::minimap;
     const auto flags = load<uint32_t>(pane, 0x58);
@@ -224,8 +244,10 @@ inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture
     if (!icon || (picture == "P_Player_00") != (*icon == Icon::player)) return;
     const auto rectangle = native_scene::minimap::picture_rectangle(position, size, flags >> 24);
     if (!rectangle) return;
+    const auto type = solved_marker_type(*icon, pane);
+    if (!type) return;
     native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
-        {*icon, *rectangle, {1, 1, 1, float(alpha) / 255}}});
+        {*icon, *rectangle, {1, 1, 1, float(alpha) / 255}, 1, *type}});
 }
 #endif
 

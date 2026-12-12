@@ -58,7 +58,8 @@ inline void append_minimap_markers(const native_minimap_live::VisibleWindow& map
                                    std::vector<NativeSceneLiveSprite>& sprites) {
     for (const auto& marker : map.markers) {
         NativeSceneLiveSprite sprite{native_scene::island_layout::minimap_icon_tag |
-                                     static_cast<uint32_t>(marker.icon), {}, {0, 0, 1, 1}, {}};
+                                     native_scene::minimap::marker_texture(marker.icon, marker.type),
+                                     {}, {0, 0, 1, 1}, {}};
         std::ranges::copy(marker.rectangle, sprite.rect);
         std::ranges::copy(marker.color, sprite.rgba);
         const float step = (marker.rectangle[2] - marker.rectangle[0]) / marker.repeats;

@@ -2960,11 +2960,12 @@ GameLayoutPane GameLayout::pane(std::string_view name) const {
     return result;
 }
 
-Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
+Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type) const {
     const bool bell = kind == GameLayoutArt::bell;
     const bool bell_icon = bell && pane == "P_Icon_00";
     const bool sea_pattern = kind == GameLayoutArt::sea_pattern;
-    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || (bell && pane.starts_with("P_"));
+    const bool marker = kind == GameLayoutArt::minimap_marker;
+    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker || (bell && pane.starts_with("P_"));
     const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
     if (is_picture) {
@@ -2999,7 +3000,14 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
     const uint64_t start = 12ull + textures.u32(12 + 4 * texture_index);
     if (start < 12u + 4u * texture_count || start >= textures.size())
         throw std::invalid_argument("invalid minimap texture name");
-    const auto name = layout_string(textures.bytes(start, textures.size() - start));
+    std::string name(layout_string(textures.bytes(start, textures.size() - start)));
+    if (marker) {
+        if (pane != "P_Icon_00" || !name.ends_with("00^t") || type > 2)
+            throw std::invalid_argument("invalid minimap marker texture pattern");
+        name[name.size() - 3] = char('0' + type);
+    } else if (type) {
+        throw std::invalid_argument("unexpected layout texture pattern");
+    }
     if (kind == GameLayoutArt::frame && (name != "MiniMapBase^t" || !material.is(0, "W_Base_00LT")))
         throw std::invalid_argument("unexpected minimap frame material");
     if (sea_pattern && (!minimap::sea_pattern_pane(pane) || name != "MapBGPattern00^s" || picture.u8(9) != 8 ||

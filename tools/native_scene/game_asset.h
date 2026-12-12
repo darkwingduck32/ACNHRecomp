@@ -58,7 +58,7 @@ struct GameLayoutPane {
     uint8_t origin;
 };
 
-enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern };
+enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker };
 
 std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs);
 
@@ -66,7 +66,7 @@ class GameLayout {
 public:
     GameLayout(const std::filesystem::path& romfs, std::string_view name);
     GameLayoutPane pane(std::string_view name) const;
-    Texture art(std::string_view pane, GameLayoutArt kind = GameLayoutArt::picture) const;
+    Texture art(std::string_view pane, GameLayoutArt kind = GameLayoutArt::picture, uint32_t type = 0) const;
 
 private:
     struct Archive;

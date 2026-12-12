@@ -42,6 +42,30 @@ void check_sea_pattern() {
     solved[1] = 1;
     require(!picture_rectangle(solved, {64, 32}, 8), "a rotated picture was accepted as screen-aligned");
 }
+
+void check_marker_patterns() {
+    require(marker_type(Icon::museum, "MiniMapIconMsm00^t") == 0 &&
+            marker_type(Icon::museum, "MiniMapIconMsm01^t") == 1 &&
+            marker_type(Icon::villager_house, "MiniMapIconNPC02^t") == 2 &&
+            marker_type(Icon::player_house, "MiniMapIconPlyHs02^t") == 2,
+            "missing an authored building texture pattern");
+    require(!marker_type(Icon::museum, "MiniMapIconMsm02^t") &&
+            !marker_type(Icon::museum, "MiniMapIconOffc01^t") &&
+            !marker_type(Icon::player, "MiniMapIconMsm01^t") &&
+            !marker_type(Icon::sea_pattern, "MiniMapIconMsm01^t"),
+            "a material outside the marker's texture patterns was accepted");
+    std::array<bool, marker_count> occupied{};
+    occupied[marker_texture(Icon::sea_pattern)] = true;
+    for (uint32_t i = 0; i < marker_art.size(); ++i) {
+        for (uint32_t type = 0; type < marker_art[i].type_count; ++type) {
+            const auto slot = marker_texture(static_cast<Icon>(i), type);
+            require(slot < occupied.size() && !occupied[slot] && (type != 0 || slot == i),
+                    "marker texture patterns overwrote existing atlas slots");
+            occupied[slot] = true;
+        }
+    }
+    for (const auto used : occupied) require(used, "marker atlas has an unused slot");
+}
 }
 
 int main() try {
@@ -49,6 +73,7 @@ int main() try {
     check_window(1, 405, 721);
     check_window(2, 405, 746);
     check_sea_pattern();
+    check_marker_patterns();
     require(!window_rectangle(1, {746, -353}, {936, -358}, {380, 320}, {746, -353}),
             "a hotel selection accepted stale standard geometry");
     require(!window_rectangle(UINT32_MAX, {746, -353}, {936, -358}, {380, 320}, {746, -353}),

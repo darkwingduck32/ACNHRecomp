@@ -13,6 +13,48 @@ enum class Icon : uint32_t {
     sea_pattern,
 };
 
+struct MarkerArt {
+    std::string_view part, texture_stem;
+    uint32_t type_count;
+};
+
+// The Type tracks select texture patterns while retaining the same picture pane.
+inline constexpr std::array marker_art{
+    MarkerArt{"LMapIconPlayerS", {}, 1},
+    MarkerArt{"LMapIconInfoTentS", "MiniMapIconInfTnt", 2},
+    MarkerArt{"LMapIconOfficeS", "MiniMapIconOffc", 2},
+    MarkerArt{"LMapIconAirportS", "MiniMapIconAir", 2},
+    MarkerArt{"LMapIconMuseumS", "MiniMapIconMsm", 2},
+    MarkerArt{"LMapIconMarketS", "MiniMapIconMrk", 2},
+    MarkerArt{"LMapIconCampS", "MiniMapIconCmp", 2},
+    MarkerArt{"LMapIconTailorS", "MiniMapIconTlr", 2},
+    MarkerArt{"LMapIconHotelS", "MiniMapIconHotel", 2},
+    MarkerArt{"LMapIconNPCHouseS", "MiniMapIconNPC", 3},
+    MarkerArt{"LMapIconPlayerHouseS", "MiniMapIconPlyHs", 3},
+};
+static_assert(marker_art.size() == static_cast<uint32_t>(Icon::sea_pattern));
+
+inline constexpr auto base_marker_count = static_cast<uint32_t>(Icon::sea_pattern) + 1;
+inline constexpr auto marker_count = base_marker_count + marker_art.size() - 1 + 2;
+
+constexpr uint32_t marker_texture(Icon icon, uint32_t type = 0) {
+    const auto index = static_cast<uint32_t>(icon);
+    if (!type) return index;
+    if (type == 1) return base_marker_count + index - 1;
+    return marker_count - 2 + index - static_cast<uint32_t>(Icon::villager_house);
+}
+
+constexpr std::optional<uint32_t> marker_type(Icon icon, std::string_view texture) {
+    const auto index = static_cast<uint32_t>(icon);
+    if (index >= marker_art.size() || index == 0) return std::nullopt;
+    const auto& [part, stem, count] = marker_art[index];
+    if (!texture.starts_with(stem)) return std::nullopt;
+    texture.remove_prefix(stem.size());
+    if (texture.size() != 4 || texture.front() != '0' || !texture.ends_with("^t") ||
+        texture[1] < '0' || uint32_t(texture[1] - '0') >= count) return std::nullopt;
+    return uint32_t(texture[1] - '0');
+}
+
 inline constexpr uint32_t sea_pattern_tile_size = 32;
 inline constexpr uint32_t sea_pattern_pane_count = 6;
 

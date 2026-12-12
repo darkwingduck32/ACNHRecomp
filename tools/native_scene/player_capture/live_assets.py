@@ -23,7 +23,7 @@ from ..terrain_material import add_certified_grass_assets, add_grass_assets, cer
 from ..terrain_material.assets import add_grass_edge_assets, add_grass_normal
 from ..terrain_material.road_assets import append_roads
 from ..tree_capture import foreground_assets
-from ..tree_capture.live_assets import append_oak_catalog
+from ..tree_capture.live_assets import append_oak_catalog, append_streamed_oak_catalog
 from ..water_capture.surface import RIVER_MESH
 from .body import _read_smooth_source, load_player_body
 from .bottoms import load_player_bottoms
@@ -89,7 +89,9 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
              road_picker=False, facility_from=None, facility_open_log=None, dialogue=False,
              expression_families=False, npc_expressions=False, model_visibility=False, stream_clothing=False,
              stream_faces=False, stream_terrain=False, stream_world=False, stream_field_props=False,
-             stream_facilities=False, stream_rooms=False):
+             stream_facilities=False, stream_rooms=False, stream_oak=False):
+    if stream_oak and (oak_canopy is not None or not stream_world):
+        raise ValueError('streamed mature oak requires --stream-world-models and uses the original canopy')
     if stream_faces and (mouth_from is not None or eye_from is not None or expression_families):
         raise ValueError('choose --stream-faces or a recorded expression profile')
     if stream_clothing and equipment_from:
@@ -242,17 +244,21 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     minimap_metadata = {}
     foreground_metadata = {}
     foreground_recipes = {}
+    oak_recipes = {}
     room_metadata = {}
     field_metadata = {}
     road_metadata = {}
     if river:
         extras['river_mesh'] = len(scene.meshes)
         scene = replace(scene, meshes=(*scene.meshes, RIVER_MESH))
-    if oak_canopy is not None:
-        scene, oak = append_oak_catalog(scene, romfs, oak_canopy, untiler, graded=oak_color)
+    if oak_canopy is not None or stream_oak:
+        if stream_oak:
+            scene, oak, oak_recipes = append_streamed_oak_catalog(scene, romfs)
+        else:
+            scene, oak = append_oak_catalog(scene, romfs, oak_canopy, untiler, graded=oak_color)
         extras['oak_mesh'] = oak['first_mesh']
         extras['oak_mesh_count'] = oak['mesh_count']
-        if oak_color:
+        if oak_color or stream_oak:
             extras['oak_color'] = 1
     if grass or grass_shapes or field_grass:
         ground = base_ground_slot(catalog)
@@ -296,7 +302,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         house_metadata = dict(house=house, house_fingerprint=outside_fingerprint(house_from))
     if foreground:
         scene, objects = foreground_assets.append_foreground_catalog(scene, romfs, untiler,
-                                                                     keep_mature_oak=oak_canopy is not None,
+                                                                     keep_mature_oak=oak_canopy is not None or stream_oak,
                                                                      stream=stream_world)
         foreground_recipes = objects.pop('recipes', {})
         (output / 'live_foreground_catalog.h').write_text(foreground_assets.cpp_catalog(objects), encoding='ascii')
@@ -386,9 +392,10 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         scene = replace(scene, meshes=tuple(slots))
     if stream_world:
         recipes = world_recipes(scene, room_metadata.get('room'), field_metadata.get('field_models'), facilities.values())
+        recipes.update(oak_recipes)
         recipes.update(foreground_recipes)
         if not recipes:
-            raise ValueError('streamed world models require foreground, room, field or facility metadata')
+            raise ValueError('streamed world models require oak, foreground, room, field or facility metadata')
         world_manifest = write_world_recipes(recipes, output)
     write_snapshot(snapshot, scene)
     digest = sha256(snapshot.read_bytes()).hexdigest()
@@ -412,6 +419,8 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if stream_world:
         report['stream_world'] = True
         report['world_manifest_sha256'] = sha256(world_manifest).hexdigest()
+    if stream_oak:
+        report['stream_oak'] = True
     if stream_field_props:
         report['stream_field_props'] = True
     if stream_facilities:
@@ -459,7 +468,9 @@ def main():
     parser.add_argument('--river', action='store_true')
     parser.add_argument('--river-bed', action='store_true', help='Include authored opaque riverbank and bed geometry')
     parser.add_argument('--terrain-albedo', action='store_true', help='Add the authored cliff and riverbank base albedo')
-    parser.add_argument('--oak-canopy', type=Path)
+    oak = parser.add_mutually_exclusive_group()
+    oak.add_argument('--oak-canopy', type=Path)
+    oak.add_argument('--stream-oak', action='store_true', help='Load mature oak meshes and seasonal maps from ROMFS')
     parser.add_argument('--oak-color', action='store_true', help='Use the authored per-tree bark and foliage gradient')
     parser.add_argument('--grass', action='store_true')
     parser.add_argument('--grass-shapes', action='store_true', help='Apply the atlas to the additional witnessed terrain meshes')
@@ -487,7 +498,7 @@ def main():
     output = args.output.resolve()
     if not output.is_relative_to(ROOT / 'private'):
         parser.error('live player assets require a private output directory')
-    if args.oak_color and args.oak_canopy is None:
+    if args.oak_color and args.oak_canopy is None and not args.stream_oak:
         parser.error('Provide the oak canopy archive used by the local reference')
     try:
         generate(args.capture, args.romfs, args.untiler, output, frame=args.frame,
@@ -509,7 +520,7 @@ def main():
                  model_visibility=args.model_visibility, stream_clothing=args.stream_clothing, stream_faces=args.stream_faces,
                  stream_terrain=args.stream_terrain, stream_world=args.stream_world_models,
                  stream_field_props=args.stream_field_props, stream_facilities=args.stream_facilities,
-                 stream_rooms=args.stream_rooms)
+                 stream_rooms=args.stream_rooms, stream_oak=args.stream_oak)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 

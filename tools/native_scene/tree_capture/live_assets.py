@@ -6,8 +6,10 @@ from struct import unpack_from
 from tools.maxwell.bntx import find_textures, parse_bntx
 
 from ..bfres_geometry import GeometryError, _Bfres, _resource_member
+from ..model_capture.asset_recipe import PLACEHOLDER_TEXTURE, section_geometry
 from ..snapshot import FoliageTextures, Mesh, Texture
 from .canopy import _assignments, _dictionary_names, _untile_base, load_canopy_preview, read_canopy
+from .foreground_assets import SUFFIX, foreground_material, sections
 from .selection import read_trunk, tree_labels
 
 
@@ -130,3 +132,51 @@ def append_oak_catalog(scene, game_root: Path, canopy_archive: Path, untiler: Pa
     meshes = tuple(map(offset, meshes))
     scene = replace(scene, meshes=(*scene.meshes, *meshes), textures=(*scene.textures, *textures))
     return scene, dict(report, first_mesh=first_mesh, mesh_count=len(meshes))
+
+
+def append_streamed_oak_catalog(scene, game_root: Path):
+    """Reserve the original tree's material sections for on-demand ROMFS loading."""
+    archive, name = 'PltTreeOak', 'PltTreeOak4'
+    if tree_labels(game_root).get(60000) != name:
+        raise ValueError('mature-oak foreground item lacks the expected authored identity')
+    asset = _Bfres(_resource_member(game_root / 'Model' / (archive + SUFFIX), 'output.bfres'))
+    model = asset.model(name)
+    bntx = asset.data.find(b'BNTX\0\0\0\0')
+    if bntx < 0:
+        raise GeometryError('expected an embedded oak texture table')
+    maps = {entry.name: entry for entry in parse_bntx(asset.data, bntx)}
+
+    materials = ('mPltTreeOakTrunk', 'mTreeOakLeaf', 'mTreeOakLeafBack')
+    chosen = {}
+    for section, shape, material, assign in sections(asset, name):
+        if section.material not in materials:
+            continue
+        if section.material in chosen:
+            raise GeometryError('duplicate authored mature oak material section')
+        textures = foreground_material(asset, model, section, shape, material, assign, maps)
+        if textures is None:
+            raise GeometryError(f'unsupported mature oak material {section.material}')
+        color, opacity, gradient, cutoff, channel = textures
+        masked = section.material != materials[0]
+        if gradient is None or bool(opacity) != masked or channel is not None:
+            raise GeometryError(f'unexpected mature oak texture roles for {section.material}')
+        chosen[section.material] = section.name, shape, color, opacity, gradient, cutoff
+    if chosen.keys() != set(materials):
+        raise GeometryError('expected trunk and both original canopy sections')
+
+    first_mesh, gray_slot = len(scene.meshes), len(scene.textures)
+    grade_slot = gray_slot + 1
+    # The frame still carries per-tree foliage rows before the original textures are loaded.
+    placeholders = PLACEHOLDER_TEXTURE, replace(PLACEHOLDER_TEXTURE, srgb=True, clamp=True, repeat_v=True)
+    meshes, recipes = [], {}
+    for offset, material in enumerate(materials):
+        shape_name, shape, color, opacity, gradient, cutoff = chosen[material]
+        positions, indices, uv, _ = section_geometry(asset, name, shape_name, shape, True, True)
+        foliage = FoliageTextures(gray_slot, grade_slot, gray_slot if opacity else None)
+        meshes.append(Mesh(positions, indices, uv, alpha_cutoff=cutoff, foliage=foliage))
+        recipes[first_mesh + offset] = dict(
+            archive=archive, model=name, shape=shape_name, foreground=True, joints=0, blend=False,
+            color=(archive, color), opacity=(archive, opacity) if opacity else None,
+            gradient=(archive, gradient), cutoff=cutoff)
+    scene = replace(scene, meshes=(*scene.meshes, *meshes), textures=(*scene.textures, *placeholders))
+    return scene, dict(first_mesh=first_mesh, mesh_count=len(meshes)), recipes

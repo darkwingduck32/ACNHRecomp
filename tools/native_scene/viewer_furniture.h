@@ -443,6 +443,31 @@ private:
             std::cout << "live ground design decoded in C++\n" << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::field || asset.kind == Kind::localized_sign) {
+            const auto model = Asset::name(asset.model);
+            const auto archive = open_archive(Asset::name(asset.archive));
+            const auto body = Asset::name(asset.body);
+            const bool sign = asset.kind == Kind::localized_sign;
+            auto decoded = sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
+                archive.field_model(model, asset.bone_count, {body, asset.body_digest},
+                                    {Asset::name(asset.fabric), asset.fabric_digest});
+            if (!decoded) throw std::runtime_error("no supported authored field sections");
+            if (asset.bone_count > 1)
+                request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+            std::ostringstream trace;
+            const auto& [selected_body, selected_fabric] = decoded->variants;
+            if (sign) {
+                trace << "live localized sign decoded " << model << " shape=" << asset.item_id
+                      << " archive=" << selected_body;
+            } else {
+                trace << "live asset decoded " << model << " body=" << (selected_body.empty() ? "-" : selected_body)
+                      << " fabric=" << (selected_fabric.empty() ? "-" : selected_fabric)
+                      << " meshes=" << decoded->scene.meshes.size();
+            }
+            trace << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded->scene);
+        }
         if (asset.kind == asset_channel::Kind::villager || asset.kind == asset_channel::Kind::villager_outfit ||
             asset.kind == asset_channel::Kind::npc_attachment) {
             try {
@@ -642,9 +667,7 @@ private:
             if (outfit) command += L" --villager-outfit " + std::to_wstring(asset.item_id);
             path(L"--outfit-sources", cleanup.sources);
         }
-        if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::localized_sign) command += L" --localized-sign " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
                    L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
                    L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
@@ -656,8 +679,7 @@ private:
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
         if (equipment || island_flag || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
-            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::field ||
-              asset.kind == asset_channel::Kind::room_surface || asset.kind == asset_channel::Kind::localized_sign) &&
+            ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::room_surface) &&
              asset.bone_count > 1))
             request.pose = read_asset_pose(cache_ / (digest + ".pose"), scene, asset.bone_count);
         return scene;

@@ -472,6 +472,18 @@ struct ModelSection {
 };
 
 enum class BlendFaces { none, front, back, both };
+enum class SectionUse { standard, field, facility };
+
+bool localized_albedo(std::string_view name) {
+    constexpr std::string_view slots[]{"mSignBoard_Alb", "mWallSign_Alb", "mSign_Alb", "mBlackfridayDeco2_Alb"};
+    return std::ranges::find(slots, name) != std::end(slots);
+}
+
+bool field_resource(std::string_view name) {
+    constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "EvtobjBbs", "EvtobjLamp",
+                                          "EvtobjHarvest", "Idr"};
+    return std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
+}
 
 void reverse_blend_faces(std::vector<uint32_t>& indices, bool both) {
     if (!both) {
@@ -771,6 +783,38 @@ public:
         return section(model, shapes + uint64_t{ordinal} * 96, animated);
     }
 
+    std::vector<ModelSection> field_sections(uint64_t model, bool animated, bool facility,
+                                             std::optional<uint32_t> ordinal, std::string_view albedo) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::vector<ModelSection> result;
+        const auto use = facility ? SectionUse::facility : SectionUse::field;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (ordinal && i != *ordinal) continue;
+            if (auto part = section(model, shapes + i * 96, animated, use, albedo); part && !part->name.empty())
+                result.push_back(*part);
+        }
+        return result;
+    }
+
+    std::string_view sign_albedo(uint64_t model, uint32_t ordinal) const {
+        if (ordinal >= file_.u16(model + 106)) return {};
+        const auto shape = file_.u64(model + 40) + uint64_t{ordinal} * 96;
+        file_.bytes(shape, 96);
+        if (!file_.is(shape, "FSHP")) return {};
+        const auto material = material_record(model, shape);
+        if (!material) return {};
+        const auto refs = surface_textures({shape, *material, {}});
+        std::string_view selected;
+        for (const auto ref : refs) {
+            if (!localized_albedo(ref)) continue;
+            if (!selected.empty()) return {};
+            selected = ref;
+        }
+        return selected;
+    }
+
     void attach_skin(Mesh& mesh, uint64_t shape, uint64_t skeleton, std::vector<GameSkinBinding>& bindings,
                      size_t& authored_bindings) const {
         const auto active = file_.u8(shape + 90);
@@ -899,7 +943,8 @@ private:
 
     // A missing result requires the general decoder. An empty section is
     // filtered by both the native and the reference paths.
-    std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated) const {
+    std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated,
+                                        SectionUse use = SectionUse::standard, std::string_view albedo = {}) const {
         if (!file_.is(shape, "FSHP")) return std::nullopt;
         if ((!animated && (file_.u16(shape + 84) || file_.u8(shape + 90))) || !file_.u8(shape + 91))
             return ModelSection{};
@@ -911,6 +956,12 @@ private:
         const auto material = *entry;
         const auto material_name = file_.name(file_.u64(material + 8));
         if (material_name == "mShadow" || material_name == "mOutside" || material_name == "mDummyCeling")
+            return ModelSection{};
+        if (use != SectionUse::standard && (material_name == "mDummy" || material_name == "mCapVis" ||
+                                            material_name == "mWinterSnow"))
+            return ModelSection{};
+        if (use == SectionUse::facility && (material_name == "mAirportMap" || material_name == "mOfficeMap" ||
+                                             material_name == "mTailorMap" || material_name == "mWallMap"))
             return ModelSection{};
         const auto assignment = file_.u64(material + 32);
         file_.bytes(assignment, 64);
@@ -928,7 +979,7 @@ private:
         for (uint64_t i = 0; i < texture_count; ++i) {
             const auto ref = file_.name(file_.u64(textures + i * 8));
             if (opacity.empty() && ref.ends_with("_OP")) opacity = ref;
-            if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry"))) color = ref;
+            if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry") || ref == albedo)) color = ref;
         }
         std::optional<std::array<float, 3>> tint;
         if (color.empty()) {
@@ -945,7 +996,7 @@ private:
             if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
         } else if (front_only) {
             cutoff = 0.0f;
-        } else if (!opacity.empty() && !blend) {
+        } else if (use == SectionUse::standard && !opacity.empty() && !blend) {
             cutoff = 0.5f;
         }
         return ModelSection{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
@@ -2064,6 +2115,144 @@ std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view mod
                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
     return assemble_model(model, bones, {ModelUse::furniture, 0, body, fabric});
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,
+                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
+    if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model)) return std::nullopt;
+    return assemble_field(model, bones, body, fabric, nullptr);
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
+                                                               GameMaterialVariant locale) const {
+    if (archive_->name != model || !model.starts_with("Strc") || !locale.fingerprint || shape > 255)
+        return std::nullopt;
+    const ModelFile file(model_member(archive_->members));
+    const auto albedo = file.sign_albedo(file.model_record(model), shape);
+    if (albedo.empty()) return std::nullopt;
+
+    const std::string prefix = std::string(model) + '_';
+    const auto valid_locale = [&](std::string_view name) {
+        if (!name.starts_with(prefix) || name.size() != prefix.size() + 4) return false;
+        const auto code = name.substr(prefix.size());
+        const auto upper = [](char ch) { return ch >= 'A' && ch <= 'Z'; };
+        const auto lower = [](char ch) { return ch >= 'a' && ch <= 'z'; };
+        return upper(code[0]) && upper(code[1]) && lower(code[2]) && lower(code[3]);
+    };
+    std::vector<std::string> candidates;
+    if (!locale.archive.empty()) {
+        if (!valid_locale(locale.archive)) return std::nullopt;
+        candidates.emplace_back(locale.archive);
+    } else {
+        constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+        for (const auto& entry : std::filesystem::directory_iterator(archive_->romfs / "Model")) {
+            const auto filename = entry.path().filename().string();
+            if (!filename.ends_with(suffix)) continue;
+            const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+            if (valid_locale(name)) candidates.emplace_back(name);
+        }
+        std::ranges::sort(candidates);
+    }
+    for (const auto& name : candidates) {
+        if (!std::filesystem::is_regular_file(archive_->romfs / "Model" / (name + ".Nin_NX_NVN.zs"))) continue;
+        const GameAssetArchive resource(archive_->romfs, name);
+        if (!resource.matches_texture(albedo, locale.fingerprint)) continue;
+        const FieldSign sign{shape, albedo, resource};
+        auto result = assemble_field(model, bones, {}, {}, &sign);
+        if (result) result->variants[0] = name;
+        return result;
+    }
+    return std::nullopt;
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_view model, uint32_t bones,
+                                                                GameMaterialVariant body, GameMaterialVariant fabric,
+                                                                const FieldSign* sign) const {
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    const auto skeleton = file.skeleton(record, bones, false);
+    if (!skeleton) return std::nullopt;
+    const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
+        sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{});
+    const auto body_archive = select_variant(body, "ReBody", false);
+    const auto fabric_archive = select_variant(fabric, "ReFabric", false);
+    const bool indoor = archive_->name.starts_with("Idr");
+
+    std::map<std::string, std::optional<GameAssetArchive>> supplemental;
+    const auto external = [&](const std::string& name, std::string_view texture, bool mask) -> std::optional<Texture> {
+        const auto [entry, inserted] = supplemental.try_emplace(name);
+        if (inserted && std::filesystem::is_regular_file(archive_->romfs / "Model" / (name + ".Nin_NX_NVN.zs")))
+            entry->second.emplace(archive_->romfs, name);
+        return entry->second ? entry->second->texture(texture, mask) : std::nullopt;
+    };
+    const auto resolve = [&](std::string_view name, bool mask) -> std::optional<Texture> {
+        if (body_archive && name.starts_with("mReBody_")) return body_archive->texture(name, mask);
+        if (fabric_archive && name.starts_with("mReFabric_")) return fabric_archive->texture(name, mask);
+        if (sign && name == sign->albedo) return sign->resource.texture(name, mask);
+        if (auto found = texture(name, mask)) return found;
+        if (auto found = external(archive_->name + "_Tex_" + std::string(name), name, mask)) return found;
+        if (!archive_->name.starts_with("Strc") || !localized_albedo(name)) {
+            if (auto found = external(archive_->name + "_USen", name, mask)) return found;
+        }
+        if (indoor) {
+            if (auto found = external("IdrShareTexture", name, mask)) return found;
+        } else {
+            if (auto found = external("BridgeShareTexture", name, mask)) return found;
+            if (auto found = external("StrcShareTexture", name, mask)) return found;
+        }
+        return sign ? external("RoomTexShareTexture", name, mask) : std::nullopt;
+    };
+
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
+    DecodedGameModel result{};
+    size_t authored_bindings = 0;
+    bool used_body = false, used_fabric = false;
+    for (const auto& section : sections) {
+        if (sign && section.color != sign->albedo) continue;
+        if (section.alpha_blend && section.opacity.empty() && !sign) continue;
+        try {
+            const auto key = std::tuple{section.color, section.opacity, section.tint};
+            auto material = materials.find(key);
+            std::optional<Texture> pixels;
+            if (material == materials.end()) {
+                if (!section.color.empty()) pixels = resolve(section.color, false);
+                if (!pixels && !section.tint) continue;
+                if (!section.opacity.empty()) {
+                    const auto opacity = resolve(section.opacity, true);
+                    if (!opacity) continue;
+                    pixels = section.tint ? tint_opacity(*opacity, *section.tint) : apply_opacity(std::move(*pixels), *opacity);
+                }
+            }
+            auto mesh = file.geometry(section.shape, true);
+            auto bindings = result.bindings;
+            auto source_count = authored_bindings;
+            file.attach_skin(mesh, section.shape, *skeleton, bindings, source_count);
+            if (material == materials.end()) {
+                material = materials.emplace(key, static_cast<uint32_t>(result.scene.textures.size())).first;
+                result.scene.textures.push_back(std::move(*pixels));
+            }
+            mesh.texture = material->second;
+            mesh.alpha_cutoff = section.alpha_cutoff;
+            mesh.alpha_blend = section.alpha_blend;
+            mesh.front_faces_only = section.front_faces_only;
+            if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+            result.scene.meshes.push_back(std::move(mesh));
+            result.bindings = std::move(bindings);
+            authored_bindings = source_count;
+            used_body |= section.color.starts_with("mReBody_") || section.opacity.starts_with("mReBody_");
+            used_fabric |= section.color.starts_with("mReFabric_") || section.opacity.starts_with("mReFabric_");
+        } catch (const std::invalid_argument&) {
+            // Skip unavailable sections without changing the other parts or their bindings.
+        }
+    }
+    if (result.scene.meshes.empty() || (body_archive && !used_body) || (fabric_archive && !used_fabric))
+        return std::nullopt;
+    for (auto& mesh : result.scene.meshes)
+        if (!mesh.skin.empty()) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+    if (!result.bindings.empty()) result.attachment = -1;
+    if (body_archive) result.variants[0] = body_archive->archive_->name;
+    if (fabric_archive) result.variants[1] = fabric_archive->archive_->name;
+    return result;
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,

@@ -105,6 +105,10 @@ public:
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                               GameMaterialVariant fabric) const;
+    std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
+                                                GameMaterialVariant fabric) const;
+    std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
+                                                  GameMaterialVariant locale) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
                                              uint64_t body, uint64_t fabric) const;
     std::optional<DecodedGameModel> wearable(std::string_view model, uint32_t bones,
@@ -128,6 +132,14 @@ private:
         GameMaterialVariant body{}, fabric{};
         std::string_view hair_color{};
     };
+    struct FieldSign {
+        uint32_t shape;
+        std::string_view albedo;
+        const GameAssetArchive& resource;
+    };
+    std::optional<DecodedGameModel> assemble_field(std::string_view model, uint32_t bones,
+                                                   GameMaterialVariant body, GameMaterialVariant fabric,
+                                                   const FieldSign* sign) const;
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
                                                   const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,

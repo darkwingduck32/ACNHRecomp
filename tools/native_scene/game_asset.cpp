@@ -5476,6 +5476,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         return file.fish_water_mask(record, *skeleton);
     }
     const bool construction = construction_model(model);
+    const bool use_material_wave_setting = construction || hall_decoration_assembly(model) || bulletin_bird_model(model) ||
+                                           wild_insect_model(model) || seasonal_collectible_model(model);
     const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
         sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask,
         construction && shape_mask);
@@ -5574,8 +5576,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // The countdown display and pinned notes sit close to their backing geometry.
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
-                ((construction || hall_decoration_assembly(model) || bulletin_bird_model(model) || wild_insect_model(model)) &&
-                 file.drum_without_wave(record, section.shape));
+                (use_material_wave_setting && file.drum_without_wave(record, section.shape));
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

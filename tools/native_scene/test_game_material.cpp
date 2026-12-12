@@ -1,3 +1,4 @@
+#include "field_model_names.h"
 #include "game_asset.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -600,6 +601,44 @@ void check_wild_insects(const std::filesystem::path& romfs) {
             if (!covered || (insect.has_cutouts && !cutout))
                 throw std::runtime_error(std::string("Wild insect lost its opacity map for ") + insect.model);
         }
+    }
+}
+
+void check_seasonal_collectibles(const std::filesystem::path& romfs) {
+    struct Collectible { std::string_view model, shape; bool has_cutouts; };
+    constexpr Collectible collectibles[]{
+        {"InsectAutumnLeaf", "pPlane1__mAutumnLeaf", true},
+        {"InsectFeatherRainbow", "InsectFeatherRainbow__mFeatherRainbow", false},
+        {"InsectSakurapetal", "pPlane1__mSakurapetal", true},
+        {"InsectSnowCrystal", "body2__mSnowCrystal", false},
+        {"InsectSnowCrystalLarge", "body2_1__mSnowCrystal", false},
+    };
+    constexpr native_scene::BoneMatrix identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    for (const auto& [name, shape, has_cutouts] : collectibles) {
+        const native_scene::GameAssetArchive archive(romfs, name);
+        const auto decoded = archive.field_model(name, 2, {}, {}, 1);
+        if (!native_scene::field_model_visibility(name) || !decoded || decoded->bindings.empty() ||
+            decoded->scene.meshes.size() != 1)
+            throw std::runtime_error("Missing live seasonal collectible " + std::string(name));
+        const auto original = archive.mesh(name, shape, true);
+        const auto& mesh = decoded->scene.meshes.front();
+        if (mesh.positions != original.positions || mesh.indices != original.indices || !mesh.texture ||
+            mesh.skin.size() != mesh.positions.size() || mesh.alpha_cutoff != 0.5f || mesh.alpha_blend ||
+            mesh.front_faces_only || !mesh.rigid_wave)
+            throw std::runtime_error("Seasonal collectible lost its original pose or cutout " + std::string(name));
+        for (const auto& vertex : mesh.skin) {
+            const auto& binding = decoded->bindings.at(vertex.joints.front());
+            if (vertex.weights.front() != 255 || binding.bone != 1 || binding.inverse != identity)
+                throw std::runtime_error("Seasonal collectible lost its animated bone " + std::string(name));
+        }
+        const auto& pixels = decoded->scene.textures.at(*mesh.texture).rgba;
+        bool visible = false, cutout = false;
+        for (size_t i = 3; i < pixels.size(); i += 4) {
+            visible |= pixels[i] >= 128;
+            cutout |= pixels[i] < 128;
+        }
+        if (!visible || cutout != has_cutouts)
+            throw std::runtime_error("Seasonal collectible lost its authored opacity " + std::string(name));
     }
 }
 
@@ -1476,6 +1515,7 @@ int main(int argc, char** argv) {
             check_bulletin_board_surfaces(argv[1]);
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
+            check_seasonal_collectibles(argv[1]);
             check_diving_creatures(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);

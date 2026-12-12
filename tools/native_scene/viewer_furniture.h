@@ -367,22 +367,22 @@ private:
         return std::move(decoded->scene);
     }
 
-    GameAssetArchive open_actor_archive(std::string_view name) {
-        const auto cached = std::ranges::find_if(actor_archives_, [&](const auto& entry) { return entry.first == name; });
-        if (cached != actor_archives_.end()) {
-            actor_archives_.splice(actor_archives_.begin(), actor_archives_, cached);
+    GameAssetArchive open_archive(std::string_view name) {
+        const auto cached = std::ranges::find_if(archives_, [&](const auto& entry) { return entry.first == name; });
+        if (cached != archives_.end()) {
+            archives_.splice(archives_.begin(), archives_, cached);
             return cached->second;
         }
         GameAssetArchive archive(romfs_, name);
         constexpr size_t archive_budget = 64ull << 20;
         const auto bytes = archive.storage_bytes();
         if (bytes <= archive_budget) {
-            while (actor_archive_bytes_ > archive_budget - bytes) {
-                actor_archive_bytes_ -= actor_archives_.back().second.storage_bytes();
-                actor_archives_.pop_back();
+            while (archive_bytes_ > archive_budget - bytes) {
+                archive_bytes_ -= archives_.back().second.storage_bytes();
+                archives_.pop_back();
             }
-            actor_archives_.emplace_front(std::string(name), archive);
-            actor_archive_bytes_ += bytes;
+            archives_.emplace_front(std::string(name), archive);
+            archive_bytes_ += bytes;
         }
         return archive;
     }
@@ -398,7 +398,7 @@ private:
             std::lock_guard lock(mutex_);
             opened = outfit_archives_;
         }
-        const auto archive = open_actor_archive(Asset::name(asset.archive));
+        const auto archive = open_archive(Asset::name(asset.archive));
         auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
                                               asset.fabric_digest, opened});
         if (!decoded) return std::nullopt;
@@ -416,7 +416,33 @@ private:
     Scene fetch(Result& request, std::stop_token stop) {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
+        using asset_channel::Kind;
         const auto& asset = request.asset;
+        if (asset.kind == Kind::house) {
+            const auto model = Asset::name(asset.model);
+            auto scene = open_archive(Asset::name(asset.archive)).house_exterior(model, asset.bone_count, asset.item_id);
+            std::ostringstream trace;
+            trace << "live house decoded " << model << " attachment=" << asset.item_id << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::road) {
+            if (!roads_) roads_.emplace(romfs_);
+            const auto road = roads_->model(asset.item_id);
+            const auto field = open_archive("FldUnit");
+            auto scene = open_archive("FldUnitRoad" + std::string(road.family)).road_surface(road, field);
+            std::ostringstream trace;
+            trace << "live road decoded " << road.name << " key=0x" << std::hex << asset.item_id << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::ground_design) {
+            const auto pattern = design_channel::read(channel_, asset.body_digest);
+            if (!pattern) throw std::runtime_error("missing live ground design pixels");
+            auto scene = open_archive(Asset::name(asset.archive)).ground_design(*pattern);
+            std::cout << "live ground design decoded in C++\n" << std::flush;
+            return scene;
+        }
         if (asset.kind == asset_channel::Kind::villager || asset.kind == asset_channel::Kind::villager_outfit ||
             asset.kind == asset_channel::Kind::npc_attachment) {
             try {
@@ -576,14 +602,13 @@ private:
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
         const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
         const bool easel = asset.kind == asset_channel::Kind::design_easel;
-        const bool ground_design = asset.kind == asset_channel::Kind::ground_design;
         const bool face_paint = asset.kind == asset_channel::Kind::face_paint;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         const bool display = asset.kind == asset_channel::Kind::clothing_display;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt || island_flag || easel || ground_design || face_paint) {
+        if (custom_shirt || island_flag || easel || face_paint) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -593,7 +618,6 @@ private:
             path(L"--design", cleanup.sources);
         }
         if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
-        if (ground_design) command += L" --ground-design";
         if (face_paint) command += L" --face-paint";
         if (asset.kind == asset_channel::Kind::reaction_particle)
             command += L" --reaction-particle " + std::to_wstring(asset.item_id);
@@ -618,12 +642,9 @@ private:
             if (outfit) command += L" --villager-outfit " + std::to_wstring(asset.item_id);
             path(L"--outfit-sources", cleanup.sources);
         }
-        if (asset.kind == asset_channel::Kind::road) command += L" --road " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::field) command += L" --field";
         if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::localized_sign) command += L" --localized-sign " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::house)
-            command += L" --house " + std::to_wstring(asset.item_id);
         command += L" " + text(asset.archive) + L" " + text(asset.model) + L" " + text(asset.body) +
                    L" " + text(asset.fabric) + L" " + std::to_wstring(asset.bone_count) +
                    L" " + std::to_wstring(asset.body_digest) + L" " + std::to_wstring(asset.fabric_digest);
@@ -696,8 +717,9 @@ private:
     std::filesystem::path romfs_, cache_, python_, untiler_;
     std::optional<GameAssetArchive> player_body_;
     std::optional<GameItemResources> item_resources_;
-    std::list<std::pair<std::string, GameAssetArchive>> actor_archives_;
-    size_t actor_archive_bytes_{};
+    std::optional<GameRoadResources> roads_;
+    std::list<std::pair<std::string, GameAssetArchive>> archives_;
+    size_t archive_bytes_{};
     std::optional<catalog_digest::Digest> reaction_archive_digest_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

@@ -97,10 +97,11 @@ public:
     }
 
     uint32_t count() const { return count_; }
+    uint64_t row_offset(uint32_t ordinal) const { return start_ + uint64_t{ordinal} * stride_; }
 
     BinaryView row(uint32_t ordinal) const {
         if (ordinal >= count_) throw std::invalid_argument("BCSV row exceeds the authored table");
-        return BinaryView(file_.bytes(start_ + uint64_t{ordinal} * stride_, stride_));
+        return BinaryView(file_.bytes(row_offset(ordinal), stride_));
     }
 
     uint32_t column(uint32_t key, uint32_t size) const {
@@ -362,6 +363,31 @@ Texture decode_color(const TextureRecord& texture, bool mask) {
     return result;
 }
 
+Texture apply_road_gradient(Texture mix, const Texture& gradient) {
+    // The base road material uses the first row of the authored color ramp.
+    std::array<std::array<uint8_t, 4>, 256> ramp{};
+    for (size_t i = 0; i < ramp.size(); ++i) {
+        const auto x = std::clamp((i + 0.5) * gradient.width / ramp.size() - 0.5, 0.0,
+                                  static_cast<double>(gradient.width - 1));
+        const auto left = static_cast<size_t>(x), right = std::min(left + 1, size_t{gradient.width - 1});
+        for (size_t channel = 0; channel < 4; ++channel)
+            ramp[i][channel] = static_cast<uint8_t>(std::lround(std::lerp(
+                static_cast<double>(gradient.rgba[left * 4 + channel]),
+                static_cast<double>(gradient.rgba[right * 4 + channel]), x - left)));
+    }
+    for (size_t i = 0; i < mix.rgba.size(); i += 4)
+        std::ranges::copy(ramp[mix.rgba[i]], mix.rgba.begin() + i);
+    return mix;
+}
+
+Scene textured_surface(Mesh mesh, Texture texture) {
+    Scene result{};
+    mesh.texture = 0;
+    result.meshes.push_back(std::move(mesh));
+    result.textures.push_back(std::move(texture));
+    return result;
+}
+
 // BFRES stores GPU attributes directly and uses big-endian attribute format
 // identifiers even on Switch little-endian resources.
 enum class VertexFormat : uint16_t {
@@ -523,6 +549,102 @@ public:
 
     uint64_t model_record(std::string_view name) const {
         return named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
+    }
+
+    struct SurfaceSection {
+        uint64_t shape, material;
+        std::string_view material_name;
+    };
+
+    SurfaceSection material_surface(uint64_t model, std::span<const std::string_view> names,
+                                    bool only_shape = false) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::optional<SurfaceSection> result;
+        if (only_shape && count != 1) throw std::invalid_argument("expected one authored surface shape");
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto shape = shapes + i * 96;
+            const auto material = material_record(model, shape);
+            if (!file_.is(shape, "FSHP") || !material) throw std::invalid_argument("invalid authored surface shape");
+            const auto name = file_.name(file_.u64(*material + 8));
+            if (std::ranges::find(names, name) == names.end()) continue;
+            if (result || file_.u8(shape + 91) != 1)
+                throw std::invalid_argument("expected one authored mesh for the surface");
+            result = SurfaceSection{shape, *material, name};
+        }
+        if (!result) throw std::invalid_argument("missing authored surface material");
+        return *result;
+    }
+
+    std::vector<std::string_view> surface_textures(const SurfaceSection& surface) const {
+        const auto count = file_.u8(surface.material + 157);
+        const auto textures = file_.u64(surface.material + 48);
+        file_.bytes(textures, uint64_t{count} * 8);
+        std::vector<std::string_view> result;
+        result.reserve(count);
+        for (uint64_t i = 0; i < count; ++i)
+            result.push_back(file_.name(file_.u64(textures + i * 8)));
+        return result;
+    }
+
+    Mesh rigid_house_shell(uint64_t model, const SurfaceSection& surface) const {
+        const auto source = file_.u64(model + 24);
+        file_.bytes(source, 64);
+        const auto root_skeleton = skeleton(model, file_.u16(source + 56));
+        if (!root_skeleton || file_.name(file_.u64(file_.u64(source + 16))) != "Root" ||
+            file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90))
+            throw std::invalid_argument("expected a rigid house surface on the identity root");
+        return geometry(surface.shape, true);
+    }
+
+    Mesh house_door_attachment(uint64_t model, const SurfaceSection& surface, uint32_t bones,
+                               uint32_t attachment) const {
+        const auto source = file_.u64(model + 24);
+        file_.bytes(source, 64);
+        if (!file_.is(source, "FSKL") || file_.u16(source + 56) != bones || file_.u16(source + 58) ||
+            file_.u16(source + 60) != bones - 1 || file_.u8(surface.shape + 90) != 1)
+            throw std::invalid_argument("expected a rigid door skeleton");
+        constexpr std::array<std::string_view, 3> names{"Root", "Door", "Knob"};
+        constexpr std::array<uint16_t, 3> parents{0xffff, 0, 1};
+        const auto start = file_.u64(source + 16);
+        file_.bytes(start, uint64_t{bones} * 96);
+        const auto bindings = matrix_bindings(source, bones);
+        for (uint32_t i = 0; i < bones; ++i) {
+            const auto bone = start + uint64_t{i} * 96;
+            if (file_.name(file_.u64(bone)) != names[i] || file_.u16(bone + 42) != parents[i] ||
+                (i > 0 && bindings[i - 1].bone != i))
+                throw std::invalid_argument("unexpected door bone remap");
+        }
+        const auto shape = geometry(surface.shape, true);
+        const auto influences = vertex_influences(file_.u64(surface.shape + 16), 1, bindings.size());
+        if (influences.size() != shape.positions.size() || shape.texcoords.size() != shape.positions.size())
+            throw std::invalid_argument("door vertex streams have different lengths");
+        // Live instances already carry each attachment's world transform.
+        Mesh selected;
+        std::vector<uint32_t> remap(shape.positions.size(), UINT32_MAX);
+        std::array<bool, 3> seen{};
+        for (size_t i = 0; i < shape.indices.size(); i += 3) {
+            const auto triangle = std::span(shape.indices).subspan(i, 3);
+            const auto bone = bindings[influences[triangle.front()].joints[0]].bone;
+            if (!std::ranges::all_of(triangle, [&](auto vertex) {
+                    return bindings[influences[vertex].joints[0]].bone == bone;
+                }))
+                throw std::invalid_argument("door triangle spans multiple rigid attachments");
+            seen[bone] = true;
+            if (bone != attachment) continue;
+            for (const auto vertex : triangle) {
+                if (remap[vertex] == UINT32_MAX) {
+                    remap[vertex] = static_cast<uint32_t>(selected.positions.size());
+                    selected.positions.push_back(shape.positions[vertex]);
+                    selected.texcoords.push_back(shape.texcoords[vertex]);
+                }
+                selected.indices.push_back(remap[vertex]);
+            }
+        }
+        if (!std::ranges::all_of(std::span(seen).subspan(1, bones - 1), [](bool present) { return present; }))
+            throw std::invalid_argument("empty rigid door attachment");
+        return selected;
     }
 
     bool tool_assembly(std::string_view resource, std::string_view model, bool masked) const {
@@ -1096,6 +1218,36 @@ std::string_view GameItemResources::name(uint32_t item) const {
     return match->second;
 }
 
+GameRoadResources::GameRoadResources(const std::filesystem::path& romfs) {
+    const auto data = read_asset_file(romfs / "Bcsv/FieldLandMakingUnitModelParam.bcsv", 64ull << 20);
+    const BcsvTable table(data);
+    const auto ids = table.column(0x54706054, 2);  // UniqueID
+    const auto names = table.column(0x39b5a93d, 32);  // Authored model name
+    for (uint32_t i = 0; i < table.count(); ++i) {
+        const auto row = table.row(i);
+        const auto value = row.bytes(names, 32);
+        const auto end = std::ranges::find(value, uint8_t{0});
+        const std::string_view name(reinterpret_cast<const char*>(value.data()), end - value.begin());
+        if (row.u32(0) != table.row_offset(i) || end == value.end() || !archive_name(name) ||
+            !names_.try_emplace(row.u16(ids), name).second)
+            throw std::invalid_argument("invalid authored field model row");
+    }
+}
+
+GameRoadModel GameRoadResources::model(uint32_t key) const {
+    constexpr std::array<std::string_view, 8> families{
+        "Brick", "DarkSoil", "FanPattern", "Sand", "Soil", "Stone", "Tile", "Wood"};
+    const auto match = names_.find(static_cast<uint16_t>(key >> 16));
+    if (match != names_.end() && match->second.starts_with("Road")) {
+        const auto suffix = std::string_view(match->second).substr(4);
+        for (const auto family : families) {
+            if (suffix.starts_with(family))
+                return {match->second + '_' + std::to_string(key & 0xffff), family};
+        }
+    }
+    throw std::invalid_argument("no authored road family for the live selector");
+}
+
 struct GameAssetArchive::Archive {
     Archive(const std::filesystem::path& root, std::string_view archive)
         : romfs(root), name(archive), bytes(load_archive(romfs, archive)), members(archive_members(bytes)) {}
@@ -1134,6 +1286,66 @@ size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); 
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
+}
+
+Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const {
+    if (archive_->name != model || !bones || bones > 3 || attachment >= bones)
+        throw std::invalid_argument("invalid live house archive or attachment");
+    const bool door = model.starts_with("HouseDoor");
+    const bool wall = model.starts_with("HouseWall");
+    if ((!door && !wall && !model.starts_with("HouseRoof")) || (door != (attachment != 0)))
+        throw std::invalid_argument("invalid live house model");
+    constexpr std::array<std::string_view, 2> doors{"mDoorR", "mDoorS"};
+    const std::array<std::string_view, 1> shell{wall ? "mWallA" : "mRoofA"};
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    const auto surface = file.material_surface(record, door ? std::span<const std::string_view>(doors) : shell);
+    const auto albedo = std::string(surface.material_name) + "_Alb";
+    const auto refs = file.surface_textures(surface);
+    if (std::ranges::find(refs, albedo) == refs.end()) throw std::invalid_argument("missing authored house albedo reference");
+    auto color = texture(albedo);
+    if (!color) throw std::invalid_argument("missing authored house albedo texture");
+    auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
+    return textured_surface(std::move(mesh), std::move(*color));
+}
+
+Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetArchive& field) const {
+    if (archive_->name != "FldUnitRoad" + std::string(road.family) || field.archive_->name != "FldUnit")
+        throw std::invalid_argument("invalid live road archives");
+    const auto material = "mRoad" + std::string(road.family);
+    const ModelFile file(model_member(archive_->members));
+    const auto surface = file.material_surface(file.model_record(road.name), std::array<std::string_view, 1>{material});
+    const auto refs = file.surface_textures(surface);
+    const auto require_ref = [&](std::string_view name) {
+        if (std::ranges::find(refs, name) == refs.end()) throw std::invalid_argument("missing authored road material map");
+    };
+    const auto albedo = material + "_Alb";
+    auto color = field.texture(albedo);
+    if (color) {
+        require_ref(albedo);
+    } else {
+        const auto mix = material + "_Mix", gradient = material + "_Grd";
+        require_ref(mix);
+        require_ref(gradient);
+        auto values = field.texture(mix);
+        const auto ramp = field.texture(gradient);
+        if (!values || !ramp || ramp->width > 256) throw std::invalid_argument("missing or invalid authored road gradient");
+        color = apply_road_gradient(std::move(*values), *ramp);
+    }
+    return textured_surface(file.geometry(surface.shape, true), std::move(*color));
+}
+
+Scene GameAssetArchive::ground_design(std::span<const uint8_t> pixels) const {
+    if (archive_->name != "FldUnitRoadMyDesign" || pixels.size() != 32 * 32 * 4)
+        throw std::invalid_argument("invalid live ground design");
+    const ModelFile file(model_member(archive_->members));
+    const auto surface = file.material_surface(file.model_record("RoadMyDesign0A_0"),
+                                               std::array<std::string_view, 1>{"mRoadMyDesign"}, true);
+    if (!std::ranges::equal(file.surface_textures(surface), std::array<std::string_view, 1>{"Dummy_MyDesign"}))
+        throw std::invalid_argument("missing authored ground design slot");
+    auto mesh = file.geometry(surface.shape, true);
+    mesh.alpha_cutoff = 0.5f;
+    return textured_surface(std::move(mesh), Texture{32, 32, {pixels.begin(), pixels.end()}, false, true});
 }
 
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {

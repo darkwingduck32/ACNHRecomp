@@ -36,6 +36,20 @@ private:
     std::unordered_map<uint16_t, std::string> names_;
 };
 
+struct GameRoadModel {
+    std::string name;
+    std::string_view family;
+};
+
+class GameRoadResources {
+public:
+    explicit GameRoadResources(const std::filesystem::path& romfs);
+    GameRoadModel model(uint32_t key) const;
+
+private:
+    std::unordered_map<uint16_t, std::string> names_;
+};
+
 struct ResidentExpression {
     Scene scene;
     std::string texture_archive;
@@ -63,6 +77,9 @@ public:
 
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
+    Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
+    Scene road_surface(const GameRoadModel& road, const GameAssetArchive& field) const;
+    Scene ground_design(std::span<const uint8_t> pixels) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,

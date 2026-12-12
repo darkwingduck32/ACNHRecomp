@@ -20,6 +20,13 @@ struct ObjectMesh {
     std::string_view hanging_fruit{}, planted_flower{};
     float petal_row = -1.f;
 };
+
+struct CropMesh {
+    uint16_t item;
+    uint32_t mesh;
+    std::string_view model;
+    bool graded;
+};
 #include "live_foreground_catalog.h"
 
 struct Frame {
@@ -103,15 +110,18 @@ inline void observe(U owner, U stack) {
     frame.objects = 0;
     frame.instances.clear();
     frame.grades.clear();
+    const auto append_section = [&](uint32_t mesh, const Affine& matrix, float grade) {
+        NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+        std::copy(matrix.begin(), matrix.end(), instance.model);
+        frame.instances.push_back(instance);
+        frame.grades.push_back(grade);
+    };
     const auto emit = [&](const ObjectMesh* mesh, const Affine& matrix, float grade) {
         ++frame.objects;
         const auto item = mesh->item;
         for (; mesh != std::end(foreground_meshes) && mesh->item == item; ++mesh) {
-            NativeSceneLiveInstance instance{mesh->mesh, {1, 1, 1, 1}, {}};
-            std::copy(matrix.begin(), matrix.end(), instance.model);
-            frame.instances.push_back(instance);
             const auto row = mesh->petal_row >= 0.f ? mesh->petal_row : grade;
-            frame.grades.push_back(mesh->graded ? row : NATIVE_SCENE_LIVE_NO_FOLIAGE);
+            append_section(mesh->mesh, matrix, mesh->graded ? row : NATIVE_SCENE_LIVE_NO_FOLIAGE);
         }
     };
     std::bitset<native_foreground::capacity> included;
@@ -140,6 +150,32 @@ inline void observe(U owner, U stack) {
         const auto grade = nx::ld<float>(slot + 0xe4);
         if (native_foreground::rigid(matrix) && grade >= 0.f && grade <= 1.f) emit(mesh, matrix, grade);
     });
+#ifdef NX_LIVE_CROP_CATALOG
+    // The primary foreground pool keeps the crop's evaluated growth and yield model.
+    native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
+        auto mesh = std::lower_bound(std::begin(crop_meshes), std::end(crop_meshes), item.id,
+                                     [](const CropMesh& entry, uint16_t key) { return entry.item < key; });
+        if (mesh == std::end(crop_meshes) || mesh->item != item.id || included.test(item.index)) return;
+        std::array<char, 32> name{};
+        native_capture::copy(name.data(), item.slot + 0x4c, name.size());
+        const std::string_view model(name.data(), std::ranges::find(name, '\0') - name.begin());
+        while (mesh != std::end(crop_meshes) && mesh->item == item.id && mesh->model != model) ++mesh;
+        if (mesh == std::end(crop_meshes) || mesh->item != item.id || mesh->model != model) return;
+        Affine matrix{};
+        native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
+        const auto palette = nx::ld<float>(item.slot + 0xdc);
+        if (!native_foreground::rigid(matrix) || !(palette >= 0.f && palette <= 1.f)) return;
+        included.set(item.index);
+        ++frame.objects;
+        for (; mesh != std::end(crop_meshes) && mesh->item == item.id && mesh->model == model; ++mesh)
+            append_section(mesh->mesh, matrix, mesh->graded ? palette : NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        if constexpr (crop_soil_mesh != UINT32_MAX) {
+            // The soil under each rooted crop has its own authored seasonal ramp.
+            const auto season = nx::ld<float>(item.slot + 0xe4);
+            if (season >= 0.f && season <= 1.f) append_section(crop_soil_mesh, matrix, season);
+        }
+    }, 0x48);
+#endif
     frame.conflict |= native_capture::frame() != id;
 }
 

@@ -109,10 +109,18 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
         if label.startswith(('Plt', 'Stone', 'Fence')) and (not keep_mature_oak or item != 60000):
             # Flower labels encode color and growth stage. The authored model is shared by its colors.
             name = model if stream and label.startswith('PltFlw') and model.startswith('PltFlw') else label
+            if stream and label.startswith('PltVgt') and model.startswith('PltVgt'):
+                # Mature vegetables have separate authored models for each harvest yield.
+                models = (f'{model}Lv{level}' for level in range(1, 4)) if model.endswith('3') else (model,)
+                for variant in models:
+                    candidates[variant.casefold()].append(item)
+                continue
             candidates[name.casefold()].append(item)
     textures = list(scene.textures)
     meshes = list(scene.meshes)
     entries = {}
+    crops = defaultdict(list)
+    crop_soil = None
     skipped = {}
     recipes = {}
     archives = sorted({path for pattern in ('Plt*', 'Stone*', 'Fence*')
@@ -123,14 +131,16 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
             asset = _Bfres(_resource_member(path, 'output.bfres'))
         except GeometryError:
             continue
-        matching = sorted(name for name in asset.model_names() if name.casefold() in candidates)
+        archive = path.name.removesuffix(SUFFIX)
+        soil = stream and archive == 'PltVgtSoil'
+        matching = sorted(name for name in asset.model_names() if name.casefold() in candidates or (soil and name == archive))
         bntx = asset.data.find(b'BNTX\0\0\0\0')
         if not matching or bntx < 0:
             continue
         source = {entry.name: entry for entry in parse_bntx(asset.data, bntx)}
         slots = {}
-        archive = path.name.removesuffix(SUFFIX)
         flower = stream and archive.startswith('PltFlw')
+        crop = stream and archive.startswith('PltVgt')
 
         def add(name, *, gradient=False, mask=None):
             key = name, gradient, mask
@@ -186,6 +196,8 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
             if graded:
                 entry = dict(name=name, archive=path.name, first_mesh=first_mesh, graded=graded,
                              omitted_sections=omitted)
+                if soil and graded == [True] and not omitted:
+                    crop_soil = first_mesh
                 for item_id in item_ids:
                     if flower:
                         palette = parameters[item_id][2]
@@ -193,6 +205,8 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
                             raise GeometryError(f'flower palette {palette} lies outside {name!r}')
                         rows = [(palette + 0.5) / height if height else None for height in petal_heights]
                         entries[item_id] = dict(entry, planted_flower=True, petal_rows=rows)
+                    elif crop:
+                        crops[item_id].append(entry)
                     else:
                         entries[item_id] = entry
             else:
@@ -206,6 +220,9 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
     if stream:
         report['recipes'] = recipes
         report['fences'] = fences
+        if crops:
+            report['crops'] = dict(crops)
+            report['crop_soil'] = crop_soil
     return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
 
 
@@ -313,6 +330,16 @@ def cpp_catalog(report):
                 binding = ''
             lines.append(f'    {{{item_id}, {entry["first_mesh"] + offset}, {str(graded).lower()}{binding}}},')
     lines.extend(('};', ''))
+    if crops := report.get('crops'):
+        soil = report.get('crop_soil')
+        soil_mesh = 'UINT32_MAX' if soil is None else str(soil)
+        lines.extend(('#define NX_LIVE_CROP_CATALOG', f'inline constexpr uint32_t crop_soil_mesh = {soil_mesh};',
+                      'inline constexpr CropMesh crop_meshes[] = {'))
+        for item, variants in sorted(crops.items()):
+            for entry in variants:
+                for offset, graded in enumerate(entry['graded']):
+                    lines.append(f'    {{{item}, {entry["first_mesh"] + offset}, "{entry["name"]}", {str(graded).lower()}}},')
+        lines.extend(('};', ''))
     if fences := report.get('fences'):
         lines.extend(('#define NX_LIVE_FENCE_CATALOG',
                       'struct FenceMesh { uint32_t mesh; bool graded; };',

@@ -1232,6 +1232,52 @@ Texture particle_normal_atlas(const Texture& pigment, const TextureRecord& norma
     return atlas;
 }
 
+Texture particle_love_glow_atlas(const ParticleFile& file, const ParticleEmitter& emitter,
+                                 const TextureRecord& noise_record, const Texture& ring) {
+    const auto noise = decode_surface_normal(noise_record);
+    if (!noise || noise->width != 256 || noise->height != 256 || ring.width != 128 || ring.height != 128)
+        throw std::invalid_argument("unexpected Love glow mask extent");
+    constexpr uint32_t noise_extent = 256, ring_extent = 128;
+    constexpr uint32_t ring_start = noise_extent + 2, curve_start = noise_extent + 2;
+    Texture atlas{.width = ring_start + ring_extent + 2, .height = curve_start + 2,
+                  .rgba = std::vector<uint8_t>(4 * (ring_start + ring_extent + 2) * (curve_start + 2)), .clamp = true};
+    std::vector<uint8_t> directions(noise_extent * noise_extent * 2);
+    nx::nvn::bc_decode(0x4c, noise->rgba.data(), noise_extent, noise_extent, 1, directions.data());
+    for (uint32_t y = 0; y < ring_start; ++y) for (uint32_t x = 0; x < ring_start; ++x) {
+        const auto index = ((y + noise_extent - 1) % noise_extent * noise_extent + (x + noise_extent - 1) % noise_extent) * 2;
+        auto* pixel = atlas.rgba.data() + (y * atlas.width + x) * 4;
+        for (size_t axis = 0; axis < 2; ++axis)
+            pixel[axis] = uint8_t(std::bit_cast<int8_t>(directions[index + axis]) + 128);
+    }
+    for (uint32_t y = 0; y < ring_extent + 2; ++y) for (uint32_t x = 0; x < ring_extent + 2; ++x) {
+        const auto index = ((std::clamp(y, 1u, ring_extent) - 1) * ring_extent + std::clamp(x, 1u, ring_extent) - 1) * 4;
+        std::copy_n(ring.rgba.data() + index, 4, atlas.rgba.data() + (y * atlas.width + ring_start + x) * 4);
+    }
+    const auto byte = [](float value) {
+        if (!(value >= 0.f && value <= 1.f)) throw std::invalid_argument("Love glow curve is out of range");
+        return uint8_t(std::lround(value * 255.f));
+    };
+    for (uint32_t x = 0; x < noise_extent; ++x) {
+        const float progress = float(x) / float(noise_extent - 1);
+        const auto tint = particle_curve<3>(file, emitter, 0x3c0, 3, progress);
+        const float opacity = particle_curve<1>(file, emitter, 0x440, 4, progress)[0];
+        const auto shape = particle_curve<3>(file, emitter, 0x680, 4, progress);
+        const float gain = particle_curve<1>(file, emitter, 0x540, 4, progress)[0];
+        auto* pigment = atlas.rgba.data() + (curve_start * atlas.width + x) * 4;
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const float density = std::clamp(-std::log(std::max(1.f - tint[channel], std::exp(-5.f))), 0.f, 5.f);
+            pigment[channel] = byte(density / 5.f);
+        }
+        pigment[3] = byte(opacity * 16.f);
+        auto* mask = pigment + atlas.width * 4;
+        mask[0] = byte(shape[0] * 8.f);
+        mask[1] = byte(shape[1]);
+        mask[2] = byte(shape[2]);
+        mask[3] = byte(gain / 16.f);
+    }
+    return atlas;
+}
+
 bool particle_sprite_edges(const Texture& texture) {
     const auto alpha = [&](size_t x, size_t y) { return texture.rgba[4 * (y * texture.width + x) + 3]; };
     for (size_t x = 0; x < texture.width; ++x)
@@ -3589,6 +3635,19 @@ struct GameReactionArchive::Archive {
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.angry) return angry_billboard(emitter, profile, material_offset);
         if (profile.chill) return chill_particle(emitter, profile);
+        if (profile.love == reaction_particles::LoveLayer::glow) {
+            if (secondary.sampling != 0x0202 || !particle_gray_alpha(file.texture(secondary.name)) ||
+                file.reaction_values<4>(emitter, 0x2c0) != std::array{0.f, .01f, 0.f, 0.f} ||
+                file.reaction_values<4>(emitter, 0x2d0) != std::array{.5f, .5f, 0.f, 0.f} ||
+                file.reaction_values<4>(emitter, 0x2e0) != std::array{.25f, .25f, 0.f, 0.f} ||
+                file.reaction_values<2>(emitter, 0x330) != std::array{1.f, 1.f})
+                throw std::invalid_argument("unexpected Love glow masks or UV controls");
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            mesh.soft_depth->love_glow = true;
+            return particle_surface(std::move(mesh), particle_love_glow_atlas(file, emitter, file.texture(primary.name),
+                                                                                atlas(secondary.name)));
+        }
         if (profile.oops && *profile.oops != reaction_particles::OopsLayer::triangle) {
             using Values = std::array<float, 4>;
             const auto primary_tint = file.reaction_values<3>(emitter, 0x9f0);

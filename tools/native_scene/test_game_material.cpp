@@ -1347,6 +1347,23 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Outraged lost the normal-mapped steam frame or palette");
         }
     }
+    for (uint32_t material = 0; material < 20; ++material) {
+        const auto scene = reactions.decode("Mnp_Love", material, 0);
+        const auto& mesh = scene.meshes.at(0);
+        const auto& texture = scene.textures.at(mesh.texture.value());
+        const bool glow = material == 0, sparkles = material == 19;
+        if (mesh.positions.size() != 4 || !mesh.alpha_blend || mesh.alpha_cutoff ||
+            !mesh.soft_depth || mesh.soft_depth->fade_range != 1.f ||
+            !mesh.soft_depth->optical_density || mesh.soft_depth->love_glow != glow ||
+            texture.width != (glow ? 388u : sparkles ? 256u : 768u) ||
+            texture.height != (glow ? 260u : sparkles ? 256u : 768u))
+            throw std::runtime_error("Love lost a stock heart tile, glow or sparkle material");
+        if (glow && (texture.rgba.at((258 * texture.width) * 4) != 255 ||
+                     texture.rgba.at((259 * texture.width) * 4 + 1) != 255 ||
+                     texture.rgba.at((259 * texture.width + 255) * 4 + 2) != 0))
+            throw std::runtime_error("Love glow lost the authored pigment or mask curves");
+    }
+
     for (uint32_t material = 0; material < 4; ++material) {
         const auto oops = reactions.decode("Mnp_Oops", material, 0);
         const auto& mesh = oops.meshes.at(0);

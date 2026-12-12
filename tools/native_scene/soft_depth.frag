@@ -122,6 +122,30 @@ vec4 oops_star_surface() {
     float alpha = clamp((center + rim - 0.7) * instance_color.a, 0.0, 1.0) * instance_color.z;
     return vec4(center * main_tint + rim * rim_tint, alpha);
 }
+
+vec4 love_glow_surface() {
+    vec2 extent = vec2(textureSize(albedo, 0));
+    float curve_u = 0.5 + 255.0 * instance_color.x;
+    vec4 pigment = texture(albedo, vec2(curve_u, 258.5) / extent);
+    vec4 controls = texture(albedo, vec2(curve_u, 259.5) / extent);
+    vec2 noise_uv = fract((uv - 0.5) * 0.25 + instance_color.yz);
+    vec2 directions = texture(albedo, (1.0 + 256.0 * noise_uv) / extent).rg;
+    directions = clamp((directions * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+    vec2 mask_uv = clamp(uv + directions * (controls.x / 8.0), 0.0, 1.0);
+    vec4 mask = texture(albedo, (vec2(259.0, 1.0) + mask_uv * 128.0) / extent);
+    float blend = mix(mask.r, 1.0 - mask.r, controls.y);
+    float coverage = clamp((mask.a - controls.z) * controls.w * 16.0, 0.0, 1.0);
+    return vec4(pigment.rgb * 5.0, blend * coverage * (pigment.a / 16.0) * instance_color.a);
+}
+
+vec4 display_optical_contribution(vec3 density, float opacity) {
+    // Fade in HDR before converting the light contribution for display-space blending.
+    vec3 contribution = clamp(linear_to_display(density * opacity), 0.0, 1.0);
+    float coverage = max(contribution.r, max(contribution.g, contribution.b));
+    if (coverage <= 0.0)
+        discard;
+    return vec4(contribution / coverage, coverage);
+}
 #endif
 
 float intersection_fade(float depth_bias) {
@@ -176,6 +200,13 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 19u) {
+        vec4 glow = love_glow_surface();
+        glow.a *= intersection_fade();
+        if (glow.a <= material.alpha_reference) discard;
+        color = display_optical_contribution(glow.rgb, glow.a);
+        return;
+    }
     if (material.color_mode == 17u) {
         vec4 star = oops_star_surface();
         float alpha = star.a * intersection_fade(material.effect_control);
@@ -258,13 +289,7 @@ void main() {
             float alpha = clamp(opacity, 0.0, 1.0) * intersection_fade();
             if (alpha <= material.alpha_reference)
                 discard;
-            // The stock cloud fades in HDR before display conversion. Retain its
-            // fading light contribution on the viewer's display-space target.
-            vec3 contribution = clamp(linear_to_display(density * alpha), 0.0, 1.0);
-            float coverage = max(contribution.r, max(contribution.g, contribution.b));
-            if (coverage <= 0.0)
-                discard;
-            color = vec4(contribution / coverage, coverage);
+            color = display_optical_contribution(density, alpha);
             return;
         }
         display = linear_to_display(density);

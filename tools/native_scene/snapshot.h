@@ -205,6 +205,7 @@ struct SoftDepthMaterial {
     bool furnishing_steam{};
     std::optional<ReactionWind> reaction_wind;
     std::optional<float> oops_star_depth_bias;
+    bool love_glow{};
 };
 
 struct Mesh {

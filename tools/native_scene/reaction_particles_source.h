@@ -27,6 +27,7 @@ using native_scene::reaction_particles::fishing_ordinal;
 using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
 using native_scene::reaction_particles::OopsLayer;
+using native_scene::reaction_particles::LoveLayer;
 using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
 using native_scene::reaction_particles::ScareLayer;
@@ -178,8 +179,10 @@ struct BillboardPlayback {
     float thought_base{};
     bool random_tile{};
 
-    uint32_t tile(float age, float seed) const {
+    uint32_t tile(float age, float progress, float seed) const {
         if (pattern == BillboardPattern::fixed) return 0;
+        if (pattern == BillboardPattern::lifetime)
+            return tiles[std::min(uint32_t(progress * size), size - 1)];
         const auto start = random_tile ? std::trunc((seed - std::floor(seed)) * float(size)) : 0.f;
         const auto tick = std::trunc(age * (1.f / ticks_per_tile)) + start;
         const auto slot = pattern == BillboardPattern::repeating ? uint32_t(std::fmod(tick, float(size))) :
@@ -311,7 +314,9 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         result.color_curve.keys[0] = {1.f, 1.f, 1.f, 0.f};
         result.color_curve.count = 1;
     } else if (!read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) {
-        return std::nullopt;
+        if (profile.love != LoveLayer::sparkles || nx::ld<float>(resource + 0x3cc) != 0.f ||
+            nx::ld<float>(resource + 0x3dc) != 0.f ||
+            !read_billboard_color(resource + 0x3d0, result.color_curve, 1)) return std::nullopt;
     }
     if (profile.thought_cloud) {
         result.thought_base = result.color_curve.keys.front()[0];
@@ -387,6 +392,8 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<Vector>(resource + 0x3c0) != nx::ld<Vector>(resource + 0x9f0) ||
          nx::ld<Vector>(resource + 0x4c0) != nx::ld<Vector>(resource + 0xa00))) return std::nullopt;
+    if (profile.love == LoveLayer::glow &&
+        (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f})) return std::nullopt;
     if (profile.velocity_aligned_palette &&
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
@@ -416,7 +423,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
                 row[column] /= lengths[column];
     }
     std::optional<std::array<Attribute, 3>> local_basis;
-    if (profile.chill || profile.oops) {
+    if (profile.chill || profile.oops || profile.love) {
         // These programs apply the current local emitter rows to their live birth positions.
         auto& rows = local_basis.emplace();
         if (!read(rows.data(), buffer + 0x40, sizeof(rows))) return std::nullopt;
@@ -478,6 +485,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto angry = binding.authored_billboard ? binding.authored_billboard->angry : std::nullopt;
     const auto chill = binding.authored_billboard ? binding.authored_billboard->chill : std::nullopt;
     const auto oops = binding.authored_billboard ? binding.authored_billboard->oops : std::nullopt;
+    const auto love = binding.authored_billboard ? binding.authored_billboard->love : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
     const bool billboard = binding.primitive == no_binding && !water_ring;
     const bool layered = billboard && binding.tertiary != no_binding;
@@ -514,7 +522,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile || tears || scare_aura || palette_pairs) &&
+    if ((roll_variance || angular || random_tile || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -544,7 +552,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         const auto progress = elapsed / lifetime;
         const float tile_seed = random_tile ? random[i][0] : 0.f;
         if (!(tile_seed >= 0.f && tile_seed <= 1.f)) continue;
-        const auto cell = playback ? playback->tile(elapsed, tile_seed) : 0u;
+        const auto cell = playback ? playback->tile(elapsed, progress, tile_seed) : 0u;
         const bool oops_star = playback && playback->star_mask_curve.count;
         auto material = binding.material + (oops_star ? 0u : cell);
         if (palette_pairs) {
@@ -679,6 +687,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 item.rgba = {float(cell), playback->star_mask_curve.evaluate(progress)[1], emitter_alpha,
                              item.rgba[3] / emitter_alpha};
             }
+            if (love == LoveLayer::glow)
+                item.rgba = {progress, random[i][0], random[i][1] - .01f * elapsed, billboard_frame.alpha};
             if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             if (trace && accepted == 0)
                 std::fprintf(stderr, "live reaction billboard frame=%llu elapsed=%.3f lifetime=%.3f tile=%u "

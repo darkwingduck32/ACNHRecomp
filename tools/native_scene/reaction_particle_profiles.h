@@ -29,7 +29,7 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
 
-enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 0x40 };
+enum class BillboardPattern : uint32_t { fixed = 0, lifetime = 0x10, clamped = 0x20, repeating = 0x40 };
 enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
@@ -37,6 +37,7 @@ enum class FishingParticle { ring, splash, droplet };
 enum class AngryLayer { cheek, steam_start, steam };
 enum class ChillLayer { ribbon, wisp, leaf };
 enum class OopsLayer { falling_star, rebounding_star, triangle };
+enum class LoveLayer { glow, heart, sparkles };
 
 inline constexpr uint64_t chill_wisp_model = 0x7d396b92, chill_leaf_model = 0xb13ad306;
 inline constexpr uint32_t chill_wisp_model_index = 110, chill_leaf_model_index = 111;
@@ -99,6 +100,7 @@ struct AuthoredBillboard {
     uint32_t palette_pairs{};
     std::optional<ChillLayer> chill{};
     std::optional<OopsLayer> oops{};
+    std::optional<LoveLayer> love{};
 
     constexpr uint32_t material_count() const {
         if (oops && *oops != OopsLayer::triangle) return 1;
@@ -287,6 +289,29 @@ inline constexpr Emitter oops_triangle{
         .scale_keys = 1, .alpha_keys = 1, .birth_roll = true, .opacity_mask = true, .depth_offset = 4.f,
         .oops = OopsLayer::triangle}};
 
+inline constexpr Emitter love_glow{
+    .material = 0, .primitive = no_binding, .primary = 0x51416fb4, .secondary = 0x7f8e0df5,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x330, .cells = 1, .columns = 1, .rows = 1, .width = 256, .height = 256,
+        .scale_keys = 5, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = 3,
+        .sampling = 0x0101, .love = LoveLayer::glow}};
+
+inline constexpr Emitter love_heart(bool release) {
+    return {.material = release ? 10u : 1u, .primitive = no_binding, .primary = 0x36e5b999, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = release ? 0x182u : 0x322u, .cells = 9, .columns = 3, .rows = 3,
+                .width = 768, .height = 768, .scale_keys = release ? 1u : 4u, .alpha_keys = 2,
+                .pattern = release ? BillboardPattern::clamped : BillboardPattern::lifetime,
+                .color_keys = release ? 2u : 0u, .depth_offset = 4.f, .love = LoveLayer::heart}};
+}
+
+inline constexpr Emitter love_sparkles{
+    .material = 19, .primitive = no_binding, .primary = 0x6bcf3719, .secondary = no_binding,
+    .authored_billboard = AuthoredBillboard{
+        .program = 0x24c, .cells = 1, .columns = 1, .rows = 1, .width = 256, .height = 256,
+        .scale_keys = 3, .alpha_keys = 3, .pattern = BillboardPattern::fixed, .color_keys = 2,
+        .opacity_mask = true, .damped_motion = true, .depth_offset = -4.f, .love = LoveLayer::sparkles}};
+
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
         {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
@@ -438,6 +463,7 @@ inline constexpr std::array effects{
     Effect{"Mnp_Oops", 0x3d6, 4, 5, {{
         oops_star(false), oops_star(true), oops_triangle, oops_triangle, oops_triangle,
     }}},
+    Effect{"Mnp_Love", 0x3d0, 20, 5, {{love_glow, love_heart(true), love_sparkles, love_sparkles, love_heart(false)}}},
     Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{
         angry_steam_start, angry_steam(0x31c, 3), angry_steam_start, angry_steam(0x31e, 3),

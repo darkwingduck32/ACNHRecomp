@@ -558,6 +558,18 @@ void check_house_window(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    const auto confetti = reactions.decode("Mnp_Confetti", 0, 0);
+    const auto& paper = confetti.meshes.at(0);
+    const auto& cutout = confetti.textures.at(paper.texture.value());
+    if (!paper.alpha_blend || !paper.soft_depth || !paper.soft_depth->unlit_pigment ||
+        paper.soft_depth->optical_density || paper.soft_depth->fade_range != 0.f ||
+        paper.soft_depth->alpha_reference != .5f ||
+        paper.indices != std::vector<uint32_t>{0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2} ||
+        std::abs(paper.texcoords.at(0)[0] - .305f) > 1e-6f ||
+        std::abs(paper.texcoords.at(2)[1] - .695f) > 1e-6f ||
+        cutout.width != 64 || cutout.height != 64 || cutout.srgb ||
+        cutout.rgba[(32 * 64 + 32) * 4 + 3] <= cutout.rgba[3])
+        throw std::runtime_error("Confetti lost its authored paper cutout, pigment, or back face");
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

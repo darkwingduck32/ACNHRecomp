@@ -35,6 +35,7 @@ struct AuthoredBillboard {
     uint32_t uv_sway_keys{};
     bool random_roll{};
     bool mirror_birth_yaw{};
+    bool tumbling_paper{};
 
     constexpr uint32_t material_count() const { return cells * (mirror_birth_yaw ? 2 : 1); }
 };
@@ -153,6 +154,13 @@ inline constexpr std::array effects{
     Effect{"Mnp_Dance", 0x3bf, 19, 8, {{
         flourish_circle(0x294, 5), flourish_circle(0x295, 4), flourish_circle(0x295, 4),
         flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23e),
+    }}},
+    Effect{"Mnp_Confetti", 0x3b9, 1, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xfc076d46, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x382, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+             .scale_keys = 4, .alpha_keys = 2, .pattern = BillboardPattern::fixed,
+             .opacity_mask = true, .damped_motion = true, .tumbling_paper = true}},
     }}},
 };
 

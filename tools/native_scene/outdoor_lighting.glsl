@@ -7,7 +7,7 @@ layout(push_constant) uniform Material {
 #ifdef NATIVE_SCENE_SOFT_DEPTH
     layout(offset = 96) float fade_range;
     float alpha_reference;
-    uint optical_density;
+    uint color_mode;
     float palette_terminal;
 #else
 #ifdef NATIVE_SCENE_INDEXED_SURFACE

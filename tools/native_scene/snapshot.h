@@ -154,6 +154,7 @@ struct SoftDepthMaterial {
     bool optical_density{};
     std::optional<HouseEntranceMaterial> house_entrance;
     float palette_terminal{-1.f};  // Optical density palette's final gray, blended by instance RGB.
+    bool unlit_pigment{};
 };
 
 struct Mesh {

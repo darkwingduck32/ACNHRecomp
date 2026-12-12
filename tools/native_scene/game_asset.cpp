@@ -584,27 +584,39 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
-    std::array<uint32_t, 2> billboard_atlas_grid(const ParticleEmitter& emitter,
-                                                 const reaction_particles::AuthoredBillboard& profile) const {
+    struct BillboardAtlas {
+        uint32_t columns, rows;
+        float u_scale, v_scale;
+    };
+
+    BillboardAtlas billboard_atlas_grid(const ParticleEmitter& emitter,
+                                        const reaction_particles::AuthoredBillboard& profile) const {
         const auto data = emitter.section.data;
+        const auto uv_offset = particle_values<4>(file_, data + 0x2c0);
+        const auto uv_scale = particle_values<4>(file_, data + 0x2e0);
+        // Paper places its cutout inside the centered authored UV window.
+        const auto direct_uv = profile.tumbling_paper ?
+            uv_offset == std::array{0.f, .003f, 0.f, 0.f} && uv_scale == std::array{.39f, .39f, 0.f, 0.f} &&
+                particle_values<4>(file_, data + 0x2f0) == std::array{0.f, std::numbers::pi_v<float> * .5f, 0.f, 0.f} :
+            uv_offset == std::array{0.f, 0.f, 0.f, 0.f} &&
+                uv_scale == std::array{profile.mirror_u ? -1.f : 1.f, 1.f, 0.f, 0.f};
         if (file_.u32(data + 0x954) != profile.program ||
-            particle_values<4>(file_, data + 0x2c0) != std::array{0.f, 0.f, 0.f, 0.f} ||
-            particle_values<4>(file_, data + 0x2d0) != std::array{0.f, 0.f, 0.f, 0.f} ||
-            particle_values<4>(file_, data + 0x2e0) != std::array{profile.mirror_u ? -1.f : 1.f, 1.f, 0.f, 0.f})
+            particle_values<4>(file_, data + 0x2d0) != std::array{0.f, 0.f, 0.f, 0.f} || !direct_uv)
             throw std::invalid_argument("unsupported patterned billboard UV program");
         const auto grid = particle_values<2>(file_, data + 0x308);
         if (grid != std::array{float(profile.columns), float(profile.rows)})
             throw std::invalid_argument("invalid patterned billboard atlas grid");
-        return {profile.columns, profile.rows};
+        return {profile.columns, profile.rows, std::abs(uv_scale[0]), uv_scale[1]};
     }
 
-    SoftDepthMaterial billboard_soft_depth(const ParticleEmitter& emitter) const {
+    SoftDepthMaterial billboard_soft_depth(const ParticleEmitter& emitter, bool unlit_pigment = false) const {
         const auto data = emitter.section.data;
         const auto reference = particle_values<1>(file_, data + 0x5e8).front();
         const auto range = particle_values<1>(file_, data + 0x5f4).front();
-        if (reference < 0 || reference > 1 || range <= 0)
+        if (reference < 0 || reference > 1 || range < 0 || (!unlit_pigment && range == 0))
             throw std::invalid_argument("invalid soft billboard opacity data");
-        return {range, reference, true};
+        return {.fade_range = range, .alpha_reference = reference, .optical_density = !unlit_pigment,
+                .unlit_pigment = unlit_pigment};
     }
 
     std::array<std::array<float, 3>, 2> palette(const ParticleEmitter& emitter) const {
@@ -2564,14 +2576,25 @@ struct GameReactionArchive::Archive {
         if (profile.uv_sway_keys && (columns != 1 || rows != 1 || !particle_sway_fits(image)))
             throw std::invalid_argument("billboard UV sway would clip visible texels");
         auto mesh = particle_quad();
-        mesh.soft_depth = file.billboard_soft_depth(emitter);
+        mesh.soft_depth = file.billboard_soft_depth(emitter, profile.tumbling_paper);
+        if (profile.tumbling_paper) {
+            // The thin paper has pigment on both sides as the particle turns in view space.
+            const auto back = mesh.indices;
+            for (size_t i = 0; i < back.size(); i += 3) {
+                mesh.indices.push_back(back[i]);
+                mesh.indices.push_back(back[i + 2]);
+                mesh.indices.push_back(back[i + 1]);
+            }
+        }
         const auto cell = material_offset % profile.cells;
         // A half turn of this planar sprite mirrors the authored UVs without reversing the native winding.
         const bool mirror = profile.mirror_u != (material_offset >= profile.cells);
         for (auto& uv : mesh.texcoords) {
             if (mirror) uv[0] = 1.f - uv[0];
-            uv[0] = (static_cast<float>(cell % columns) + uv[0]) / columns;
-            uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
+            const auto u = std::fma(uv[0] - .5f, u_scale, .5f);
+            const auto v = std::fma(uv[1] - .5f, v_scale, .5f);
+            uv[0] = (static_cast<float>(cell % columns) + u) / columns;
+            uv[1] = (static_cast<float>(cell / columns) + v) / rows;
         }
         if (profile.velocity_aligned_palette) {
             if (!particle_gray_alpha(file.texture(primary.name)))

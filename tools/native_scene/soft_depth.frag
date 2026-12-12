@@ -21,7 +21,7 @@ layout(location = 3) in vec3 light_position;
 
 float intersection_fade() {
     float background = subpassLoad(scene_depth).r;
-    if (background >= 1.0 || depth_view.valid == 0u)
+    if (background >= 1.0 || depth_view.valid == 0u || material.fade_range == 0.0)
         return 1.0;
     float distance_behind;
     if (depth_view.orthographic_scale > 0.0) {
@@ -65,12 +65,14 @@ void main() {
 #else
     vec4 surface = texture(albedo, uv) * instance_color;
     vec3 display;
-    if (material.optical_density != 0u) {
+    if (material.color_mode == 1u) {
         if (material.palette_terminal >= 0.0)
             surface.rgb += material.palette_terminal * (vec3(1.0) - instance_color.rgb);
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         display = linear_to_display(density);
+    } else if (material.color_mode == 2u) {
+        display = linear_to_display(surface.rgb);
     } else {
         display = light_surface(surface.rgb, light_position);
     }

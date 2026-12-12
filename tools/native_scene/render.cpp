@@ -564,7 +564,7 @@ struct alignas(16) ResidentFaceConstants {
 static_assert(sizeof(ResidentFaceConstants) == 48);
 struct SoftDepthConstants {
     float fade_range, alpha_reference;
-    uint32_t optical_density;
+    uint32_t color_mode;
     float palette_terminal;
 };
 struct alignas(16) SoftDepthView {
@@ -2288,8 +2288,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         }
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
+            const uint32_t color_mode = active_soft_depth->optical_density ? 1u : active_soft_depth->unlit_pigment ? 2u : 0u;
             const SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference,
-                                                active_soft_depth->optical_density, active_soft_depth->palette_terminal};
+                                                color_mode, active_soft_depth->palette_terminal};
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
         }
@@ -2830,7 +2831,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         }
         if (mesh.soft_depth && (resident_materials || !texture || !mesh.alpha_blend || mesh.alpha_cutoff ||
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
-                               !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range <= 0.f ||
+                               !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
+                               (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment) ||
+                               (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
                                mesh.soft_depth->alpha_reference > 1.f ||
                                (mesh.soft_depth->palette_terminal != -1.f &&
@@ -2841,7 +2844,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             const auto& panel = *mesh.soft_depth->house_entrance;
             const auto unit = [](float x) { return x >= 0.f && x <= 1.f; };
             const auto unit_color = [&](const auto& color) { return std::ranges::all_of(color, unit); };
-            if (mesh.joint_count || mesh.soft_depth->optical_density ||
+            if (mesh.joint_count || mesh.soft_depth->optical_density || mesh.soft_depth->unlit_pigment ||
                 !std::ranges::all_of(panel.colors, unit_color) || !unit_color(panel.fill_color) ||
                 !unit(panel.force_alpha) || !unit(panel.prepass_alpha) || !unit(panel.fill_ratio) ||
                 !std::isfinite(panel.emission) || panel.emission < 0.f ||

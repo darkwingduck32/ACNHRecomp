@@ -37,6 +37,7 @@ struct ParticlePlacement {
     Vector billboard_direction{};
     Vector billboard_stretch{};
     float origin_y{}, uv_roll{};
+    std::optional<Vector> paper_rotation;
 };
 
 inline std::mutex capture_lock;
@@ -111,6 +112,44 @@ struct DampedMotion {
     }
 };
 
+struct TumblingPaper {
+    std::array<Attribute, 6> palette;
+    std::array<Attribute, 3> angular;
+    uint32_t flip_axes;
+    float opacity;
+
+    Vector rotation(const Attribute& birth, const Attribute& seed, float age) const {
+        const float drag = angular[1][3];
+        const float time = drag == 1.f ? age : -std::expm1(age * std::log(drag)) / (1.f - drag);
+        constexpr std::array<size_t, 3> other{1, 2, 0}, signs{2, 0, 1};
+        Vector result{};
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto rate = angular[1][axis] + (seed[axis] + seed[other[axis]] - 1.f) * angular[2][axis];
+            const auto sign = (flip_axes & (0x10000u << axis)) && seed[signs[axis]] >= .5f ? -1.f : 1.f;
+            result[axis] = (birth[axis] + rate * time) * sign + (seed[axis] - .5f) * angular[0][axis];
+        }
+        return result;
+    }
+};
+
+inline std::optional<TumblingPaper> read_tumbling_paper(Address resource, uint32_t flags) {
+    TumblingPaper paper{};
+    paper.flip_axes = flags & 0x70000;
+    paper.opacity = nx::ld<float>(resource + 0x54c);
+    if (nx::ld<uint32_t>(resource + 0x68) != paper.palette.size() ||
+        !(paper.opacity >= 0.f && paper.opacity <= 1.f) ||
+        !read(paper.palette.data(), resource + 0x4c0, sizeof(paper.palette)) ||
+        !read(paper.angular.data(), resource + 0x710, sizeof(paper.angular)) ||
+        !(paper.angular[1][3] > 0.f && paper.angular[1][3] <= 1.f)) return std::nullopt;
+    for (const auto& color : paper.palette)
+        if (color[3] != 0.f || !std::ranges::all_of(color, [](float v) { return v >= 0.f && v <= 1.f; }))
+            return std::nullopt;
+    for (const auto& controls : paper.angular)
+        if (!std::ranges::all_of(controls, [](float v) { return std::isfinite(v) && std::abs(v) <= 8.f; }))
+            return std::nullopt;
+    return paper;
+}
+
 struct BillboardPlayback {
     std::array<uint32_t, 32> tiles;
     uint32_t size;
@@ -120,6 +159,7 @@ struct BillboardPlayback {
     float brightness, roll_variance;
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
+    std::optional<TumblingPaper> paper;
 
     uint32_t tile(float age) const {
         if (pattern == BillboardPattern::fixed) return 0;
@@ -155,6 +195,10 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<float>(resource + 0xd8) != 0.f || nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     BillboardPlayback result{};
+    if (profile.tumbling_paper) {
+        result.paper = read_tumbling_paper(resource, flags);
+        if (!result.paper) return std::nullopt;
+    }
     if (profile.birth_roll) {
         // These camera-facing primitives only rotate around the view axis.
         std::array<Attribute, 3> angular_controls{};
@@ -196,6 +240,15 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
         !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys) ||
         !read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) return std::nullopt;
+    if (result.paper) {
+        // Confetti's live burst writer reuses the first X lane for its spawn count.
+        // The duplicated Y and Z lanes still carry the authored opacity controls.
+        const auto active = std::span(result.alpha_curve.keys).first(result.alpha_curve.count);
+        for (auto& key : active) {
+            if (key[1] != key[2] || key[1] > 1.f) return std::nullopt;
+            key[0] = key[1];
+        }
+    }
     if (profile.uv_sway_keys &&
         (nx::ld<uint32_t>(resource + 0x74) != profile.uv_sway_keys ||
          !read_billboard_curve(resource + 0x680, result.uv_sway, profile.uv_sway_keys) ||
@@ -310,12 +363,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool billboard_roll = binding.authored_billboard && binding.authored_billboard->birth_roll;
     const bool velocity_aligned = binding.authored_billboard && binding.authored_billboard->velocity_aligned_palette;
     const auto rotation_stream = position_stream + 0x28;
-    const bool has_roll = billboard_roll || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
+    const auto* paper = playback && playback->paper ? &*playback->paper : nullptr;
+    const bool has_roll = billboard_roll || paper || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if (roll_variance && !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
+    if ((roll_variance || paper) && !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
     const auto y = nx::ld<Address>(emitter + 0x110);
@@ -388,9 +442,19 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 }
                 std::fill_n(item.rgba.begin(), 3, weight);
             }
-            if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
+            if (paper) {
+                const auto& seed = random[i];
+                if (!std::ranges::all_of(seed, [](float v) { return v >= 0.f && v <= 1.f; })) continue;
+                const auto index = std::min(size_t(seed[3] * paper->palette.size()), paper->palette.size() - 1);
+                for (size_t channel = 0; channel < 3; ++channel)
+                    item.rgba[channel] += paper->palette[index][channel] * playback->brightness;
+                item.rgba[3] = billboard_frame.alpha * paper->opacity * (1.f - playback->alpha(progress));
+                item.paper_rotation = paper->rotation(rotations[i], seed, elapsed);
+                if (!std::ranges::all_of(*item.paper_rotation, [](float v) { return std::isfinite(v); })) continue;
+            }
+            if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             if (trace && accepted == 0)
                 std::fprintf(stderr, "live reaction billboard frame=%llu elapsed=%.3f lifetime=%.3f tile=%u "
                              "dynamic_scale=%.4f/%.4f scale=%.4f/%.4f alpha=%.4f tint=%.4f/%.4f/%.4f\n",
@@ -507,6 +571,14 @@ inline float dot(Vector a, Vector b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+inline std::array<Vector, 2> paper_axes(const Vector& rotation) {
+    const auto [x, y, z] = rotation;
+    const float sx = std::sin(x), cx = std::cos(x), sy = std::sin(y), cy = std::cos(y);
+    const float sz = std::sin(z), cz = std::cos(z);
+    return {{{cz * cy, sz * cx * cy + sx * sy, sz * sx * cy - cx * sy},
+             {-sz, cz * cx, cz * sx}}};
+}
+
 template <class Instance>
 inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit) {
     if (!native_furniture_source::reaction_particles_enabled()) return;
@@ -529,7 +601,15 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         instance.mesh = particle.mesh;
         std::ranges::copy(particle.rgba, instance.rgba);
         std::ranges::copy(particle.model, instance.model);
-        if (particle.billboard) {
+        if (particle.paper_rotation) {
+            const auto axes = paper_axes(*particle.paper_rotation);
+            for (size_t row = 0; row < 3; ++row) {
+                const Vector view{right[row], up[row], facing[row]};
+                instance.model[4 * row] = dot(axes[0], view) * particle.billboard_scale[0];
+                instance.model[4 * row + 1] = dot(axes[1], view) * particle.billboard_scale[1];
+                instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
+            }
+        } else if (particle.billboard) {
             const auto direction = unit_axis(particle.billboard_direction);
             const auto perpendicular = unit_axis(cross(direction, facing));
             const auto& billboard_up = perpendicular != Vector{} ? direction : up;

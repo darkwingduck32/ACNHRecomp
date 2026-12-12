@@ -15,6 +15,12 @@ inline constexpr std::string_view sprite_model = "Mnp_Billboard";
 inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
 inline constexpr float max_uv_sway_degrees = 10.f;
 
+inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_cast_ordinal = 0xb0, fishing_wait_ordinal = 0xb1;
+
+inline constexpr bool fishing_ordinal(uint32_t ordinal) {
+    return ordinal == fishing_drip_ordinal || ordinal == fishing_cast_ordinal || ordinal == fishing_wait_ordinal;
+}
+
 inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
@@ -23,6 +29,7 @@ enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 
 enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
+enum class FishingParticle { ring, splash, droplet };
 
 inline constexpr uint32_t scare_aura_phases = 7, scare_stroke_phases = 8;
 inline constexpr uint32_t scare_aura_mirrors = 4, scare_aura_materials = scare_aura_phases * scare_aura_mirrors;
@@ -63,6 +70,9 @@ struct AuthoredBillboard {
     float depth_offset{};
     bool thought_cloud{};
 
+    std::optional<FishingParticle> fishing{};
+    float fishing_surface_offset{};
+
     constexpr uint32_t material_count() const {
         if (thought_cloud) return thought_cloud_phases;
         if (scare == ScareLayer::aura) return scare_aura_materials;
@@ -88,6 +98,22 @@ struct Effect {
 
 inline constexpr Emitter shock_line{.material = 0, .primitive = no_binding, .primary = 0xb408baaf,
                                     .secondary = 0x06ec2a36, .tertiary = 0xdf70f86d};
+
+inline constexpr Emitter fishing_droplets(uint32_t material, uint32_t program, bool damped_motion) {
+    return {.material = material, .primitive = no_binding, .primary = 0xb06714cf, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+                .scale_keys = 2, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
+                .opacity_mask = true, .damped_motion = damped_motion, .fishing = FishingParticle::droplet}};
+}
+
+inline constexpr Emitter fishing_ring(uint32_t program, uint64_t texture, uint32_t color_keys, float offset) {
+    return {.material = 0, .primitive = no_binding, .primary = texture, .secondary = 0x2041f8bc,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+                .scale_keys = 2, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = color_keys,
+                .sampling = 0, .opacity_mask = true, .fishing = FishingParticle::ring, .fishing_surface_offset = offset}};
+}
 
 inline constexpr Emitter cheerful_note(uint32_t material, uint32_t program, uint64_t texture) {
     return {.material = material, .primitive = no_binding, .primary = texture, .secondary = no_binding,
@@ -293,6 +319,19 @@ inline constexpr std::array effects{
     Effect{"Mnp_AbsentMind", 0x3a7, thought_cloud_phases * 2 + 1, 6, {{
         thought_cloud(0, false), thought_ring(0x30b), thought_ring(0x30b),
         thought_cloud(thought_cloud_phases, true), thought_ring(0x30c), thought_ring(0x30c),
+    }}},
+    Effect{"Fish_FloatIn", fishing_cast_ordinal, 3, 3, {{
+        fishing_ring(9, 0x22358290, 3, .3f),
+        {.material = 1, .primitive = no_binding, .primary = 0x7eaa7482, .secondary = 0x1be03f71,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x4ca, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 6, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
+             .sampling = 0x0101, .fishing = FishingParticle::splash}},
+        fishing_droplets(2, 0x32a, false),
+    }}},
+    Effect{"Fish_BackDripping", fishing_drip_ordinal, 1, 1, {{fishing_droplets(0, 0x206, true)}}},
+    Effect{"Fish_FloatInWait", fishing_wait_ordinal, 1, 4, {{
+        {}, {}, {}, fishing_ring(0xb, 0x0a2be061, 4, .6f),
     }}},
 };
 

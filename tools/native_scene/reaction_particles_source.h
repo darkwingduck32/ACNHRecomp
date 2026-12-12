@@ -20,6 +20,8 @@ using native_scene::reaction_particles::BillboardPattern;
 using native_scene::reaction_particles::Effect;
 using native_scene::reaction_particles::Emitter;
 using native_scene::reaction_particles::effects;
+using native_scene::reaction_particles::FishingParticle;
+using native_scene::reaction_particles::fishing_ordinal;
 using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
 using native_scene::reaction_particles::radians_per_degree;
@@ -161,6 +163,7 @@ struct BillboardPlayback {
     BillboardCurve uv_sway;
     BillboardCurve opacity_curve;
     float brightness, roll_variance;
+    float color_duration{};
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
     std::optional<BillboardAngularMotion> angular_motion;
@@ -198,20 +201,24 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     // The randomized start flag has no effect when there is no tile sequence.
     const uint32_t pattern_modes = profile.pattern == BillboardPattern::fixed ? 0xf0u : 0x020000f0u;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
+    const float color_duration = nx::ld<float>(resource + 0x80);
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         (flags & pattern_modes) != pattern ||
         (random_tile && !(nx::ld<uint32_t>(resource + 0x54) & 1u)) ||
         nx::ld<uint32_t>(resource + 0x60) != profile.color_keys ||
         nx::ld<uint32_t>(resource + 0x64) != profile.alpha_keys ||
         nx::ld<uint32_t>(resource + 0x70) != profile.scale_keys ||
-        (profile.color_keys && nx::ld<float>(resource + 0x80) != 0.f) ||
+        (profile.color_keys && color_duration != 0.f &&
+         (profile.fishing != FishingParticle::ring || !(color_duration > 0.f && color_duration <= 3600.f))) ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
         nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
-        nx::ld<float>(resource + 0xd8) != (spark ? spark->view_origin : 0.f) ||
+        nx::ld<float>(resource + 0xd8) != (spark ? spark->view_origin : profile.fishing_surface_offset) ||
         (profile.depth_offset != 0.f && nx::ld<float>(resource + 0xdc) != profile.depth_offset) ||
         nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     BillboardPlayback result{};
+    // The wait ripple can switch its color curve to a duration shared by the live emitter.
+    result.color_duration = profile.color_keys ? color_duration : 0.f;
     if (profile.layered_smoke) {
         result.angular_motion = read_billboard_angular_motion(resource, flags);
         const auto keys = nx::ld<uint32_t>(resource + 0x6c);
@@ -300,7 +307,8 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
          !std::ranges::all_of(std::span(result.uv_sway.keys).first(result.uv_sway.count),
                               [](const Attribute& key) { return key[1] <= max_uv_sway_degrees; }))) return std::nullopt;
     // The subtractive program shares the regular soft-depth pass when the game evaluates its threshold to zero.
-    const float alpha_limit = profile.alpha == BillboardAlpha::subtract ? 0.f : 1.f;
+    const float alpha_limit = profile.fishing == FishingParticle::droplet ? 5.f :
+                              profile.alpha == BillboardAlpha::subtract ? 0.f : 1.f;
     if (!std::ranges::all_of(std::span(result.alpha_curve.keys).first(result.alpha_curve.count),
                              [&](const Attribute& key) { return key[0] <= alpha_limit; }) ||
         !std::isfinite(result.brightness) || result.brightness < 0.f) return std::nullopt;
@@ -390,7 +398,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     }
     if (!std::isfinite(billboard_frame.age)) return 0;
 
-    const bool billboard = binding.primitive == no_binding;
+    const auto fishing = binding.authored_billboard ? binding.authored_billboard->fishing : std::nullopt;
+    const bool water_ring = fishing == FishingParticle::ring;
+    const bool billboard = binding.primitive == no_binding && !water_ring;
     const bool layered = billboard && binding.tertiary != no_binding;
     const bool ripple = billboard && binding.secondary != no_binding && !layered;
     Attribute tint{1, 1, 1, 1};
@@ -418,7 +428,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
     const bool scare_aura = binding.authored_billboard && binding.authored_billboard->scare == ScareLayer::aura;
     const auto scare_mirror = scare_aura ? nx::ld<uint32_t>(resource + 0x50) & 0x180000u : 0u;
-    const bool has_roll = billboard_roll || angular || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
+    const bool has_roll = billboard_roll || angular || layered || fishing == FishingParticle::droplet ||
+                          (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
@@ -500,6 +511,10 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             size[0] *= billboard_frame.scale[0];
             size[1] *= billboard_frame.scale[1];
         }
+        if (fishing == FishingParticle::splash) {
+            size[0] *= 2.f;
+            size[1] *= 2.f;
+        }
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
         if (playback) {
@@ -509,7 +524,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 const auto sway = playback->uv_sway.evaluate(progress);
                 item.uv_roll = std::sin(sway[0] * radians_per_degree) * sway[1] * radians_per_degree;
             }
-            const auto color = playback->color_curve.evaluate(progress);
+            const float color_progress = playback->color_duration > 0.f
+                ? std::clamp(billboard_frame.age / playback->color_duration, 0.f, 1.f) : progress;
+            const auto color = playback->color_curve.evaluate(color_progress);
             for (size_t channel = 0; channel < billboard_frame.rgb.size(); ++channel)
                 item.rgba[channel] = (color[channel] * billboard_frame.rgb[channel]) * playback->brightness;
             if (playback->thought_base > 0.f) {
@@ -530,6 +547,14 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
+            if (fishing) {
+                Vector pigment{};
+                if (!read(pigment.data(), resource + 0x9f0, sizeof(pigment))) continue;
+                for (size_t channel = 0; channel < pigment.size(); ++channel)
+                    item.rgba[channel] = water_ring ? std::max(pigment[channel], item.rgba[channel]) : pigment[channel];
+                if (fishing != FishingParticle::droplet)
+                    item.rgba[3] = billboard_frame.alpha * (1.f - playback->alpha(progress));
+            }
             if (const auto layer = binding.authored_billboard->scare) {
                 if (layer != ScareLayer::face_shade) item.rgba[3] = billboard_frame.alpha;
                 if (layer == ScareLayer::face_strokes) std::fill_n(item.rgba.begin(), 3, 1.f);
@@ -563,6 +588,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             item.rgba[3] *= ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         }
         Vector displacement{velocities[i][0] * elapsed, velocities[i][1] * elapsed, velocities[i][2] * elapsed};
+        // Cast particles already contain their stepped positions. Reel droplets retain their births here.
+        if (fishing) displacement = {};
         Vector stretch{};
         if (playback && playback->motion) {
             const auto& motion = *playback->motion;
@@ -583,7 +610,12 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
                 item.model[4 * row + axis] = basis[row][axis] * scales[i][axis];
             }
-            item.model[4 * row + 3] = position;
+            item.model[4 * row + 3] = position;            if (water_ring) {
+                item.model[4 * row] = basis[row][0] * item.billboard_scale[0];
+                item.model[4 * row + 1] = -basis[row][2] * item.billboard_scale[1];
+                item.model[4 * row + 2] = basis[row][1];
+                item.model[4 * row + 3] += basis[row][1] * binding.authored_billboard->fishing_surface_offset;
+            }
         }
         const auto valid_component = [](float v) { return std::isfinite(v) && std::abs(v) < 100000.f; };
         if (std::ranges::all_of(item.model, valid_component) &&
@@ -765,14 +797,18 @@ inline void observe(Address set) {
             publish(nx::g_frame.load(std::memory_order_relaxed), {&*flame, 1});
         return;
     }
-    if (!native_furniture_source::reaction_particles_enabled() || !reaction_ordinal(ordinal)) return;
+    const bool reaction = reaction_ordinal(ordinal);
+    if (!fishing_ordinal(ordinal) && (!reaction || !native_furniture_source::reaction_particles_enabled())) return;
     const auto member = std::ranges::find(effects, ordinal, &native_scene::reaction_particles::Effect::ordinal);
     static const auto references = [] {
         std::array<std::array<std::optional<uint32_t>, native_scene::reaction_particles::max_materials>,
                    effects.size()> result{};
-        for (size_t i = 0; i < effects.size(); ++i)
-            for (uint32_t material = 0; material < effects[i].material_count; ++material)
-                result[i][material] = native_furniture_source::reaction_reference(effects[i].name, material);
+        for (size_t i = 0; i < effects.size(); ++i) {
+            const auto& effect = effects[i];
+            if (fishing_ordinal(effect.ordinal) || native_furniture_source::reaction_particles_enabled())
+                for (uint32_t material = 0; material < effect.material_count; ++material)
+                    result[i][material] = native_furniture_source::reaction_reference(effect.name, material);
+        }
         return result;
     }();
     const auto effect = static_cast<uint32_t>(member - effects.begin());
@@ -785,7 +821,7 @@ inline void observe(Address set) {
         const auto* binding = member == effects.end() ? nullptr : emitter_binding(*member, emitter, i);
         if (binding) {
             count += sample_emitter(emitter, *binding, effect, references[effect], remaining);
-        } else if (nx::ld<uint32_t>(emitter + 0x28)) {
+        } else if (reaction && nx::ld<uint32_t>(emitter + 0x28)) {
             if (const auto texture = sprite_texture(emitter)) {
                 const std::array mesh{native_furniture_source::reaction_reference(sprite_model, ordinal, texture)};
                 count += sample_emitter(emitter, {0, no_binding, texture, no_binding}, effect, mesh, remaining, true);
@@ -793,7 +829,10 @@ inline void observe(Address set) {
         }
         emitter = nx::ld<Address>(emitter + 0x80);
     }
-    publish(frame, std::span(particles).first(count));
+    if (!reaction) {
+        for (size_t i = 0; i < count; ++i) particles[i].emitter_source = set;
+    }
+    publish(frame, std::span(particles).first(count), reaction ? 0 : set);
 }
 
 inline Vector unit_axis(Vector axis) {

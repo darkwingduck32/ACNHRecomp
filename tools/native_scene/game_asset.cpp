@@ -3082,6 +3082,51 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), image);
     }
 
+    Scene fishing_particle(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) {
+        using reaction_particles::FishingParticle;
+        const auto& [primary, secondary, tertiary] = emitter.textures;
+        const auto layer = *profile.fishing;
+        auto mask = atlas(primary.name, true);
+        if (mask.width != profile.width || mask.height != profile.height ||
+            (layer != FishingParticle::droplet && secondary.sampling != 0x0101))
+            throw std::invalid_argument("unexpected fishing particle texture format");
+        if (layer == FishingParticle::droplet) {
+            file.billboard_atlas_grid(emitter, profile);
+        } else {
+            const auto& detail = atlas(secondary.name, true);
+            const auto noise_scale = file.reaction_values<2>(emitter, 0x320);
+            const auto primary_scale = file.reaction_values<2>(emitter, 0x2e0);
+            const bool ring = layer == FishingParticle::ring;
+            const float threshold = file.reaction_values<1>(emitter, 0x9fc).front();
+            if (detail.width != mask.width || detail.height != mask.height ||
+                !(threshold >= 0.f && threshold < 1.f) ||
+                (ring && std::ranges::any_of(noise_scale, [](float value) { return !(value > 0.f && value <= 8.f); })) ||
+                std::ranges::any_of(primary_scale, [](float value) { return !(value > 0.f && value <= 2.f); }))
+                throw std::invalid_argument("unexpected authored fishing texture controls");
+            const auto& shape = atlas(primary.name, true);
+            for (uint32_t y = 0; y < mask.height; ++y) {
+                for (uint32_t x = 0; x < mask.width; ++x) {
+                    const float u = (float(x) + .5f) / mask.width - .5f;
+                    const float v = (float(y) + .5f) / mask.height - .5f;
+                    // The ripple texture stores a single quadrant. Its lower right corner is the ring center.
+                    const float shape_u = ring ? 1.f - 2.f * std::abs(u) : .5f + u * primary_scale[0];
+                    const float shape_v = ring ? 1.f - 2.f * std::abs(v) : .5f + v * primary_scale[1];
+                    const float coverage = particle_mask_sample(shape, shape_u, shape_v, !ring) / 255.f;
+                    const float detail_opacity = particle_mask_sample(detail, .5f + u * (ring ? noise_scale[0] : 1.f),
+                                                                      .5f + v * (ring ? noise_scale[1] : 1.f), ring) / 255.f;
+                    const float opacity = ring ? std::clamp((coverage - threshold) / (1.f - threshold), 0.f, 1.f) *
+                                                 std::lerp(.8f, 1.f, detail_opacity) :
+                                                 detail_opacity * std::lerp(.4f, 1.f, coverage);
+                    mask.rgba[(size_t(y) * mask.width + x) * 4 + 3] = uint8_t(std::lround(opacity * 255.f));
+                }
+            }
+        }
+        auto mesh = particle_quad({0.f, layer == FishingParticle::splash ? .4f : 0.f});
+        mesh.rigid_wave = true;
+        mesh.soft_depth = SoftDepthMaterial{.unlit_pigment = true};
+        return particle_surface(std::move(mesh), std::move(mask));
+    }
+
     Scene patterned_billboard(const ParticleEmitter& emitter, const reaction_particles::Emitter& binding,
                               const reaction_particles::AuthoredBillboard& profile, uint32_t material_offset) {
         if (emitter.primitive != reaction_particles::no_binding)
@@ -3090,6 +3135,7 @@ struct GameReactionArchive::Archive {
         if (primary.identifier != binding.primary || primary.sampling != profile.sampling ||
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
+        if (profile.fishing) return fishing_particle(emitter, profile);
         if (profile.scare) return scare_billboard(emitter, profile, material_offset);
         if (profile.thought_cloud) {
             file.billboard_atlas_grid(emitter, profile);

@@ -233,8 +233,10 @@ inline std::optional<MaterialParameters> material_parameters(U material) {
     return parameters;
 }
 
+enum class EmissionAlpha { none, color0, color4 };
+
 inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_motion(
-    U material, uint32_t shape, std::string_view name, bool use_color_alpha) {
+    U material, uint32_t shape, std::string_view name, EmissionAlpha alpha) {
     const auto parameters = material_parameters(material);
     U label{};
     if (!parameters || parameters->count <= 63 || !read(label, parameters->resource + 8) || !material_name(label, name))
@@ -245,9 +247,12 @@ inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_
     if (!read_material_parameter(transform, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
         !read_material_parameter(intensity, parameters->records + 32 * 13, parameters->values,
                                  "material_emission_intensity", 12, 52)) return {};
-    if (use_color_alpha) {
+    if (alpha != EmissionAlpha::none) {
+        const bool edge = alpha == EmissionAlpha::color4;
         std::array<float, 4> color{};
-        if (!read_material_parameter(color, parameters->records + 32 * 55, parameters->values, "const_color4", 15, 260))
+        if (!read_material_parameter(color, parameters->records + 32 * (edge ? 55 : 52), parameters->values,
+                                     edge ? "const_color4" : "const_color0", 15, edge ? 260 : 212) ||
+            (!edge && !(color[3] >= 0 && color[3] <= 1)))
             return {};
         intensity *= color[3];
     }
@@ -274,10 +279,11 @@ inline std::optional<native_scene::SurfaceEmissionMotion> find_event_emission_mo
         !read(slot, shapes + 96 * shape + 82) || slot != 0 ||
         !read(material_count, evaluated.resource + 108) || slot >= material_count ||
         !read(materials, wrapper + 0x120) || !materials) return {};
-    return read_surface_emission_motion(materials + 0x80 * slot, shape, stall ? "mEvtCountdownDenshoku" : "mReBody", false);
+    return read_surface_emission_motion(materials + 0x80 * slot, shape, stall ? "mEvtCountdownDenshoku" : "mReBody",
+                                        EmissionAlpha::none);
 }
 
-inline bool edge_emission_option(U material) {
+inline bool emission_color_option(U material, std::string_view expected) {
     U assignment{}, label{}, keys{}, values{};
     uint32_t count{};
     if (!read(assignment, material + 32) || !assignment || !read(label, assignment) ||
@@ -286,13 +292,14 @@ inline bool edge_emission_option(U material) {
     for (uint32_t i = 0; i < count; ++i) {
         if (!read(label, keys + 32 + i * 16)) return false;
         if (material_name(label, "material_emission_color"))
-            return read(label, values + i * sizeof(U)) && material_name(label, "200");
+            return read(label, values + i * sizeof(U)) && material_name(label, expected);
     }
     return false;
 }
 
 struct FurnitureEmissionSection {
     uint16_t shape, slot;
+    EmissionAlpha alpha;
 };
 
 inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resource, U materials, uint16_t material_count) {
@@ -304,12 +311,14 @@ inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resou
         U material{}, label{};
         uint32_t magic{};
         if (!read(material, materials + 0x80 * slot) || !material || !read(magic, material) || magic != 0x54414d46 ||
-            !read(label, material + 8) || !material_name(label, "mReBody") || !edge_emission_option(material)) continue;
+            !read(label, material + 8)) continue;
+        const bool edge = material_name(label, "mReBody");
+        if ((!edge && !material_name(label, "mLight")) || !emission_color_option(material, edge ? "200" : "3")) continue;
         for (uint16_t shape = 0; shape < shape_count; ++shape) {
             const U record = shapes + 96 * shape;
             uint16_t binding{};
             if (!read(magic, record) || magic != 0x50485346 || !read(binding, record + 82) || binding != slot) continue;
-            result.push_back({shape, slot});
+            result.push_back({shape, slot, edge ? EmissionAlpha::color4 : EmissionAlpha::color0});
         }
     }
     std::ranges::sort(result, {}, &FurnitureEmissionSection::shape);
@@ -342,7 +351,8 @@ inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_
     std::vector<native_scene::SurfaceEmissionMotion> result;
     for (const auto& section : sections) {
         if (section.slot >= count) continue;
-        if (const auto motion = read_surface_emission_motion(materials + 0x80 * section.slot, section.shape, "mReBody", true))
+        const auto name = section.alpha == EmissionAlpha::color4 ? "mReBody" : "mLight";
+        if (const auto motion = read_surface_emission_motion(materials + 0x80 * section.slot, section.shape, name, section.alpha))
             result.push_back(*motion);
     }
     return result;

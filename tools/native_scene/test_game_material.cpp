@@ -213,6 +213,44 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     }
 }
 
+void check_festive_bulb_emission(const std::filesystem::path& romfs) {
+    struct Fixture {
+        std::string_view model, variant, bulb_shape;
+        size_t meshes;
+        std::array<uint8_t, 4> texel;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrTreeXmasLEvent", {}, "BlueLight01__mLight", 3, {198, 154, 24, 255}},
+        {"FtrTreeXmasL", "FtrTreeXmasLReBody0", "BlueLight00__mLight", 3, {198, 154, 33, 255}},
+        {"FtrTreeXmasS", "FtrTreeXmasSReBody0", "pSphere16__mLight", 2, {198, 154, 33, 255}},
+    };
+    for (const auto& fixture : fixtures) {
+        const auto name = std::string(fixture.model);
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto decoded = archive.furniture(fixture.model, 1, {fixture.variant}, {});
+        if (!decoded || decoded->scene.meshes.size() != fixture.meshes || decoded->variants[0] != fixture.variant)
+            throw std::runtime_error("Missing base or remake furniture surfaces for " + name);
+        const auto& meshes = decoded->scene.meshes;
+        const auto& bulbs = meshes[1];
+        const auto geometry = archive.mesh(fixture.model, fixture.bulb_shape, true);
+        if (bulbs.positions != geometry.positions || bulbs.texcoords != geometry.texcoords || !bulbs.texture ||
+            bulbs.alpha_cutoff || bulbs.alpha_blend ||
+            std::ranges::count_if(meshes, [](const auto& mesh) { return mesh.surface_emission.has_value(); }) != 1)
+            throw std::runtime_error("Festive bulb emission changed the opaque geometry or leaked into the branches for " + name);
+        const auto& glow = bulbs.surface_emission;
+        if (!glow || glow->shape != 1 || glow->intensity != 1.f || glow->edge || glow->fog_ignore ||
+            glow->texture == *bulbs.texture || glow->uv_transform != std::array{1.f, 1.f, 0.f, 0.f})
+            throw std::runtime_error("Missing authored RGB emission and intensity for " + name);
+        const auto& image = decoded->scene.textures.at(glow->texture);
+        constexpr std::array<uint8_t, 4> unlit{0, 0, 0, 255};
+        if (!image.srgb || image.width != 96 || image.height != 96 ||
+            image.rgba.size() != native_scene::texture_payload_bytes(image) ||
+            !std::ranges::equal(fixture.texel, std::span(image.rgba).first<4>()) ||
+            !std::ranges::equal(unlit, std::span(image.rgba).subspan<48 * 4, 4>()))
+            throw std::runtime_error("Festive bulb emission lost the original lit and unlit texels for " + name);
+    }
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -455,6 +493,7 @@ int main(int argc, char** argv) {
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
+            check_festive_bulb_emission(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

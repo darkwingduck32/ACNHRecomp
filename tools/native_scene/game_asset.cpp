@@ -1435,8 +1435,10 @@ public:
         if (file_.name(file_.u64(assignment)) != "Park_UBER") return std::nullopt;
         const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
         const auto option = [&](std::string_view name) { return shader_entry(choices, keys, name); };
-        if (option("material_emission_color") != (furniture ? "200" : "3") ||
-            option("enable_emission_edge") != (furniture ? "1" : "0")) return std::nullopt;
+        const auto emission_color = option("material_emission_color");
+        const auto emission_edge = option("enable_emission_edge");
+        const bool edge = furniture && emission_color == "200" && emission_edge == "1";
+        if (!edge && (emission_color != "3" || emission_edge != "0")) return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> options[]{
             {"enable_emission", "1"}, {"enable_emission_albed", "0"}, {"emission_texcoord", "0"}, {"tex_coord0_uv", "0"},
             {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
@@ -1465,6 +1467,35 @@ public:
         SurfaceEmissionSource source{image, {}, {0, *uv, intensity, fog_ignore == "1", part.ordinal}};
         if (!furniture) return source;
 
+        const auto matches = [&](const auto& entries) {
+            return std::ranges::all_of(entries, [&](const auto& entry) { return option(entry.first) == entry.second; });
+        };
+        if (file_.name(file_.u64(assignment + 8)) != "park_uber" || fog_ignore != "0" ||
+            render_string(*material, "gsys_render_state_display_face") != "front" ||
+            sampler_texture(*material, assignment, "_a0") != part.color) return std::nullopt;
+        if (!edge) {
+            // The festive bulbs multiply the authored RGB map by const_color0.a.
+            constexpr std::pair<std::string_view, std::string_view> rgb_options[]{
+                {"material_diffuse_color", "0"}, {"albed_texcoord", "0"},
+                {"enable_tev0_color", "1"}, {"enable_tev0_texture", "0"}, {"tev_tev0_output", "3"},
+                {"tev_tev0_post_effect", "1"}, {"tev_tev0_mode", "0"}, {"tev_tev0_calc_mode", "7"},
+                {"tev_tev0_color_a", "100"}, {"tev_tev0_color_a_channel", "6"},
+                {"tev_tev0_color_b", "3"}, {"tev_tev0_color_b_channel", "0"},
+                {"tev_tev0_color_c", "500"}, {"tev_tev0_color_d", "500"},
+                {"enable_tev1_color", "0"}, {"enable_tev1_texture", "0"}, {"enable_tev2_color", "0"},
+                {"enable_tev2_texture", "0"}, {"enable_tev3_color", "0"}, {"enable_tev3_texture", "0"},
+                {"enable_tev4_color", "1"}, {"enable_tev4_texture", "0"}, {"tev_tev4_output", "201"},
+                {"enable_tev5_color", "0"}, {"enable_tev5_texture", "0"}, {"enable_tev6_color", "0"},
+                {"enable_tev6_texture", "0"}, {"enable_tev7_color", "0"}, {"enable_tev7_texture", "0"},
+            };
+            if (part.material != "mLight" || !matches(rgb_options)) return std::nullopt;
+            const auto color = material_parameter(*material, "const_color0", 15, 16);
+            const auto weight = file_.f32(color + 12);
+            if (!(weight >= 0 && weight <= 1)) return std::nullopt;
+            source.material.intensity *= weight;
+            return source;
+        }
+
         // The stock furniture program emits TEV0's RGB texture times const_color4.a,
         // with a view-angle attenuation from the UV0 tangent-space normal.
         constexpr std::pair<std::string_view, std::string_view> edge_options[]{
@@ -1483,12 +1514,7 @@ public:
             {"enable_tev5_color", "0"}, {"enable_tev5_texture", "0"}, {"enable_tev6_color", "0"},
             {"enable_tev6_texture", "0"}, {"enable_tev7_color", "0"}, {"enable_tev7_texture", "0"},
         };
-        if (file_.name(file_.u64(assignment + 8)) != "park_uber" || fog_ignore != "0" ||
-            render_string(*material, "gsys_render_state_display_face") != "front" ||
-            sampler_texture(*material, assignment, "_a0") != part.color ||
-            !std::ranges::all_of(edge_options, [&](const auto& entry) {
-                return option(entry.first) == entry.second;
-            })) return std::nullopt;
+        if (!matches(edge_options)) return std::nullopt;
         source.normal = sampler_texture(*material, assignment, "_n0", SamplerAddress::repeat);
         if (source.normal.empty()) return std::nullopt;
         const auto color = material_parameter(*material, "const_color4", 15, 16);
@@ -3832,21 +3858,24 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             auto maps = surface_maps.find(key);
             if (maps == surface_maps.end()) {
                 const auto* emission_source = resource.archive_->texture(source->name);
-                const auto* normal_source = resource.archive_->texture(source->normal);
-                if (!emission_source || !normal_source) return;
+                if (!emission_source) return;
                 auto emission = decode_surface_emission(*emission_source);
-                auto normal = decode_surface_normal(*normal_source);
-                if (!emission || !normal) return;
-                file.attach_surface_basis(mesh, section.shape);
+                if (!emission) return;
+                std::optional<Texture> normal;
+                if (source->material.edge) {
+                    const auto* normal_source = resource.archive_->texture(source->normal);
+                    if (!normal_source || !(normal = decode_surface_normal(*normal_source))) return;
+                    file.attach_surface_basis(mesh, section.shape);
+                }
                 const auto index = static_cast<uint32_t>(result.scene.textures.size());
                 maps = surface_maps.emplace(key, std::pair{index, index + 1}).first;
                 result.scene.textures.push_back(std::move(*emission));
-                result.scene.textures.push_back(std::move(*normal));
-            } else {
+                if (normal) result.scene.textures.push_back(std::move(*normal));
+            } else if (source->material.edge) {
                 file.attach_surface_basis(mesh, section.shape);
             }
             source->material.texture = maps->second.first;
-            source->material.edge->normal = maps->second.second;
+            if (source->material.edge) source->material.edge->normal = maps->second.second;
             mesh.surface_emission = source->material;
         } catch (const std::invalid_argument&) {
             // A missing or unsupported emission input keeps the original base surface.

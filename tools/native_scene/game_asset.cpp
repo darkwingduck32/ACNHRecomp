@@ -1547,6 +1547,7 @@ public:
         for (uint64_t index = 0; index < stream.count; ++index)
             mesh.texcoords.push_back({file_.u8(stream.offset + index * stream.stride) / 255.f, 0.f});
         mesh.alpha_blend = true;
+        mesh.rigid_wave = drum_without_wave(model, panel->shape);
         mesh.soft_depth = SoftDepthMaterial{range, 0.f, false, entrance};
         return mesh;
     }
@@ -1604,6 +1605,7 @@ public:
             color("const_color2"), color("const_color3")}, *transform,
             {scalar("material_emission_intensity"), scalar("tex_coord2_parallax_shift_value"),
              scalar("material_fresnel_offset"), 0.f}};
+        mesh.rigid_wave = drum_without_wave(model, pane->shape);
         mesh.house_window_shape = static_cast<uint32_t>((pane->shape - file_.u64(model + 40)) / 96);
         return mesh;
     }
@@ -3046,6 +3048,7 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
         const auto refs = file.surface_textures(surface);
         if (std::ranges::find(refs, albedo) == refs.end()) throw std::invalid_argument("missing authored house albedo reference");
         auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
+        mesh.rigid_wave = file.drum_without_wave(record, surface.shape);
         mesh.texture = 0;
         scene.meshes.push_back(std::move(mesh));
     }
@@ -3054,6 +3057,7 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
             try {
                 auto mesh = file.geometry(part.shape, true);
                 if (!file.house_root_attached(record, part.shape, mesh.positions.size())) continue;
+                mesh.rigid_wave = file.drum_without_wave(record, part.shape);
                 auto base = texture(part.color);
                 if (!base) continue;
                 std::optional<Texture> emission;
@@ -4737,6 +4741,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const bool is_tool = assembly.use == ModelUse::tool, legacy_tool = is_tool && !mask;
     const bool is_wearable = assembly.use == ModelUse::wearable;
     const bool headwear = is_wearable && model.starts_with("Cap");
+    const bool door_ornament = assembly.use == ModelUse::furniture && model.starts_with("FtrDoorOrnament");
     const ModelFile file(model_member(archive_->members));
     if (is_tool && !file.tool_assembly(archive_->name, model, mask != 0)) return std::nullopt;
     const bool aquarium = assembly.use == ModelUse::furniture && model == archive_->name && model.starts_with("FtrFish");
@@ -4873,6 +4878,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.alpha_cutoff = pigment ? (section->front_faces_only ? std::optional{0.f} : std::nullopt) : section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
+        mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};
         const auto back_mix = aquarium ? file.aquarium_back_mix(record, *section) : std::string_view{};

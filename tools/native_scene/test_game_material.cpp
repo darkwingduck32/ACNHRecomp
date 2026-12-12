@@ -690,6 +690,8 @@ void check_house_window(const std::filesystem::path& romfs) {
     const auto knob = door.house_exterior(model, 3, 2);
     if (hinge.meshes.size() != 2 || knob.meshes.size() != 1 || knob.meshes[0].house_window)
         throw std::runtime_error("House window geometry did not attach to the hinge");
+    if (!hinge.meshes.front().rigid_wave || !hinge.meshes.back().rigid_wave || !knob.meshes.front().rigid_wave)
+        throw std::runtime_error("Door leaf, glass and knob lost their authored wave setting");
     const auto& glass = hinge.meshes.back();
     if (!glass.house_window || native_scene::surface_emission_shape(glass) != 1 ||
         !glass.texture || glass.indices.size() != 249 || glass.alpha_blend ||
@@ -703,6 +705,22 @@ void check_house_window(const std::filesystem::path& romfs) {
         native_scene::surface_emission_shape(tall.meshes.back()) != 1 || solid.meshes.size() != 1 ||
         solid.meshes.front().house_window || native_scene::surface_emission_shape(solid.meshes.front()) != UINT32_MAX)
         throw std::runtime_error("Window admission did not follow the authored door style");
+}
+
+void check_door_ornaments(const std::filesystem::path& romfs) {
+    using native_scene::GameAssetArchive;
+    constexpr std::string_view festive = "FtrDoorOrnamentXmasWreath";
+    constexpr std::string_view baubles = "FtrDoorOrnamentWreathOrnament";
+    const auto wreath = GameAssetArchive(romfs, festive).furniture(festive, 1, {}, {});
+    const auto ornament = GameAssetArchive(romfs, baubles).furniture(baubles, 1, {"FtrDoorOrnamentWreathOrnamentReBody0"}, {});
+    if (!wreath || wreath->scene.meshes.size() != 2 || !ornament || ornament->scene.meshes.size() != 1)
+        throw std::runtime_error("Missing original door ornament sections");
+    const auto matches = [](const auto& mesh, std::optional<float> cutoff) {
+        return mesh.rigid_wave && mesh.texture && !mesh.alpha_blend && mesh.alpha_cutoff == cutoff;
+    };
+    if (!matches(wreath->scene.meshes[0], std::nullopt) || !matches(wreath->scene.meshes[1], 0.5f) ||
+        !matches(ornament->scene.meshes.front(), std::nullopt))
+        throw std::runtime_error("Door ornaments lost their authored wave or cutout setting");
 }
 
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
@@ -1011,6 +1029,7 @@ int main(int argc, char** argv) {
             check_tiled_house_roof(argv[1]);
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);
+            check_door_ornaments(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

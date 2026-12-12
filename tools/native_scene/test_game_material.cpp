@@ -786,6 +786,19 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    const auto fire = reactions.fireplace();
+    const auto& flame = fire.meshes.at(0);
+    const auto& flame_atlas = fire.textures.at(flame.texture.value());
+    if (!flame.alpha_blend || !flame.soft_depth || !flame.soft_depth->fireplace ||
+        flame.soft_depth->fade_range != 8.f || flame_atlas.width != 394 || flame_atlas.height != 258 ||
+        flame_atlas.srgb || std::abs(flame.positions.at(0)[1] - 1.9f) > 1e-6f)
+        throw std::runtime_error("Fireplace lost its original flame inputs or depth fade");
+    const auto fire_pixel = [&](uint32_t x, uint32_t y) {
+        return std::span(flame_atlas.rgba).subspan(4u * (y * flame_atlas.width + x), 4u);
+    };
+    if (!std::ranges::equal(fire_pixel(0, 65), fire_pixel(128, 65)) ||
+        !std::ranges::equal(fire_pixel(387, 129), fire_pixel(131, 129)))
+        throw std::runtime_error("Fireplace lost its wrapped texture borders");
     const auto confetti = reactions.decode("Mnp_Confetti", 0, 0);
     const auto& paper = confetti.meshes.at(0);
     const auto& cutout = confetti.textures.at(paper.texture.value());

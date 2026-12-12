@@ -589,6 +589,17 @@ public:
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
 
+    float fireplace_fade(const ParticleEmitter& emitter) const {
+        const auto data = emitter.section.data;
+        if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != 0x36e ||
+            file_.u32(data + 0x92c) != 100 || file_.u32(data + 0x934) != 240 ||
+            particle_values<4>(file_, data + 0x680) != std::array{0.44f, 0.4424f, 8.f, 0.f} ||
+            particle_values<4>(file_, data + 0x3c0) != std::array{0.5f, 0.f, 1.f, 0.f} ||
+            particle_values<4>(file_, data + 0x4c0) != std::array{0.25f, 0.f, 0.825f, 0.f})
+            throw std::invalid_argument("unexpected authored fireplace flame material");
+        return file_.f32(data + 0x688);
+    }
+
     struct BillboardAtlas {
         uint32_t columns, rows;
         float u_scale, v_scale;
@@ -990,6 +1001,55 @@ Mesh particle_quad(std::array<float, 2> origin = {}) {
 Scene particle_surface(Mesh mesh, Texture texture) {
     mesh.alpha_blend = true;
     return textured_surface(std::move(mesh), std::move(texture));
+}
+
+Texture fireplace_atlas(const TextureRecord& silhouette, const TextureRecord& noise, const TextureRecord& palette) {
+    if (silhouette.file.u32(silhouette.info + 0x1c) != 0x1c06 ||
+        noise.file.u32(noise.info + 0x1c) != 0x1e02 || noise.file.u32(noise.info + 0x58) != 0x01000302 ||
+        palette.file.u32(palette.info + 0x1c) != 0x0b06)
+        throw std::invalid_argument("unexpected authored fireplace texture formats");
+    const auto shape = particle_image(silhouette, false);
+    const auto colors = particle_image(palette, false);
+    const auto [width, height, blocks] = untile_base_level(noise, 4, 16);
+    if (shape.width != 128 || shape.height != 128 || width != 256 || height != 256 ||
+        colors.width != 5 || colors.height != 5)
+        throw std::invalid_argument("unexpected authored fireplace texture extents");
+    std::vector<uint8_t> signed_noise(size_t{width} * height * 2);
+    nx::nvn::bc_decode(0x4c, blocks.data(), width, height, 1, signed_noise.data());
+
+    Texture atlas{.width = 394, .height = 258, .rgba = std::vector<uint8_t>(394 * 258 * 4), .clamp = true};
+    const auto srgb_to_linear = [](uint8_t value) {
+        const float channel = value / 255.f;
+        const float linear = channel <= 0.04045f ? channel / 12.92f : std::pow((channel + 0.055f) / 1.055f, 2.4f);
+        return static_cast<uint8_t>(std::lround(255.f * linear));
+    };
+    const auto pixel = [&](int x, int y) { return atlas.rgba.begin() + 4 * (size_t{atlas.width} * y + x); };
+    // Keep a wrapped texel on either side of the repeating silhouette and noise regions.
+    for (int y = -1; y <= 128; ++y) {
+        for (int x = -1; x <= 128; ++x) {
+            const auto offset = 4u * (128 * ((y + 128) % 128) + (x + 128) % 128);
+            const auto source = std::span(shape.rgba).subspan(offset, 4);
+            auto destination = pixel(1 + x, 1 + y);
+            for (size_t channel = 0; channel < 3; ++channel) destination[channel] = srgb_to_linear(source[channel]);
+            destination[3] = source[3];
+        }
+    }
+    for (int y = -1; y <= 256; ++y) {
+        for (int x = -1; x <= 256; ++x) {
+            const auto offset = 2u * (256 * ((y + 256) % 256) + (x + 256) % 256);
+            auto destination = pixel(131 + x, 1 + y);
+            for (size_t channel = 0; channel < 2; ++channel)
+                destination[channel] = static_cast<uint8_t>(std::bit_cast<int8_t>(signed_noise[offset + channel]) + 128);
+        }
+    }
+    for (int y = 0; y < 5; ++y) {
+        for (int x = 0; x < 5; ++x) {
+            auto destination = pixel(389 + x, 1 + y);
+            for (size_t channel = 0; channel < 3; ++channel)
+                destination[channel] = srgb_to_linear(colors.rgba[4 * (5 * y + x) + channel]);
+        }
+    }
+    return atlas;
 }
 
 // BFRES stores GPU attributes directly and uses big-endian attribute format
@@ -2975,6 +3035,28 @@ struct GameReactionArchive::Archive {
 
 GameReactionArchive::GameReactionArchive(const std::filesystem::path& romfs)
     : archive_(std::make_shared<Archive>(romfs)) {}
+
+Scene GameReactionArchive::fireplace() {
+    const auto& file = archive_->file;
+    constexpr uint32_t ordinal = 373;
+    if (file.name(ordinal) != "Ftr_Fireplace") throw std::invalid_argument("missing authored fireplace emitter");
+    const auto emitters = file.emitters(ordinal);
+    if (emitters.size() != 1) throw std::invalid_argument("unexpected authored fireplace emitter count");
+    const auto& emitter = emitters.front();
+    constexpr std::array<std::string_view, 3> names{"fire_silhouettekamado02", "noiz04", "firecolor"};
+    constexpr std::array<uint64_t, 3> identifiers{0xf0e60638, 0xdaf30f86, 0x27ca5299};
+    constexpr std::array<uint32_t, 3> sampling{0x0101, 0x0101, 0x0202};
+    for (size_t slot = 0; slot < names.size(); ++slot) {
+        const auto& binding = emitter.textures[slot];
+        if (binding.name != names[slot] || binding.identifier != identifiers[slot] || binding.sampling != sampling[slot])
+            throw std::invalid_argument("unexpected authored fireplace texture binding");
+    }
+    const auto origin = file.origin(emitter);
+    auto mesh = particle_quad({0.5f * origin[0], 0.5f * origin[1]});
+    mesh.soft_depth = SoftDepthMaterial{.fade_range = file.fireplace_fade(emitter), .alpha_reference = 0.f,
+                                        .unlit_pigment = true, .fireplace = true};
+    return particle_surface(std::move(mesh), fireplace_atlas(file.texture(names[0]), file.texture(names[1]), file.texture(names[2])));
+}
 
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;

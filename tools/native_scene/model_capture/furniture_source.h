@@ -90,6 +90,16 @@ inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_
     return enroll(request);
 }
 
+inline std::optional<uint32_t> fireplace_reference() {
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::fireplace;
+    request.bone_count = 1;
+    Asset::assign(request.archive, "Park_Static");
+    Asset::assign(request.model, native_scene::asset_channel::fireplace_effect);
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline void opened_archive(std::string_view path) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
@@ -103,6 +113,7 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (name == "FtrFireplace") fireplace_reference();
     if (name.starts_with(native_scene::television_program::prefix)) {
         television_program_epoch.fetch_add(1, std::memory_order_relaxed);
         return;

@@ -158,6 +158,7 @@ struct SoftDepthMaterial {
     float fade_start{};
     std::optional<float> fresnel_alpha_bias;
     bool square_depth_fade{};
+    bool fireplace{};
 };
 
 struct Mesh {

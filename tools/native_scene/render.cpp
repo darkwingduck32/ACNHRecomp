@@ -2289,7 +2289,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
             SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference, 0u, 0.f};
-            if (active_soft_depth->fresnel_alpha_bias) {
+            if (active_soft_depth->fireplace) {
+                parameters.color_mode = 6u;
+            } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
             } else if (active_soft_depth->optical_density) {
@@ -2849,6 +2851,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                (mesh.soft_depth->square_depth_fade &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
                                  mesh.soft_depth->house_entrance)) ||
+                               (mesh.soft_depth->fireplace &&
+                                (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
+                                 mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||

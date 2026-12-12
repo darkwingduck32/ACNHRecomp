@@ -23,6 +23,7 @@ inline constexpr std::string_view design_easel = "FtrMydesignEasel";
 inline constexpr std::string_view ground_design_archive = "FldUnitRoadMyDesign";
 inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
 inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
+inline constexpr std::string_view fireplace_effect = "Ftr_Fireplace";
 inline constexpr uint32_t house_curtain_attachment = UINT32_MAX;
 inline constexpr uint32_t max_house_curtain_bones = 10;
 enum class Kind : uint32_t {
@@ -31,7 +32,7 @@ enum class Kind : uint32_t {
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
-    television = 26,
+    television = 26, fireplace = 27,
 };
 
 inline constexpr bool resident_nose(std::string_view model) {
@@ -245,6 +246,9 @@ struct Asset {
                                      ((!body_digest && item_id < reaction_particles::materials(name(model))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
+                                    (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&
+                                     name(model) == fireplace_effect && !body.front() && !fabric.front() &&
+                                     !body_digest && !fabric_digest) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&
                                      (!body.front() || localized_structure(name(body)) == name(model)) &&

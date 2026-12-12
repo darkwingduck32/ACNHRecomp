@@ -570,10 +570,65 @@ inline const Emitter* emitter_binding(const Effect& effect, Address emitter, siz
     return nullptr;
 }
 
+inline void publish(uint64_t frame, std::span<const ParticlePlacement> particles) {
+    if (particles.empty()) return;
+    std::lock_guard guard(capture_lock);
+    if (observed_frame != UINT64_MAX && frame < observed_frame) return;
+    if (observed_frame != frame) {
+        observed_frame = frame;
+        observed_count = 0;
+    }
+    const auto copied = std::min(particles.size(), observed.size() - observed_count);
+    std::copy_n(particles.begin(), copied, observed.begin() + observed_count);
+    observed_count += copied;
+}
+
+inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
+    if (!emitter || nx::ld<uint32_t>(emitter + 0x28) != 1) return {};
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    if (!resource || nx::ld<uint32_t>(resource + 0x954) != 0x36e ||
+        nx::ld<uint64_t>(resource + 0xa40) != 0xf0e60638 || nx::ld<uint64_t>(resource + 0xa60) != 0xdaf30f86 ||
+        nx::ld<uint64_t>(resource + 0xa80) != 0x27ca5299) return {};
+    Attribute position{}, velocity{}, scale{};
+    std::array<Attribute, 4> columns{};
+    if (!read_attributes(emitter, 0x1d0, {&position, 1}) || !read_attributes(emitter, 0x1d8, {&velocity, 1}) ||
+        !read_attributes(emitter, 0x1e8, {&scale, 1}) || !read(columns.data(), emitter + 0x3d0, sizeof(columns)) ||
+        !std::ranges::all_of(std::span(position).first<3>(), [](float value) { return value == 0.f; }) ||
+        !std::ranges::all_of(std::span(velocity).first<3>(), [](float value) { return value == 0.f; })) return {};
+    const auto age = nx::ld<float>(emitter + 0x44) - velocity[3];
+    if (!std::isfinite(position[3]) || !(age >= 0.f && age < position[3])) return {};
+    const auto period = nx::ld<uint32_t>(resource + 0x92c);
+    const auto secondary_period = nx::ld<uint32_t>(resource + 0x934);
+    const auto flicker_period = nx::ld<float>(resource + 0xe8);
+    const auto scroll = nx::ld<float>(resource + 0x314);
+    if (!period || !secondary_period || !(flicker_period > 0.f) || !std::isfinite(scroll)) return {};
+    static const auto mesh = native_furniture_source::fireplace_reference();
+    if (!mesh) return {};
+    const auto cycle = [](float value) { return value - std::floor(value); };
+    ParticlePlacement placement{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()),
+        .rgba = {cycle(age / float(period)), cycle(age / float(secondary_period)), cycle(age * scroll), cycle(age / flicker_period)}};
+    for (size_t column = 0; column < 3; ++column) {
+        const auto& basis = columns[column];
+        const float length = std::sqrt(basis[0] * basis[0] + basis[1] * basis[1] + basis[2] * basis[2]);
+        if (!(length > 0.f) || !std::isfinite(length) || !(scale[column] > 0.f && scale[column] < 100.f)) return {};
+        for (size_t row = 0; row < 3; ++row) placement.model[4 * row + column] = basis[row] * scale[column] / length;
+    }
+    for (size_t row = 0; row < 3; ++row) {
+        if (!std::isfinite(columns[3][row])) return {};
+        placement.model[4 * row + 3] = columns[3][row];
+    }
+    return placement;
+}
+
 inline void observe(Address set) {
-    if (!native_furniture_source::reaction_particles_enabled()) return;
+    if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
-    if (!reaction_ordinal(ordinal)) return;
+    if (ordinal == 373) {
+        if (const auto flame = sample_fireplace(nx::ld<Address>(set + 0x160)))
+            publish(nx::g_frame.load(std::memory_order_relaxed), {&*flame, 1});
+        return;
+    }
+    if (!native_furniture_source::reaction_particles_enabled() || !reaction_ordinal(ordinal)) return;
     const auto member = std::ranges::find(effects, ordinal, &native_scene::reaction_particles::Effect::ordinal);
     static const auto references = [] {
         std::array<std::array<std::optional<uint32_t>, native_scene::reaction_particles::max_materials>,
@@ -601,16 +656,7 @@ inline void observe(Address set) {
         }
         emitter = nx::ld<Address>(emitter + 0x80);
     }
-    if (!count) return;
-    std::lock_guard guard(capture_lock);
-    if (observed_frame != UINT64_MAX && frame < observed_frame) return;
-    if (observed_frame != frame) {
-        observed_frame = frame;
-        observed_count = 0;
-    }
-    const auto copied = std::min(count, observed.size() - observed_count);
-    std::copy_n(particles.begin(), copied, observed.begin() + observed_count);
-    observed_count += copied;
+    publish(frame, std::span(particles).first(count));
 }
 
 inline Vector unit_axis(Vector axis) {
@@ -638,7 +684,7 @@ inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation) {
 
 template <class Instance>
 inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit) {
-    if (!native_furniture_source::reaction_particles_enabled()) return;
+    if (!native_furniture_source::enabled()) return;
     std::lock_guard guard(capture_lock);
     if (frame != observed_frame || !observed_count || instances.size() >= limit) return;
     const auto count = std::min(observed_count, limit - instances.size());

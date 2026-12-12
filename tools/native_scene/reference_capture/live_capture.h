@@ -1105,6 +1105,10 @@ struct FramePublication {
 #endif
         std::vector<float> foliage;
         const auto player_instances = instances.size() - room_instances;
+#ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
+        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);
+        if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
+#endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, {}, palette_offsets, bones,
                                               {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
                                               std::move(emission_motion));

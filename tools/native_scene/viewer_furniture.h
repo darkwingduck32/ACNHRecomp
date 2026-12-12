@@ -375,6 +375,7 @@ private:
             if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
                 asset.kind == asset_channel::Kind::face ||
                 asset.kind == asset_channel::Kind::reaction_particle ||
+                asset.kind == asset_channel::Kind::fireplace ||
                 asset.kind == asset_channel::Kind::ground_design || asset.kind == asset_channel::Kind::clothing_display ||
                 (asset.kind == asset_channel::Kind::field && !asset_channel::facility_shell(model).empty()))
                 scene_queue_.push_front({requests_, asset, {}});
@@ -799,6 +800,12 @@ private:
             trace << " in C++\n";
             std::cout << trace.str() << std::flush;
             return std::move(decoded->scene);
+        }
+        if (asset.kind == Kind::fireplace) {
+            if (!reactions_) reactions_.emplace(romfs_);
+            auto scene = reactions_->fireplace();
+            std::cout << "live fireplace decoded from original particle textures in C++\n" << std::flush;
+            return scene;
         }
         if (asset.kind == Kind::reaction_particle) {
             if (!reactions_) reactions_.emplace(romfs_);

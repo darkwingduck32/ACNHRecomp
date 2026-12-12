@@ -17,6 +17,25 @@ layout(set = 0, binding = 0) uniform sampler2D albedo;
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
+
+vec4 fireplace_silhouette(vec2 position, vec2 extent) {
+    return texture(albedo, (vec2(1.0) + fract(position) * 128.0) / extent);
+}
+
+vec4 fireplace_surface() {
+    vec2 extent = vec2(textureSize(albedo, 0));
+    vec2 scroll = vec2(uv.x, uv.y * 0.8 + instance_color.z);
+    vec2 noise = texture(albedo, (vec2(131.0, 1.0) + fract(scroll) * 256.0) / extent).rg;
+    vec2 warp = clamp((noise * 255.0 - 128.0) / 127.0, -1.0, 1.0) * 0.4424;
+    vec2 displaced = uv + warp * fireplace_silhouette(uv, extent).b;
+    vec4 shape = fireplace_silhouette(displaced, extent);
+    float mask = fireplace_silhouette((uv + warp + vec2(0.0, 12.0 * instance_color.y)) * vec2(1.5, 0.75), extent).g;
+    float alpha = clamp(shape.a * clamp(mask + mix(2.475, 2.47619, instance_color.y), 0.0, 1.0), 0.0, 1.0) * 3.0;
+    float ramp = shape.r - fireplace_silhouette(displaced + vec2(0.0, 3.0 * instance_color.x), extent).g * 0.183;
+    vec2 palette = vec2(389.0, 1.0) + clamp(vec2(abs(ramp), 0.44) * 5.0, 0.5, 4.5);
+    vec3 rgb = texture(albedo, palette / extent).rgb * 3.0;
+    return vec4(rgb, alpha);
+}
 #endif
 
 float intersection_fade() {
@@ -64,6 +83,15 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 6u) {
+        vec4 flame = fireplace_surface();
+        float flicker = 1.0 - 0.05 * (1.0 + cos(instance_color.w * 6.2831855));
+        float alpha = clamp(flame.a * intersection_fade(), 0.0, 1.0) * flicker;
+        if (alpha <= material.alpha_reference)
+            discard;
+        color = vec4(linear_to_display(flame.rgb), alpha);
+        return;
+    }
     vec4 texel = texture(albedo, uv);
     vec4 surface = texel * instance_color;
     vec3 display;

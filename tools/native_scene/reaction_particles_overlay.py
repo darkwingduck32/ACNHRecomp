@@ -39,9 +39,15 @@ def install(source, game, generated):
         call = '        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);'
         previous = '        native_reaction_particles::append(frame_id, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);'
         text = text.replace(previous, call)
-        if call not in text:
+        append_particles = call + '\n        if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);'
+        room = text.find('    void publish_room() {')
+        terrain = text.index('    void seal(')
+        if room != -1 and call not in text[room:terrain]:
+            text = insert(text, '        const auto player_instances = instances.size() - room_instances;',
+                          append_particles, after=True)
+        if call not in text[text.index('    void seal('):]:
             text = insert(text, '        if (!foliage_v.empty()) foliage_v.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);',
-                          call + '\n        if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);')
+                          append_particles)
         publisher.write_text(text, encoding='utf-8')
 
     name = 'code_048.cpp'

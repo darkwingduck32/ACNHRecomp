@@ -619,18 +619,25 @@ public:
             throw std::invalid_argument("unexpected furnishing steam particle binding");
     }
 
-    Bytes furnishing_flow_model(const ParticleEmitter& emitter, const furnishing_flow::Effect& effect) const {
+    Bytes furnishing_flow_model(const ParticleEmitter& emitter, const furnishing_flow::Effect& effect,
+                                bool shutting_off) const {
         const auto origin = emitter.section.data;
+        using namespace furnishing_flow;
         if (!primitive_models_ || primitive_models_->count != 1 ||
             emitter.primitive != reaction_particles::no_binding || file_.u64(origin + 0x910) != effect.model_id ||
-            file_.u32(origin + 0x954) != furnishing_flow::program)
+            file_.u32(origin + 0x954) != (shutting_off ? shutoff_program : program))
             throw std::invalid_argument("unexpected furnishing flow particle model");
         for (size_t slot = 0; slot < emitter.textures.size(); ++slot) {
             const auto& texture = emitter.textures[slot];
-            if (texture.name != furnishing_flow::textures[slot] || texture.identifier != furnishing_flow::texture_ids[slot] ||
-                texture.sampling != furnishing_flow::sampling[slot])
+            const bool tail_mask = shutting_off && slot == 2;
+            if (texture.name != (tail_mask ? "gradation" : textures[slot]) ||
+                texture.identifier != (tail_mask ? shutoff_mask : texture_ids[slot]) ||
+                texture.sampling != (tail_mask ? 0x0202 : sampling[slot]))
                 throw std::invalid_argument("unexpected furnishing flow particle texture");
         }
+        if (shutting_off && (particle_values<4>(file_, origin + 0x360) != std::array{0.f, -.18f, 0.f, .75f} ||
+                             particle_values<4>(file_, origin + 0x390) != std::array{0.f, std::numbers::pi_v<float>, 0.f, 0.f}))
+            throw std::invalid_argument("unexpected furnishing shutoff mask transform");
         return embedded_model(effect.model_index, effect.model_id);
     }
 
@@ -3755,8 +3762,11 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
     if (const auto* effect = furnishing_flow::find(model); effect && effect->supports(item) && !texture) {
         using namespace furnishing_flow;
         const auto& file = archive_->file;
-        if (file.name(effect->ordinal) != effect->name) throw std::invalid_argument("missing furnishing flow particle set");
-        const auto emitters = file.emitters(effect->ordinal);
+        const bool shutting_off = item == shutoff;
+        const auto ordinal = shutting_off ? effect->shutoff_ordinal.value() : effect->ordinal;
+        if (file.name(ordinal) != (shutting_off ? shutoff_effect : effect->name))
+            throw std::invalid_argument("missing furnishing flow particle set");
+        const auto emitters = file.emitters(ordinal);
         if (emitters.size() <= std::max(effect->ring_emitter, effect->splash_emitter))
             throw std::invalid_argument("missing furnishing flow particle emitters");
         if (item == ring) {
@@ -3792,7 +3802,7 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             return particle_surface(std::move(geometry), furnishing_particle_masks(mask, noise));
         }
         const auto& emitter = emitters.front();
-        auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect))
+        auto mesh = ModelFile(file.furnishing_flow_model(emitter, *effect, shutting_off))
             .particle_model_mesh(effect->model_index, effect->model, effect->shape, effect->index_count);
         const auto& sphere = archive_->atlas(furnishing_flow::textures[0]);
         const auto& normal = file.texture(furnishing_flow::textures[1]);
@@ -3816,8 +3826,19 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             for (unsigned channel = 0; channel < 2; ++channel)
                 atlas.rgba[dest + channel] = static_cast<uint8_t>(128 + std::bit_cast<int8_t>(signed_normal[source + channel]));
         }
+        if (shutting_off) {
+            const auto& ramp = archive_->atlas(emitter.textures[2].name, true);
+            if (ramp.width != 64 || ramp.height != 64)
+                throw std::invalid_argument("unexpected furnishing shutoff mask extent");
+            for (uint32_t y = 0; y < 66; ++y) for (uint32_t x = 0; x < 66; ++x) {
+                const auto source = 64u * (std::clamp(y, 1u, 64u) - 1) + std::clamp(x, 1u, 64u) - 1;
+                const auto pixel = (130 + y) * atlas.width + x;
+                atlas.rgba[4 * pixel] = ramp.rgba[4 * source + 3];
+            }
+        }
         mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
-                                            .unlit_pigment = true, .furnishing_flow = true};
+                                            .unlit_pigment = true, .furnishing_flow = true,
+                                            .furnishing_shutoff = shutting_off};
         mesh.rigid_wave = true;
         return particle_surface(std::move(mesh), std::move(atlas));
     }

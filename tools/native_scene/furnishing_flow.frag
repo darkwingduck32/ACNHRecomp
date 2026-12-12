@@ -24,13 +24,21 @@ void main() {
     vec2 sphere_uv = vec2(dot(surface, right), -dot(surface, up)) * 0.5 + 0.5;
     vec2 extent = vec2(textureSize(flow_atlas, 0));
     vec4 sphere = texture(flow_atlas, (vec2(1.0) + clamp(sphere_uv, 0.0, 1.0) * 128.0) / extent);
-    float alpha = clamp(sphere.a * flow.w * vertex_coverage, 0.0, 1.0);
+    float mask = 1.0;
+    float gain = flow.z;
+    if (material.color_mode == 16u) {
+        // The BC4 gradation uses mirror-clamp addressing in the authored particle program.
+        vec2 phase_uv = vec2(1.0 - uv.x, 1.0 - uv.y + flow.z * 0.18 - 0.75);
+        mask = texture(flow_atlas, (vec2(1.0, 131.0) + min(abs(phase_uv), 1.0) * 64.0) / extent).r;
+        gain = 1.0;
+    }
+    float alpha = clamp(sphere.a * flow.w * vertex_coverage * mask, 0.0, 1.0);
     if (alpha <= material.alpha_reference) discard;
 
     vec2 noise_uv = fract(uv + flow.xy + 0.5);
     vec2 noise = (texture(flow_atlas, (vec2(131.0, 1.0) + noise_uv * 256.0) / extent).rg * 255.0 - 128.0) / 127.0;
     float slope = sqrt(max(1.0 - dot(noise, noise), 0.0));
     vec3 shading_normal = normalize(surface * slope + normalize(tangent) * noise.x + normalize(bitangent) * noise.y);
-    vec3 pigment = sphere.rgb * flow.z + vec3(0.0313681, 0.0464674, 0.047619);
+    vec3 pigment = sphere.rgb * gain + vec3(0.0313681, 0.0464674, 0.047619);
     color = vec4(linear_to_display(pigment * furnishing_particle_irradiance(shading_normal, sight)), alpha);
 }

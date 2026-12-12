@@ -4,15 +4,23 @@ namespace native_reaction_particles {
 
 inline std::optional<ParticlePlacement> sample_furnishing_flow(Address set, Address emitter, Address resource,
                                                               uint32_t mesh,
-                                                              const native_scene::furnishing_flow::Effect& effect) {
+                                                              const native_scene::furnishing_flow::Effect& effect,
+                                                              bool shutting_off) {
     Attribute position{}, birth{}, scale{};
     std::array<Attribute, 4> columns{};
     if (!resource || nx::ld<uint32_t>(emitter + 0x28) != 1 ||
-        nx::ld<uint32_t>(resource + 0x954) != native_scene::furnishing_flow::program ||
         nx::ld<uint64_t>(resource + 0x910) != effect.model_id ||
         !read_attributes(emitter, 0x1d0, {&position, 1}) || !read_attributes(emitter, 0x1d8, {&birth, 1}) ||
         !read_attributes(emitter, 0x1e8, {&scale, 1}) || !read(columns.data(), emitter + 0x3d0, sizeof(columns))) return {};
-    const float age = nx::ld<float>(emitter + 0x44) - birth[3];
+    float tick = nx::ld<float>(emitter + 0x44);
+    if (shutting_off) {
+        // The stock vertex program uses the published emitter uniform tick for this six-frame phase.
+        const auto active = nx::ld<uint32_t>(emitter + 0x30);
+        if (active >= 3) return {};
+        const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+        if (!buffer || !read(&tick, buffer + 0x20, sizeof(tick))) return {};
+    }
+    const float age = tick - birth[3];
     const float alpha = nx::ld<float>(resource + 0x9fc);
     const float gain = nx::ld<float>(resource + 0x9f0);
     const float scroll_u = nx::ld<float>(resource + 0x310), scroll_v = nx::ld<float>(resource + 0x314);
@@ -22,7 +30,7 @@ inline std::optional<ParticlePlacement> sample_furnishing_flow(Address set, Addr
         !std::ranges::all_of(std::span(scale).first<3>(), [](float value) { return value > 0.f && value < 100.f; })) return {};
 
     ParticlePlacement flow{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()),
-        .rgba = {std::remainder(-age * scroll_u, 1.f), std::remainder(age * scroll_v, 1.f), gain, alpha},
+        .rgba = {std::remainder(-age * scroll_u, 1.f), std::remainder(age * scroll_v, 1.f), shutting_off ? age : gain, alpha},
         .emitter_source = set};
     for (size_t row = 0; row < 3; ++row) {
         for (size_t column = 0; column < 3; ++column)
@@ -179,7 +187,7 @@ inline size_t sample_furnishing_steam(Address set, Address emitter, Address reso
     return accepted;
 }
 
-inline void observe_furnishing_flow(Address set, const native_scene::furnishing_flow::Effect& effect) {
+inline void observe_furnishing_flow(Address set, const native_scene::furnishing_flow::Effect& effect, bool shutting_off) {
     namespace flow = native_scene::furnishing_flow;
     static const auto references = [] {
         std::array<std::array<std::optional<uint32_t>, flow::material_count>, flow::effects.size()> result;
@@ -190,6 +198,8 @@ inline void observe_furnishing_flow(Address set, const native_scene::furnishing_
         return result;
     }();
     const auto& meshes = references[&effect - flow::effects.data()];
+    const auto& stream_mesh = meshes[shutting_off ? flow::shutoff : flow::stream];
+    const uint32_t stream_program = shutting_off ? flow::shutoff_program : flow::program;
     std::array<ParticlePlacement, max_particles> particles;
     size_t count = 0;
     auto emitter = nx::ld<Address>(set + 0x160);
@@ -197,8 +207,9 @@ inline void observe_furnishing_flow(Address set, const native_scene::furnishing_
         const auto resource = nx::ld<Address>(emitter + 0xa0);
         if (!resource) continue;
         const auto program = nx::ld<uint32_t>(resource + 0x954);
-        if (program == flow::program && meshes[flow::stream]) {
-            if (const auto stream = sample_furnishing_flow(set, emitter, resource, *meshes[flow::stream], effect))
+        if (program == stream_program && stream_mesh &&
+            (!shutting_off || nx::ld<uint64_t>(resource + 0xa80) == flow::shutoff_mask)) {
+            if (const auto stream = sample_furnishing_flow(set, emitter, resource, *stream_mesh, effect, shutting_off))
                 particles[count++] = *stream;
         } else if (program == flow::ring_program && meshes[flow::ring] &&
                    nx::ld<uint64_t>(resource + 0xa40) == flow::ring_noise && nx::ld<uint64_t>(resource + 0xa60) == flow::ring_mask) {

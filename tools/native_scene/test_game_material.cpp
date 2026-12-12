@@ -1135,6 +1135,13 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         plume.soft_depth->fade_range != 3.f || plume.indices.size() != 6 ||
         steam_masks.width != 130 || steam_masks.height != 130)
         throw std::runtime_error("Furnishing steam lost its original masks or soft depth");
+    const auto tail = reactions.decode("Ftr_BathHinoki", 4, 0);
+    const auto& stream = tail.meshes.at(0);
+    const auto& ramp = tail.textures.at(stream.texture.value());
+    if (!stream.soft_depth || !stream.soft_depth->furnishing_flow || !stream.soft_depth->furnishing_shutoff ||
+        stream.indices.size() != 480 || ramp.rgba.at(4 * (131 * ramp.width + 32)) <=
+                                        ramp.rgba.at(4 * (194 * ramp.width + 32)))
+        throw std::runtime_error("Furnishing shutoff lost its authored stream or descending mask");
     const auto fire = reactions.fireplace();
     const auto& flame = fire.meshes.at(0);
     const auto& flame_atlas = fire.textures.at(flame.texture.value());

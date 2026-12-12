@@ -895,8 +895,8 @@ inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
     for (const auto& effect : native_scene::furnishing_flow::effects) {
-        if (ordinal != effect.ordinal) continue;
-        observe_furnishing_flow(set, effect);
+        if (ordinal != effect.ordinal && effect.shutoff_ordinal != ordinal) continue;
+        observe_furnishing_flow(set, effect, effect.shutoff_ordinal == ordinal);
         return;
     }
     if (ordinal == native_scene::chimney_smoke::ordinal) {

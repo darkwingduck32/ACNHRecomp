@@ -2632,6 +2632,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             } else if (active_soft_depth->optical_density) {
                 parameters.color_mode = active_soft_depth->hdr_optical_density ? 12u : 1u;
                 parameters.effect_control = active_soft_depth->palette_terminal;
+            } else if (active_soft_depth->furnishing_shutoff) {
+                parameters.color_mode = 16u;
             } else if (active_soft_depth->unlit_pigment) {
                 parameters.color_mode = active_soft_depth->square_depth_fade ? 5u : 2u;
                 parameters.effect_control = active_soft_depth->fade_start;
@@ -3282,6 +3284,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
                                  mesh.soft_depth->fresnel_alpha_bias)) ||
+                               (mesh.soft_depth->furnishing_shutoff && !mesh.soft_depth->furnishing_flow) ||
                                (mesh.soft_depth->furnishing_flow &&
                                 (mesh.joint_count || !valid_surface_basis(mesh) || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fade_range != 0.f || !mesh.soft_depth->unlit_pigment ||

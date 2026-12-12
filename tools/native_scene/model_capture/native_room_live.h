@@ -79,6 +79,12 @@ struct Pose {
     std::vector<NativeSceneLiveBone> palette;
 };
 #ifdef NX_LIVE_FURNITURE
+struct PoweredTelevision {
+    std::string model;
+    std::array<uint64_t, 2> remakes;
+    uint32_t bones, shape;
+    float intensity;
+};
 struct AssetPose {
     uint32_t mesh;
     Affine transform;
@@ -88,6 +94,7 @@ struct AssetPose {
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
     bool night_emission{};
+    std::optional<PoweredTelevision> television;
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -411,6 +418,105 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
     return pose;
 }
 
+struct TelevisionProgram {
+    uint64_t signature;
+    uint32_t count, ordinal;
+    bool operator==(const TelevisionProgram&) const = default;
+};
+struct TelevisionFrame {
+    U id = UINT64_MAX;
+    TelevisionProgram program{};
+    bool conflict = false;
+};
+inline std::array<TelevisionFrame, frames.size()> television_frames;
+
+inline std::optional<TelevisionProgram> television_program_texture(U texture) {
+    namespace tv = native_scene::television_program;
+    U name{}, directory{}, table{};
+    uint32_t count{};
+    std::array<char, 64> label{};
+    if (!texture || !read(name, texture + 0x60) || !read(directory, texture + 0x68) || !directory ||
+        !read(count, directory + 4) || !count || count > tv::max_frames ||
+        !read(table, directory + 8) || !table) return {};
+    const auto frame = tv::frame_number(native_furniture_source::room_texture_name(name, label));
+    if (!frame || *frame >= count) return {};
+    struct Cache { U directory; uint64_t epoch, signature; };
+    static thread_local Cache cache{};
+    const auto epoch = native_furniture_source::television_program_epoch.load(std::memory_order_relaxed);
+    if (cache.directory != directory || cache.epoch != epoch) {
+        std::array<uint64_t, tv::max_frames> hashes{};
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            U image{}, parent{};
+            uint32_t magic{}, width{}, height{}, encoding{};
+            if (!read(image, table + slot * sizeof(U)) || !image || !read(magic, image) || magic != 0x49545242 ||
+                !read(parent, image + 0x68) || parent != directory ||
+                !read(width, image + 0x24) || width != tv::width || !read(height, image + 0x28) || height != tv::height ||
+                !read(encoding, image + 0x1c) || encoding != 0x1a06 || !read(name, image + 0x60)) return {};
+            const auto ordinal = tv::frame_number(native_furniture_source::room_texture_name(name, label));
+            if (!ordinal || *ordinal >= count || hashes[*ordinal]) return {};
+            hashes[*ordinal] = native_furniture_source::texture_fingerprint(image);
+            if (!hashes[*ordinal]) return {};
+        }
+        uint64_t signature = tv::initial_signature;
+        for (uint32_t i = 0; i < count; ++i) signature = tv::include_frame(signature, hashes[i]);
+        if (!signature) return {};
+        cache = {directory, epoch, signature};
+    }
+    return TelevisionProgram{cache.signature, count, *frame};
+}
+
+inline void observe_television_program(const native_models::EvaluatedModel& model, U wrapper, U component,
+                                       U assembly, U base, U id) {
+    // The program actor retains both the on-air and queued material animation. Its playback rate
+    // is set to zero before the queued program is admitted to air.
+    U actor{}, type{}, owner{}, animation{}, bound_assembly{}, materials{}, label{};
+    uint16_t count{};
+    float rate{};
+    if (!component || !assembly || !base || !read(actor, component + 0x48) || !actor ||
+        !read(type, actor) || type != base + 0x4809de8 || !read(owner, actor + 0x60) || owner != component ||
+        !read(animation, component + 0x1138) || !animation ||
+        !read(bound_assembly, animation + 0xa0) || bound_assembly != assembly ||
+        !read(rate, animation + 0xa8) || !(rate > 0.f && rate <= 8.f) ||
+        !read(count, model.resource + 108) || count != 1 || !read(materials, wrapper + 0x120) || !materials) return;
+    const auto parameters = material_parameters(materials);
+    if (!parameters || !read(label, parameters->resource + 8) || !material_name(label, "mTv")) return;
+    const auto program = television_program_texture(native_furniture_source::active_texture(materials, 0));
+    if (!program) return;
+    std::lock_guard guard(lock);
+    auto& frame = television_frames[id % television_frames.size()];
+    if (frame.id > id && frame.id != UINT64_MAX) return;
+    if (frame.id != id) frame = {id, *program};
+    else frame.conflict |= frame.program != *program;
+}
+
+inline std::optional<PoweredTelevision> television_power(const native_models::EvaluatedModel& model, U wrapper,
+                                                         std::array<uint64_t, 2> remakes) {
+    if (!native_scene::television_program::model(model.name())) return {};
+    U shapes{}, materials{};
+    uint16_t count{}, shape_count{};
+    if (!read(shapes, model.resource + 40) || !shapes || !read(materials, wrapper + 0x120) || !materials ||
+        !read(count, model.resource + 108) || count > 8 || !read(shape_count, model.resource + 106) ||
+        !shape_count || shape_count > 8) return {};
+    for (uint16_t shape = 0; shape < shape_count; ++shape) {
+        uint32_t magic{};
+        uint16_t material{};
+        const auto resource = shapes + shape * 96;
+        if (!read(magic, resource) || magic != 0x50485346 || !read(material, resource + 82) || material >= count)
+            continue;
+        const auto parameters = material_parameters(materials + material * 0x80);
+        U label{};
+        if (!parameters || !read(label, parameters->resource + 8) || !material_name(label, "mTv")) continue;
+        float intensity{};
+        if (parameters->count <= 13 || !read_material_parameter(intensity, parameters->records + 32 * 13,
+            parameters->values, "material_emission_intensity", 12, 52) || !(intensity > 0.f && intensity <= 8.f) ||
+            native_furniture_source::active_texture(materials + material * 0x80, 0)) return {};
+        const auto visibility = native_models::read_visibility(wrapper, model.resource, shape_count);
+        if (visibility && visibility->visible(shape))
+            return PoweredTelevision{std::string(model.name()), remakes, model.bone_count, shape, intensity};
+    }
+    return {};
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
@@ -433,6 +539,7 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
+        pose.television = television_power(evaluated, wrapper, remakes);
     }
     return pose;
 }
@@ -852,6 +959,12 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (!native_capture::live::frame_window().contains(id)) return;
     const auto evaluated = native_models::read(wrapper);
     if (!evaluated) return;
+#ifdef NX_LIVE_FURNITURE
+    if (evaluated->name() == "SysTVProgramReflector") {
+        observe_television_program(*evaluated, wrapper, component, assembly, base, id);
+        return;
+    }
+#endif
     auto room = enabled() ? find_pose(*evaluated, room_models) : std::nullopt;
     auto field = field_enabled() ? find_pose(*evaluated, field_models) : std::nullopt;
     std::array<std::optional<Pose>, no_facility> facilities;
@@ -1118,6 +1231,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         count.skinned_meshes += villager.sections.size();
     }
     const auto& dynamic = !view ? frame.field_assets : frame.floor ? frame.furniture : frame.facility_assets;
+    const auto& broadcast = television_frames[id % television_frames.size()];
     const auto append_assets = [&](const auto& assets, U island_heap = 0) {
         for (const auto& [wrapper, asset] : assets) {
             if (island_heap && asset.scene_heap != island_heap) continue;
@@ -1130,6 +1244,18 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
             if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return false;
             if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
             NativeSceneLiveInstance instance{asset.mesh, {1, 1, 1, 1}, {}};
+            const auto first_emission = surface_emission ? surface_emission->size() : 0;
+            if (asset.television && broadcast.id == id && !broadcast.conflict && surface_emission &&
+                surface_emission->size() < native_scene::max_surface_emission_motion) {
+                const auto& screen = *asset.television;
+                const auto& program = broadcast.program;
+                if (const auto airing = native_furniture_source::model_reference(screen.model, screen.bones,
+                        screen.remakes, false, 0, program.count, program.signature)) {
+                    instance.mesh = *airing;
+                    surface_emission->push_back({static_cast<uint32_t>(instances.size()), screen.shape,
+                        native_scene::television_program::frame_uv(program.ordinal, program.count), screen.intensity});
+                }
+            }
             std::ranges::copy(asset.instance_parameters, instance.rgba);
             std::ranges::copy(asset.transform, instance.model);
             if (asset.palette.size() > UINT32_MAX - bones.size()) return false;
@@ -1142,6 +1268,9 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                     if (asset.night_emission) motion.intensity *= night_selector;
                     surface_emission->push_back(motion);
                 }
+                if (instance.mesh != asset.mesh)
+                    std::ranges::sort(std::span(*surface_emission).subspan(first_emission), {},
+                                      &native_scene::SurfaceEmissionMotion::shape);
             }
             instances.push_back(instance);
             ++count.objects;

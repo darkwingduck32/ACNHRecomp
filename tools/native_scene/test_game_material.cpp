@@ -2,6 +2,7 @@
 #include "game_material.h"
 #include "game_world.h"
 #include "room_environment.h"
+#include "television_program.h"
 
 #include <algorithm>
 #include <iostream>
@@ -726,6 +727,37 @@ void check_room_environment(const std::filesystem::path& romfs) {
         throw std::runtime_error("The residential environment lost its authored UVs");
 }
 
+void check_television_program(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive program(romfs, "FtrTVProgramVariety");
+    if (!program.television_program_signature(4) || program.television_program_signature(3) ||
+        program.television_program_signature(5))
+        throw std::runtime_error("The original broadcast lost its exact texture-frame count");
+    const GameAssetArchive cabinet(romfs, "FtrTV50inch");
+    const auto television = cabinet.television(program, 4, 2, {"FtrTV50inchReBody1"});
+    if (!television || television->scene.meshes.size() != 2 || television->scene.meshes[0].surface_emission ||
+        !television->scene.meshes[1].surface_emission || television->scene.meshes[1].surface_emission->shape != 1)
+        throw std::runtime_error("The original broadcast was not bound to the authored television screen");
+    const auto& screen = *television->scene.meshes[1].surface_emission;
+    const auto& atlas = television->scene.textures.at(screen.texture);
+    using namespace television_program;
+    if (!atlas.srgb || !atlas.clamp || atlas.width != 4 * stride || atlas.height != height ||
+        screen.uv_transform != frame_uv(0, 4))
+        throw std::runtime_error("The original broadcast atlas lost its screen sampling transform");
+    bool differs = false;
+    for (uint32_t y = 0; y < height; ++y) {
+        const auto row = atlas.rgba.begin() + y * atlas.width * 4;
+        differs |= !std::equal(row, row + stride * 4, row + stride * 4);
+        for (uint32_t frame = 0; frame < 4; ++frame) {
+            const auto cell = row + frame * stride * 4;
+            if (!std::equal(cell, cell + 4, cell + 4) ||
+                !std::equal(cell + (stride - 2) * 4, cell + (stride - 1) * 4, cell + (stride - 1) * 4))
+                throw std::runtime_error("The television frame edge can sample its neighboring frame");
+        }
+    }
+    if (!differs) throw std::runtime_error("The television atlas lost the authored frame animation");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -787,6 +819,7 @@ int main(int argc, char** argv) {
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);
             check_room_environment(argv[1]);
+            check_television_program(argv[1]);
             check_furniture_emission(argv[1]);
             check_festive_bulb_emission(argv[1]);
             check_bulletin_board_surfaces(argv[1]);

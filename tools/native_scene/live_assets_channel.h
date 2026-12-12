@@ -4,6 +4,7 @@
 #include "field_model_names.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "television_program.h"
 
 #include <array>
 #include <cstdint>
@@ -30,6 +31,7 @@ enum class Kind : uint32_t {
     villager_outfit = 11, outfit_texture = 12, npc_attachment = 13, room_surface = 14, custom_shirt = 15,
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
+    television = 26,
 };
 
 inline constexpr bool resident_nose(std::string_view model) {
@@ -204,6 +206,10 @@ struct Asset {
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+                                    (kind == Kind::television && name(archive) == name(model) &&
+                                     television_program::model(name(model)) && bone_count && bone_count <= 256 &&
+                                     item_id && item_id <= television_program::max_frames &&
+                                     !fabric.front() && fabric_digest) ||
                                     (kind == Kind::field && (!item_id || event_field_model(name(model)))) ||
                                     (kind == Kind::room_environment && bone_count == 1 &&
                                      name(archive) == name(model) && room_environment::model(name(model)) &&

@@ -8,6 +8,7 @@
 #include "nvn_tiling.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "television_program.h"
 #include "texture_srt.h"
 
 #include <zstd.h>
@@ -4079,6 +4080,59 @@ std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view mod
                                                            GameMaterialVariant body, GameMaterialVariant fabric) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
     return assemble_model(model, bones, {ModelUse::furniture, 0, body, fabric});
+}
+
+uint64_t GameAssetArchive::television_program_signature(uint32_t frames) const {
+    using namespace television_program;
+    if (!archive_->name.starts_with(prefix) || !frames || frames > max_frames) return 0;
+    uint64_t signature = initial_signature;
+    for (uint32_t i = 0; i < frames; ++i) {
+        const auto* image = archive_->texture(std::string(texture_prefix) + std::to_string(i));
+        if (!image || image->file.u32(image->info + 0x1c) != 0x1a06 ||
+            image->file.u32(image->info + 0x24) != width || image->file.u32(image->info + 0x28) != height)
+            return 0;
+        signature = include_frame(signature, texture_fingerprint(texture_payload(*image)));
+    }
+    return archive_->texture(std::string(texture_prefix) + std::to_string(frames)) ? 0 : signature;
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::television(const GameAssetArchive& program, uint32_t frames,
+                                                           uint32_t bones, GameMaterialVariant body) const {
+    using namespace television_program;
+    if (!model(archive_->name) || !program.television_program_signature(frames)) return {};
+    auto decoded = furniture(archive_->name, bones, body, {});
+    if (!decoded) return {};
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(archive_->name);
+    constexpr std::array<std::string_view, 1> names{"mTv"};
+    const auto screen = file.material_surface(record, names);
+    const auto sections = file.sections(record, bones > 1, 0);
+    const auto found = std::ranges::find_if(sections, [&](const auto& part) { return part && part->shape == screen.shape; });
+    if (found == sections.end() || !*found || (*found)->alpha_cutoff || (*found)->alpha_blend ||
+        (*found)->color != "mTv_Alb") return {};
+    size_t mesh_index = 0;
+    for (auto part = sections.begin(); part != found; ++part) mesh_index += !(*part)->name.empty();
+    if (mesh_index >= decoded->scene.meshes.size()) return {};
+
+    // Each authored frame gets a one-pixel gutter so the screen can sample its edge without bleeding.
+    Texture atlas{frames * stride, height, std::vector<uint8_t>(size_t(frames) * stride * height * 4), true, true};
+    for (uint32_t i = 0; i < frames; ++i) {
+        const auto* source = program.archive_->texture(std::string(texture_prefix) + std::to_string(i));
+        const auto image = decode_surface_emission(*source);
+        if (!image) return {};
+        for (uint32_t row = 0; row < height; ++row) {
+            const auto src = image->rgba.begin() + row * width * 4;
+            const auto dest = atlas.rgba.begin() + (row * atlas.width + i * stride) * 4;
+            std::copy_n(src, 4, dest);
+            std::copy_n(src, width * 4, dest + 4);
+            std::copy_n(src + (width - 1) * 4, 4, dest + (stride - 1) * 4);
+        }
+    }
+    auto& mesh = decoded->scene.meshes[mesh_index];
+    mesh.surface_emission = SurfaceEmission{static_cast<uint32_t>(decoded->scene.textures.size()), frame_uv(0, frames),
+                                            1.f, false, (*found)->ordinal};
+    decoded->scene.textures.push_back(std::move(atlas));
+    return decoded;
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,

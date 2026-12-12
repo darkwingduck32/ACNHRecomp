@@ -28,6 +28,7 @@ public:
         : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)),
           worker_([this](std::stop_token stop) { decode(stop); }) {
         villager_neutral_.fill(UINT32_MAX);
+        television_neutral_.fill(UINT32_MAX);
     }
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
@@ -153,6 +154,7 @@ public:
                 if (id == missing_asset) continue;
             }
             if (!resident_[id].count && villager_neutral_[id] != missing_asset) id = villager_neutral_[id];
+            if (!resident_[id].count && television_neutral_[id] != missing_asset) id = television_neutral_[id];
             const auto& range = resident_[id];
             if (!range.count || range.count > remaining) continue;
             uint32_t palette_start = UINT32_MAX;
@@ -302,6 +304,7 @@ private:
             (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
             return ViewRole::resident;
         if (asset.kind == Kind::furniture || asset.kind == Kind::field || asset.kind == Kind::house ||
+            asset.kind == Kind::television ||
             asset.kind == Kind::custom_shirt)
             return ViewRole::furnishing;
         return ViewRole::background;
@@ -343,6 +346,14 @@ private:
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, requests_);
                 else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
                     villager_neutral_[requests_] = neutral->second;
+            }
+            if (television_program::model(asset_channel::Asset::name(asset.model))) {
+                const auto key = std::tuple{asset.model, asset.body, asset.body_digest, asset.bone_count};
+                if (asset.kind == asset_channel::Kind::furniture) televisions_.insert_or_assign(key, requests_);
+                else if (asset.kind == asset_channel::Kind::television) {
+                    const auto found = televisions_.find(key);
+                    if (found != televisions_.end()) television_neutral_[requests_] = found->second;
+                }
             }
             const auto model = asset_channel::Asset::name(asset.model);
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
@@ -621,6 +632,30 @@ private:
             std::cout << "live room environment decoded " << name << " in C++\n" << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::television) {
+            const auto model = Asset::name(asset.model);
+            auto found = television_programs_.find(asset.fabric_digest);
+            if (found == television_programs_.end()) {
+                constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
+                for (const auto& path : std::filesystem::directory_iterator(romfs_ / "Model")) {
+                    const auto filename = path.path().filename().string();
+                    if (!filename.starts_with(television_program::prefix) || !filename.ends_with(suffix)) continue;
+                    const auto name = std::string_view(filename).substr(0, filename.size() - suffix.size());
+                    if (open_archive(name).television_program_signature(asset.item_id) != asset.fabric_digest) continue;
+                    found = television_programs_.emplace(asset.fabric_digest, std::string(name)).first;
+                    break;
+                }
+            }
+            if (found == television_programs_.end()) throw std::runtime_error("missing authored television program");
+            auto decoded = open_archive(model).television(open_archive(found->second), asset.item_id, asset.bone_count,
+                                                          {Asset::name(asset.body), asset.body_digest});
+            if (!decoded) throw std::runtime_error("unsupported authored television screen");
+            if (asset.bone_count > 1)
+                request.pose = Pose{asset.bone_count, decoded->bindings.empty() ? 0 : -1, std::move(decoded->bindings)};
+            std::cout << "live television decoded " << model << " program=" << found->second
+                      << " frames=" << asset.item_id << " in C++\n" << std::flush;
+            return std::move(decoded->scene);
+        }
         if (asset.kind == Kind::field || asset.kind == Kind::localized_sign) {
             const auto model = Asset::name(asset.model);
             const auto archive = open_archive(Asset::name(asset.archive));
@@ -817,6 +852,7 @@ private:
     std::optional<GameItemResources> item_resources_;
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;
+    std::map<uint64_t, std::string> television_programs_;
     size_t archive_bytes_{};
     std::optional<GameReactionArchive> reactions_;
     std::mutex mutex_;
@@ -835,6 +871,8 @@ private:
     std::array<ResidentSlot, asset_channel::capacity> resident_slots_{};
     std::array<uint32_t, asset_channel::capacity> villager_neutral_{};
     std::map<std::pair<std::array<char, 64>, uint32_t>, uint32_t> villager_sections_;
+    std::array<uint32_t, asset_channel::capacity> television_neutral_{};
+    std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint64_t, uint32_t>, uint32_t> televisions_;
     ResidentParts previous_resident_ = empty_resident;
     std::array<uint64_t, asset_channel::capacity> last_placement_{};
     std::vector<NativeSceneLiveInstance> instances_;

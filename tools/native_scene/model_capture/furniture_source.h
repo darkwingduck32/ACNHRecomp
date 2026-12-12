@@ -31,6 +31,7 @@ inline std::mutex lock;
 inline std::map<std::string, Archives, std::less<>> opened;
 inline std::atomic<uint64_t> outfit_epoch{};
 inline std::atomic<uint64_t> remake_epoch{};
+inline std::atomic<uint64_t> television_program_epoch{};
 inline std::optional<uint32_t> enroll(const Asset& request);
 
 inline bool field_model(std::string_view name) {
@@ -102,6 +103,10 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (name.starts_with(native_scene::television_program::prefix)) {
+        television_program_epoch.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const bool eye = native_scene::asset_channel::face_texture_archive(name, true);
     if (eye || native_scene::asset_channel::face_texture_archive(name, false)) {
         std::lock_guard guard(lock);
@@ -169,7 +174,8 @@ inline std::optional<uint32_t> enroll(const Asset& request) {
 
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
                                                std::array<uint64_t, 2> remakes, bool field = false,
-                                               uint32_t shape_mask = 0) {
+                                               uint32_t shape_mask = 0, uint32_t television_frames = 0,
+                                               uint64_t television_signature = 0) {
     if (!enabled() || !(field ? field_model(model) || facility_model(model) : model.starts_with("Ftr")) ||
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
@@ -195,8 +201,13 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
         if (digest || candidates.empty()) return true;
         return candidates.size() == 1 && Asset::assign(target, *candidates.begin());
     };
-    if (!select(request.body, match->second.body, request.body_digest) ||
-        !select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
+    if (!select(request.body, match->second.body, request.body_digest)) return {};
+    if (television_frames) {
+        if (field || !native_scene::television_program::model(model) || !television_signature) return {};
+        request.kind = native_scene::asset_channel::Kind::television;
+        request.item_id = television_frames;
+        request.fabric_digest = television_signature;
+    } else if (!select(request.fabric, match->second.fabric, request.fabric_digest)) return {};
     return enroll(request);
 }
 

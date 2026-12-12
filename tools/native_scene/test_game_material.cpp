@@ -248,6 +248,33 @@ void check_furniture_cutouts(const std::filesystem::path& romfs) {
     }
 }
 
+void check_furniture_uvs(const std::filesystem::path& romfs) {
+    struct Fixture {
+        std::string_view model, shape, body, fabric;
+        uint32_t bones, section;
+        std::array<float, 2> first_uv;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrBottlePlastic", "Cap_low__mReFabric", "FtrBottlePlasticReBody0", "FtrBottlePlasticReFabric0",
+         1, 2, {2.5f, 0.5f}},
+        {"FtrArtChairS", "Inside_low__mReFabric", "FtrArtChairSReBody0", "FtrArtChairSReFabric0",
+         1, 0, {4084.f / 65535.f, 31343.f / 65535.f}},
+        {"FtrLoom", "Omote_00_low__mReFabric", {}, "FtrLoomReFabric0",
+         7, 1, {59893.f / 65535.f, 10893.f / 65535.f}},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto decoded = archive.furniture(fixture.model, fixture.bones, {fixture.body}, {fixture.fabric});
+        const auto source = archive.mesh(fixture.model, fixture.shape, true);
+        if (!decoded || decoded->scene.meshes.size() <= fixture.section)
+            throw std::runtime_error("Missing furniture remake surface for " + std::string(fixture.model));
+        const auto& mesh = decoded->scene.meshes[fixture.section];
+        if (mesh.positions != source.positions || mesh.texcoords == source.texcoords ||
+            mesh.texcoords.empty() || mesh.texcoords.front() != fixture.first_uv)
+            throw std::runtime_error("Furniture material lost its authored second UV stream for " + std::string(fixture.model));
+    }
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -389,6 +416,7 @@ int main(int argc, char** argv) {
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
             check_furniture_cutouts(argv[1]);
+            check_furniture_uvs(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
         } catch (const std::exception& error) {

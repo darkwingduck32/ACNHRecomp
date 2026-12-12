@@ -949,7 +949,7 @@ public:
         return geometry(shape, texcoords);
     }
 
-    Mesh geometry(uint64_t shape, bool texcoords) const {
+    Mesh geometry(uint64_t shape, bool texcoords, std::string_view uv_attribute = "_u0") const {
         const auto mesh_record = file_.u64(shape + 24);
         const auto mesh_count = file_.u8(shape + 91);
         if (!mesh_count) throw std::invalid_argument("empty BFRES shape");
@@ -958,8 +958,35 @@ public:
         Mesh result;
         result.positions = attributes<3>(vertex_record, "_p0");
         result.indices = triangles(mesh_record, result.positions.size());
-        if (texcoords) result.texcoords = attributes<2>(vertex_record, "_u0");
+        if (texcoords) result.texcoords = attributes<2>(vertex_record, uv_attribute);
         return result;
+    }
+
+    std::string_view furniture_uv(uint64_t model, const ModelSection& section) const {
+        const auto material = material_record(model, section.shape);
+        if (!material) return "_u0";
+        const auto assignment = file_.u64(*material + 32);
+        if (section.color.empty() || !assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            shader_option(assignment, "albed_texcoord") != "1" ||
+            sampler_texture(*material, assignment, "_a0", SamplerAddress::repeat) != section.color)
+            return "_u0";
+        if (!section.opacity.empty() && (shader_option(assignment, "opacity_texcoord") != "1" ||
+            sampler_texture(*material, assignment, "_op0", SamplerAddress::repeat) != section.opacity))
+            return "_u0";
+        constexpr std::pair<std::string_view, std::string_view> uv1[]{
+            {"tex_coord1_uv", "1"}, {"tex_coord1_mtx", "1"}, {"tex_coord1_calc", "0"},
+            {"enable_tex_coord1_mtx_cancel", "0"}, {"enable_tex_coord1_parallax", "0"},
+        };
+        if (!std::ranges::all_of(uv1, [&](const auto& option) {
+            return shader_option(assignment, option.first) == option.second;
+        })) return "_u0";
+
+        // Authored fabric remakes use the second vertex stream through an identity matrix.
+        const auto offset = material_parameter(*material, "tex_srt1", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        return axis_aligned_texture_transform(srt) == std::array{1.f, 1.f, 0.f, 0.f} ? "_u1" : "_u0";
     }
 
     EmissiveSection countdown_section(uint32_t ordinal) const {
@@ -3644,14 +3671,15 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool);
     bool used_body = false, used_fabric = false;
     const auto texture_archive = [&](std::string_view name) -> const GameAssetArchive& {
-        if (body_archive && name.starts_with("mReBody_")) {
+        if (body_archive && name.starts_with("mReBody_") && body_archive->archive_->texture(name)) {
             used_body = true;
             return *body_archive;
         }
-        if (fabric_archive && name.starts_with("mReFabric_")) {
+        if (fabric_archive && name.starts_with("mReFabric_") && fabric_archive->archive_->texture(name)) {
             used_fabric = true;
             return *fabric_archive;
         }
+        // Some remakes replace only the albedo. The opacity and other maps can stay in the model archive.
         return *this;
     };
     const auto resolve = [&](std::string_view name, bool mask) {
@@ -3712,7 +3740,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             }
             result.scene.textures.push_back(std::move(*color));
         }
-        auto mesh = file.geometry(section->shape, true);
+        const auto uv = assembly.use == ModelUse::furniture ? file.furniture_uv(record, *section) : "_u0";
+        auto mesh = file.geometry(section->shape, true, uv);
         const auto rigid = legacy_tool ? file.rigid_attachment(section->shape) : std::nullopt;
         if (rigid) {
             if (*rigid >= bones) return std::nullopt;

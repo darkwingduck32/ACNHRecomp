@@ -540,15 +540,17 @@ void check_house_window(const std::filesystem::path& romfs) {
     if (hinge.meshes.size() != 2 || knob.meshes.size() != 1 || knob.meshes[0].house_window)
         throw std::runtime_error("House window geometry did not attach to the hinge");
     const auto& glass = hinge.meshes.back();
-    if (!glass.house_window || !glass.texture || glass.indices.size() != 249 || glass.alpha_blend ||
+    if (!glass.house_window || native_scene::surface_emission_shape(glass) != 1 ||
+        !glass.texture || glass.indices.size() != 249 || glass.alpha_blend ||
         glass.joint_count || glass.house_window->emission_uv != std::array{1.f, 1.f, 0.f, -.2f} ||
         glass.house_window->controls[1] != 1.f || hinge.textures.at(*glass.texture).srgb)
         throw std::runtime_error("The door window lost its authored opaque pane, Mix map or parallax");
     constexpr std::string_view vertical = "HouseDoorVerticalWindowAR", standard = "HouseDoorStandardHS";
     const auto tall = native_scene::GameAssetArchive(romfs, vertical).house_exterior(vertical, 3, 1);
     const auto solid = native_scene::GameAssetArchive(romfs, standard).house_exterior(standard, 3, 1);
-    if (tall.meshes.size() != 2 || !tall.meshes.back().house_window || solid.meshes.size() != 1 ||
-        solid.meshes.front().house_window)
+    if (tall.meshes.size() != 2 || !tall.meshes.back().house_window ||
+        native_scene::surface_emission_shape(tall.meshes.back()) != 1 || solid.meshes.size() != 1 ||
+        solid.meshes.front().house_window || native_scene::surface_emission_shape(solid.meshes.front()) != UINT32_MAX)
         throw std::runtime_error("Window admission did not follow the authored door style");
 }
 

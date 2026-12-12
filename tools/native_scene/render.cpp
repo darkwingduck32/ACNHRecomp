@@ -323,6 +323,7 @@ struct MeshOffsets {
     std::optional<ResidentFaceBinding> resident_face;
     std::optional<SoftDepthMaterial> soft_depth;
     std::optional<uint32_t> house_window;
+    uint32_t surface_emission_shape = UINT32_MAX;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -1457,7 +1458,6 @@ void OffscreenRenderer::Impl::upload_house_windows(std::span<const HouseWindowMa
     }
     auto* output = static_cast<HouseWindowMaterial*>(house_window_mapping_);
     std::memcpy(output + frame_slot + old_size, materials.data(), materials.size_bytes());
-    house_window_materials_.insert(house_window_materials_.end(), materials.begin(), materials.end());
 }
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
@@ -2145,8 +2145,11 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             continue;
         }
         auto surface_binding = offsets.surface_emission;
+        auto window_binding = offsets.house_window;
         if (animated) {
-            surface_binding->material = surface_emission.front().material;
+            const auto material = surface_emission.front().material;
+            if (window_binding) window_binding = material;
+            else surface_binding->material = material;
             surface_emission = surface_emission.subspan(1);
         }
         if (geometry_batch != offsets.geometry_batch) {
@@ -2269,8 +2272,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(active_face->material), &active_face->material);
         }
-        if (offsets.house_window && offsets.house_window != active_house_window) {
-            const uint32_t material = *offsets.house_window;
+        if (window_binding && window_binding != active_house_window) {
+            const uint32_t material = *window_binding;
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(material), &material);
             active_house_window = material;
@@ -2845,6 +2848,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 mesh.water != WaterSurface::none || mesh.grass || mesh.foliage || mesh.soft_depth ||
                 emissive || surface_emission || resident_face || !finite(pane->emission_uv) || !finite(pane->controls) ||
                 pane->controls[0] < 0.f || !unit(pane->controls[2]) ||
+                (mesh.house_window_shape != UINT32_MAX && mesh.house_window_shape > UINT16_MAX) ||
                 !std::ranges::all_of(pane->emission_colors, [&](const auto& row) { return std::ranges::all_of(row, unit); }))
                 throw std::invalid_argument("invalid streamed house window material");
             const auto index = house_window_materials_.size() + house_window_materials.size();
@@ -2852,12 +2856,13 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 throw std::length_error("too many house window materials");
             house_window = static_cast<uint32_t>(index);
             house_window_materials.push_back(*pane);
+            house_window_materials.back().controls[3] = 0.f;
         }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
-                                              ? mesh.soft_depth : std::nullopt, house_window});
+                                              ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh)});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -3005,7 +3010,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                            surface_emission_materials.begin(), surface_emission_materials.end());
     }
     if (!resident_face_materials.empty()) upload_resident_faces(resident_face_materials);
-    if (!house_window_materials.empty()) upload_house_windows(house_window_materials);
+    if (!house_window_materials.empty()) {
+        upload_house_windows(house_window_materials);
+        house_window_materials_.insert(house_window_materials_.end(), house_window_materials.begin(),
+                                       house_window_materials.end());
+    }
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
@@ -3180,8 +3189,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         if (!valid_surface_emission_motion(motion) || motion.instance >= instances.size() ||
             (previous_motion_instance != UINT32_MAX && motion.instance <= previous_motion_instance))
             throw std::invalid_argument("invalid native scene surface emission override");
-        const auto& binding = offsets_[instances[motion.instance].mesh].surface_emission;
-        if (!binding || binding->shape == UINT32_MAX || binding->shape != motion.shape)
+        if (offsets_[instances[motion.instance].mesh].surface_emission_shape != motion.shape)
             throw std::invalid_argument("native scene surface emission override does not match the mesh shape");
         previous_motion_instance = motion.instance;
     }
@@ -3309,6 +3317,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     std::vector<SurfaceEmissionDraw> animated_draws;
     if (!surface_emission_motion.empty()) {
         std::vector<SurfaceEmissionConstants> animated_materials;
+        std::vector<HouseWindowMaterial> animated_windows;
         animated_materials.reserve(surface_emission_motion.size());
         animated_draws.reserve(surface_emission_motion.size());
         const bool culled = frame.report.culled_instances != 0;
@@ -3326,16 +3335,27 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 if (!draws_opaque(source)) continue;
                 instance = visible_opaque;
             }
-            const auto material = surface_emission_materials_.size() + animated_materials.size();
-            animated_draws.push_back({instance, static_cast<uint32_t>(material)});
-            const auto& binding = *offsets_[source_instances[motion.instance].mesh].surface_emission;
-            auto animated = surface_emission_materials_[binding.material];
-            animated.uv_transform = motion.uv_transform;
-            animated.intensity = motion.intensity;
-            animated_materials.push_back(animated);
+            const auto& mesh = offsets_[source_instances[motion.instance].mesh];
+            if (mesh.house_window) {
+                const auto material = house_window_materials_.size() + animated_windows.size();
+                animated_draws.push_back({instance, static_cast<uint32_t>(material)});
+                auto animated = house_window_materials_[*mesh.house_window];
+                // The window clips animate gain. Keep the authored parallax texture transform.
+                animated.controls[0] = motion.intensity;
+                animated.controls[3] = 1.f;
+                animated_windows.push_back(animated);
+            } else {
+                const auto material = surface_emission_materials_.size() + animated_materials.size();
+                animated_draws.push_back({instance, static_cast<uint32_t>(material)});
+                auto animated = surface_emission_materials_[mesh.surface_emission->material];
+                animated.uv_transform = motion.uv_transform;
+                animated.intensity = motion.intensity;
+                animated_materials.push_back(animated);
+            }
         }
         // A completed submission owns no reads of the frame tail. The authored entries keep their indices.
         if (!animated_materials.empty()) upload_surface_emission(animated_materials);
+        if (!animated_windows.empty()) upload_house_windows(animated_windows);
     }
     if (surface_emission_mapping_ || resident_face_mapping_ || house_window_mapping_) {
         const auto view = surface_view(camera);

@@ -367,17 +367,16 @@ inline std::optional<HouseEmission> read_material_emission(U model, std::string_
     return {};
 }
 
-inline void append_porch_emission(U wall, uint32_t instance, std::vector<native_scene::SurfaceEmissionMotion>& motion) {
-    const auto lamp = read_material_emission(wall, "mLamp");
-    if (!lamp) return;
-    const U resource = load<U>(wall, 0xd8);
+inline void append_material_emission(U model, uint32_t instance, const HouseEmission& emission,
+                                     std::vector<native_scene::SurfaceEmissionMotion>& motion) {
+    const U resource = load<U>(model, 0xd8);
     const U shapes = load<U>(resource, 40);
     const auto count = load<uint16_t>(resource, 106);
     if (!shapes || !count || count > 256) return;
     for (uint16_t shape = 0; shape < count && motion.size() < native_scene::max_surface_emission_motion; ++shape) {
         const U record = shapes + 96 * shape;
-        if (load<uint32_t>(record) == 0x50485346u && load<uint16_t>(record, 82) == lamp->material)  // FSHP.
-            motion.push_back({instance, shape, {1, 1, 0, 0}, lamp->intensity});
+        if (load<uint32_t>(record) == 0x50485346u && load<uint16_t>(record, 82) == emission.material)  // FSHP.
+            motion.push_back({instance, shape, {1, 1, 0, 0}, emission.intensity});
     }
 }
 
@@ -501,9 +500,9 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
     for (const auto& house : shells) {
         if (instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - 4) break;
         const auto wall = static_cast<uint32_t>(instances.size());
-        add(house.wall.leaf, 0, 1, house.wall.world);
-        if (surface_emission && instances.size() > wall)
-            append_porch_emission(house.wall.leaf, wall, *surface_emission);
+        if (add(house.wall.leaf, 0, 1, house.wall.world) && surface_emission)
+            if (const auto lamp = read_material_emission(house.wall.leaf, "mLamp"))
+                append_material_emission(house.wall.leaf, wall, *lamp, *surface_emission);
         add(house.roof.leaf, 0, 1, house.roof.world);
         if (bone_palette && instances.size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - 3) {
             if (const auto pose = read_curtain_pose(house.wall); pose &&
@@ -520,12 +519,14 @@ inline PublishedHouse append_streamed_houses(Frame& frame, U base,
             std::find_if(std::next(nearby), frame.observed_doors.end(), matches_house) != frame.observed_doors.end())
             continue;
         const bool player = primary(house.wall.owner, base);
-        if (player)
-            if (const auto emission = read_material_emission(nearby->leaf, "mWindowGlass"))
-                window_emission = emission->intensity;
+        const auto pane = player || surface_emission ? read_material_emission(nearby->leaf, "mWindowGlass") : std::nullopt;
+        if (player && pane) window_emission = pane->intensity;
         for (uint32_t bone = 1; bone < nearby->bone_count; ++bone)
             if (rigid_basis(nearby->bones[bone])) {
-                add(nearby->leaf, bone, nearby->bone_count, nearby->bones[bone]);
+                const auto instance = static_cast<uint32_t>(instances.size());
+                if (add(nearby->leaf, bone, nearby->bone_count, nearby->bones[bone]) &&
+                    bone == 1 && pane && surface_emission)
+                    append_material_emission(nearby->leaf, instance, *pane, *surface_emission);
                 static const bool trace = std::getenv("NX_NATIVE_SCENE_HOUSE_STREAM_TRACE") != nullptr;
                 if (trace) {
                     const auto& matrix = nearby->bones[bone];

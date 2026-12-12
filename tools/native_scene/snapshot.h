@@ -178,7 +178,13 @@ struct Mesh {
     std::optional<ResidentFaceMaterial> resident_face;
     std::optional<SoftDepthMaterial> soft_depth;
     std::optional<HouseWindowMaterial> house_window;
+    uint32_t house_window_shape = UINT32_MAX;
 };
+
+inline uint32_t surface_emission_shape(const Mesh& mesh) {
+    if (mesh.surface_emission) return mesh.surface_emission->shape;
+    return mesh.house_window ? mesh.house_window_shape : UINT32_MAX;
+}
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only;

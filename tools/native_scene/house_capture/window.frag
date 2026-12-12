@@ -32,7 +32,7 @@ void main() {
     float weight = texture(mix_map, emiss_uv).g;
     vec3 day = mix(pane.emission_colors[0].rgb, pane.emission_colors[1].rgb, weight);
     vec3 night = mix(pane.emission_colors[2].rgb, pane.emission_colors[3].rgb, weight);
-    float intensity = environment.y >= 0.0 ? environment.y : pane.controls.x;
+    float intensity = pane.controls.w != 0.0 || environment.y < 0.0 ? pane.controls.x : environment.y;
     vec3 surface = mix(day, night, environment.x) * intensity;
 
     if (material.lights.w != 0u) {

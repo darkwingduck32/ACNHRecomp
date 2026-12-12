@@ -44,7 +44,7 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     result.reserve(meshes.size());
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
-                          mesh.surface_emission ? mesh.surface_emission->shape : UINT32_MAX});
+                          surface_emission_shape(mesh)});
     return result;
 }
 

@@ -937,6 +937,7 @@ void test_streamed_house_window() {
     material.emission_colors[3] = {0.f, 1.f, 0.f, 1.f};
     material.controls[0] = 1.f;
     pane.house_window = material;
+    pane.house_window_shape = 7;
     native_scene::Scene asset;
     asset.meshes = {pane};
     asset.textures = {green};
@@ -957,6 +958,18 @@ void test_streamed_house_window() {
     env.has_window_emission = 1;
     require(center(0, 2.4f) == std::array<uint8_t, 4>{0, 0, 0, 255},
             "the evaluated house window emission can turn off the authored glow");
+
+    env.window_emission = .25f;
+    const std::array two{place(glass, blue, -1.f, 2.f), place(glass, blue, 1.f, 2.f)};
+    const std::array motion{native_scene::SurfaceEmissionMotion{0, 7, {1, 1, 0, 0}, 0.f},
+                            native_scene::SurfaceEmissionMotion{1, 7, {1, 1, 0, 0}, 6.f}};
+    const auto split = renderer.render(camera, two, {}, {}, {}, {}, {}, {}, 0, motion, env);
+    const auto fallback = renderer.render(camera, two, {}, {}, {}, {}, {}, {}, 0, std::span(motion).first(1), env);
+    const auto dim = pixel(fallback, 96, 48);
+    require(pixel(split, 32, 48) == std::array<uint8_t, 4>{0, 0, 0, 255} &&
+            pixel(split, 96, 48) == red && pixel(fallback, 32, 48) == pixel(split, 32, 48) &&
+            dim[0] > 100 && dim[0] < 160 && dim[1] == 0 && dim[2] == 0,
+            "window motion must bind independently and leave legacy fallback on panes without a row");
 }
 
 void test_streamed_foliage() {

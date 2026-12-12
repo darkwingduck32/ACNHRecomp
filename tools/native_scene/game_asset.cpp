@@ -1467,6 +1467,7 @@ public:
             color("const_color2"), color("const_color3")}, *transform,
             {scalar("material_emission_intensity"), scalar("tex_coord2_parallax_shift_value"),
              scalar("material_fresnel_offset"), 0.f}};
+        mesh.house_window_shape = static_cast<uint32_t>((pane->shape - file_.u64(model + 40)) / 96);
         return mesh;
     }
 

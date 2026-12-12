@@ -137,6 +137,8 @@ struct HouseEntranceMaterial {
     std::array<std::array<float, 4>, 5> colors;
     std::array<float, 4> fill_color;
     float fill_ratio, emission, force_alpha, prepass_alpha;
+
+    bool operator==(const HouseEntranceMaterial&) const = default;
 };
 
 struct HouseWindowMaterial {

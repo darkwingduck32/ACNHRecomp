@@ -896,7 +896,7 @@ void test_streamed_house_entrance() {
     colors.emission = colors.force_alpha = colors.prepass_alpha = 1.f;
     panel.soft_depth = native_scene::SoftDepthMaterial{.8f, 0.f, false, colors};
     native_scene::Scene asset;
-    asset.meshes = {panel};
+    asset.meshes = {panel, panel};
     asset.textures = {white};
     const auto first = renderer.register_asset(asset);
     constexpr std::array<float, 16> camera{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 1, 0};
@@ -916,6 +916,13 @@ void test_streamed_house_entrance() {
             "the entrance lost its authored ramp selector or sampled opaque depth");
     require(center(std::optional<native_scene::HouseEntranceEnvironment>{}) == blue,
             "the entrance drew without verified environment inputs");
+    const auto two_houses = std::array{
+        place(0, blue, -1.2f, 2.4f), place(0, blue, 1.2f, 2.4f),
+        place(first, red, -1, 2.f), place(first + 1, red, 1, 2.f),
+    };
+    const auto both = renderer.render(camera, two_houses, {}, {}, {}, {}, {}, {}, 0, {}, env);
+    require(pixel(both, 32, 48) == night && pixel(both, 96, 48) == night,
+            "two houses sharing the authored entrance material suppressed the depth-fade pass");
 }
 
 void test_streamed_house_window() {

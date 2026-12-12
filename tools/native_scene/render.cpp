@@ -3156,7 +3156,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             return valid_sprite(sprite, texture_sets_.size());
         })) throw std::invalid_argument("invalid native scene sprites");
     const HouseEntranceMaterial* entrance_material = nullptr;
-    bool multiple_entrances = false;
+    bool conflicting_entrance_materials = false;
     for (const Instance& instance : instances) {
         if (instance.mesh >= offsets_.size() || !finite(instance.rgba) || !finite(instance.model))
             throw std::invalid_argument("invalid native scene instance");
@@ -3168,7 +3168,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             throw std::invalid_argument("invalid native foliage ordinate for instance");
         const auto& depth = offsets_[instance.mesh].soft_depth;
         if (depth && depth->house_entrance) {
-            multiple_entrances |= entrance_material != nullptr;
+            // The original residential entrances share their palette and use mesh-specific depth fades.
+            conflicting_entrance_materials |= entrance_material && *entrance_material != *depth->house_entrance;
             entrance_material = &*depth->house_entrance;
         }
     }
@@ -3364,7 +3365,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)
                 view.orthographic_scale = std::hypot(inverse[2], inverse[6], inverse[10]);
             view.valid = finite(view.clip_to_world_w) && std::isfinite(view.orthographic_scale);
-            if (view.valid && options_.soft_depth && inverse[14] != 0.f && entrance_material && !multiple_entrances &&
+            if (view.valid && options_.soft_depth && inverse[14] != 0.f && entrance_material && !conflicting_entrance_materials &&
                 entrance && valid_house_entrance_environment(*entrance)) {
                 view.eye = {inverse[2] / inverse[14], inverse[6] / inverse[14], inverse[10] / inverse[14], 1.f};
                 if (finite(view.eye)) {

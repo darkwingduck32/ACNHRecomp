@@ -531,6 +531,15 @@ void check_house_window(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    const auto sneeze = reactions.decode("Mnp_Sneeze", 0, 0);
+    const auto& puff = sneeze.meshes.at(0);
+    const auto& mask = sneeze.textures.at(puff.texture.value());
+    if (!puff.alpha_blend || !puff.soft_depth || !puff.soft_depth->optical_density ||
+        puff.soft_depth->fade_range != 2.f || puff.soft_depth->alpha_reference != 0.f ||
+        mask.srgb || mask.width != 128 || mask.height != 128 ||
+        mask.rgba.at(0) != 255 || mask.rgba.at(3) != 0 ||
+        puff.texcoords.front() != std::array{0.f, 0.f} || puff.texcoords[2] != std::array{1.f, 1.f})
+        throw std::runtime_error("Sneezing lost its authored opacity mask or depth-fade material");
     const auto surprise = reactions.decode("Mnp_Aha", 4, 0);
     const auto& glyph = surprise.meshes.at(0);
     if (!glyph.alpha_blend || !glyph.soft_depth || !glyph.soft_depth->optical_density ||

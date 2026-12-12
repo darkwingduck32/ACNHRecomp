@@ -759,6 +759,11 @@ bool particle_opacity_mask(const TextureRecord& texture) {
            texture.file.u32(texture.info + 0x58) == 0x02020202;
 }
 
+bool particle_gray_alpha(const TextureRecord& texture) {
+    return texture.file.u32(texture.info + 0x1c) == 0x1e01 &&
+           texture.file.u32(texture.info + 0x58) == 0x03020202;
+}
+
 Texture particle_image(const TextureRecord& source, bool white_mask) {
     auto result = decode_color(source, false);
     result.clamp = true;
@@ -2382,8 +2387,8 @@ struct GameReactionArchive::Archive {
         const auto key = std::pair{name, white_mask};
         if (const auto image = textures.find(key); image != textures.end()) return image->second;
         const auto& source = file.texture(name);
-        if (white_mask && !particle_opacity_mask(source))
-            throw std::invalid_argument("expected a BC4 reaction opacity mask");
+        if (white_mask && !particle_opacity_mask(source) && !particle_gray_alpha(source))
+            throw std::invalid_argument("unsupported reaction opacity mask channels");
         return textures.emplace(key, particle_image(source, white_mask)).first->second;
     }
 
@@ -2449,13 +2454,15 @@ struct GameReactionArchive::Archive {
         if (emitter.primitive != reaction_particles::no_binding)
             throw std::invalid_argument("unexpected patterned billboard emitter");
         const auto& [primary, secondary, tertiary] = emitter.textures;
-        if (primary.identifier != binding.primary || primary.sampling != 0x0202 ||
+        if (primary.identifier != binding.primary || primary.sampling != profile.sampling ||
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
         const auto [columns, rows] = file.billboard_atlas_grid(emitter, profile);
-        const auto& image = atlas(primary.name);
+        const auto& image = atlas(primary.name, profile.opacity_mask);
         if (image.width != profile.width || image.height != profile.height || cell >= columns * rows)
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
+        if (profile.sampling != 0x0202 && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
+            throw std::invalid_argument("unsupported patterned billboard addressing at a visible edge");
         auto mesh = particle_quad();
         mesh.soft_depth = file.billboard_soft_depth(emitter);
         for (auto& uv : mesh.texcoords) {
@@ -2464,8 +2471,7 @@ struct GameReactionArchive::Archive {
             uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
         }
         if (profile.velocity_aligned_palette) {
-            const auto& source = file.texture(primary.name);
-            if (source.file.u32(source.info + 0x1c) != 0x1e01 || source.file.u32(source.info + 0x58) != 0x03020202)
+            if (!particle_gray_alpha(file.texture(primary.name)))
                 throw std::invalid_argument("unexpected billboard palette texture channels");
             const auto [colors, terminal] = file.billboard_palette(emitter, profile.color_keys);
             auto palette_image = image;

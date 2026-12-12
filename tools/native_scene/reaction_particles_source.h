@@ -33,6 +33,7 @@ struct ParticlePlacement {
     float roll;
     bool billboard;
     Vector billboard_direction{};
+    Vector billboard_stretch{};
 };
 
 inline std::mutex capture_lock;
@@ -51,7 +52,7 @@ inline bool read_attributes(Address emitter, size_t slot, std::span<Attribute> v
 }
 
 struct BillboardCurve {
-    std::array<Attribute, 3> keys;
+    std::array<Attribute, 4> keys;
     uint32_t count;
 
     Attribute evaluate(float progress) const {
@@ -88,6 +89,25 @@ inline bool read_billboard_color(Address address, BillboardCurve& curve, uint32_
            std::ranges::all_of(color, [](float value) { return std::isfinite(value) && value >= 0.f; });
 }
 
+struct DampedMotion {
+    Vector acceleration;
+    float drag, stretch;
+
+    Vector displacement(const Attribute& velocity, float age) const {
+        float velocity_time = age;
+        float acceleration_time = .5f * age * age;
+        if (drag != 1.f) {
+            const float log_drag = std::log(drag);
+            const float drag_delta = std::expm1(age * log_drag);
+            velocity_time = -drag_delta / (1.f - drag);
+            acceleration_time = (age - drag_delta / log_drag) / (1.f - drag);
+        }
+        return {std::fma(acceleration[0], acceleration_time, velocity[0] * velocity_time),
+                std::fma(acceleration[1], acceleration_time, velocity[1] * velocity_time),
+                std::fma(acceleration[2], acceleration_time, velocity[2] * velocity_time)};
+    }
+};
+
 struct BillboardPlayback {
     std::array<uint32_t, 32> tiles;
     uint32_t size;
@@ -95,6 +115,7 @@ struct BillboardPlayback {
     BillboardCurve scale_curve, alpha_curve, color_curve;
     float brightness;
     BillboardPattern pattern;
+    std::optional<DampedMotion> motion;
 
     uint32_t tile(float age) const {
         if (pattern == BillboardPattern::fixed) return 0;
@@ -139,6 +160,16 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     }
     BillboardPlayback result{};
     result.pattern = profile.pattern;
+    if (profile.damped_motion) {
+        Attribute gravity{};
+        const float drag = nx::ld<float>(resource + 0xc0);
+        const float stretch = nx::ld<float>(resource + 0x5f0);
+        if (!read(gravity.data(), resource + 0xb0, sizeof(gravity)) ||
+            !std::ranges::all_of(gravity, [](float value) { return std::isfinite(value); }) ||
+            !(drag > 0.f && drag <= 1.f) || !(stretch >= 0.f && stretch <= 1.f)) return std::nullopt;
+        result.motion = DampedMotion{{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]},
+                                    drag, stretch};
+    }
     if (profile.pattern != BillboardPattern::fixed) {
         Attribute pattern{};
         if (!read(pattern.data(), resource + 0x110, sizeof(pattern)) ||
@@ -166,6 +197,7 @@ struct BillboardFrame {
     float age, alpha;
     std::array<float, 2> scale;
     Vector rgb;
+    float subframe{};
 };
 
 inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
@@ -193,7 +225,9 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     if (profile.velocity_aligned_palette &&
         (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
          nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
-    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y}, rgb};
+    const float subframe = dynamic[2][3];
+    if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
+    return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y}, rgb, subframe};
 }
 
 inline uint64_t sprite_texture(Address emitter) {
@@ -328,17 +362,32 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         } else {
             item.rgba[3] *= ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         }
+        Vector displacement{velocities[i][0] * elapsed, velocities[i][1] * elapsed, velocities[i][2] * elapsed};
+        Vector stretch{};
+        if (playback && playback->motion) {
+            const auto& motion = *playback->motion;
+            const float step = billboard_frame.subframe > 0.f ? billboard_frame.subframe : 1.f;
+            const auto before = motion.displacement(velocities[i], elapsed);
+            const auto after = motion.displacement(velocities[i], elapsed + step);
+            const auto& current = billboard_frame.subframe > 0.f ? after : before;
+            for (size_t axis = 0; axis < 3; ++axis) {
+                displacement[axis] = current[axis] * scales[i][3];
+                stretch[axis] = (after[axis] - before[axis]) * (motion.stretch / step);
+            }
+        }
         for (size_t row = 0; row < 3; ++row) {
             auto position = basis[row][3];
             for (size_t axis = 0; axis < 3; ++axis) {
-                position += basis[row][axis] * (positions[i][axis] + velocities[i][axis] * elapsed);
+                position += basis[row][axis] * (positions[i][axis] + displacement[axis]);
                 if (velocity_aligned) item.billboard_direction[row] += basis[row][axis] * velocities[i][axis];
+                if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
                 item.model[4 * row + axis] = basis[row][axis] * scales[i][axis];
             }
             item.model[4 * row + 3] = position;
         }
         const auto valid_component = [](float v) { return std::isfinite(v) && std::abs(v) < 100000.f; };
         if (std::ranges::all_of(item.model, valid_component) &&
+            std::ranges::all_of(item.billboard_stretch, valid_component) &&
             (!playback || std::ranges::all_of(item.billboard_scale, valid_component)))
             output[accepted++] = item;
     }
@@ -414,6 +463,10 @@ inline Vector cross(Vector a, Vector b) {
     return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 
+inline float dot(Vector a, Vector b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
 template <class Instance>
 inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit) {
     if (!native_furniture_source::reaction_particles_enabled()) return;
@@ -447,6 +500,20 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row] = (billboard_right[row] * cosine + billboard_up[row] * sine) * particle.billboard_scale[0];
                 instance.model[4 * row + 1] = (billboard_up[row] * cosine - billboard_right[row] * sine) * particle.billboard_scale[1];
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
+            }
+            if (particle.billboard_stretch != Vector{}) {
+                const auto axis = unit_axis(particle.billboard_stretch);
+                const auto& scale = particle.billboard_scale;
+                const float half_diagonal = std::hypot(scale[0], scale[1]);
+                if (half_diagonal > 0.f) {
+                    // Every corner has this radius, so the stock stretch is affine across the quad.
+                    const float along_right = dot(right, axis) * scale[0] / half_diagonal;
+                    const float along_up = dot(up, axis) * scale[1] / half_diagonal;
+                    for (size_t row = 0; row < 3; ++row) {
+                        instance.model[4 * row] += along_right * particle.billboard_stretch[row];
+                        instance.model[4 * row + 1] += along_up * particle.billboard_stretch[row];
+                    }
+                }
             }
         }
         if (trace && particle.effect == 0) {

@@ -25,6 +25,9 @@ struct AuthoredBillboard {
     bool birth_roll{};
     uint32_t color_keys{};
     bool velocity_aligned_palette{};
+    uint32_t sampling{0x0202};
+    bool opacity_mask{};
+    bool damped_motion{};
 };
 
 struct Emitter {
@@ -95,6 +98,13 @@ inline constexpr std::array effects{
     }}},
     Effect{"Mnp_ShockedL", 0x3ee, 1, 3, {{shock_line, shock_line, shock_line}}},
     Effect{"Mnp_ShockedR", 0x3ef, 1, 3, {{shock_line, shock_line, shock_line}}},
+    Effect{"Mnp_Sneeze", 0x3f6, 1, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xf66d0985, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x288, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 4, .alpha_keys = 4, .pattern = BillboardPattern::fixed,
+             .sampling = 0x0101, .opacity_mask = true, .damped_motion = true}},
+    }}},
 };
 
 inline constexpr uint32_t max_materials = [] {

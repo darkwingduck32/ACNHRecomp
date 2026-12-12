@@ -443,6 +443,25 @@ private:
             std::cout << "live ground design decoded in C++\n" << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::island_flag || asset.kind == Kind::design_easel) {
+            const auto pattern = design_channel::read(channel_, asset.body_digest);
+            if (!pattern) throw std::runtime_error("missing live design pixels");
+            const auto name = Asset::name(asset.archive);
+            const auto archive = open_archive(name);
+            std::ostringstream trace;
+            if (asset.kind == Kind::island_flag) {
+                auto decoded = archive.island_flag(asset.bone_count, *pattern);
+                trace << "live island flag decoded archive=" << name << " joints=" << decoded.bindings.size()
+                      << " in C++\n";
+                request.pose = Pose{asset.bone_count, decoded.attachment, std::move(decoded.bindings)};
+                std::cout << trace.str() << std::flush;
+                return std::move(decoded.scene);
+            }
+            auto scene = archive.design_easel(asset.item_id, *pattern);
+            trace << "live design easel decoded meshes=" << scene.meshes.size() << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return scene;
+        }
         if (asset.kind == Kind::field || asset.kind == Kind::localized_sign) {
             const auto model = Asset::name(asset.model);
             const auto archive = open_archive(Asset::name(asset.archive));
@@ -625,15 +644,13 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
-        const bool island_flag = asset.kind == asset_channel::Kind::island_flag;
-        const bool easel = asset.kind == asset_channel::Kind::design_easel;
         const bool face_paint = asset.kind == asset_channel::Kind::face_paint;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
         const bool display = asset.kind == asset_channel::Kind::clothing_display;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt || island_flag || easel || face_paint) {
+        if (custom_shirt || face_paint) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -642,7 +659,6 @@ private:
                 throw std::runtime_error("could not pass the live design to the decoder");
             path(L"--design", cleanup.sources);
         }
-        if (easel) command += L" --design-shapes " + std::to_wstring(asset.item_id);
         if (face_paint) command += L" --face-paint";
         if (asset.kind == asset_channel::Kind::reaction_particle)
             command += L" --reaction-particle " + std::to_wstring(asset.item_id);
@@ -677,7 +693,7 @@ private:
         if (!(input >> digest) || !frame_stream::valid_digest(digest))
             throw std::runtime_error("furniture decoder did not return a cache key");
         auto scene = load_snapshot(cache_ / (digest + ".nxs"));
-        if (equipment || island_flag || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
+        if (equipment || outfit || asset.kind == asset_channel::Kind::hair || asset.kind == asset_channel::Kind::villager ||
             asset.kind == asset_channel::Kind::npc_attachment ||
             ((asset.kind == asset_channel::Kind::furniture || asset.kind == asset_channel::Kind::room_surface) &&
              asset.bone_count > 1))

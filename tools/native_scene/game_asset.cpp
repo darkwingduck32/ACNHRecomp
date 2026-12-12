@@ -393,6 +393,12 @@ Scene textured_surface(Mesh mesh, Texture texture) {
     return result;
 }
 
+Texture design_texture(std::span<const uint8_t> pixels) {
+    constexpr uint32_t side = 32;
+    if (pixels.size() != side * side * 4) throw std::invalid_argument("invalid live design dimensions");
+    return {side, side, {pixels.begin(), pixels.end()}, false, true};
+}
+
 // BFRES stores GPU attributes directly and uses big-endian attribute format
 // identifiers even on Switch little-endian resources.
 enum class VertexFormat : uint16_t {
@@ -584,6 +590,17 @@ public:
 
     uint64_t shape_record(uint64_t model, std::string_view name) const {
         return named_record(file_.u64(model + 40), file_.u16(model + 106), 96, "FSHP", name);
+    }
+
+    uint64_t design_section(uint64_t model, std::string_view name, std::string_view material,
+                            std::string_view albedo, bool skinned) const {
+        const auto shape = shape_record(model, name);
+        const auto part = section(model, shape, skinned, skinned ? SectionUse::field : SectionUse::standard);
+        if (!part || part->name != name || part->material != material || part->color != albedo ||
+            !part->opacity.empty() || part->alpha_blend || part->alpha_cutoff ||
+            file_.u8(shape + 91) != 1 || (file_.u8(shape + 90) != 0) != skinned)
+            throw std::invalid_argument("unexpected authored design section");
+        return shape;
     }
 
     void world_skin(Mesh& mesh, uint64_t model, uint64_t shape, std::span<const GameSkinBinding> bindings) const {
@@ -1465,7 +1482,7 @@ Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetA
 }
 
 Scene GameAssetArchive::ground_design(std::span<const uint8_t> pixels) const {
-    if (archive_->name != "FldUnitRoadMyDesign" || pixels.size() != 32 * 32 * 4)
+    if (archive_->name != "FldUnitRoadMyDesign")
         throw std::invalid_argument("invalid live ground design");
     const ModelFile file(model_member(archive_->members));
     const auto surface = file.material_surface(file.model_record("RoadMyDesign0A_0"),
@@ -1474,7 +1491,48 @@ Scene GameAssetArchive::ground_design(std::span<const uint8_t> pixels) const {
         throw std::invalid_argument("missing authored ground design slot");
     auto mesh = file.geometry(surface.shape, true);
     mesh.alpha_cutoff = 0.5f;
-    return textured_surface(std::move(mesh), Texture{32, 32, {pixels.begin(), pixels.end()}, false, true});
+    return textured_surface(std::move(mesh), design_texture(pixels));
+}
+
+DecodedGameModel GameAssetArchive::island_flag(uint32_t bones, std::span<const uint8_t> pixels) const {
+    const auto name = std::string_view(archive_->name);
+    if (!((name == "StrcOfficeA01" && bones == 12) || (name == "StrcAirPortA00Deck" && bones == 11)))
+        throw std::invalid_argument("invalid live island flag resource");
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(name);
+    const auto skeleton = file.skeleton(model, bones, false);
+    if (!skeleton) throw std::invalid_argument("invalid island flag skeleton");
+    const auto shape = file.design_section(model, "FlagMain__mMyDesign", "mMyDesign", "mMyDesign_Alb", true);
+    auto mesh = file.geometry(shape, true);
+    DecodedGameModel result{};
+    size_t authored_bindings = 0;
+    file.attach_skin(mesh, shape, *skeleton, result.bindings, authored_bindings);
+    if (mesh.skin.empty() || result.bindings.empty()) throw std::invalid_argument("missing authored flag skin");
+    mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+    result.attachment = -1;
+    result.scene = textured_surface(std::move(mesh), design_texture(pixels));
+    return result;
+}
+
+Scene GameAssetArchive::design_easel(uint32_t shapes, std::span<const uint8_t> pixels) const {
+    constexpr std::string_view name = "FtrMydesignEasel";
+    if (archive_->name != name || (shapes != 2 && shapes != 3))
+        throw std::invalid_argument("invalid live easel resource");
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(name);
+    if (!file.skeleton(model, 1)) throw std::invalid_argument("invalid design easel skeleton");
+    const auto design = file.design_section(model, "FtrMydesignEasel__mReFabric", "mReFabric", "mReFabric_Alb", false);
+    auto canvas = file.geometry(design, true);
+    if (shapes == 2) return textured_surface(std::move(canvas), design_texture(pixels));
+
+    const auto body = file.design_section(model, "FtrMydesignEasel__mBody", "mBody", "mBody_Alb", false);
+    auto color = texture("mBody_Alb");
+    if (!color) throw std::invalid_argument("missing authored easel body albedo");
+    auto result = textured_surface(file.geometry(body, true), std::move(*color));
+    canvas.texture = 1;
+    result.meshes.push_back(std::move(canvas));
+    result.textures.push_back(design_texture(pixels));
+    return result;
 }
 
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {

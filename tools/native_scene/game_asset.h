@@ -101,6 +101,8 @@ public:
     Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
     Scene road_surface(const GameRoadModel& road, const GameAssetArchive& field) const;
     Scene ground_design(std::span<const uint8_t> pixels) const;
+    DecodedGameModel island_flag(uint32_t bones, std::span<const uint8_t> pixels) const;
+    Scene design_easel(uint32_t shapes, std::span<const uint8_t> pixels) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,

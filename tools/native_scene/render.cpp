@@ -27,6 +27,7 @@
 #include "house_entrance_frag_spv.h"
 #include "house_entrance_vert_spv.h"
 #include "house_window_frag_spv.h"
+#include "room_environment_frag_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -324,6 +325,7 @@ struct MeshOffsets {
     std::optional<SoftDepthMaterial> soft_depth;
     std::optional<uint32_t> house_window;
     uint32_t surface_emission_shape = UINT32_MAX;
+    bool room_environment{};
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -344,7 +346,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    house_entrance, house_window
+    house_entrance, house_window, room_environment
 };
 
 struct Pipeline {
@@ -781,6 +783,7 @@ private:
     Pipeline house_entrance_;
     bool house_entrance_ready_{};
     Pipeline house_window_;
+    Pipeline room_environment_;
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -946,6 +949,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_soft_depth_);
         destroy_pipeline(house_entrance_);
         destroy_pipeline(house_window_);
+        destroy_pipeline(room_environment_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -1835,10 +1839,11 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_basis = surface_edge || resident_face;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
+    const bool room_environment = material == MaterialPass::room_environment;
     const bool soft_depth = material == MaterialPass::soft_depth || house_entrance;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
-                          surface_emission || resident_face || house_window;
+                          surface_emission || resident_face || house_window || room_environment;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -1863,6 +1868,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      emissive ? Bytecode(emissive_frag_spv) :
                                      house_entrance ? Bytecode(house_entrance_frag_spv) :
                                      house_window ? Bytecode(house_window_frag_spv) :
+                                     room_environment ? Bytecode(room_environment_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      resident_face ? Bytecode(resident_face_frag_spv) :
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
@@ -1974,7 +1980,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = alpha_blend || surface_basis || house_window ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    raster.cullMode = alpha_blend || surface_basis || house_window || room_environment ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
     raster.depthBiasEnable = caster;
@@ -2169,6 +2175,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.joint_count ? &skinned_resident_face_ : &resident_face_;
         else if (offsets.house_window)
             selected = &house_window_;
+        else if (offsets.room_environment)
+            selected = &room_environment_;
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
@@ -2368,7 +2376,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     // Water receives shadows as part of the scene.
     for (const Instance& instance : instances) {
         const MeshOffsets& mesh = offsets_[instance.mesh];
-        if (mesh.water != WaterSurface::none || mesh.alpha_blend) continue;
+        if (mesh.water != WaterSurface::none || mesh.alpha_blend || mesh.room_environment) continue;
         Bounds local = bounds_[instance.mesh];
         if (mesh.joint_count) local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
         WorldBounds world = affine_bounds(local, instance);
@@ -2858,11 +2866,17 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             house_window_materials.push_back(*pane);
             house_window_materials.back().controls[3] = 0.f;
         }
+        if (mesh.room_environment && (resident_materials || !mesh.texture || !asset.textures[*mesh.texture].srgb ||
+                                     mesh.alpha_blend || mesh.alpha_cutoff || mesh.joint_count || mesh.grass ||
+                                     mesh.foliage || mesh.water != WaterSurface::none || mesh.soft_depth ||
+                                     emissive || surface_emission || resident_face || house_window))
+            throw std::invalid_argument("invalid streamed room environment material");
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
-                                              ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh)});
+                                              ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
+                           mesh.room_environment});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2945,6 +2959,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             ensure_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
         } else if (mesh.house_window) {
             ensure_pipeline(house_window_, MaterialPass::house_window);
+        } else if (mesh.room_environment) {
+            ensure_pipeline(room_environment_, MaterialPass::room_environment);
         } else if (options_.soft_depth && mesh.soft_depth) {
             if (!soft_depth_layout_) create_soft_depth_resources();
             if (mesh.soft_depth->house_entrance)

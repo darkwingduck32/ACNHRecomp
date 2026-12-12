@@ -372,8 +372,48 @@ inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_
     return result;
 }
 
+inline std::optional<AssetPose> find_room_environment(const native_models::EvaluatedModel& evaluated, U wrapper) {
+    U materials{}, name{};
+    uint16_t shapes{}, count{};
+    if (evaluated.bone_count != 1 || !read(shapes, evaluated.resource + 106) || shapes != 1 ||
+        !read(count, evaluated.resource + 108) || count != 1 ||
+        !read(materials, wrapper + 0x120) || !materials) return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, shapes);
+    const auto parameters = material_parameters(materials);
+    if (!visibility || !visibility->visible(0) || !parameters || parameters->count <= 36 ||
+        !read(name, parameters->resource + 8) || !material_name(name, "mEnv")) return {};
+
+    AssetPose pose{};
+    if (!read_asset_world(evaluated, pose.transform, pose.palette, false)) return {};
+    auto& values = pose.instance_parameters;
+    constexpr std::array<std::string_view, 3> keys{"const_float0", "const_float1", "const_float2"};
+    uint32_t binding = 0;
+    for (size_t slot = 0; slot < 4; ++slot) {
+        const auto texture = native_furniture_source::active_texture(materials, slot);
+        std::array<char, 64> label{};
+        if (!texture || !read(name, texture + 0x60)) return {};
+        const auto index = native_scene::room_environment::texture_index(
+            native_furniture_source::room_texture_name(name, label));
+        if (!index) return {};
+        binding |= uint32_t(*index) << (8 * slot);
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!read_material_parameter(values[i], parameters->records + 32 * (34 + i), parameters->values,
+                                     keys[i], 12, uint16_t(136 + 4 * i)) || !(values[i] >= 0 && values[i] <= 1))
+            return {};
+    }
+    if (!read_material_parameter(values[3], parameters->records + 32 * 13, parameters->values,
+                                 "material_emission_intensity", 12, 52) ||
+        !std::isfinite(values[3]) || values[3] < 0) return {};
+    const auto reference = native_furniture_source::room_environment_reference(evaluated.name(), binding);
+    if (!reference) return {};
+    pose.mesh = *reference;
+    return pose;
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
+    if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
     uint32_t shape_mask = 0;
     if (field && native_scene::event_field_model(evaluated.name())) {
         uint16_t shapes{};
@@ -893,7 +933,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     // The permanent buildings and placed furniture share the island's scene heap.
     const U island_heap = stream_outdoor && scene_owner && island_building(evaluated->name())
         ? scene_owner(wrapper, component, assembly, base) : 0;
-    if (field_asset || (ordinary_furniture && ((enabled() && !room) || furniture_heap))) {
+    const bool room_environment = enabled() && native_furniture_source::stream_rooms() &&
+                                  evaluated->name() == native_scene::room_environment::archive;
+    if (field_asset || room_environment || (ordinary_furniture && ((enabled() && !room) || furniture_heap))) {
         furniture = find_asset_pose(*evaluated, wrapper, field_asset);
         if (furniture) furniture->scene_heap = furniture_heap;
     }

@@ -214,6 +214,16 @@ inline std::optional<uint32_t> countdown_reference(uint32_t shape) {
     return enroll(request);
 }
 
+inline std::optional<uint32_t> room_environment_reference(std::string_view model, uint32_t textures) {
+    Asset request;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
+    request.kind = native_scene::asset_channel::Kind::room_environment;
+    request.bone_count = 1;
+    request.item_id = textures;
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> room_surface_reference(std::string_view model, uint32_t bones,
                                                        uint16_t shape, std::string_view finish) {
     Asset request;

@@ -7,6 +7,7 @@
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
 #include "reaction_particle_profiles.h"
+#include "room_environment.h"
 #include "texture_srt.h"
 
 #include <zstd.h>
@@ -1471,6 +1472,58 @@ public:
         return mesh;
     }
 
+    Mesh environment_backdrop(std::string_view name) const {
+        const auto model = model_record(name);
+        const auto surfaces = single_mesh_surfaces(model);
+        if (!skeleton(model, 1) || surfaces.size() != 1 || surfaces[0].material_name != "mEnv" ||
+            file_.name(file_.u64(surfaces[0].shape + 8)) != "Env__mEnv")
+            throw std::invalid_argument("unsupported room environment geometry");
+        const auto [shape, material, label] = surfaces[0];
+        const auto assignment = file_.u64(material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            render_string(material, "gsys_render_state_mode") != "opaque" ||
+            render_string(material, "gsys_render_state_display_face") != "front" ||
+            render_string(material, "gsys_depth_test_write") != "true" ||
+            render_string(material, "gsys_alpha_test_enable") != "false")
+            throw std::invalid_argument("unsupported room environment render state");
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "500"}, {"material_emission_color", "3"}, {"material_light_cancel", "1"},
+            {"enable_tev0_color", "1"}, {"tev_tev0_calc_mode", "12"}, {"tev_tev0_color_a", "4"},
+            {"tev_tev0_color_b", "5"}, {"tev_tev0_color_c", "150"},
+            {"enable_tev1_color", "1"}, {"tev_tev1_calc_mode", "12"}, {"tev_tev1_color_a", "6"},
+            {"tev_tev1_color_b", "7"}, {"tev_tev1_color_c", "151"},
+            {"enable_tev2_color", "1"}, {"tev_tev2_calc_mode", "12"}, {"tev_tev2_color_a", "200"},
+            {"tev_tev2_color_b", "201"}, {"tev_tev2_color_c", "152"},
+        };
+        if (!std::ranges::all_of(options, [&](const auto& entry) {
+                return shader_option(assignment, entry.first) == entry.second;
+            })) throw std::invalid_argument("unsupported room environment texture blend");
+
+        const bool studio = name == room_environment::studio;
+        auto mesh = geometry(shape, !studio);
+        if (studio) {
+            // The studio's projected picture has no vertex UV stream. Recover
+            // planar coordinates from its four authored window-backdrop vertices.
+            if (shader_option(assignment, "tex_coord0_calc") != "1" || mesh.positions.size() != 4)
+                throw std::invalid_argument("unsupported projected room environment geometry");
+            const auto x = [](const auto& point) { return point[0]; };
+            const auto y = [](const auto& point) { return point[1]; };
+            const auto [left, right] = std::ranges::minmax(mesh.positions, {}, x);
+            const auto [bottom, top] = std::ranges::minmax(mesh.positions, {}, y);
+            if (!(right[0] > left[0] && top[1] > bottom[1]) || !std::ranges::all_of(mesh.positions, [&](const auto& p) {
+                    return p[2] == left[2];
+                })) throw std::invalid_argument("nonplanar room environment backdrop");
+            for (const auto& p : mesh.positions)
+                mesh.texcoords.push_back({(p[0] - left[0]) / (right[0] - left[0]), (top[1] - p[1]) / (top[1] - bottom[1])});
+        } else {
+            // Retain the authored UVs while folding the repeated V tile into the atlas.
+            const auto top = std::ranges::min(mesh.texcoords, {}, [](const auto& uv) { return uv[1]; });
+            for (auto& uv : mesh.texcoords) uv[1] -= std::floor(top[1]);
+        }
+        mesh.room_environment = true;
+        return mesh;
+    }
+
     Mesh house_door_attachment(uint64_t model, const SurfaceSection& surface, uint32_t bones,
                                uint32_t attachment) const {
         const auto source = file_.u64(model + 24);
@@ -2897,6 +2950,32 @@ Scene GameAssetArchive::countdown_section(uint32_t shape, std::string_view local
     auto result = textured_surface(std::move(part.mesh), std::move(*atlas));
     result.textures.push_back(std::move(*mask));
     return result;
+}
+
+Scene GameAssetArchive::environment_backdrop(const GameAssetArchive& images, uint32_t binding) const {
+    if (!room_environment::model(archive_->name) || images.archive_->name != room_environment::archive)
+        throw std::invalid_argument("invalid room environment archives");
+    const ModelFile file(model_member(archive_->members));
+    constexpr uint32_t width = 512, height = 256;
+    Texture atlas{width * 2, height * 2, std::vector<uint8_t>(width * height * 16), true, true};
+    std::map<uint8_t, Texture> textures;
+    const auto slots = room_environment::textures(binding);
+    for (size_t slot = 0; slot < slots.size(); ++slot) {
+        const auto [texture, inserted] = textures.try_emplace(slots[slot]);
+        if (inserted) {
+            const auto* source = images.archive_->texture(room_environment::texture_name(slots[slot]));
+            if (!source || source->file.u32(source->info + 0x1c) != 0x1a06)
+                throw std::invalid_argument("missing room environment image");
+            texture->second = decode_color(*source, false);
+            if (texture->second.width != width || texture->second.height != height)
+                throw std::invalid_argument("unexpected room environment image size");
+        }
+        for (uint32_t row = 0; row < height; ++row) {
+            const auto offset = ((row + (slot / 2) * height) * atlas.width + (slot % 2) * width) * 4;
+            std::copy_n(texture->second.rgba.begin() + row * width * 4, width * 4, atlas.rgba.begin() + offset);
+        }
+    }
+    return textured_surface(file.environment_backdrop(archive_->name), std::move(atlas));
 }
 
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {

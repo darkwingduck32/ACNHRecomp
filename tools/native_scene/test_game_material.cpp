@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "game_material.h"
 #include "game_world.h"
+#include "room_environment.h"
 
 #include <algorithm>
 #include <iostream>
@@ -677,6 +678,42 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     }
 }
 
+void check_room_environment(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive room(romfs, room_environment::archive);
+    const GameAssetArchive studio(romfs, room_environment::studio);
+    for (uint32_t first = 0; first < room_environment::texture_count; first += 4) {
+        const uint32_t binding = first | ((first + 1) << 8) | ((first + 2) << 16) | ((first + 3) << 24);
+        const auto scene = studio.environment_backdrop(room, binding);
+        if (scene.meshes.size() != 1 || !scene.meshes.front().room_environment ||
+            scene.meshes.front().indices.size() != 6 || scene.textures.size() != 1)
+            throw std::runtime_error("The studio environment lost its two authored backdrop triangles");
+        const auto& atlas = scene.textures.front();
+        if (atlas.width != 1024 || atlas.height != 512 || !atlas.srgb || !atlas.clamp)
+            throw std::runtime_error("The studio environment atlas changed its filtering or dimensions");
+        for (uint32_t slot = 0; slot < 4; ++slot) {
+            const auto index = static_cast<uint8_t>(first + slot);
+            const auto name = room_environment::texture_name(index);
+            if (room_environment::texture_index(name) != index)
+                throw std::runtime_error("The studio environment lost an original weather variant");
+            const auto repeated = studio.environment_backdrop(room, uint32_t(index) * 0x01010101u);
+            const auto& image = repeated.textures.front();
+            const auto half_width = atlas.width / 2;
+            const auto half_height = atlas.height / 2;
+            for (uint32_t y = 0; y < half_height; ++y) {
+                const auto row = y * image.width * 4;
+                const auto offset = ((y + (slot / 2) * half_height) * atlas.width + (slot % 2) * half_width) * 4;
+                if (!std::equal(image.rgba.begin() + row, image.rgba.begin() + row + half_width * 4,
+                                atlas.rgba.begin() + offset))
+                    throw std::runtime_error("An original weather image was placed in the wrong atlas region");
+            }
+        }
+    }
+    const auto shell = room.environment_backdrop(room, 0);
+    if (!shell.meshes.front().room_environment || shell.meshes.front().texcoords.size() != 4)
+        throw std::runtime_error("The residential environment lost its authored UVs");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -737,6 +774,7 @@ int main(int argc, char** argv) {
             check_resident_preload(argv[1]);
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);
+            check_room_environment(argv[1]);
             check_furniture_emission(argv[1]);
             check_festive_bulb_emission(argv[1]);
             check_bulletin_board_surfaces(argv[1]);

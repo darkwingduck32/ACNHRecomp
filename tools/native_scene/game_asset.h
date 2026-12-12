@@ -135,6 +135,7 @@ public:
     Scene road_surface(const GameRoadModel& road, const GameAssetArchive& field) const;
     Scene ground_design(std::span<const uint8_t> pixels) const;
     Scene countdown_section(uint32_t shape, std::string_view locale) const;
+    Scene environment_backdrop(const GameAssetArchive& images, uint32_t binding) const;
     DecodedGameModel island_flag(uint32_t bones, std::span<const uint8_t> pixels) const;
     Scene design_easel(uint32_t shapes, std::span<const uint8_t> pixels) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,

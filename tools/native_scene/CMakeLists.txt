@@ -122,6 +122,7 @@ compile_native_scene_shader(house_capture/entrance.vert house_entrance_vert
     DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
     INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
 compile_native_scene_shader(house_capture/window.frag house_window_frag INCLUDES outdoor_lighting.glsl display_color.glsl)
+compile_native_scene_shader(room_environment.frag room_environment_frag INCLUDES display_color.glsl)
 compile_native_scene_shader(sky_scatter.comp sky_display_atlas
     DEFINES NATIVE_SCENE_SKY_DISPLAY_ATLAS=1 INCLUDES sky_scatter.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)

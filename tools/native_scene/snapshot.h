@@ -179,6 +179,7 @@ struct Mesh {
     std::optional<SoftDepthMaterial> soft_depth;
     std::optional<HouseWindowMaterial> house_window;
     uint32_t house_window_shape = UINT32_MAX;
+    bool room_environment{};
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {

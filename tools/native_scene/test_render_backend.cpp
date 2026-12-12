@@ -744,6 +744,33 @@ void test_streamed_surface_emission() {
             "skinned surface emission lost the instance's animated UV transform, intensity or pose");
 }
 
+void test_furnishing_water_refraction() {
+    const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
+    const Texture fallback{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&fallback, 1), {.soft_depth = true});
+    const Texture neutral{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    if (!renderer.supports_streamed_signed_bc5(neutral)) return;
+    auto water = triangle;
+    water.indices = {0, 2, 1};
+    water.texture = 0;
+    water.texcoords = {{0, 0}, {1, 0}, {0.5f, 1}};
+    water.surface_normals.assign(3, {0, 0, -1});
+    water.surface_tangents.assign(3, {1, 0, 0, 1});
+    water.furnishing_water = native_scene::FurnishingWaterMaterial{
+        .second_normal = 1, .transmission = {.25f, .25f, .25f}, .fog_end = 1.f};
+    const auto pool = renderer.register_asset({.meshes = {water}, .textures = {neutral, neutral}});
+    const auto surface = place(pool, {255, 255, 255, 255}, 0.f, .2f);
+    for (const auto background : {red, green}) {
+        const auto refracted = pixel(renderer.render(identity, std::array{surface, place(0, background, 0, .6f)}), 64, 48);
+        const auto channel = background == red ? 0u : 1u;
+        const auto other = 1u - channel;
+        require(refracted[channel] > refracted[other] + 40 && refracted[channel] < 240,
+                "furnishing water lost the opaque scene color or its current view");
+    }
+    const auto nearer = pixel(renderer.render(identity, std::array{surface, place(0, blue, 0, .1f)}), 64, 48);
+    require(nearer == blue, "furnishing water overwrote closer geometry");
+}
+
 void test_normal_mapped_surface_emission() {
     const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
     const Texture albedo{1, 1, {0, 0, 100, 255}};
@@ -1101,6 +1128,7 @@ int main() {
         test_streamed_rigid_geometry();
         test_streamed_emissive_atlas();
         test_streamed_surface_emission();
+        test_furnishing_water_refraction();
         test_normal_mapped_surface_emission();
         test_resident_face_material();
         test_streamed_soft_depth();

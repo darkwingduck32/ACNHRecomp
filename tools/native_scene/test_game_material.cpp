@@ -869,6 +869,35 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
         throw std::runtime_error("Door ornaments lost their authored wave or cutout setting");
 }
 
+void check_furnishing_water(const std::filesystem::path& romfs) {
+    struct Fixture { std::string_view model, variant; uint32_t bones, indices; bool ramp; };
+    const std::array fixtures{
+        Fixture{"FtrBambooSomen", {}, 1, 36, false},
+        Fixture{"FtrBathHinoki", "FtrBathHinokiReBody0", 1, 192, true},
+        Fixture{"FtrBathSquare", "FtrBathSquareReBody0", 1, 204, false},
+        Fixture{"FtrBathYuzu", {}, 7, 282, false},
+        Fixture{"FtrFountain", "FtrFountainReBody0", 1, 660, false},
+        Fixture{"Ftr8fairFountain", {}, 1, 978, false},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive resource(romfs, fixture.model);
+        const auto asset = resource.furniture(fixture.model, fixture.bones, {fixture.variant}, {});
+        if (!asset || asset->scene.meshes.size() < 2)
+            throw std::runtime_error("Furniture loses its base around water: " + std::string(fixture.model));
+        const auto& meshes = asset->scene.meshes;
+        const auto water = std::ranges::find_if(meshes, [](const auto& mesh) { return bool(mesh.furnishing_water); });
+        if (water == meshes.end() || !water->texture || water->indices.size() != fixture.indices || water->alpha_blend ||
+            water->surface_normals.size() != water->positions.size() || water->surface_tangents.size() != water->positions.size())
+            throw std::runtime_error("Incomplete original surface at " + std::string(fixture.model));
+        const auto& material = *water->furnishing_water;
+        if (!asset->scene.textures.at(*water->texture).bc5_signed ||
+            !asset->scene.textures.at(material.second_normal).bc5_signed ||
+            bool(material.fog_ramp) != fixture.ramp || (material.fog_ramp &&
+                (asset->scene.textures.at(*material.fog_ramp).height != 1 || !asset->scene.textures.at(*material.fog_ramp).srgb)))
+            throw std::runtime_error("Incomplete original water textures at " + std::string(fixture.model));
+    }
+}
+
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
@@ -1265,6 +1294,7 @@ int main(int argc, char** argv) {
             check_bells_art(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
+            check_furnishing_water(argv[1]);
             check_house_entrance(argv[1]);
             check_stucco_house_wall(argv[1]);
             check_tiled_house_roof(argv[1]);

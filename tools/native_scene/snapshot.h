@@ -148,6 +148,13 @@ struct HouseWindowMaterial {
 };
 static_assert(sizeof(HouseWindowMaterial) == 96);
 
+struct FurnishingWaterMaterial {
+    uint32_t second_normal;
+    std::optional<uint32_t> fog_ramp;
+    std::array<float, 3> transmission, fog_color;
+    float fog_start, fog_end, fog_alpha, fog_ramp_position;
+};
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -191,6 +198,7 @@ struct Mesh {
     bool room_environment{};
     float aquarium_back_reflectance{};
     bool water_mask{};
+    std::optional<FurnishingWaterMaterial> furnishing_water;
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {

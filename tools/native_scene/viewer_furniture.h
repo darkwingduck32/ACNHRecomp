@@ -249,8 +249,16 @@ private:
             remap[i] = static_cast<uint32_t>(available.size());
             available.push_back(std::move(scene.textures[i]));
         }
+        std::erase_if(scene.meshes, [&](const Mesh& mesh) {
+            const auto& water = mesh.furnishing_water;
+            return water && (remap.at(*mesh.texture) == UINT32_MAX || remap.at(water->second_normal) == UINT32_MAX);
+        });
         for (auto& mesh : scene.meshes) {
             if (mesh.texture) *mesh.texture = remap.at(*mesh.texture);
+            if (auto& water = mesh.furnishing_water) {
+                water->second_normal = remap.at(water->second_normal);
+                if (water->fog_ramp) *water->fog_ramp = remap.at(*water->fog_ramp);
+            }
             if (mesh.emissive) mesh.emissive->mask = remap.at(mesh.emissive->mask);
             if (mesh.foliage) {
                 mesh.foliage->gray = remap.at(mesh.foliage->gray);

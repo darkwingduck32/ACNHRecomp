@@ -68,6 +68,13 @@ add_custom_command(OUTPUT "${water_fish_depth_vert}"
             "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"
     VERBATIM)
 list(APPEND shader_headers "${water_fish_frag}" "${water_fish_depth_vert}")
+set(furnishing_water_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_water_frag_spv.h")
+add_custom_command(OUTPUT "${furnishing_water_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_water_frag_spv
+            -o "${furnishing_water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
+    VERBATIM)
+list(APPEND shader_headers "${furnishing_water_frag}")
 
 set(masked_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.frag")
 set(masked_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_masked_frag_spv.h")

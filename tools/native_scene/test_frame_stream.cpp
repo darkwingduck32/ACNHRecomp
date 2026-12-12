@@ -61,6 +61,11 @@ void check_stream() {
                                      {0, -1, 0}, .8f, .5f};
     const SkyScatterParameters sky{{10, .0298527f, .102947f, 0}, {0, -1, 0, 0}};
     frame.sky = sky;
+    const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
+    frame.surface_emission_motion = {motion};
+    frame.surface_emission_motion.push_back(motion);
+    require_rejection([&] { writer.append(frame); });
+    frame.surface_emission_motion.pop_back();
     frame.sprites = {{{5}, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, .5}}};
     frame.foliage_v = {1.2f};
     writer.append(frame);
@@ -81,6 +86,8 @@ void check_stream() {
     frame.sky->sun_direction[0] = std::numeric_limits<float>::quiet_NaN();
     require_rejection([&] { writer.append(frame); });
     frame.sky.reset();
+    require_rejection([&] { writer.append(frame); });  // No instance for the remaining material record.
+    frame.surface_emission_motion.clear();
     writer.append(frame);
     writer.finish();
 
@@ -96,10 +103,12 @@ void check_stream() {
         decoded.foliage_v.at(0) != 1.2f || !decoded.grass_edge || decoded.grass_edge->texture != 6 ||
         decoded.grass_edge->eye[2] != 30 || decoded.grass_edge->ratio != .25f || !decoded.lighting ||
         decoded.lighting->direct_intensity != .8f || decoded.lighting->ground_color[1] != .2f ||
-        decoded.lighting->direction[1] != -1 || decoded.sky != sky || decoded.instances.capacity() != capacity)
+        decoded.lighting->direction[1] != -1 || decoded.sky != sky ||
+        decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
-        decoded.grass_edge || decoded.lighting || decoded.sky || !decoded.palette_offsets.empty() ||
+        decoded.grass_edge || decoded.lighting || decoded.sky || !decoded.surface_emission_motion.empty() ||
+        !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))
         throw std::runtime_error("second frame or end of stream was incorrect");

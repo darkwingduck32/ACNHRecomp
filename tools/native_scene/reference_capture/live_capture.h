@@ -4,6 +4,7 @@
 #include "live_window.h"
 #include "native_drum_capture.h"
 #include "outdoor_lighting.h"
+#include "surface_emission_motion.h"
 
 #if __has_include("native_sky_source.h")
 #include "native_sky_source.h"
@@ -257,14 +258,16 @@ struct Channel {
                     std::vector<float>& foliage_v, [[maybe_unused]] std::string_view digest,
                     [[maybe_unused]] const std::optional<NativeSceneLiveGrassEdge>& grass_edge,
                     [[maybe_unused]] const std::optional<native_scene::OutdoorLighting>& lighting = std::nullopt,
-                    [[maybe_unused]] const std::optional<native_scene::SkyScatterParameters>& sky = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::SkyScatterParameters>& sky = std::nullopt,
+                    std::vector<native_scene::SurfaceEmissionMotion> emission_motion = {}) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
                                                          std::move(palette_offsets), std::move(bones), grass, 0,
-                                                         std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky}, digest);
+                                                         std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky,
+                                                         std::move(emission_motion)}, digest);
 #endif
-        if (!sprites.empty() || !foliage_v.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
+        if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
         const auto count = static_cast<uint32_t>(instances.size());
         if (!palette_offsets.empty() && palette_offsets.size() != instances.size())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1278,10 +1281,15 @@ struct FramePublication {
             }
         }
 #endif
+        std::vector<native_scene::SurfaceEmissionMotion> emission_motion;
 #ifdef NX_COMPILED_NATIVE_LIVE_ROOM
         if (native_room_live::field_enabled() && live_mode() == LiveMode::terrain) {
             const auto before = instances.size();
-            const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones);
+            std::vector<native_scene::SurfaceEmissionMotion>* motion = nullptr;
+#ifdef NX_COMPILED_NATIVE_PRESENT
+            if (native_presentation::enabled() || native_presentation::external_scene_requested()) motion = &emission_motion;
+#endif
+            const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones, motion);
             if (field.objects) {
                 if (bones.empty()) palette_offsets.clear();
                 std::fprintf(stderr, "native scene live field models: frame %llu objects %zu instances %zu skinned %zu\n",
@@ -1350,7 +1358,8 @@ struct FramePublication {
         }
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
-                                              palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky);
+                                              palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
+                                              std::move(emission_motion));
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

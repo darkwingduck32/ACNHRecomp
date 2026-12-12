@@ -20,6 +20,42 @@ inline bool near_view(const std::array<float, 16>& camera, const NativeSceneLive
            project(2) >= -.25f * w && project(2) <= 1.25f * w;
 }
 
+// Consume records in the same forward order as instance compaction or expansion.
+class SurfaceEmissionMotionCursor {
+public:
+    explicit SurfaceEmissionMotionCursor(std::span<const SurfaceEmissionMotion> records) : remaining_(records) {}
+
+    std::span<const SurfaceEmissionMotion> take(size_t instance) {
+        while (!remaining_.empty() && remaining_.front().instance < instance) remaining_ = remaining_.subspan(1);
+        size_t count = 0;
+        while (count < remaining_.size() && remaining_[count].instance == instance) ++count;
+        const auto records = remaining_.first(count);
+        remaining_ = remaining_.subspan(count);
+        return records;
+    }
+
+private:
+    std::span<const SurfaceEmissionMotion> remaining_;
+};
+
+inline void place_surface_emission_motion(std::vector<SurfaceEmissionMotion>& output,
+                                         std::span<const SurfaceEmissionMotion> candidates,
+                                         const MeshUse& mesh, uint32_t instance) {
+    const auto match = std::ranges::find(candidates, mesh.surface_emission_shape, &SurfaceEmissionMotion::shape);
+    if (match != candidates.end()) {
+        auto record = *match;
+        record.instance = instance;
+        output.push_back(record);
+    }
+}
+
+inline void replace_surface_emission_instance(std::vector<SurfaceEmissionMotion>& records,
+                                              size_t instance, size_t replacements) {
+    std::erase_if(records, [=](const auto& record) { return record.instance == instance; });
+    for (auto& record : records)
+        if (record.instance > instance) record.instance = static_cast<uint32_t>(record.instance - 1 + replacements);
+}
+
 inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& frame,
                               std::span<const MeshUse> meshes, std::size_t texture_count) {
     const NativeSceneLivePose pose{frame.palette_offsets.data(), frame.bone_palette.data(),
@@ -42,6 +78,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
         input.grass_edge = GrassEdgeParameters{edge.texture, eye, edge.ratio};
     }
     input.lighting = frame.lighting;
+    input.surface_emission_motion = frame.surface_emission_motion;
     input.id = frame.id;
 }
 

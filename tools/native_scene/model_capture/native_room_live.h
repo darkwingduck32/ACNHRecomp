@@ -4,6 +4,7 @@
 #include "native_models.h"
 #include "live_render.h"
 #include "live_window.h"
+#include "surface_emission_motion.h"
 #include "texture_srt.h"
 
 #include <algorithm>
@@ -84,6 +85,7 @@ struct AssetPose {
     U scene_heap{};
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
+    std::optional<native_scene::SurfaceEmissionMotion> surface_emission;
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -195,13 +197,80 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
     return true;
 }
 
+inline bool material_name(U label, std::string_view expected) {
+    uint16_t length{};
+    std::array<char, 32> name{};
+    return label && read(length, label) && length == expected.size() && length <= name.size() &&
+           native_capture::read_metadata(name.data(), label + 2, length) && std::string_view(name.data(), length) == expected;
+}
+
+template<class T>
+inline bool read_material_parameter(T& value, U param, U values, std::string_view expected, uint8_t kind,
+                                    std::optional<uint16_t> expected_offset = std::nullopt) {
+    U label{};
+    uint16_t offset{};
+    uint8_t type{}, size{};
+    return read(label, param + 8) && material_name(label, expected) &&
+           read(type, param + 16) && type == kind && read(size, param + 17) && size == sizeof(T) &&
+           read(offset, param + 18) && (!expected_offset || offset == *expected_offset) &&
+           native_capture::read_metadata(&value, values + offset, sizeof(T));
+}
+
+struct MaterialParameters {
+    U resource{}, records{}, values{};
+    uint16_t count{};
+};
+
+inline std::optional<MaterialParameters> material_parameters(U material) {
+    MaterialParameters parameters{};
+    uint32_t magic{};
+    if (!read(parameters.resource, material) || !parameters.resource ||
+        !read(magic, parameters.resource) || magic != 0x54414d46 ||  // FMAT
+        !read(parameters.records, parameters.resource + 80) || !parameters.records ||
+        !read(parameters.count, parameters.resource + 158) || parameters.count > 256 ||
+        !read(parameters.values, material + 0x48) || !parameters.values) return {};
+    return parameters;
+}
+
+inline std::optional<native_scene::SurfaceEmissionMotion> find_surface_emission_motion(
+    const native_models::EvaluatedModel& evaluated, U wrapper, uint32_t shape_mask) {
+    const auto name = evaluated.name();
+    const bool stall = name == "EvtobjCountdownStall";
+    if ((!stall && name != "EvtobjLamp") || evaluated.bone_count != 1) return {};
+    const uint32_t shape = stall ? 3u : 0u;
+    if (!(shape_mask & (1u << shape))) return {};
+
+    U shapes{}, materials{};
+    uint32_t magic{};
+    uint16_t slot{}, material_count{};
+    if (!read(shapes, evaluated.resource + 40) || !shapes ||
+        !read(magic, shapes + 96 * shape) || magic != 0x50485346 ||  // FSHP
+        !read(slot, shapes + 96 * shape + 82) || slot != 0 ||
+        !read(material_count, evaluated.resource + 108) || slot >= material_count ||
+        !read(materials, wrapper + 0x120) || !materials) return {};
+    const auto parameters = material_parameters(materials + 0x80 * slot);
+    U label{};
+    if (!parameters || parameters->count <= 63 || !read(label, parameters->resource + 8) ||
+        !material_name(label, stall ? "mEvtCountdownDenshoku" : "mReBody")) return {};
+
+    native_scene::TextureSrt transform{};
+    float intensity{};
+    if (!read_material_parameter(transform, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
+        !read_material_parameter(intensity, parameters->records + 32 * 13, parameters->values,
+                                 "material_emission_intensity", 12, 52)) return {};
+    const auto uv = native_scene::axis_aligned_texture_transform(transform);
+    if (!uv) return {};
+    const native_scene::SurfaceEmissionMotion motion{0, shape, *uv, intensity};
+    if (!native_scene::valid_surface_emission_motion(motion)) return {};
+    return motion;
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     uint32_t shape_mask = 0;
     if (field && native_scene::event_field_model(evaluated.name())) {
         uint16_t shapes{};
-        if (!native_capture::read_metadata(&shapes, evaluated.resource + 106, sizeof(shapes)) ||
-            !shapes || shapes > 32) return {};
+        if (!read(shapes, evaluated.resource + 106) || !shapes || shapes > 32) return {};
         const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
         if (!visible || !visible->shapes.front()) return {};
         shape_mask = visible->shapes.front();
@@ -213,38 +282,24 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
+    if (shape_mask) pose.surface_emission = find_surface_emission_motion(evaluated, wrapper, shape_mask);
     return pose;
 }
 
-template<class T>
-inline bool read_countdown_parameter(T& value, U param, U values, std::string_view expected, uint8_t kind) {
-    U label{};
-    uint16_t length{}, offset{};
-    std::array<char, 16> name{};
-    uint8_t type{}, size{};
-    return read(label, param + 8) && label && read(length, label) && length == expected.size() && length <= name.size() &&
-           native_capture::read_metadata(name.data(), label + 2, length) && std::string_view(name.data(), length) == expected &&
-           read(type, param + 16) && type == kind && read(size, param + 17) && size == sizeof(T) &&
-           read(offset, param + 18) && native_capture::read_metadata(&value, values + offset, sizeof(T));
-}
-
 inline std::optional<std::array<float, 4>> countdown_material_state(U material, bool animated_mask) {
-    U header{}, parameters{}, values{};
-    uint16_t count{};
-    uint32_t magic{};
-    if (!read(header, material) || !header || !read(magic, header) || magic != 0x54414d46 ||
-        !read(parameters, header + 80) || !parameters || !read(count, header + 158) || count < 3 || count > 256 ||
-        !read(values, material + 0x48) || !values) return {};
+    const auto parameters = material_parameters(material);
+    if (!parameters || parameters->count < 3) return {};
     native_scene::TextureSrt transform{};
-    const auto param = parameters + 32 * (count - (animated_mask ? 2 : 3));
-    if (!read_countdown_parameter(transform, param, values, animated_mask ? "tex_srt1" : "tex_srt0", 30)) return {};
+    const auto param = parameters->records + 32 * (parameters->count - (animated_mask ? 2 : 3));
+    if (!read_material_parameter(transform, param, parameters->values, animated_mask ? "tex_srt1" : "tex_srt0", 30))
+        return {};
     const auto uv = native_scene::axis_aligned_texture_transform(transform);
     if (!uv || !animated_mask) return uv;
 
     // The circle animates only the mask's horizontal offset and its glow color.
     std::array<float, 4> glow{};
-    if ((*uv)[0] != 1 || (*uv)[1] != 1 || (*uv)[3] != 0 || count <= 52 ||
-        !read_countdown_parameter(glow, parameters + 32 * 52, values, "const_color0", 15) || glow[3] != 1 ||
+    if ((*uv)[0] != 1 || (*uv)[1] != 1 || (*uv)[3] != 0 || parameters->count <= 52 ||
+        !read_material_parameter(glow, parameters->records + 32 * 52, parameters->values, "const_color0", 15) || glow[3] != 1 ||
         !std::ranges::all_of(glow, [](float value) { return std::isfinite(value); })) return {};
     return std::array{(*uv)[2], glow[0], glow[1], glow[2]};
 }
@@ -809,7 +864,8 @@ struct RoomCounts {
 };
 
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
-                         std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones) {
+                         std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
+                         std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr) {
     std::array<float, 3> eye{};
     if (view)
         for (size_t col = 0; col < 3; ++col)
@@ -823,10 +879,12 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const auto& frame = frames[id % frames.size()];
     if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
     const auto original_instances = instances.size(), original_offsets = palette_offsets.size(), original_bones = bones.size();
+    const auto original_emission = surface_emission ? surface_emission->size() : 0;
     const auto restore = [&] {
         instances.resize(original_instances);
         palette_offsets.resize(original_offsets);
         bones.resize(original_bones);
+        if (surface_emission) surface_emission->resize(original_emission);
         return RoomCounts{};
     };
     RoomCounts count;
@@ -910,6 +968,12 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
             if (asset.palette.size() > UINT32_MAX - bones.size()) return false;
             palette_offsets.push_back(asset.palette.empty() ? UINT32_MAX : static_cast<uint32_t>(bones.size()));
             bones.insert(bones.end(), asset.palette.begin(), asset.palette.end());
+            if (surface_emission && asset.surface_emission &&
+                surface_emission->size() < native_scene::max_surface_emission_motion) {
+                auto motion = *asset.surface_emission;
+                motion.instance = static_cast<uint32_t>(instances.size());
+                surface_emission->push_back(motion);
+            }
             instances.push_back(instance);
             ++count.objects;
         }

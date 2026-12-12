@@ -113,11 +113,32 @@ void check_playback() {
     bad.sprites[0].texture = 1;
     check_bad_frame(bad, "missing sprite texture passed");
 }
+
+void check_surface_emission_remapping() {
+    const SurfaceEmissionMotion bulb{3, 3, {1, 1, .625f, 0}, 13.9f};
+    const SurfaceEmissionMotion lamp{4, 0, {1, 1, 0, 0}, 0};
+    std::vector records{bulb, lamp};
+    replace_surface_emission_instance(records, 0, 4);
+    require(records[0].instance == 6 && records[1].instance == 7,
+            "shoreline insertion changed which instances own the lights");
+    replace_surface_emission_instance(records, 7, 0);
+    require(records.size() == 1 && records[0].instance == 6, "removed instance kept its emission parameters");
+    SurfaceEmissionMotionCursor cursor(records);
+    require(cursor.take(5).empty(), "animation attached to an unrelated object");
+    const auto input = cursor.take(6);
+    std::vector<SurfaceEmissionMotion> expanded;
+    const MeshUse cabinet{}, glow{0, false, false, 3};
+    place_surface_emission_motion(expanded, input, cabinet, 10);
+    place_surface_emission_motion(expanded, input, glow, 11);
+    require(expanded == std::vector<SurfaceEmissionMotion>{{11, 3, bulb.uv_transform, bulb.intensity}},
+            "one scene update changed the whole stall instead of its light mesh");
+}
 }
 
 int main() {
     try {
         check_playback();
+        check_surface_emission_remapping();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -106,11 +106,17 @@ public:
         instances_.clear();
         palettes_.clear();
         foliage_.clear();
+        surface_emission_motion_.clear();
+        SurfaceEmissionMotionCursor emission_motion(frame.surface_emission_motion);
         for (size_t index = 0; index < frame.instances.size(); ++index) {
             auto item = frame.instances[index];
+            const auto material_motion = emission_motion.take(index);
             const auto palette = frame.palette_offsets.empty() ? UINT32_MAX : frame.palette_offsets[index];
             const auto foliage = frame.foliage_v.empty() ? no_foliage : frame.foliage_v[index];
             if (!(item.mesh & asset_channel::dynamic_bit)) {
+                if (!material_motion.empty() && item.mesh < meshes.size())
+                    place_surface_emission_motion(surface_emission_motion_, material_motion, meshes[item.mesh],
+                                                  static_cast<uint32_t>(instances_.size()));
                 instances_.push_back(item);
                 palettes_.push_back(palette);
                 foliage_.push_back(foliage);
@@ -164,6 +170,9 @@ public:
                 auto section = item;
                 section.mesh = range.first + offset;
                 const bool skinned = meshes[section.mesh].joints != 0;
+                if (!material_motion.empty())
+                    place_surface_emission_motion(surface_emission_motion_, material_motion, meshes[section.mesh],
+                                                  static_cast<uint32_t>(instances_.size()));
                 if (skinned) {
                     constexpr std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
                     std::ranges::copy(identity, section.model);
@@ -176,6 +185,7 @@ public:
         instances_.swap(frame.instances);
         if (!frame.palette_offsets.empty()) palettes_.swap(frame.palette_offsets);
         if (!frame.foliage_v.empty()) foliage_.swap(frame.foliage_v);
+        surface_emission_motion_.swap(frame.surface_emission_motion);
     }
 
 private:
@@ -677,6 +687,7 @@ private:
     std::vector<NativeSceneLiveInstance> instances_;
     std::vector<uint32_t> palettes_;
     std::vector<float> foliage_;
+    std::vector<SurfaceEmissionMotion> surface_emission_motion_;
     std::jthread worker_;
 };
 

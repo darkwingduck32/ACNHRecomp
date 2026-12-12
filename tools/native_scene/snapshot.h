@@ -118,6 +118,7 @@ struct SurfaceEmission {
     std::array<float, 4> uv_transform;
     float intensity;
     bool fog_ignore;
+    uint32_t shape = UINT32_MAX;
 };
 
 struct Mesh {

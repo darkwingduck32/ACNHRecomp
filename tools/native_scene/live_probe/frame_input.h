@@ -3,6 +3,7 @@
 #include "live_render.h"
 #include "../outdoor_lighting.h"
 #include "../snapshot.h"
+#include "../surface_emission_motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@ struct RenderFrameInput {
     std::vector<Sprite> sprites;
     std::optional<GrassEdgeParameters> grass_edge;
     std::optional<OutdoorLighting> lighting;
+    std::vector<SurfaceEmissionMotion> surface_emission_motion;
 };
 
 template<size_t N>
@@ -30,12 +32,15 @@ struct MeshUse {
     uint32_t joints;
     bool grass;
     bool foliage;
+    uint32_t surface_emission_shape = UINT32_MAX;
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     std::vector<MeshUse> result;
     result.reserve(meshes.size());
-    for (const auto& mesh : meshes) result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value()});
+    for (const auto& mesh : meshes)
+        result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
+                          mesh.surface_emission ? mesh.surface_emission->shape : UINT32_MAX});
     return result;
 }
 

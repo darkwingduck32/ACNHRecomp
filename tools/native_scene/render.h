@@ -2,6 +2,7 @@
 
 #include "snapshot.h"
 #include "outdoor_lighting.h"
+#include "surface_emission_motion.h"
 
 #include <array>
 #include <cstdint>
@@ -79,13 +80,15 @@ public:
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
+    // Surface emission overrides are ordered by index into the supplied instances.
     // Empty instances clear the frame.
     RenderedFrame render(const std::array<float, 16>& view_projection, std::span<const Instance> instances,
                          const std::optional<DrumParameters>& drum = std::nullopt,
                          std::span<const BoneMatrix> palette = {}, const std::optional<GrassParameters>& grass = std::nullopt,
                          std::span<const Sprite> sprites = {},
                          const std::optional<GrassEdgeParameters>& grass_edge = std::nullopt,
-                         const std::optional<OutdoorLighting>& lighting = std::nullopt, uint64_t source_frame = 0);
+                         const std::optional<OutdoorLighting>& lighting = std::nullopt, uint64_t source_frame = 0,
+                         std::span<const SurfaceEmissionMotion> surface_emission_motion = {});
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

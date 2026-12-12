@@ -42,6 +42,8 @@ def generate_live(exefs, analysis, overlay, catalog):
     for name in ('native_models.h', 'native_room_live.h'):
         shutil.copyfile(Path(__file__).with_name(name), overlay / name)
     shutil.copyfile(Path(__file__).parents[1] / 'texture_srt.h', overlay / 'texture_srt.h')
+    motion = Path(__file__).parents[1] / 'surface_emission_motion.h'
+    (overlay / motion.name).write_text(f'#include "{motion.as_posix()}"\n', encoding='ascii')
     shutil.copyfile(catalog, overlay / 'live_room_catalog.h')
 
 

@@ -181,8 +181,11 @@ private:
         frame.instances.erase(marker);
         if (!frame.palette_offsets.empty()) frame.palette_offsets.erase(frame.palette_offsets.begin() + index);
         if (!frame.foliage_v.empty()) frame.foliage_v.erase(frame.foliage_v.begin() + index);
-        if (!shore_ || revision != shore_revision_ ||
-            shore_->size() > NATIVE_SCENE_LIVE_MAX_INSTANCES - frame.instances.size()) return;
+        const size_t replacements = shore_ && revision == shore_revision_ &&
+                                    shore_->size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - frame.instances.size()
+                                        ? shore_->size() : 0;
+        replace_surface_emission_instance(frame.surface_emission_motion, index, replacements);
+        if (!replacements) return;
         frame.instances.insert(frame.instances.begin() + index, shore_->begin(), shore_->end());
         if (!frame.palette_offsets.empty())
             frame.palette_offsets.insert(frame.palette_offsets.begin() + index, shore_->size(), UINT32_MAX);

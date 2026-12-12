@@ -271,9 +271,13 @@ bool intersects_frustum(const WorldBounds& world, std::span<const ClipPlane, 6> 
 }
 
 struct SurfaceEmissionBinding {
-    uint32_t texture, material;
+    uint32_t texture, material, shape;
 
     bool operator==(const SurfaceEmissionBinding&) const = default;
+};
+
+struct SurfaceEmissionDraw {
+    uint32_t instance, material;
 };
 
 struct MeshOffsets {
@@ -585,7 +589,8 @@ public:
                          const std::optional<DrumParameters>& drum, std::span<const BoneMatrix> palette,
                          const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
                          const std::optional<GrassEdgeParameters>& grass_edge,
-                         const std::optional<OutdoorLighting>& lighting, uint64_t source_frame);
+                         const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
+                         std::span<const SurfaceEmissionMotion> surface_emission_motion);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -626,9 +631,11 @@ private:
     double submit(const VertexConstants& constants, std::span<const Instance> instances,
                   std::span<const Sprite> sprites, std::optional<uint32_t> edge_texture,
                   const LightConstants& lighting, float water_phase, uint32_t opaque_count,
-                  const std::optional<VertexConstants>& shadow, RenderReport& report);
+                  const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
+                  RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
-                        std::optional<uint32_t> edge_texture, const LightConstants& lighting, RenderReport& report);
+                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
+                        std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report);
     void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
     std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
@@ -1221,9 +1228,10 @@ void OffscreenRenderer::Impl::upload_palette(std::span<const BoneMatrix> palette
 }
 
 void OffscreenRenderer::Impl::upload_surface_emission(std::span<const SurfaceEmissionConstants> materials) {
-    const auto count = static_cast<uint32_t>(surface_emission_materials_.size() + materials.size());
+    const auto count = surface_emission_materials_.size() + materials.size();
     const auto limit = properties_.limits.maxStorageBufferRange / sizeof(SurfaceEmissionConstants);
-    if (grow_upload(surface_emission_buffer_, surface_emission_mapping_, surface_emission_capacity_, count,
+    if (count > limit) throw std::length_error("too many opaque emission materials");
+    if (grow_upload(surface_emission_buffer_, surface_emission_mapping_, surface_emission_capacity_, static_cast<uint32_t>(count),
                     static_cast<uint32_t>(limit), sizeof(SurfaceEmissionConstants), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
         write_buffer_descriptor(surface_emission_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, surface_emission_buffer_,
                                 VkDeviceSize{surface_emission_capacity_} * sizeof(SurfaceEmissionConstants));
@@ -1233,7 +1241,6 @@ void OffscreenRenderer::Impl::upload_surface_emission(std::span<const SurfaceEmi
     }
     auto* output = static_cast<SurfaceEmissionConstants*>(surface_emission_mapping_);
     std::memcpy(output + surface_emission_materials_.size(), materials.data(), materials.size_bytes());
-    surface_emission_materials_.insert(surface_emission_materials_.end(), materials.begin(), materials.end());
 }
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total) {
@@ -1829,7 +1836,9 @@ void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass ma
 void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                              std::span<const Instance> instances, uint32_t first_instance,
                                              std::optional<uint32_t> edge_texture,
-                                             const LightConstants& lighting, RenderReport& report) {
+                                             const LightConstants& lighting,
+                                             std::span<const SurfaceEmissionDraw> surface_emission,
+                                             RenderReport& report) {
     uint32_t geometry_batch = UINT32_MAX;
     const Pipeline* active = nullptr;
     std::optional<std::uint32_t> active_texture;
@@ -1844,10 +1853,18 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     for (std::uint32_t first = 0; first < instances.size();) {
         const std::uint32_t mesh_index = instances[first].mesh;
         // Preserve submission order for sections that overlap at the same depth.
+        const auto next_motion = surface_emission.empty() ? instances.size() : surface_emission.front().instance;
+        const bool animated = next_motion == first;
+        const auto stop = animated ? first + 1 : next_motion;
         std::uint32_t end = first + 1;
-        while (end < instances.size() && instances[end].mesh == mesh_index)
+        while (end < stop && instances[end].mesh == mesh_index)
             ++end;
         const MeshOffsets& offsets = offsets_[mesh_index];
+        auto surface_binding = offsets.surface_emission;
+        if (animated) {
+            surface_binding->material = surface_emission.front().material;
+            surface_emission = surface_emission.subspan(1);
+        }
         if (geometry_batch != offsets.geometry_batch) {
             geometry_batch = offsets.geometry_batch;
             bind_geometry(geometry_batch, instances_.handle);
@@ -1925,12 +1942,13 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
         }
-        if (const auto& emission = offsets.surface_emission; emission && emission != active_surface_emission) {
-            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
-                                    &texture_sets_[emission->texture], 0, nullptr);
+        if (surface_binding && surface_binding != active_surface_emission) {
+            if (!active_surface_emission || active_surface_emission->texture != surface_binding->texture)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                        &texture_sets_[surface_binding->texture], 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
-                               sizeof(emission->material), &emission->material);
-            active_surface_emission = emission;
+                               sizeof(surface_binding->material), &surface_binding->material);
+            active_surface_emission = surface_binding;
         }
         const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
         if (cutoff && cutoff != active_cutoff) {
@@ -2165,7 +2183,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const Instance> instances, std::span<const Sprite> sprites,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                                        float water_phase, uint32_t opaque_count,
-                                       const std::optional<VertexConstants>& shadow, RenderReport& report) {
+                                       const std::optional<VertexConstants>& shadow,
+                                       std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo recording{};
@@ -2198,7 +2217,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         if (has_water_)
             vkCmdPushConstants(commands_, water_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
                                sizeof(water_phase), &water_phase);
-        draw_instances(constants, instances.first(opaque_count), 0, edge_texture, lighting, report);
+        draw_instances(constants, instances.first(opaque_count), 0, edge_texture, lighting, surface_emission, report);
     }
     if (options_.shadows) {
         vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
@@ -2210,7 +2229,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         }
     }
     if (opaque_count != instances.size())
-        draw_instances(constants, instances.subspan(opaque_count), opaque_count, std::nullopt, lighting, report);
+        draw_instances(constants, instances.subspan(opaque_count), opaque_count, std::nullopt, lighting, {}, report);
     if (!sprites.empty())
         draw_sprites(sprites, report);
     vkCmdEndRenderPass(commands_);
@@ -2417,7 +2436,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             const auto material = surface_emission_materials_.size() + surface_emission_materials.size();
             if (material >= properties_.limits.maxStorageBufferRange / sizeof(SurfaceEmissionConstants))
                 throw std::length_error("too many opaque emission materials");
-            surface_emission = SurfaceEmissionBinding{first_texture + emission->texture, static_cast<uint32_t>(material)};
+            surface_emission = SurfaceEmissionBinding{first_texture + emission->texture,
+                                                       static_cast<uint32_t>(material), emission->shape};
             surface_emission_materials.push_back({emission->uv_transform, emission->intensity});
         }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
@@ -2518,7 +2538,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         upload_textures(asset.textures, texture_bytes);
         append_texture_descriptors(asset.textures);
     }
-    if (!surface_emission_materials.empty()) upload_surface_emission(surface_emission_materials);
+    if (!surface_emission_materials.empty()) {
+        upload_surface_emission(surface_emission_materials);
+        surface_emission_materials_.insert(surface_emission_materials_.end(),
+                                           surface_emission_materials.begin(), surface_emission_materials.end());
+    }
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
@@ -2597,7 +2621,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<GrassParameters>& grass,
                                               std::span<const Sprite> sprites,
                                               const std::optional<GrassEdgeParameters>& grass_edge,
-                                              const std::optional<OutdoorLighting>& lighting, uint64_t source_frame) {
+                                              const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
+                                              std::span<const SurfaceEmissionMotion> surface_emission_motion) {
     const auto light = light_constants(lighting);
     if (submission_unfinished_) {
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
@@ -2635,6 +2660,18 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             throw std::invalid_argument("native scene grass instance lacks frame parameters");
         if (!valid_foliage_ordinate(instance.foliage_v, offsets_[instance.mesh].foliage.has_value()))
             throw std::invalid_argument("invalid native foliage ordinate for instance");
+    }
+    if (surface_emission_motion.size() > max_surface_emission_motion)
+        throw std::invalid_argument("too many native scene surface emission overrides");
+    uint32_t previous_motion_instance = UINT32_MAX;
+    for (const auto& motion : surface_emission_motion) {
+        if (!valid_surface_emission_motion(motion) || motion.instance >= instances.size() ||
+            (previous_motion_instance != UINT32_MAX && motion.instance <= previous_motion_instance))
+            throw std::invalid_argument("invalid native scene surface emission override");
+        const auto& binding = offsets_[instances[motion.instance].mesh].surface_emission;
+        if (!binding || binding->shape == UINT32_MAX || binding->shape != motion.shape)
+            throw std::invalid_argument("native scene surface emission override does not match the mesh shape");
+        previous_motion_instance = motion.instance;
     }
     if (grass) {
         GrassUniform uniform{*grass};
@@ -2757,6 +2794,33 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         for (const auto& placement : blended_placements_) ordered_instances_.push_back(*placement.instance);
         instances = ordered_instances_;
     }
+    std::vector<SurfaceEmissionDraw> animated_draws;
+    if (!surface_emission_motion.empty()) {
+        std::vector<SurfaceEmissionConstants> animated_materials;
+        animated_materials.reserve(surface_emission_motion.size());
+        animated_draws.reserve(surface_emission_motion.size());
+        const bool culled = frame.report.culled_instances != 0;
+        const auto draws_opaque = [&](uint32_t index) {
+            const auto& mesh = offsets_[source_instances[index].mesh];
+            return !mesh.alpha_blend && (!culled || mesh.joint_count || world_bounds_[index].visible);
+        };
+        const bool reordered = culled || opaque_count != instances.size();
+        uint32_t source = 0, visible_opaque = 0;
+        for (const auto& motion : surface_emission_motion) {
+            uint32_t instance = motion.instance;
+            if (reordered) {
+                // Count the same visible opaque instances kept by the stable draw partition.
+                for (; source < motion.instance; ++source) visible_opaque += draws_opaque(source);
+                if (!draws_opaque(source)) continue;
+                instance = visible_opaque;
+            }
+            const auto material = surface_emission_materials_.size() + animated_materials.size();
+            animated_draws.push_back({instance, static_cast<uint32_t>(material)});
+            animated_materials.push_back({motion.uv_transform, motion.intensity});
+        }
+        // A completed submission owns no reads of the frame tail. The authored entries keep their indices.
+        if (!animated_materials.empty()) upload_surface_emission(animated_materials);
+    }
     const auto upload_start = Clock::now();
     upload_instances(instances);
     frame.report.instance_upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - upload_start).count();
@@ -2775,7 +2839,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const float water_phase = float(source_frame % 3600) * (2.0f * std::numbers::pi_v<float> / 3600.0f);
     timed_shadows_ = shadow.has_value();
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
-                                            opaque_count, shadow, frame.report);
+                                            opaque_count, shadow, animated_draws, frame.report);
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
     if (options_.read_pixels) {
@@ -2846,8 +2910,10 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<DrumParameters>& drum, std::span<const BoneMatrix> palette,
                                         const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
                                         const std::optional<GrassEdgeParameters>& grass_edge,
-                                        const std::optional<OutdoorLighting>& lighting, uint64_t source_frame) {
-    return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame);
+                                        const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
+                                        std::span<const SurfaceEmissionMotion> surface_emission_motion) {
+    return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
+                         surface_emission_motion);
 }
 
 }  // namespace native_scene

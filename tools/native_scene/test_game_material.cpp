@@ -31,7 +31,7 @@ void check_surface_emission(const std::filesystem::path& romfs) {
             throw std::runtime_error("Expected base and RGB emission textures for " + section);
         const auto& mesh = decoded->scene.meshes.front();
         const auto& surface = mesh.surface_emission;
-        if (!surface || !mesh.texture || surface->texture == *mesh.texture ||
+        if (!surface || surface->shape != fixture.shape || !mesh.texture || surface->texture == *mesh.texture ||
             surface->texture >= decoded->scene.textures.size() || mesh.alpha_blend || mesh.alpha_cutoff || mesh.emissive)
             throw std::runtime_error("RGB emission changed the opaque material pass for " + section);
         if (surface->uv_transform != std::array{1.0f, 1.0f, 0.0f, 0.0f} ||

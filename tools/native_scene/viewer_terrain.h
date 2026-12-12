@@ -79,6 +79,8 @@ public:
     void resolve(TypedSceneFrame& frame) {
         std::vector<uint32_t> new_ids;
         size_t write = 0, loaded = 0, foliage = 0;
+        size_t motion_write = 0;
+        SurfaceEmissionMotionCursor emission_motion(frame.surface_emission_motion);
         for (size_t read = 0; read < frame.instances.size(); ++read) {
             auto instance = frame.instances[read];
             if (instance.mesh < selected_.size() && selected_[instance.mesh]) {
@@ -97,8 +99,13 @@ public:
             frame.instances[write] = instance;
             if (!frame.palette_offsets.empty()) frame.palette_offsets[write] = frame.palette_offsets[read];
             if (!frame.foliage_v.empty()) frame.foliage_v[write] = frame.foliage_v[read];
+            for (auto record : emission_motion.take(read)) {
+                record.instance = static_cast<uint32_t>(write);
+                frame.surface_emission_motion[motion_write++] = record;
+            }
             ++write;
         }
+        frame.surface_emission_motion.resize(motion_write);
         if (write != frame.instances.size()) {
             frame.instances.resize(write);
             if (!frame.palette_offsets.empty()) frame.palette_offsets.resize(write);

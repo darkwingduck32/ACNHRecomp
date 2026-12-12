@@ -595,12 +595,18 @@ void test_streamed_emissive_atlas() {
 void test_streamed_surface_emission() {
     const Mesh background{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}}, {0, 1, 2}};
     const Texture albedo{1, 1, {0, 0, 100, 255}};
-    OffscreenRenderer renderer(128, 96, std::span(&background, 1), std::span(&albedo, 1));
+    auto blended = background;
+    blended.texcoords.assign(3, {0, 0});
+    blended.texture = 0;
+    blended.alpha_blend = true;
+    const std::array bootstrap{background, blended};
+    OffscreenRenderer renderer(128, 96, bootstrap, std::span(&albedo, 1), {.frustum_culling = true});
     const auto behind = place(0, green, 0, .4f);
     auto display = background;
     display.texcoords.assign(3, {0, 0});
     display.texture = 0;
-    display.surface_emission = native_scene::SurfaceEmission{1, {1, 1, .25f, .5f}, .5f, false};
+    constexpr uint32_t display_shape = 7;
+    display.surface_emission = native_scene::SurfaceEmission{1, {1, 1, .25f, .5f}, .5f, false, display_shape};
     native_scene::Scene asset;
     asset.meshes = {display};
     asset.textures = {albedo, Texture{2, 1, {128, 0, 0, 255, 0, 128, 0, 255}, true, true}};
@@ -614,6 +620,37 @@ void test_streamed_surface_emission() {
             green_surface[1] == red_surface[0] && green_surface[2] == 100 && green_surface[3] == 255,
             "opaque surface emission lost linear RGB, its UV transform, depth or the cached material");
 
+    auto culled = mask_red;
+    culled.model[3] = 3.f;
+    auto left = mask_red;
+    left.model[3] = -.55f;
+    auto right = mask_red;
+    right.model[3] = .55f;
+    const auto transparent = place(1, {255, 255, 255, 0}, 0, .1f);
+    const std::array repeated{culled, left, transparent, mask_red, right};
+    const std::array motion{
+        native_scene::SurfaceEmissionMotion{0, display_shape, {1, 1, .75f, .5f}, .5f},
+        native_scene::SurfaceEmissionMotion{3, display_shape, {1, 1, .75f, .5f}, .5f},
+    };
+    const auto animated = renderer.render(identity, repeated, {}, {}, {}, {}, {}, {}, 0, motion);
+    require(animated.report.culled_instances == 1 && animated.report.draws == 4 &&
+            pixel(animated, 29, 48) == red_surface && pixel(animated, 64, 48) == green_surface &&
+            pixel(animated, 99, 48) == red_surface,
+            "emission animation covered another draw or lost its instance after compaction");
+
+    auto wrong_shape = motion;
+    ++wrong_shape[1].shape;
+    bool rejected = false;
+    try {
+        renderer.render(identity, repeated, {}, {}, {}, {}, {}, {}, 0, wrong_shape);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "emission animation accepted an unrelated shape ordinal");
+    const auto retried = renderer.render(identity, repeated);
+    require(retried.report.draws == 2 && pixel(retried, 64, 48) == red_surface,
+            "a later frame lost its authored emission defaults");
+
     auto& skinned = asset.meshes.front();
     skinned.joint_count = 1;
     skinned.skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
@@ -623,6 +660,13 @@ void test_streamed_surface_emission() {
     const auto moved = renderer.render(identity, std::span(&animation, 1), {}, pose);
     require(pixel(moved, 90, 48) == green_surface && pixel(moved, 60, 48) == black,
             "skinned surface emission lost the current palette or emission material");
+
+    const std::array skin_motion{native_scene::SurfaceEmissionMotion{0, display_shape, {1, 1, .25f, .5f}, .25f}};
+    const auto animated_skin = renderer.render(identity, std::span(&animation, 1), {}, pose, {}, {}, {}, {}, 0, skin_motion);
+    const auto dim_red = pixel(animated_skin, 90, 48);
+    require(dim_red[0] > 0 && dim_red[0] < red_surface[0] && dim_red[1] == 0 && dim_red[2] == 100 &&
+            pixel(animated_skin, 60, 48) == black,
+            "skinned surface emission lost the instance's animated UV transform, intensity or pose");
 }
 
 void test_streamed_foliage() {

@@ -797,6 +797,7 @@ struct ModelSection {
     std::optional<std::array<float, 3>> tint;
     bool front_faces_only{};
     bool alpha_blend{};
+    uint32_t ordinal{};
 };
 
 struct SurfaceEmissionSource {
@@ -1249,10 +1250,12 @@ public:
         file_.bytes(shapes, uint64_t{count} * 96);
         std::vector<ModelSection> result;
         const auto use = facility ? SectionUse::facility : SectionUse::field;
-        for (uint64_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count; ++i) {
             if ((ordinal && i != *ordinal) || (mask && !(mask & (1u << i)))) continue;
-            if (auto part = section(model, shapes + i * 96, animated, use, albedo); part && !part->name.empty())
+            if (auto part = section(model, shapes + uint64_t{i} * 96, animated, use, albedo); part && !part->name.empty()) {
+                part->ordinal = i;
                 result.push_back(*part);
+            }
         }
         return result;
     }
@@ -1289,7 +1292,7 @@ public:
         const auto uv = axis_aligned_texture_transform(srt);
         const auto intensity = file_.f32(material_parameter(*material, "material_emission_intensity", 12, 4));
         if (!uv || !std::isfinite(intensity) || intensity < 0) return std::nullopt;
-        return SurfaceEmissionSource{image, {0, *uv, intensity, fog_ignore == "1"}};
+        return SurfaceEmissionSource{image, {0, *uv, intensity, fog_ignore == "1", part.ordinal}};
     }
 
     std::string_view sign_albedo(uint64_t model, uint32_t ordinal) const {

@@ -1344,6 +1344,30 @@ Texture wind_ribbon_masks(const Texture& ribbon, const Texture& mask) {
     return combined;
 }
 
+Texture sleep_bubble_atlas(const Texture& noise, const Texture& mask) {
+    constexpr uint32_t noise_side = 128;
+    Texture result{.width = noise_side + mask.width + 4, .height = std::max(noise_side, mask.height) + 2,
+                   .clamp = true};
+    result.rgba.resize(size_t(result.width) * result.height * 4);
+    for (uint32_t y = 0; y < noise.height + 2; ++y) {
+        const uint32_t source_y = (y + noise_side - 1) % noise_side;
+        for (uint32_t x = 0; x < noise.width + 2; ++x) {
+            const uint32_t source_x = (x + noise_side - 1) % noise_side;
+            result.rgba[(size_t(y) * result.width + x) * 4 + 3] =
+                noise.rgba[(size_t(source_y) * noise_side + source_x) * 4 + 3];
+        }
+    }
+    for (uint32_t y = 0; y < mask.height + 2; ++y) {
+        const uint32_t source_y = std::clamp(y, 1u, mask.height) - 1;
+        for (uint32_t x = 0; x < mask.width + 2; ++x) {
+            const uint32_t source_x = std::clamp(x, 1u, mask.width) - 1;
+            result.rgba[(size_t(y) * result.width + noise_side + 2 + x) * 4 + 3] =
+                mask.rgba[(size_t(source_y) * mask.width + source_x) * 4 + 3];
+        }
+    }
+    return result;
+}
+
 Texture particle_padded_masks(const Texture& mask, const Texture& noise) {
     constexpr uint32_t side = 128;
     if (mask.width != side || mask.height != side || noise.width != side || noise.height != side)
@@ -3732,6 +3756,27 @@ struct GameReactionArchive::Archive {
             auto mesh = particle_quad();
             mesh.soft_depth = file.billboard_soft_depth(emitter);
             return particle_surface(std::move(mesh), particle_tear_mask(noise, circle, controls, material_offset));
+        }
+        if (profile.sleep_bubble) {
+            using reaction_particles::SleepBubble;
+            const bool outline = *profile.sleep_bubble == SleepBubble::outline;
+            const auto& noise = atlas(primary.name, true);
+            const auto& bubble = atlas(secondary.name, true);
+            const auto drift = file.reaction_values<4>(emitter, 0x2c0);
+            const auto noise_scale = file.reaction_values<4>(emitter, 0x2e0);
+            const auto bubble_scale = file.reaction_values<4>(emitter, 0x330);
+            const auto warp = file.reaction_values<2>(emitter, 0x100);
+            const float scale = outline ? 1.5f : 1.f;
+            if (noise.width != 128 || noise.height != 128 || bubble.width != profile.width ||
+                bubble.height != profile.height || primary.sampling != 0 || secondary.sampling != 0x0202 ||
+                drift != std::array{.005f, .005f, 0.f, 0.f} || noise_scale != std::array{.05f, .05f, 0.f, 0.f} ||
+                bubble_scale != std::array{scale, scale, 0.f, 0.f} ||
+                (outline && warp != std::array{.45f, .15f}))
+                throw std::invalid_argument("unexpected authored sleep bubble masks or UV controls");
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            mesh.soft_depth->sleep_bubble_warp = outline ? warp[0] : 0.f;
+            return particle_surface(std::move(mesh), sleep_bubble_atlas(noise, bubble));
         }
         if (profile.layered_smoke) {
             const auto& smoke = atlas(primary.name);

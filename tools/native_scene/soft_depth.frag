@@ -146,6 +146,23 @@ vec4 display_optical_contribution(vec3 density, float opacity) {
         discard;
     return vec4(contribution / coverage, coverage);
 }
+
+float sleep_bubble_opacity() {
+    vec2 extent = vec2(textureSize(albedo, 0));
+    vec2 centered = uv - 0.5;
+    vec2 noise_uv = fract(centered * 0.05 + 0.5 + vec2(-0.005, 0.005) * instance_color.x);
+    float noise = texture(albedo, (1.0 + noise_uv * 128.0) / extent).a;
+    float warp = material.effect_control;
+    vec2 mask_uv;
+    if (warp > 0.0) {
+        mask_uv = centered * 1.5 + 0.5 + (2.0 * noise - 1.0) * vec2(warp, warp / 3.0);
+    } else {
+        uint cell = uint(instance_color.z);
+        mask_uv = (uv + vec2(cell % 2u, cell / 2u)) * 0.5;
+    }
+    float mask = texture(albedo, (vec2(131.0, 1.0) + clamp(mask_uv, 0.0, 1.0) * (extent.x - 132.0)) / extent).a;
+    return warp > 0.0 ? mask : mask * noise;
+}
 #endif
 
 float intersection_fade(float depth_bias) {
@@ -200,6 +217,13 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+    if (material.color_mode == 20u) {
+        float opacity = clamp(sleep_bubble_opacity() * instance_color.a, 0.0, 1.0) * intersection_fade();
+        if (opacity <= material.alpha_reference) discard;
+        float density = clamp(-log(max(1.0 - instance_color.y, 0.001)), 0.0, 5.0);
+        color = vec4(linear_to_display(vec3(density)), opacity);
+        return;
+    }
     if (material.color_mode == 19u) {
         vec4 glow = love_glow_surface();
         glow.a *= intersection_fade();

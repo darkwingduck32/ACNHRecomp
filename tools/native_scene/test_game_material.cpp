@@ -1373,6 +1373,20 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             throw std::runtime_error("Love glow lost the authored pigment or mask curves");
     }
 
+    for (const auto name : {"Mnp_Sleepy", "Mnp_Sleep"}) {
+        for (uint32_t material = 0; material < 2; ++material) {
+            const auto scene = reactions.decode(name, material, 0);
+            const auto& mesh = scene.meshes.at(0);
+            const auto& mask = scene.textures.at(mesh.texture.value());
+            const auto side = material == 0 ? 32u : 256u;
+            if (mesh.positions.size() != 4 || !mesh.alpha_blend || mesh.alpha_cutoff ||
+                !mesh.soft_depth || !mesh.soft_depth->optical_density || mesh.soft_depth->fade_range != 1.f ||
+                mesh.soft_depth->sleep_bubble_warp != (material == 0 ? .45f : 0.f) ||
+                mask.width != 132u + side || mask.height != std::max(128u, side) + 2u || !mask.clamp)
+                throw std::runtime_error("Sleep bubble lost its outline, burst atlas, or depth fade");
+        }
+    }
+
     for (uint32_t material = 0; material < 4; ++material) {
         const auto oops = reactions.decode("Mnp_Oops", material, 0);
         const auto& mesh = oops.meshes.at(0);

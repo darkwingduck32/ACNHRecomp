@@ -178,6 +178,8 @@ struct BillboardPlayback {
     float paper_opacity{1.f};
     float thought_base{};
     bool random_tile{};
+    std::array<uint32_t, 29> bubble_tiles{};
+    float bubble_ticks_per_tile{};
 
     uint32_t tile(float age, float progress, float seed) const {
         if (pattern == BillboardPattern::fixed) return 0;
@@ -188,6 +190,12 @@ struct BillboardPlayback {
         const auto slot = pattern == BillboardPattern::repeating ? uint32_t(std::fmod(tick, float(size))) :
                           uint32_t(std::min(tick, float(size - 1)));
         return tiles[slot];
+    }
+
+    uint32_t bubble_tile(float age) const {
+        if (bubble_ticks_per_tile == 0.f) return 0;
+        const auto index = static_cast<size_t>(std::min(age / bubble_ticks_per_tile, float(bubble_tiles.size() - 1)));
+        return bubble_tiles[index];
     }
 
     std::array<float, 2> half_scale(float progress) const {
@@ -305,6 +313,18 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
             !std::ranges::all_of(std::span(result.tiles).first(result.size),
                                 [&](uint32_t tile) { return tile < profile.cells; })) return std::nullopt;
     }
+    if (profile.sleep_bubble == native_scene::reaction_particles::SleepBubble::burst) {
+        // The secondary texture has its own clamped sequence. The preceding two values are UV controls.
+        const auto tile_count = nx::ld<float>(resource + 0x1a0);
+        const auto span = nx::ld<float>(resource + 0x1a4);
+        if ((flags & 0xf00u) != 0x200u || tile_count != float(result.bubble_tiles.size()) ||
+            !(span >= 1.f && span <= 16.f) ||
+            nx::ld<std::array<float, 2>>(resource + 0x358) != std::array{2.f, 2.f} ||
+            !read(result.bubble_tiles.data(), resource + 0x1b0, sizeof(result.bubble_tiles)) ||
+            !std::ranges::all_of(result.bubble_tiles, [](uint32_t tile) { return tile < 4; }))
+            return std::nullopt;
+        result.bubble_ticks_per_tile = span;
+    }
     result.brightness = nx::ld<float>(resource + 0x3b0);
     if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys, profile.chill == ChillLayer::leaf) ||
         !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys)) return std::nullopt;
@@ -313,7 +333,8 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         if (nx::ld<uint32_t>(resource + 0x68) != profile.palette_pairs) return std::nullopt;
         result.color_curve.keys[0] = {1.f, 1.f, 1.f, 0.f};
         result.color_curve.count = 1;
-    } else if (!read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) {
+    } else if (!read_billboard_color(resource + (profile.sleep_bubble ? 0x9f0 : 0x3c0),
+                                     result.color_curve, profile.color_keys)) {
         if (profile.love != LoveLayer::sparkles || nx::ld<float>(resource + 0x3cc) != 0.f ||
             nx::ld<float>(resource + 0x3dc) != 0.f ||
             !read_billboard_color(resource + 0x3d0, result.color_curve, 1)) return std::nullopt;
@@ -423,7 +444,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
                 row[column] /= lengths[column];
     }
     std::optional<std::array<Attribute, 3>> local_basis;
-    if (profile.chill || profile.oops || profile.love) {
+    if (profile.chill || profile.oops || profile.love || profile.sleep_bubble) {
         // These programs apply the current local emitter rows to their live birth positions.
         auto& rows = local_basis.emplace();
         if (!read(rows.data(), buffer + 0x40, sizeof(rows))) return std::nullopt;
@@ -689,6 +710,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             if (love == LoveLayer::glow)
                 item.rgba = {progress, random[i][0], random[i][1] - .01f * elapsed, billboard_frame.alpha};
+            if (binding.authored_billboard->sleep_bubble)
+                item.rgba = {elapsed, item.rgba[0], float(playback->bubble_tile(elapsed)), item.rgba[3]};
             if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             if (trace && accepted == 0)
                 std::fprintf(stderr, "live reaction billboard frame=%llu elapsed=%.3f lifetime=%.3f tile=%u "

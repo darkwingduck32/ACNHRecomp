@@ -206,6 +206,7 @@ struct SoftDepthMaterial {
     std::optional<ReactionWind> reaction_wind;
     std::optional<float> oops_star_depth_bias;
     bool love_glow{};
+    std::optional<float> sleep_bubble_warp;
 };
 
 struct Mesh {

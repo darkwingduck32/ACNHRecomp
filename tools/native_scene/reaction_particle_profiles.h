@@ -38,6 +38,7 @@ enum class AngryLayer { cheek, steam_start, steam };
 enum class ChillLayer { ribbon, wisp, leaf };
 enum class OopsLayer { falling_star, rebounding_star, triangle };
 enum class LoveLayer { glow, heart, sparkles };
+enum class SleepBubble { outline, burst };
 
 inline constexpr uint64_t chill_wisp_model = 0x7d396b92, chill_leaf_model = 0xb13ad306;
 inline constexpr uint32_t chill_wisp_model_index = 110, chill_leaf_model_index = 111;
@@ -101,6 +102,7 @@ struct AuthoredBillboard {
     std::optional<ChillLayer> chill{};
     std::optional<OopsLayer> oops{};
     std::optional<LoveLayer> love{};
+    std::optional<SleepBubble> sleep_bubble{};
 
     constexpr uint32_t material_count() const {
         if (oops && *oops != OopsLayer::triangle) return 1;
@@ -312,6 +314,19 @@ inline constexpr Emitter love_sparkles{
         .scale_keys = 3, .alpha_keys = 3, .pattern = BillboardPattern::fixed, .color_keys = 2,
         .opacity_mask = true, .damped_motion = true, .depth_offset = -4.f, .love = LoveLayer::sparkles}};
 
+inline constexpr Emitter sleep_bubble(bool sleepy, SleepBubble layer) {
+    const bool outline = layer == SleepBubble::outline;
+    const uint32_t extent = outline ? 32u : 256u;
+    return {.material = outline ? 0u : 1u, .primitive = no_binding, .primary = 0x2041f8bc,
+            .secondary = outline ? 0xb8b58200u : 0x4ecb9efeu, .authored_billboard = AuthoredBillboard{
+                .program = (outline ? 0x1ffu : 0x1fdu) + uint32_t(sleepy),
+                .cells = 1, .columns = 1, .rows = 1, .width = extent, .height = extent,
+                .scale_keys = sleepy ? 6u : 7u, .alpha_keys = outline ? 4u : 3u,
+                .pattern = BillboardPattern::fixed, .birth_roll = true, .sampling = 0,
+                .damped_motion = true, .random_roll = true, .depth_offset = 5.f,
+                .origin_x = outline ? .3f : 0.f, .sleep_bubble = layer}};
+}
+
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
         {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
@@ -464,6 +479,9 @@ inline constexpr std::array effects{
         oops_star(false), oops_star(true), oops_triangle, oops_triangle, oops_triangle,
     }}},
     Effect{"Mnp_Love", 0x3d0, 20, 5, {{love_glow, love_heart(true), love_sparkles, love_sparkles, love_heart(false)}}},
+    Effect{"Mnp_Sleepy", 0x3f4, 2, 4, {{sleep_bubble(true, SleepBubble::outline), sleep_bubble(true, SleepBubble::burst),
+                                         sleep_bubble(true, SleepBubble::outline), sleep_bubble(true, SleepBubble::burst)}}},
+    Effect{"Mnp_Sleep", 0x3f3, 2, 2, {{sleep_bubble(false, SleepBubble::outline), sleep_bubble(false, SleepBubble::burst)}}},
     Effect{"Mnp_Angry", 0x3aa, 1, 1, {{angry_cheek}}},
     Effect{"Mnp_AngrySmokeHigh", 0x3ab, 5, 4, {{
         angry_steam_start, angry_steam(0x31c, 3), angry_steam_start, angry_steam(0x31e, 3),

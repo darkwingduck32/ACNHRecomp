@@ -2640,6 +2640,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.effect_control = *active_soft_depth->oops_star_depth_bias;
             } else if (active_soft_depth->love_glow) {
                 parameters.color_mode = 19u;
+            } else if (active_soft_depth->sleep_bubble_warp) {
+                parameters.color_mode = 20u;
+                parameters.effect_control = *active_soft_depth->sleep_bubble_warp;
             } else if (active_soft_depth->fresnel_alpha_bias) {
                 parameters.color_mode = 4u;
                 parameters.effect_control = *active_soft_depth->fresnel_alpha_bias;
@@ -3329,6 +3332,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (mesh.joint_count || !mesh.soft_depth->optical_density || mesh.soft_depth->near_surface ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->reaction_wind ||
                                  mesh.soft_depth->oops_star_depth_bias)) ||
+                               (mesh.soft_depth->sleep_bubble_warp &&
+                                (!mesh.soft_depth->optical_density || mesh.soft_depth->fade_range <= 0.f ||
+                                 !std::isfinite(*mesh.soft_depth->sleep_bubble_warp) ||
+                                 *mesh.soft_depth->sleep_bubble_warp < 0.f || *mesh.soft_depth->sleep_bubble_warp > 1.f)) ||
                                !std::isfinite(mesh.soft_depth->fade_start) || mesh.soft_depth->fade_start < 0.f ||
                                (mesh.soft_depth->fade_start != 0.f && !mesh.soft_depth->unlit_pigment) ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||

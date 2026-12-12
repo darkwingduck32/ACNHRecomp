@@ -33,6 +33,10 @@ struct AuthoredBillboard {
     bool damped_motion{};
     float origin_y{};
     uint32_t uv_sway_keys{};
+    bool random_roll{};
+    bool mirror_birth_yaw{};
+
+    constexpr uint32_t material_count() const { return cells * (mirror_birth_yaw ? 2 : 1); }
 };
 
 struct Emitter {
@@ -45,7 +49,7 @@ struct Emitter {
 struct Effect {
     std::string_view name;
     uint32_t ordinal, material_count, emitter_count;
-    std::array<Emitter, 6> emitters;
+    std::array<Emitter, 8> emitters;
 };
 
 inline constexpr Emitter shock_line{.material = 0, .primitive = no_binding, .primary = 0xb408baaf,
@@ -57,6 +61,23 @@ inline constexpr Emitter cheerful_note(uint32_t material, uint32_t program, uint
                 .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
                 .scale_keys = 5, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .birth_roll = true,
                 .color_keys = 2, .damped_motion = true, .origin_y = 1.f, .uv_sway_keys = 2}};
+}
+
+inline constexpr Emitter flourish_circle(uint32_t program, uint32_t alpha_keys) {
+    return {.material = 0, .primitive = no_binding, .primary = 0x26804de3, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+                .scale_keys = 1, .alpha_keys = alpha_keys, .pattern = BillboardPattern::fixed,
+                .birth_roll = true, .sampling = 0x0101, .opacity_mask = true, .damped_motion = true,
+                .random_roll = true}};
+}
+
+inline constexpr Emitter flourish_star(uint32_t program) {
+    return {.material = 1, .primitive = no_binding, .primary = 0x532763c0, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 9, .columns = 3, .rows = 3, .width = 192, .height = 192,
+                .scale_keys = 2, .alpha_keys = 4, .birth_roll = true, .color_keys = 3, .damped_motion = true,
+                .mirror_birth_yaw = true}};
 }
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
@@ -128,6 +149,10 @@ inline constexpr std::array effects{
     Effect{"Mnp_Cheerful", 0x3b5, 4, 4, {{
         cheerful_note(0, 0x181, 0xa3aa1c60), cheerful_note(1, 0x180, 0x0102a7c5),
         cheerful_note(2, 0x180, 0x465190fb), cheerful_note(3, 0x180, 0xe8f90596),
+    }}},
+    Effect{"Mnp_Dance", 0x3bf, 19, 8, {{
+        flourish_circle(0x294, 5), flourish_circle(0x295, 4), flourish_circle(0x295, 4),
+        flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23d), flourish_star(0x23e),
     }}},
 };
 

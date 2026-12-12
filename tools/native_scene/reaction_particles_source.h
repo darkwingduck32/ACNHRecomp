@@ -117,7 +117,7 @@ struct BillboardPlayback {
     float ticks_per_tile;
     BillboardCurve scale_curve, alpha_curve, color_curve;
     BillboardCurve uv_sway;
-    float brightness;
+    float brightness, roll_variance;
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
 
@@ -154,15 +154,22 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
         nx::ld<float>(resource + 0xd8) != 0.f || nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
-    if (profile.birth_roll) {
-        // This shader uses the stored birth Euler angles without randomization or angular velocity.
-        std::array<Attribute, 3> angular_controls{};
-        if ((flags & 0x70000) || !read(angular_controls.data(), resource + 0x710, sizeof(angular_controls)) ||
-            std::ranges::any_of(angular_controls, [](const Attribute& controls) {
-                return controls[0] != 0.f || controls[1] != 0.f || controls[2] != 0.f;
-            })) return std::nullopt;
-    }
     BillboardPlayback result{};
+    if (profile.birth_roll) {
+        // These camera-facing primitives only rotate around the view axis.
+        std::array<Attribute, 3> angular_controls{};
+        if ((flags & 0x70000) || !read(angular_controls.data(), resource + 0x710, sizeof(angular_controls)))
+            return std::nullopt;
+        if (profile.random_roll) {
+            result.roll_variance = angular_controls[0][2];
+            if (!(result.roll_variance >= 0.f && result.roll_variance <= 2.f * std::numbers::pi_v<float>))
+                return std::nullopt;
+            angular_controls[0][2] = 0.f;
+        }
+        if (std::ranges::any_of(angular_controls, [](const Attribute& controls) {
+            return controls[0] != 0.f || controls[1] != 0.f || controls[2] != 0.f;
+        })) return std::nullopt;
+    }
     result.pattern = profile.pattern;
     if (profile.damped_motion) {
         Attribute gravity{};
@@ -306,6 +313,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool has_roll = billboard_roll || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
+    const float roll_variance = playback ? playback->roll_variance : 0.f;
+    std::array<Attribute, emitter_limit> random;
+    if (roll_variance && !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
     const auto y = nx::ld<Address>(emitter + 0x110);
@@ -331,10 +341,25 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (!std::isfinite(lifetime) || !(elapsed >= 0 && elapsed < lifetime)) continue;
         const auto progress = elapsed / lifetime;
         const auto cell = playback ? playback->tile(elapsed) : 0u;
-        const auto material = binding.material + cell;
+        auto material = binding.material + cell;
+        if (billboard_roll) {
+            if (rotations[i][0] != 0.f) continue;
+            const float yaw = rotations[i][1];
+            if (yaw != 0.f) {
+                const auto& profile = *binding.authored_billboard;
+                if (!profile.mirror_birth_yaw || !(std::abs(std::abs(yaw) - std::numbers::pi_v<float>) <= 1e-5f))
+                    continue;
+                material += profile.cells;
+            }
+        }
         if (material >= references.size() || !references[material]) continue;
-        const float roll = has_roll ? rotations[i][2] : 0.f;
-        if (!std::isfinite(roll) || (billboard_roll && (rotations[i][0] != 0.f || rotations[i][1] != 0.f))) continue;
+        float roll = has_roll ? rotations[i][2] : 0.f;
+        if (roll_variance) {
+            const float seed = random[i][2];
+            if (!(seed >= 0.f && seed <= 1.f)) continue;
+            roll += (seed - .5f) * roll_variance;
+        }
+        if (!std::isfinite(roll)) continue;
         const float expansion = ripple ? 1.f + progress : 1.f;
         const auto basis = local ? emitter_basis : std::array{basis_x[i], basis_y[i], basis_z[i]};
         auto size = playback ? playback->half_scale(progress) : std::array{expansion, expansion};

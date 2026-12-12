@@ -116,6 +116,8 @@ Smug uses the authored six-cell `twink04` opacity atlas. The live particles sele
 
 Glee uses four musical notes with separate live births. The original scale, opacity, and color curves follow each note's age, while its evaluated launch and authored sway carry it upward and away from the resident. The copied-save reaction-wheel route covers all 40 ages of each note.
 
+Flourish evaluates five stars and three circle emitters from the same live reaction. Each star selects the original atlas cell from its particle age and mirrors it when the evaluated birth orientation turns the sprite around. The circle emitters share their opacity mask and keep their individual fades and particle births. The native viewer uses the original optical density and intersection fade for both textures. [Stock and native Flourish comparison](../../../private/native-model-admission-work/flourish-motion/evidence/flourish-stock-native.mp4)
+
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
 ## Evaluated shape visibility

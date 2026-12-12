@@ -557,6 +557,27 @@ void check_house_window(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
+    const auto& circle = flourish.meshes.at(0);
+    const auto& circle_mask = flourish.textures.at(circle.texture.value());
+    if (!circle.alpha_blend || !circle.soft_depth || !circle.soft_depth->optical_density ||
+        circle.soft_depth->fade_range != 1.f || circle_mask.srgb ||
+        circle_mask.width != 128 || circle_mask.height != 128 ||
+        circle_mask.rgba.at(0) != 255 || circle_mask.rgba.at(3) != 0)
+        throw std::runtime_error("Flourish lost its circle opacity mask or depth fade");
+    for (uint32_t slot = 0; slot < 18; ++slot) {
+        const auto cell = slot % 9;
+        const auto flourish_star = reactions.decode("Mnp_Dance", 1 + slot, 0);
+        const auto& star = flourish_star.meshes.at(0);
+        const auto& image = flourish_star.textures.at(star.texture.value());
+        const auto flipped = uint32_t(slot >= 9);
+        if (!star.alpha_blend || !star.soft_depth || !star.soft_depth->optical_density ||
+            star.soft_depth->fade_range != 1.f || !image.srgb ||
+            image.width != 192 || image.height != 192 ||
+            star.texcoords.front() != std::array{float(cell % 3 + flipped) / 3, float(cell / 3) / 3} ||
+            star.texcoords[2] != std::array{float(cell % 3 + 1 - flipped) / 3, float(cell / 3 + 1) / 3})
+            throw std::runtime_error("Flourish lost its authored star atlas or depth fade");
+    }
     for (uint32_t note = 0; note < 4; ++note) {
         const auto scene = reactions.decode("Mnp_Cheerful", note, 0);
         const auto& mesh = scene.meshes.at(0);

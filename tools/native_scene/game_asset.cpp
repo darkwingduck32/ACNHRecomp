@@ -2494,7 +2494,7 @@ struct GameReactionArchive::Archive {
     }
 
     Scene patterned_billboard(const ParticleEmitter& emitter, const reaction_particles::Emitter& binding,
-                              const reaction_particles::AuthoredBillboard& profile, uint32_t cell) {
+                              const reaction_particles::AuthoredBillboard& profile, uint32_t material_offset) {
         if (emitter.primitive != reaction_particles::no_binding)
             throw std::invalid_argument("unexpected patterned billboard emitter");
         const auto& [primary, secondary, tertiary] = emitter.textures;
@@ -2503,7 +2503,8 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
         const auto [columns, rows] = file.billboard_atlas_grid(emitter, profile);
         const auto& image = atlas(primary.name, profile.opacity_mask);
-        if (image.width != profile.width || image.height != profile.height || cell >= columns * rows)
+        if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||
+            material_offset >= profile.material_count())
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
         if (profile.sampling != 0x0202 && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
             throw std::invalid_argument("unsupported patterned billboard addressing at a visible edge");
@@ -2511,8 +2512,11 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("billboard UV sway would clip visible texels");
         auto mesh = particle_quad();
         mesh.soft_depth = file.billboard_soft_depth(emitter);
+        const auto cell = material_offset % profile.cells;
+        // A half turn of this planar sprite mirrors the authored UVs without reversing the native winding.
+        const bool mirror = profile.mirror_u != (material_offset >= profile.cells);
         for (auto& uv : mesh.texcoords) {
-            if (profile.mirror_u) uv[0] = 1.f - uv[0];
+            if (mirror) uv[0] = 1.f - uv[0];
             uv[0] = (static_cast<float>(cell % columns) + uv[0]) / columns;
             uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
         }
@@ -2591,7 +2595,7 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
     for (size_t i = 0; i < emitters.size(); ++i) {
         const auto& binding = effect->emitters[i];
         if (const auto& profile = binding.authored_billboard;
-            profile && item >= binding.material && item - binding.material < profile->cells)
+            profile && item >= binding.material && item - binding.material < profile->material_count())
             return archive_->patterned_billboard(emitters[i], binding, *profile, item - binding.material);
     }
     throw std::invalid_argument("unsupported live reaction effect");

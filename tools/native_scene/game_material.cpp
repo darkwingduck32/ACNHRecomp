@@ -139,6 +139,19 @@ Texture tint_opacity(const Texture& opacity, const std::array<float, 3>& tint) {
     return apply_opacity(std::move(color), opacity);
 }
 
+Texture tint_enclosure_albedo(Texture albedo, const Texture& mask, const std::array<float, 4>& pigment) {
+    auto result = apply_opacity(std::move(albedo), mask);
+    const auto& linear = linear_channels();
+    for (size_t i = 0; i < result.rgba.size(); i += 4) {
+        // Park UBER uses this threshold to select the tinted plastic, not to cut away geometry.
+        if (result.rgba[i + 3] / 255.f < pigment[3])
+            for (size_t channel = 0; channel < 3; ++channel)
+                result.rgba[i + channel] = srgb_byte(linear[result.rgba[i + channel]] * pigment[channel]);
+        result.rgba[i + 3] = 255;
+    }
+    return result;
+}
+
 Texture pack_garment_opacity(Texture albedo, const Texture& opacity) {
     for (size_t i = 3; i < albedo.rgba.size(); i += 4) albedo.rgba[i] = 255;
     return apply_opacity(std::move(albedo), opacity);

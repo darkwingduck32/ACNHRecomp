@@ -7,6 +7,7 @@ namespace native_scene {
 // The opacity map defines the output grid used for the authored alpha test.
 Texture apply_opacity(Texture color, const Texture& opacity);
 Texture tint_opacity(const Texture& opacity, const std::array<float, 3>& tint);
+Texture tint_enclosure_albedo(Texture albedo, const Texture& mask, const std::array<float, 4>& pigment);
 Texture pack_garment_opacity(Texture albedo, const Texture& opacity);
 Texture tint_hair_albedo(Texture gray, const std::array<float, 3>& tint);
 Texture blend_scalp_albedo(Texture albedo, const std::array<float, 3>& primary,

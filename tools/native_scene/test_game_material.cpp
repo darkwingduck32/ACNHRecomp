@@ -323,6 +323,42 @@ void check_aquarium(const std::filesystem::path& romfs) {
     }
 }
 
+void check_insect_cages(const std::filesystem::path& romfs) {
+    struct Fixture { const char* model; uint32_t bones; size_t specimen_indices, enclosure_indices; bool green; };
+    constexpr Fixture fixtures[]{
+        {"FtrInsectKabutomushi", 5, 2520, 501, false},
+        {"FtrInsectAgehacho", 6, 2190, 786, true},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto asset = archive.furniture(fixture.model, fixture.bones, {}, {});
+        const auto name = std::string(fixture.model);
+        if (!asset || asset->scene.meshes.size() != 4 || asset->attachment != -1 || asset->bindings.empty())
+            throw std::runtime_error("Missing live specimen or enclosure geometry for " + name);
+        const auto& meshes = asset->scene.meshes;
+        const auto& specimen = meshes[0];
+        const auto& cage = meshes[1];
+        const auto& inner = meshes[2];
+        const auto& outer = meshes[3];
+        if (specimen.indices.size() != fixture.specimen_indices || !specimen.alpha_cutoff || specimen.skin.empty() ||
+            cage.indices.size() != fixture.enclosure_indices || cage.alpha_cutoff || cage.skin.empty() || !cage.texture)
+            throw std::runtime_error("Missing specimen cutout or opaque enclosure for " + name);
+        const auto& body = asset->scene.textures.at(*cage.texture);
+        if (body.width != 512 || body.height != 512)
+            throw std::runtime_error("Missing authored enclosure material mask for " + name);
+        const auto lid = std::span(body.rgba).subspan(4 * (512 * 48 + 45), 4);
+        if (lid[3] != 255 || (fixture.green ? lid[0] != 0 || lid[1] <= 100 || lid[2] != 0 : lid[0] >= 64))
+            throw std::runtime_error("Missing authored lid color for " + name);
+        if (inner.indices.size() != 90 || !inner.front_faces_only || inner.alpha_blend || inner.skin.empty() ||
+            !outer.alpha_blend || !outer.soft_depth || outer.indices.size() != 426 || outer.skin.empty() ||
+            outer.soft_depth->fresnel_alpha_bias != 0.1f || !outer.texture)
+            throw std::runtime_error("Missing authored glass sides and grazing opacity for " + name);
+        const auto& glass = asset->scene.textures.at(*outer.texture);
+        if (!std::ranges::equal(std::array<uint8_t, 4>{188, 188, 188, 1}, std::span(glass.rgba).first<4>()))
+            throw std::runtime_error("Missing neutral glass tint or authored opacity mask for " + name);
+    }
+}
+
 void check_resident_services_decorations(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -953,6 +989,7 @@ int main(int argc, char** argv) {
             check_bulletin_birds(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);
+            check_insect_cages(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

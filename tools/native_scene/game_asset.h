@@ -76,6 +76,11 @@ struct ResidentExpression {
     std::string texture_archive;
 };
 
+struct ClothingDisplay {
+    Scene scene;
+    std::string texture_archive;
+};
+
 enum class ActorAssetKind { body, outfit, attachment };
 
 struct ActorAssetRequest {
@@ -122,6 +127,12 @@ public:
                                                           uint64_t mix_binding) const;
     Scene resident_skin(uint32_t selector) const;
     Scene resident_socks(uint32_t skin, std::string_view texture_archive) const;
+    Scene resident_face_paint(std::span<const uint8_t> pixels) const;
+    Scene resident_detail(std::string_view shape, uint32_t selector, std::string_view skin_color,
+                          std::string_view cheek_color) const;
+    std::optional<ClothingDisplay> clothing_display(std::string_view material, uint32_t shape_mask,
+                                                     uint64_t color_binding, uint64_t opacity_binding,
+                                                     std::span<const std::string> opened_outfits) const;
     std::optional<DecodedActorSection> actor_section(const ActorAssetRequest& request) const;
 
 private:
@@ -146,6 +157,12 @@ private:
                                                   const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,
                                                   bool first_match) const;
+    bool matches_outfit(std::string_view color, std::string_view opacity,
+                        uint64_t color_binding, uint64_t opacity_binding) const;
+    std::optional<GameAssetArchive> find_outfit_archive(std::span<const std::string> opened, std::string_view prefix,
+                                                       std::string_view color, std::string_view opacity,
+                                                       uint64_t color_binding, uint64_t opacity_binding,
+                                                       std::string_view species = {}) const;
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;
     bool matches_texture(std::string_view name, uint64_t fingerprint) const;
     struct Archive;

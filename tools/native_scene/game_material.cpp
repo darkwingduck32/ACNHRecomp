@@ -177,13 +177,15 @@ Texture bake_resident_expression(Texture albedo, const Texture& mix, const std::
     return albedo;
 }
 
-Texture tint_resident_skin(Texture albedo, const std::array<float, 3>& skin) {
+Texture tint_resident_skin(Texture albedo, const std::array<float, 3>& skin, const std::array<float, 3>& additive) {
     const auto& linear = linear_channels();
     std::array<std::array<uint8_t, 256>, 3> tinted{};
     for (size_t channel = 0; channel < skin.size(); ++channel) {
-        if (!std::isfinite(skin[channel]) || skin[channel] < 0)
+        if (!std::isfinite(skin[channel]) || skin[channel] < 0 ||
+            !std::isfinite(additive[channel]) || additive[channel] < 0 || additive[channel] > 1)
             throw std::invalid_argument("invalid resident skin preset");
-        for (size_t i = 0; i < linear.size(); ++i) tinted[channel][i] = srgb_byte(linear[i] * skin[channel]);
+        for (size_t i = 0; i < linear.size(); ++i)
+            tinted[channel][i] = srgb_byte((linear[i] + additive[channel]) * skin[channel]);
     }
     for (size_t i = 0; i < albedo.rgba.size(); i += 4)
         for (size_t channel = 0; channel < skin.size(); ++channel)

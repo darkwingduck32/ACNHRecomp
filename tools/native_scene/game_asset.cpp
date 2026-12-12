@@ -72,7 +72,7 @@ bool archive_name(std::string_view name) {
     return !name.empty() && name.size() <= 95 && name.find_first_not_of(allowed) == std::string_view::npos;
 }
 
-std::optional<std::array<float, 3>> linear_hair_color(std::string_view bits) {
+std::optional<std::array<float, 3>> packed_linear_rgb(std::string_view bits) {
     if (bits.size() != 24 || bits.find_first_not_of("0123456789abcdef") != std::string_view::npos)
         return std::nullopt;
     std::array<float, 3> result{};
@@ -584,6 +584,27 @@ public:
         return mesh;
     }
 
+    Mesh resident_head_mesh(std::string_view name, uint16_t bone, std::string_view material_name) const {
+        const auto model = model_record("PlayerBody");
+        const auto shape = shape_record(model, name);
+        const auto material = material_record(model, shape);
+        const auto head = skeleton(model, 46, false);
+        if (!head || !material || file_.name(file_.u64(*material + 8)) != material_name ||
+            file_.u16(shape + 84) != bone || file_.u8(shape + 90) != 1 || file_.u8(shape + 91) != 1)
+            throw std::invalid_argument("unexpected authored resident head attachment");
+        const auto bindings = matrix_bindings(*head, 46);
+        auto mesh = geometry(shape, true);
+        const auto influences = vertex_influences(file_.u64(shape + 16), 1, bindings.size());
+        if (bindings.size() != 31 || bindings.back().bone != 31 || bindings.back().inverse != identity_bind ||
+            influences.size() != mesh.positions.size() || !std::ranges::all_of(influences, [](const auto& vertex) {
+                return vertex.joints[0] == 30;
+            }))
+            throw std::invalid_argument("unexpected authored resident head weights");
+
+        if (material_name == "mPaint") mesh.alpha_cutoff = resident_paint_cutoff(*material);
+        return mesh;
+    }
+
     uint64_t model_record(std::string_view name) const {
         return named_record(file_.u64(0x28), file_.u16(0xdc), 120, "FMDL", name);
     }
@@ -778,16 +799,17 @@ public:
         return skeleton;
     }
 
-    std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint16_t mask) const {
+    std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint32_t mask,
+                                                       std::string_view embedded_alpha = {}) const {
         const auto count = file_.u16(model + 106);
-        if (count < 16 && (mask >> count)) throw std::invalid_argument("held shape mask exceeds the model");
+        if (count < 32 && (mask >> count)) throw std::invalid_argument("shape mask exceeds the model");
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
         std::vector<std::optional<ModelSection>> sections;
         sections.reserve(count);
         for (uint64_t i = 0; i < count; ++i) {
-            if (!mask || (i < 16 && (mask & (1u << i))))
-                sections.push_back(section(model, shapes + i * 96, animated));
+            if (!mask || (i < 32 && (mask & (1u << i))))
+                sections.push_back(section(model, shapes + i * 96, animated, SectionUse::standard, {}, embedded_alpha));
         }
         return sections;
     }
@@ -929,6 +951,19 @@ public:
                shader_option(assignment, "albed_texcoord") == "0";
     }
 
+    bool display_material(uint64_t model, const ModelSection& part, std::string_view color,
+                          std::string_view opacity, bool embedded_alpha) const {
+        const auto material = material_record(model, part.shape);
+        if (!material) return false;
+        const auto assignment = file_.u64(*material + 32);
+        return assignment && part.color == color && part.opacity == opacity &&
+               sampler_texture(*material, assignment, "_a0") == color &&
+               shader_option(assignment, "albed_texcoord") == "0" &&
+               shader_option(assignment, "tex_coord0_uv") == "0" &&
+               (opacity.empty() || sampler_texture(*material, assignment, "_op0") == opacity) &&
+               (!embedded_alpha || uses_albedo_alpha(*material, assignment));
+    }
+
     std::optional<ModelSection> garment_section(uint64_t model, std::string_view material_name, bool design) const {
         const auto count = file_.u16(model + 106);
         const auto shapes = file_.u64(model + 40);
@@ -961,7 +996,8 @@ private:
     // A missing result requires the general decoder. An empty section is
     // filtered by both the native and the reference paths.
     std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated,
-                                        SectionUse use = SectionUse::standard, std::string_view albedo = {}) const {
+                                        SectionUse use = SectionUse::standard, std::string_view albedo = {},
+                                        std::string_view embedded_alpha = {}) const {
         if (!file_.is(shape, "FSHP")) return std::nullopt;
         if ((!animated && (file_.u16(shape + 84) || file_.u8(shape + 90))) || !file_.u8(shape + 91))
             return ModelSection{};
@@ -1007,7 +1043,8 @@ private:
         std::optional<float> cutoff;
         if (mode == "mask") {
             const auto value = render_value(material, "gsys_alpha_test_value", 1);
-            if (!value || opacity.empty() || render_string(material, "gsys_alpha_test_func") != "gequal")
+            if (!value || (opacity.empty() && (embedded_alpha.empty() || color != embedded_alpha)) ||
+                render_string(material, "gsys_alpha_test_func") != "gequal")
                 return std::nullopt;
             cutoff = file_.f32(*value);
             if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
@@ -1126,26 +1163,54 @@ private:
         if (!std::ranges::all_of(options, [&](const auto& option) {
             return shader_entry(choices, keys, option.first) == option.second;
         })) return std::nullopt;
-        const auto records = file_.u64(material + 0x50), dictionary = file_.u64(material + 0x58);
-        const auto data = file_.u64(material + 0x60);
-        file_.bytes(data, 1);
-        const auto parameter = [&](std::string_view key, uint8_t kind, uint8_t size) {
-            const auto index = dictionary_index(dictionary, key);
-            if (!index) throw std::invalid_argument("missing authored constant tint parameter");
-            file_.bytes(records, (*index + 1) * 32);
-            const auto entry = records + 32 * *index;
-            if (file_.u8(entry + 16) != kind || file_.u8(entry + 17) != size)
-                throw std::invalid_argument("invalid authored constant tint parameter");
-            const auto value = data + file_.u16(entry + 18);
-            file_.bytes(value, size);
-            return value;
-        };
-        const auto color = parameter("const_color0", 0x0f, 16);
-        if (file_.f32(parameter("material_force_alpha", 0x0c, 4)) != 1.0f) return std::nullopt;
+        const auto color = material_parameter(material, "const_color0", 0x0f, 16);
+        if (file_.f32(material_parameter(material, "material_force_alpha", 0x0c, 4)) != 1.0f)
+            return std::nullopt;
         const std::array rgb{file_.f32(color), file_.f32(color + 4), file_.f32(color + 8)};
         if (!std::ranges::all_of(rgb, [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; }))
             return std::nullopt;
         return rgb;
+    }
+
+    uint64_t material_parameter(uint64_t material, std::string_view key, uint8_t kind, uint8_t size) const {
+        const auto records = file_.u64(material + 0x50), dictionary = file_.u64(material + 0x58);
+        const auto data = file_.u64(material + 0x60);
+        const auto index = dictionary_index(dictionary, key);
+        if (!index || !records || !data) throw std::invalid_argument("missing authored material parameter");
+        file_.bytes(records, (*index + 1) * 32);
+        const auto entry = records + 32 * *index;
+        if (file_.u8(entry + 16) != kind || file_.u8(entry + 17) != size)
+            throw std::invalid_argument("invalid authored material parameter");
+        const auto value = data + file_.u16(entry + 18);
+        file_.bytes(value, size);
+        return value;
+    }
+
+    bool uses_albedo_alpha(uint64_t material, uint64_t assignment) const {
+        const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
+        return render_string(material, "gsys_render_state_mode") == "mask" &&
+            render_string(material, "gsys_render_state_display_face") == "both" &&
+            shader_entry(choices, keys, "material_alpha") == "0" &&
+            shader_entry(choices, keys, "material_alpha_channel") == "3";
+    }
+
+    float resident_paint_cutoff(uint64_t material) const {
+        const auto assignment = file_.u64(material + 32);
+        const auto textures = file_.u64(material + 48);
+        if (!assignment || !textures) throw std::invalid_argument("missing authored resident face paint material");
+        const auto choices = file_.u64(assignment + 48), keys = file_.u64(assignment + 56);
+        if (file_.u8(material + 157) != 1 ||
+            file_.name(file_.u64(textures)) != "mPaint_Alb" || !uses_albedo_alpha(material, assignment) ||
+            shader_entry(choices, keys, "albed_texcoord") != "0" ||
+            shader_entry(choices, keys, "tex_coord0_uv") != "0")
+            throw std::invalid_argument("unsupported authored resident face paint material");
+        const auto force = file_.f32(material_parameter(material, "material_force_alpha", 0x0c, 4));
+        const auto cutoff = file_.f32(material_parameter(material, "gsys_alpha_test_ref_value", 0x0c, 4));
+        const auto prepass = file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 0x0f, 16));
+        if (!std::isfinite(force) || force <= 0 || !std::isfinite(cutoff) || cutoff <= 0 || cutoff > 1 ||
+            !std::isfinite(prepass) || prepass <= 0)
+            throw std::invalid_argument("invalid authored resident face paint cutoff");
+        return cutoff;
     }
 
     std::string_view render_string(uint64_t material, std::string_view key) const {
@@ -1998,6 +2063,132 @@ Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_a
     return scene;
 }
 
+Scene GameAssetArchive::resident_face_paint(std::span<const uint8_t> pixels) const {
+    if (archive_->name != "PlayerBody") throw std::invalid_argument("invalid resident face paint request");
+    const ModelFile file(model_member(archive_->members));
+    return textured_surface(file.resident_head_mesh("Paint__mPaint", 0, "mPaint"), design_texture(pixels));
+}
+
+Scene GameAssetArchive::resident_detail(std::string_view shape, uint32_t selector, std::string_view skin_color,
+                                       std::string_view cheek_color) const {
+    const auto skin = packed_linear_rgb(skin_color);
+    if (archive_->name != "PlayerBody" || !skin) throw std::invalid_argument("invalid resident face detail");
+    const ModelFile file(model_member(archive_->members));
+    if (shape == "Body__mCheek") {
+        const auto offset = packed_linear_rgb(cheek_color);
+        if (selector > 2 || !offset) throw std::invalid_argument("invalid resident cheek preset");
+        const auto parameters = read_asset_file(archive_->romfs / "Bcsv/CharaMakeCheekTypeParam.bcsv", 1 << 20);
+        const BcsvTable table(parameters);
+        const auto row = table.row(selector);
+        const auto name = row.bytes(table.column(0xc05200e1, 32), 32);
+        const auto end = std::ranges::find(name, uint8_t{0});
+        const std::string_view albedo(reinterpret_cast<const char*>(name.data()), end - name.begin());
+        if (row.u16(table.column(0x54706054, 2)) != selector || end == name.end() ||
+            (albedo != "mCheek_Alb.0" && albedo != "mCheek_Alb.1" && albedo != "mCheek_Alb.2"))
+            throw std::invalid_argument("invalid authored resident cheek texture");
+        auto color = texture(albedo);
+        if (!color) throw std::invalid_argument("resident cheek lacks authored albedo");
+        return textured_surface(file.resident_mesh("mCheek"), tint_resident_skin(std::move(*color), *skin, *offset));
+    }
+    constexpr std::pair<std::string_view, uint16_t> attachments[]{
+        {"EarL__mSkin", 2}, {"EarR__mSkin", 3}, {"Nose00__mNose", 4}, {"Nose01__mNose", 5}, {"Nose02__mNose", 6},
+    };
+    const auto attachment = std::ranges::find_if(attachments, [&](const auto& entry) {
+        return entry.first == shape;
+    });
+    if (attachment == std::end(attachments) || selector || !cheek_color.empty())
+        throw std::invalid_argument("invalid resident head section");
+    const auto material = shape.substr(shape.find("__") + 2);
+    auto color = texture(material == "mSkin" ? "mSkin_Alb" : "mNose_Alb");
+    if (!color) throw std::invalid_argument("resident head lacks authored albedo");
+    return textured_surface(file.resident_head_mesh(shape, attachment->second, material),
+                            tint_resident_skin(std::move(*color), *skin));
+}
+
+bool GameAssetArchive::matches_outfit(std::string_view color, std::string_view opacity,
+                                     uint64_t color_binding, uint64_t opacity_binding) const {
+    return matches_texture(color, color_binding) && (opacity.empty() || matches_texture(opacity, opacity_binding));
+}
+
+std::optional<GameAssetArchive> GameAssetArchive::find_outfit_archive(
+    std::span<const std::string> opened, std::string_view prefix, std::string_view color, std::string_view opacity,
+    uint64_t color_binding, uint64_t opacity_binding, std::string_view species) const {
+    std::vector<std::string_view> names(opened.begin(), opened.end());
+    std::ranges::sort(names);
+    names.erase(std::ranges::unique(names).begin(), names.end());
+    for (const auto name : names) {
+        if (!archive_name(name) || !name.starts_with(prefix) ||
+            (!species.empty() && (name.size() < 5 || name.substr(name.size() - 5, 3) != species)))
+            continue;
+        const auto path = archive_->romfs / "Model" / (std::string(name) + ".Nin_NX_NVN.zs");
+        if (!std::filesystem::is_regular_file(path)) continue;
+        GameAssetArchive candidate(archive_->romfs, name);
+        if (candidate.matches_outfit(color, opacity, color_binding, opacity_binding)) return candidate;
+    }
+    return std::nullopt;
+}
+
+std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
+    std::string_view material, uint32_t shape_mask, uint64_t color_binding, uint64_t opacity_binding,
+    std::span<const std::string> opened_outfits) const {
+    const bool cap = material == "mCap", socks = material == "mSocks";
+    const bool tops = material == "mTops", bottoms = material == "mBottoms";
+    if (!(cap || socks || tops || bottoms) || !shape_mask || !color_binding || bool(opacity_binding) != (tops || bottoms))
+        return std::nullopt;
+    const auto albedo = std::string(material) + "_Alb";
+    const auto opacity = opacity_binding ? std::string(material) + "_OP" : std::string{};
+
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(archive_->name);
+    if (!file.skeleton(model, 1)) return std::nullopt;
+    const auto sections = file.sections(model, false, shape_mask, socks ? std::string_view(albedo) : std::string_view{});
+    bool uses_outfit = false;
+    for (const auto& part : sections) {
+        if (!part || part->name.empty() || (part->alpha_blend && part->opacity.empty())) return std::nullopt;
+        if (part->material != material) continue;
+        if (!file.display_material(model, *part, albedo, opacity, socks)) return std::nullopt;
+        uses_outfit = true;
+    }
+    if (!uses_outfit) return std::nullopt;
+
+    std::optional<GameAssetArchive> outfit;
+    if (cap) {
+        if (!matches_outfit(albedo, opacity, color_binding, opacity_binding)) return std::nullopt;
+    } else {
+        const auto prefix = tops ? "TopsTex" : bottoms ? "BottomsTex" : "SocksTex";
+        outfit = find_outfit_archive(opened_outfits, prefix, albedo, opacity, color_binding, opacity_binding);
+        if (!outfit) return std::nullopt;
+    }
+    const auto& source = outfit ? *outfit : *this;
+    ClothingDisplay result{{}, source.archive_->name};
+    const auto resolve = [&](std::string_view name, bool mask) {
+        return ((mask ? name == opacity : name == albedo) ? source : *this).texture(name, mask);
+    };
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> textures;
+    for (const auto& part : sections) {
+        const auto key = std::tuple{part->color, part->opacity, part->tint};
+        const auto [entry, fresh] = textures.try_emplace(key, static_cast<uint32_t>(result.scene.textures.size()));
+        if (fresh) {
+            auto color = resolve(part->color, false);
+            if (!color && !part->tint) return std::nullopt;
+            if (!part->opacity.empty()) {
+                const auto mask = resolve(part->opacity, true);
+                if (!mask) return std::nullopt;
+                color = part->tint ? tint_opacity(*mask, *part->tint) : apply_opacity(std::move(*color), *mask);
+            }
+            result.scene.textures.push_back(std::move(*color));
+        }
+        auto mesh = file.geometry(part->shape, true);
+        mesh.texture = entry->second;
+        mesh.alpha_cutoff = part->alpha_cutoff;
+        mesh.alpha_blend = part->alpha_blend;
+        mesh.front_faces_only = part->front_faces_only;
+        if (part->front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
+        result.scene.meshes.push_back(std::move(mesh));
+    }
+    return result;
+}
+
 std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAssetRequest& request) const {
     const std::string_view name = archive_->name;
     const bool special = name.starts_with("NpcSp");
@@ -2034,7 +2225,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
 
     std::optional<GameAssetArchive> maps;
     if (outfit) {
-        std::string_view category, species, prefix;
+        std::string_view category, species;
         if (special) {
             constexpr std::pair<std::string_view, std::string_view> garments[]{
                 {"NpcSpTops", "mTops"}, {"NpcSpBottoms", "mBottoms"}, {"NpcSpShoes", "mShoes"},
@@ -2054,29 +2245,13 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
         const std::string category_name(category);
         if (albedo != category_name + "_Alb" || (!part->opacity.empty() && part->opacity != category_name + "_OP") ||
             (!part->opacity.empty()) != bool(request.opacity_binding)) return std::nullopt;
-        const auto match = [&](const GameAssetArchive& candidate) {
-            return candidate.matches_texture(albedo, request.color_binding) &&
-                   (part->opacity.empty() || candidate.matches_texture(part->opacity, request.opacity_binding));
-        };
         if (category == "mShoes") {
-            if (!match(*this)) return std::nullopt;
+            if (!matches_outfit(albedo, part->opacity, request.color_binding, request.opacity_binding))
+                return std::nullopt;
         } else {
-            prefix = category == "mBottoms" ? "BottomsTex" : "TopsTex";
-            std::vector<std::string_view> archives(request.opened_outfits.begin(), request.opened_outfits.end());
-            std::ranges::sort(archives);
-            const auto unique = std::ranges::unique(archives);
-            for (auto it = archives.begin(); it != unique.begin(); ++it) {
-                const auto candidate = *it;
-                if (!archive_name(candidate) || !candidate.starts_with(prefix) ||
-                    (special && (candidate.size() < 5 || candidate.substr(candidate.size() - 5, 3) != species)))
-                    continue;
-                const auto path = archive_->romfs / "Model" / (std::string(candidate) + ".Nin_NX_NVN.zs");
-                if (!std::filesystem::is_regular_file(path)) continue;
-                GameAssetArchive source(archive_->romfs, candidate);
-                if (!match(source)) continue;
-                maps = std::move(source);
-                break;
-            }
+            const auto prefix = category == "mBottoms" ? "BottomsTex" : "TopsTex";
+            maps = find_outfit_archive(request.opened_outfits, prefix, albedo, part->opacity, request.color_binding,
+                                       request.opacity_binding, species);
             if (!maps) return std::nullopt;
         }
     } else if (attachment && request.color_binding) {
@@ -2453,7 +2628,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             if (!color && !section->tint) return std::nullopt;
             if (headwear && section->material == "mCapHairSkin") return std::nullopt;
             if (headwear && (section->material == "mCapHair" || section->material == "mCap1")) {
-                const auto hair = linear_hair_color(assembly.hair_color);
+                const auto hair = packed_linear_rgb(assembly.hair_color);
                 const auto* source = archive_->texture(section->color);
                 if (!hair || !color || !source || source->file.u32(source->info + 0x1c) != 0x1d01 ||
                     !file.tinted_headwear(record, *section)) return std::nullopt;

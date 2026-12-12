@@ -426,6 +426,23 @@ private:
             std::cout << trace.str() << std::flush;
             return scene;
         }
+        if (asset.kind == Kind::clothing_display) {
+            const auto name = Asset::name(asset.model);
+            const auto* material = asset_channel::clothing_display_model(name);
+            std::vector<std::string> opened;
+            {
+                std::lock_guard lock(mutex_);
+                opened = outfit_archives_;
+            }
+            if (!material) throw std::runtime_error("unknown clothing display model");
+            auto decoded = open_archive(name).clothing_display(material->material, asset.item_id, asset.body_digest,
+                                                              asset.fabric_digest, opened);
+            if (!decoded) throw std::runtime_error("no supported authored clothing display sections");
+            std::ostringstream trace;
+            trace << "live clothing display decoded " << name << " archive=" << decoded->texture_archive << " in C++\n";
+            std::cout << trace.str() << std::flush;
+            return std::move(decoded->scene);
+        }
         if (asset.kind == Kind::road) {
             if (!roads_) roads_.emplace(romfs_);
             const auto road = roads_->model(asset.item_id);
@@ -441,6 +458,22 @@ private:
             if (!pattern) throw std::runtime_error("missing live ground design pixels");
             auto scene = open_archive(Asset::name(asset.archive)).ground_design(*pattern);
             std::cout << "live ground design decoded in C++\n" << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::face_paint) {
+            const auto pattern = design_channel::read(channel_, asset.body_digest);
+            if (!pattern) throw std::runtime_error("missing live face paint pixels");
+            auto scene = open_archive("PlayerBody").resident_face_paint(*pattern);
+            std::cout << "live face paint decoded in C++\n" << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::resident_detail) {
+            const auto shape = Asset::name(asset.model);
+            auto scene = open_archive("PlayerBody").resident_detail(shape, asset.item_id, Asset::name(asset.body),
+                                                                   Asset::name(asset.fabric));
+            std::ostringstream trace;
+            trace << "live resident detail decoded " << shape << " selector=" << asset.item_id << " in C++\n";
+            std::cout << trace.str() << std::flush;
             return scene;
         }
         if (asset.kind == Kind::island_flag || asset.kind == Kind::design_easel) {
@@ -644,13 +677,11 @@ private:
         path(L"--cache", cache_);
         path(L"--result", result);
         const bool custom_shirt = asset.kind == asset_channel::Kind::custom_shirt;
-        const bool face_paint = asset.kind == asset_channel::Kind::face_paint;
         const bool equipment = custom_shirt || asset.kind == asset_channel::Kind::held_tool ||
                                asset.kind == asset_channel::Kind::clothing;
         const bool outfit = asset.kind == asset_channel::Kind::villager_outfit;
-        const bool display = asset.kind == asset_channel::Kind::clothing_display;
         if (equipment) command += L" --item " + std::to_wstring(asset.item_id);
-        if (custom_shirt || face_paint) {
+        if (custom_shirt) {
             const auto pattern = design_channel::read(channel_, asset.body_digest);
             if (!pattern) throw std::runtime_error("missing live design pixels");
             cleanup.sources = fs::path(result).replace_extension(L".rgba");
@@ -659,18 +690,15 @@ private:
                 throw std::runtime_error("could not pass the live design to the decoder");
             path(L"--design", cleanup.sources);
         }
-        if (face_paint) command += L" --face-paint";
         if (asset.kind == asset_channel::Kind::reaction_particle)
             command += L" --reaction-particle " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::hair) command += L" --hair " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::face) command += L" --face " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::socks) command += L" --socks " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::resident_skin) command += L" --skin " + std::to_wstring(asset.item_id);
-        if (asset.kind == asset_channel::Kind::resident_detail) command += L" --resident-detail " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::villager) command += L" --villager " + std::to_wstring(asset.item_id);
         if (asset.kind == asset_channel::Kind::npc_attachment) command += L" --npc-attachment " + std::to_wstring(asset.item_id);
-        if (display) command += L" --clothing-display " + std::to_wstring(asset.item_id);
-        if (outfit || (display && !asset_channel::Asset::name(asset.model).starts_with("Cap"))) {
+        if (outfit) {
             std::vector<std::string> opened;
             {
                 std::lock_guard lock(mutex_);
@@ -680,7 +708,7 @@ private:
             std::ofstream list(cleanup.sources, std::ios::binary | std::ios::trunc);
             for (const auto& name : opened) list << name << '\n';
             if (!list.flush()) throw std::runtime_error("could not pass outfit texture archives to the decoder");
-            if (outfit) command += L" --villager-outfit " + std::to_wstring(asset.item_id);
+            command += L" --villager-outfit " + std::to_wstring(asset.item_id);
             path(L"--outfit-sources", cleanup.sources);
         }
         if (asset.kind == asset_channel::Kind::room_surface) command += L" --room-surface " + std::to_wstring(asset.item_id);

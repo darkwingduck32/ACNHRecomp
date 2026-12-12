@@ -8,6 +8,7 @@ layout(push_constant) uniform Material {
     layout(offset = 96) float fade_range;
     float alpha_reference;
     uint optical_density;
+    float palette_terminal;
 #else
 #ifdef NATIVE_SCENE_INDEXED_SURFACE
     layout(offset = 96) uint surface_index;

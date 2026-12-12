@@ -17,6 +17,7 @@ using Vector = std::array<float, 3>;
 using native_scene::reaction_particles::AuthoredBillboard;
 using native_scene::reaction_particles::BillboardAlpha;
 using native_scene::reaction_particles::BillboardPattern;
+using native_scene::reaction_particles::Effect;
 using native_scene::reaction_particles::Emitter;
 using native_scene::reaction_particles::effects;
 using native_scene::reaction_particles::no_binding;
@@ -31,6 +32,7 @@ struct ParticlePlacement {
     Vector billboard_scale;
     float roll;
     bool billboard;
+    Vector billboard_direction{};
 };
 
 inline std::mutex capture_lock;
@@ -78,16 +80,24 @@ inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_
     return true;
 }
 
+inline bool read_billboard_color(Address address, BillboardCurve& curve, uint32_t count) {
+    if (count) return read_billboard_curve(address, curve, count);
+    curve.count = 1;
+    const auto color = std::span(curve.keys.front()).first<3>();
+    return read(color.data(), address, color.size_bytes()) &&
+           std::ranges::all_of(color, [](float value) { return std::isfinite(value) && value >= 0.f; });
+}
+
 struct BillboardPlayback {
     std::array<uint32_t, 32> tiles;
     uint32_t size;
     float ticks_per_tile;
-    BillboardCurve scale_curve, alpha_curve;
-    Vector rgb;
+    BillboardCurve scale_curve, alpha_curve, color_curve;
     float brightness;
     BillboardPattern pattern;
 
     uint32_t tile(float age) const {
+        if (pattern == BillboardPattern::fixed) return 0;
         const auto tick = age * (1.f / ticks_per_tile);
         const auto slot = pattern == BillboardPattern::repeating ? uint32_t(std::fmod(tick, float(size))) :
                           uint32_t(std::min(tick, float(size - 1)));
@@ -111,8 +121,10 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
     if (nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         (flags & pattern_modes) != static_cast<uint32_t>(profile.pattern) ||
-        nx::ld<uint32_t>(resource + 0x60) != 0 || nx::ld<uint32_t>(resource + 0x64) != profile.alpha_keys ||
+        nx::ld<uint32_t>(resource + 0x60) != profile.color_keys ||
+        nx::ld<uint32_t>(resource + 0x64) != profile.alpha_keys ||
         nx::ld<uint32_t>(resource + 0x70) != profile.scale_keys ||
+        (profile.color_keys && nx::ld<float>(resource + 0x80) != 0.f) ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
         nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != 0.f ||
         nx::ld<float>(resource + 0xd8) != 0.f || nx::ld<float>(resource + 0x308) != float(profile.columns) ||
@@ -125,27 +137,28 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
                 return controls[0] != 0.f || controls[1] != 0.f || controls[2] != 0.f;
             })) return std::nullopt;
     }
-    Attribute pattern{};
     BillboardPlayback result{};
-    if (!read(pattern.data(), resource + 0x110, sizeof(pattern)) ||
-        !(pattern[0] >= 1 && pattern[0] <= float(result.tiles.size()) && pattern[0] == std::trunc(pattern[0])) ||
-        !(pattern[1] >= 1 && pattern[1] < float(INT32_MAX) && pattern[1] == std::trunc(pattern[1]))) return std::nullopt;
-    result.size = uint32_t(pattern[0]);
     result.pattern = profile.pattern;
-    result.ticks_per_tile = pattern[1];
+    if (profile.pattern != BillboardPattern::fixed) {
+        Attribute pattern{};
+        if (!read(pattern.data(), resource + 0x110, sizeof(pattern)) ||
+            !(pattern[0] >= 1 && pattern[0] <= float(result.tiles.size()) && pattern[0] == std::trunc(pattern[0])) ||
+            !(pattern[1] >= 1 && pattern[1] < float(INT32_MAX) && pattern[1] == std::trunc(pattern[1]))) return std::nullopt;
+        result.size = uint32_t(pattern[0]);
+        result.ticks_per_tile = pattern[1];
+        if (!read(result.tiles.data(), resource + 0x120, result.size * sizeof(result.tiles.front())) ||
+            !std::ranges::all_of(std::span(result.tiles).first(result.size),
+                                [&](uint32_t tile) { return tile < profile.cells; })) return std::nullopt;
+    }
     result.brightness = nx::ld<float>(resource + 0x3b0);
-    if (!read(result.tiles.data(), resource + 0x120, result.size * sizeof(result.tiles.front())) ||
-        !std::ranges::all_of(std::span(result.tiles).first(result.size),
-                            [&](uint32_t tile) { return tile < profile.cells; }) ||
-        !read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
+    if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
         !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys) ||
-        !read(result.rgb.data(), resource + 0x3c0, sizeof(result.rgb))) return std::nullopt;
+        !read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) return std::nullopt;
     // The subtractive program shares the regular soft-depth pass when the game evaluates its threshold to zero.
     const float alpha_limit = profile.alpha == BillboardAlpha::subtract ? 0.f : 1.f;
     if (!std::ranges::all_of(std::span(result.alpha_curve.keys).first(result.alpha_curve.count),
                              [&](const Attribute& key) { return key[0] <= alpha_limit; }) ||
-        !std::isfinite(result.brightness) || result.brightness < 0.f ||
-        !std::ranges::all_of(result.rgb, [](float v) { return std::isfinite(v) && v >= 0.f; })) return std::nullopt;
+        !std::isfinite(result.brightness) || result.brightness < 0.f) return std::nullopt;
     return result;
 }
 
@@ -155,7 +168,8 @@ struct BillboardFrame {
     Vector rgb;
 };
 
-inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource, BillboardAlpha alpha) {
+inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
+                                                          const AuthoredBillboard& profile) {
     // main+0x227be8 writes the active dynamic uniform buffer during emitter evaluation.
     const auto index = nx::ld<uint32_t>(emitter + 0x30);
     if (index >= 3) return std::nullopt;
@@ -163,7 +177,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     std::array<Attribute, 4> dynamic{};
     if (!read(dynamic.data(), buffer, sizeof(dynamic))) return std::nullopt;
     float particle_alpha = dynamic[0][3];
-    if (alpha == BillboardAlpha::subtract) {
+    if (profile.alpha == BillboardAlpha::subtract) {
         const float multiplier = nx::ld<float>(resource + 0x540);
         if (!(multiplier >= 0.f && multiplier <= 1.f) || !(dynamic[1][3] >= 0.f && dynamic[1][3] <= 1.f))
             return std::nullopt;
@@ -176,6 +190,9 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
         !std::isfinite(scale_x) || scale_x < 0.f || !std::isfinite(scale_y) || scale_y < 0.f) return std::nullopt;
     const Vector rgb{dynamic[0][0], dynamic[0][1], dynamic[0][2]};
     if (!std::ranges::all_of(rgb, [](float v) { return std::isfinite(v) && v >= 0.f; })) return std::nullopt;
+    if (profile.velocity_aligned_palette &&
+        (rgb != Vector{1.f, 1.f, 1.f} || dynamic[1] != Attribute{1.f, 1.f, 1.f, 1.f} ||
+         nx::ld<float>(resource + 0x3b0) != 1.f)) return std::nullopt;
     return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y}, rgb};
 }
 
@@ -209,7 +226,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
     if (binding.authored_billboard) {
         playback = read_billboard_playback(resource, *binding.authored_billboard);
-        const auto evaluated = read_billboard_frame(emitter, resource, binding.authored_billboard->alpha);
+        const auto evaluated = read_billboard_frame(emitter, resource, *binding.authored_billboard);
         if (!playback || !evaluated) {
             if (trace)
                 std::fprintf(stderr, "live reaction billboard frame=%llu resource=%u evaluated=%u\n",
@@ -225,11 +242,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool layered = billboard && binding.tertiary != no_binding;
     const bool ripple = billboard && binding.secondary != no_binding && !layered;
     Attribute tint{1, 1, 1, 1};
-    if (playback) {
-        for (size_t i = 0; i < playback->rgb.size(); ++i)
-            tint[i] = (playback->rgb[i] * billboard_frame.rgb[i]) * playback->brightness;
-        if (!std::ranges::all_of(tint, [](float v) { return std::isfinite(v); })) return 0;
-    } else if (billboard) {
+    if (billboard && !playback) {
         if (!read(tint.data(), resource + 0x9f0, sizeof(tint))) return 0;
         if (binding.secondary != no_binding) tint[3] *= nx::ld<float>(resource + 0xa0c);
         if (!std::ranges::all_of(tint, [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; })) return 0;
@@ -245,6 +258,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         !read_attributes(emitter, position_stream + 0x08, {velocities.data(), count}) ||
         !read_attributes(emitter, position_stream + 0x18, {scales.data(), count})) return 0;
     const bool billboard_roll = binding.authored_billboard && binding.authored_billboard->birth_roll;
+    const bool velocity_aligned = binding.authored_billboard && binding.authored_billboard->velocity_aligned_palette;
     const auto rotation_stream = position_stream + 0x28;
     const bool has_roll = billboard_roll || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
@@ -288,6 +302,20 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
         if (playback) {
+            const auto color = playback->color_curve.evaluate(progress);
+            for (size_t channel = 0; channel < billboard_frame.rgb.size(); ++channel)
+                item.rgba[channel] = (color[channel] * billboard_frame.rgb[channel]) * playback->brightness;
+            if (velocity_aligned) {
+                // Both stock palette curves reach the same gray at the end of the spark.
+                // The material mixes from its colored texture to that value on the same age ramp.
+                float weight = 1.f;
+                if (playback->color_curve.count == 2) {
+                    const auto& keys = playback->color_curve.keys;
+                    weight = std::clamp((keys[1][3] - progress) / (keys[1][3] - keys[0][3]), 0.f, 1.f);
+                }
+                std::fill_n(item.rgba.begin(), 3, weight);
+            }
+            if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
             if (trace && i == 0)
@@ -295,7 +323,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                              "dynamic_scale=%.4f/%.4f scale=%.4f/%.4f alpha=%.4f tint=%.4f/%.4f/%.4f\n",
                              static_cast<unsigned long long>(nx::g_frame.load(std::memory_order_relaxed)),
                              elapsed, lifetime, cell, billboard_frame.scale[0], billboard_frame.scale[1],
-                             item.billboard_scale[0], item.billboard_scale[1], item.rgba[3], tint[0], tint[1], tint[2]);
+                             item.billboard_scale[0], item.billboard_scale[1], item.rgba[3],
+                             item.rgba[0], item.rgba[1], item.rgba[2]);
         } else {
             item.rgba[3] *= ripple ? 1.f - progress : std::min(4.f * (1.f - progress), 1.f);
         }
@@ -303,6 +332,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             auto position = basis[row][3];
             for (size_t axis = 0; axis < 3; ++axis) {
                 position += basis[row][axis] * (positions[i][axis] + velocities[i][axis] * elapsed);
+                if (velocity_aligned) item.billboard_direction[row] += basis[row][axis] * velocities[i][axis];
                 item.model[4 * row + axis] = basis[row][axis] * scales[i][axis];
             }
             item.model[4 * row + 3] = position;
@@ -313,6 +343,21 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             output[accepted++] = item;
     }
     return accepted;
+}
+
+inline const Emitter* emitter_binding(const Effect& effect, Address emitter, size_t index) {
+    // The active list drops emitters as they finish. The remaining billboard keeps its material program.
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    if (!resource) return nullptr;
+    const auto program = nx::ld<uint32_t>(resource + 0x954);
+    const auto bindings = std::span(effect.emitters).first(effect.emitter_count);
+    const auto billboard = std::ranges::find_if(bindings, [&](const auto& binding) {
+        return binding.authored_billboard && binding.authored_billboard->program == program;
+    });
+    if (billboard != bindings.end()) return &*billboard;
+    if (index < bindings.size() && bindings[index].primary && !bindings[index].authored_billboard)
+        return &bindings[index];
+    return nullptr;
 }
 
 inline void observe(Address set) {
@@ -335,9 +380,9 @@ inline void observe(Address set) {
     size_t count{};
     for (size_t i = 0; emitter && i < 16 && count < particles.size(); ++i) {
         auto remaining = std::span(particles).subspan(count);
-        if (member != effects.end() && i < member->emitter_count) {
-            const auto& binding = member->emitters[i];
-            count += sample_emitter(emitter, binding, effect, references[effect], remaining);
+        const auto* binding = member == effects.end() ? nullptr : emitter_binding(*member, emitter, i);
+        if (binding) {
+            count += sample_emitter(emitter, *binding, effect, references[effect], remaining);
         } else if (nx::ld<uint32_t>(emitter + 0x28)) {
             if (const auto texture = sprite_texture(emitter)) {
                 const std::array mesh{native_furniture_source::reaction_reference(sprite_model, ordinal, texture)};
@@ -365,6 +410,10 @@ inline Vector unit_axis(Vector axis) {
     return axis;
 }
 
+inline Vector cross(Vector a, Vector b) {
+    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
 template <class Instance>
 inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit) {
     if (!native_furniture_source::reaction_particles_enabled()) return;
@@ -374,8 +423,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
     const auto right = unit_axis({camera[0], camera[1], camera[2]});
     // The Vulkan projection flips the view's vertical axis.
     const auto up = unit_axis({-camera[4], -camera[5], -camera[6]});
-    const Vector facing{right[1] * up[2] - right[2] * up[1], right[2] * up[0] - right[0] * up[2],
-                        right[0] * up[1] - right[1] * up[0]};
+    const auto facing = cross(right, up);
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
     size_t flower_count{};
     size_t sprite_count{};
@@ -389,11 +437,15 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         std::ranges::copy(particle.rgba, instance.rgba);
         std::ranges::copy(particle.model, instance.model);
         if (particle.billboard) {
+            const auto direction = unit_axis(particle.billboard_direction);
+            const auto perpendicular = unit_axis(cross(direction, facing));
+            const auto& billboard_up = perpendicular != Vector{} ? direction : up;
+            const auto& billboard_right = perpendicular != Vector{} ? perpendicular : right;
             const float cosine = particle.roll ? std::cos(particle.roll) : 1.f;
             const float sine = particle.roll ? std::sin(particle.roll) : 0.f;
             for (size_t row = 0; row < 3; ++row) {
-                instance.model[4 * row] = (right[row] * cosine + up[row] * sine) * particle.billboard_scale[0];
-                instance.model[4 * row + 1] = (up[row] * cosine - right[row] * sine) * particle.billboard_scale[1];
+                instance.model[4 * row] = (billboard_right[row] * cosine + billboard_up[row] * sine) * particle.billboard_scale[0];
+                instance.model[4 * row + 1] = (billboard_up[row] * cosine - billboard_right[row] * sine) * particle.billboard_scale[1];
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
             }
         }

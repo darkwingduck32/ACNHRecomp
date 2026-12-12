@@ -108,6 +108,8 @@ The Curiosity reaction uses the same live billboard path with its 12-cell questi
 
 Laughing uses two independently phased sequences in the three-cell ray atlas. The native source applies each particle’s evaluated birth angle, mirrors the second emitter’s texture coordinates, and uses the evaluated opacity from the stock material program. Both ray clusters appeared for the same 35 frames in the copied-save reaction-wheel route. [Stock and native Laughing comparison](../../../private/native-model-admission-work/laughing-motion/evidence/laughing-stock-native.mp4)
 
+Inspiration uses a three-cell bulb atlas and two velocity-aligned spark emitters. The live particle ages drive the unlit, white, and yellow bulb phases, the two spark palettes, and the fades. The copied-save reaction-wheel route covered all 36 bulb ages, including the three-frame white spark and 25-frame amber spark.
+
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
 ## Evaluated shape visibility

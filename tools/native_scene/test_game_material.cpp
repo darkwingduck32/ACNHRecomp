@@ -548,6 +548,28 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             mesh.texcoords[2] != std::array{float(cell % 3 + 1) / 3, float(cell / 3 + 1) / 4})
             throw std::runtime_error("Curiosity lost its authored atlas cell or particle opacity program");
     }
+    for (uint32_t cell = 0; cell < 3; ++cell) {
+        const auto bulb = reactions.decode("Mnp_IdeaBulb", cell, 0);
+        const auto& mesh = bulb.meshes.at(0);
+        const auto& atlas = bulb.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.soft_depth->alpha_reference != 0.f ||
+            atlas.width != 576 || atlas.height != 192 ||
+            mesh.texcoords.front() != std::array{float(cell) / 3, 0.f} ||
+            mesh.texcoords[2] != std::array{float(cell + 1) / 3, 1.f})
+            throw std::runtime_error("Inspiration lost its authored bulb atlas or depth-fade material");
+    }
+    for (uint32_t spark = 0; spark < 2; ++spark) {
+        const auto scene = reactions.decode("Mnp_IdeaBulb", 3 + spark, 0);
+        const auto& mesh = scene.meshes.at(0);
+        const auto& texture = scene.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 1.f || mesh.soft_depth->alpha_reference != 0.f ||
+            mesh.soft_depth->palette_terminal != (spark ? .5f : -1.f) || texture.srgb ||
+            texture.width != 64 || texture.height != 64 ||
+            mesh.texcoords.front() != std::array{0.f, 0.f} || mesh.texcoords[2] != std::array{1.f, 1.f})
+            throw std::runtime_error("Inspiration lost its authored spark palette or texture");
+    }
     for (uint32_t cell = 0; cell < 6; ++cell) {
         const auto laugh = reactions.decode("Mnp_Laugh", cell, 0);
         const auto& mesh = laugh.meshes.at(0);

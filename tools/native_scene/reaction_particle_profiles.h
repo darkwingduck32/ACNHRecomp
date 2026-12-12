@@ -14,7 +14,7 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
 
-enum class BillboardPattern : uint32_t { clamped = 0x20, repeating = 0x40 };
+enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 0x40 };
 enum class BillboardAlpha { multiply, subtract };
 
 struct AuthoredBillboard {
@@ -23,6 +23,8 @@ struct AuthoredBillboard {
     BillboardAlpha alpha{BillboardAlpha::multiply};
     bool mirror_u{};
     bool birth_roll{};
+    uint32_t color_keys{};
+    bool velocity_aligned_palette{};
 };
 
 struct Emitter {
@@ -63,6 +65,21 @@ inline constexpr std::array effects{
     Effect{"Mnp_Question", 0x3db, 12, 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0xd7516ed1, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{0x152, 12, 3, 4, 576, 768, 1, 3}},
+    }}},
+    Effect{"Mnp_IdeaBulb", 0x3cd, 5, 3, {{
+        {.material = 3, .primitive = no_binding, .primary = 0xfc076d46, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0xe7, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+             .scale_keys = 1, .alpha_keys = 1, .pattern = BillboardPattern::fixed, .velocity_aligned_palette = true}},
+        {.material = 4, .primitive = no_binding, .primary = 0xfc076d46, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0xd8, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+             .scale_keys = 1, .alpha_keys = 2, .pattern = BillboardPattern::fixed, .color_keys = 2,
+             .velocity_aligned_palette = true}},
+        {.material = 0, .primitive = no_binding, .primary = 0x221543be, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x23b, .cells = 3, .columns = 3, .rows = 1, .width = 576, .height = 192,
+             .scale_keys = 3, .alpha_keys = 3, .color_keys = 2}},
     }}},
     Effect{"Mnp_Laugh", 0x3cf, 6, 2, {{
         {.material = 0, .primitive = no_binding, .primary = 0xe5d5c260, .secondary = no_binding,

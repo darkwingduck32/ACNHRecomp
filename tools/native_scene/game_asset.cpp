@@ -611,6 +611,23 @@ public:
                 particle_values<3>(file_, emitter.section.data + 0xa00)};
     }
 
+    std::pair<std::array<std::array<float, 3>, 2>, float> billboard_palette(
+        const ParticleEmitter& emitter, uint32_t keys) const {
+        if (!keys) return {palette(emitter), -1.f};
+        const auto data = emitter.section.data;
+        const auto start_primary = particle_values<4>(file_, data + 0x3c0);
+        const auto end_primary = particle_values<4>(file_, data + 0x3d0);
+        const auto start_secondary = particle_values<4>(file_, data + 0x4c0);
+        const auto end_secondary = particle_values<4>(file_, data + 0x4d0);
+        if (keys != 2 || file_.u32(data + 0x68) != keys || start_primary[3] != start_secondary[3] ||
+            end_primary != end_secondary || end_primary[3] <= start_primary[3] ||
+            end_primary[0] != end_primary[1] || end_primary[0] != end_primary[2] ||
+            end_primary[0] < 0.f || end_primary[0] > 1.f)
+            throw std::invalid_argument("unsupported billboard palette transition");
+        return {{{{start_primary[0], start_primary[1], start_primary[2]},
+                  {start_secondary[0], start_secondary[1], start_secondary[2]}}}, end_primary[0]};
+    }
+
     bool simple_billboard(const ParticleEmitter& emitter) const {
         const auto& [primary, secondary, tertiary] = emitter.textures;
         const auto& part = emitter.section;
@@ -2445,6 +2462,22 @@ struct GameReactionArchive::Archive {
             if (profile.mirror_u) uv[0] = 1.f - uv[0];
             uv[0] = (static_cast<float>(cell % columns) + uv[0]) / columns;
             uv[1] = (static_cast<float>(cell / columns) + uv[1]) / rows;
+        }
+        if (profile.velocity_aligned_palette) {
+            const auto& source = file.texture(primary.name);
+            if (source.file.u32(source.info + 0x1c) != 0x1e01 || source.file.u32(source.info + 0x58) != 0x03020202)
+                throw std::invalid_argument("unexpected billboard palette texture channels");
+            const auto [colors, terminal] = file.billboard_palette(emitter, profile.color_keys);
+            auto palette_image = image;
+            for (size_t i = 0; i < palette_image.rgba.size(); i += 4) {
+                const float mix = image.rgba[i] / 255.f;
+                for (size_t channel = 0; channel < 3; ++channel) {
+                    const auto rgb = std::lerp(colors[1][channel], colors[0][channel], mix);
+                    palette_image.rgba[i + channel] = uint8_t(std::lround(std::clamp(rgb, 0.f, 1.f) * 255.f));
+                }
+            }
+            mesh.soft_depth->palette_terminal = terminal;
+            return particle_surface(std::move(mesh), std::move(palette_image));
         }
         return particle_surface(std::move(mesh), image);
     }

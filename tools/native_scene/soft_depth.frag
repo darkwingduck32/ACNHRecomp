@@ -66,6 +66,8 @@ void main() {
     vec4 surface = texture(albedo, uv) * instance_color;
     vec3 display;
     if (material.optical_density != 0u) {
+        if (material.palette_terminal >= 0.0)
+            surface.rgb += material.palette_terminal * (vec3(1.0) - instance_color.rgb);
         // Clamp the logarithmic optical density as in the particle fragment program.
         vec3 density = clamp(-log(max(vec3(1.0) - surface.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         display = linear_to_display(density);

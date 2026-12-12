@@ -562,6 +562,7 @@ static_assert(sizeof(ResidentFaceConstants) == 48);
 struct SoftDepthConstants {
     float fade_range, alpha_reference;
     uint32_t optical_density;
+    float palette_terminal;
 };
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
@@ -572,7 +573,7 @@ struct alignas(16) SoftDepthView {
     HouseEntranceEnvironment entrance_environment{};
     HouseEntranceMaterial entrance_material{};
 };
-static_assert(sizeof(SoftDepthConstants) == 12 && offsetof(SoftDepthView, eye) == 32 &&
+static_assert(sizeof(SoftDepthConstants) == 16 && offsetof(SoftDepthView, eye) == 32 &&
               sizeof(HouseEntranceMaterial) == 112 && sizeof(SoftDepthView) == 288);
 // One slot at the front of the buffer holds the current eye or view direction.
 constexpr uint32_t surface_frame_slots = 1;
@@ -2277,7 +2278,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
             active_soft_depth = &*offsets.soft_depth;
             const SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference,
-                                                active_soft_depth->optical_density};
+                                                active_soft_depth->optical_density, active_soft_depth->palette_terminal};
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
         }
@@ -2820,7 +2821,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range <= 0.f ||
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
-                               mesh.soft_depth->alpha_reference > 1.f))
+                               mesh.soft_depth->alpha_reference > 1.f ||
+                               (mesh.soft_depth->palette_terminal != -1.f &&
+                                (!mesh.soft_depth->optical_density || !(mesh.soft_depth->palette_terminal >= 0.f &&
+                                                                      mesh.soft_depth->palette_terminal <= 1.f)))))
             throw std::invalid_argument("invalid streamed soft depth material");
         if (mesh.soft_depth && mesh.soft_depth->house_entrance) {
             const auto& panel = *mesh.soft_depth->house_entrance;

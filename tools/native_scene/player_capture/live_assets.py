@@ -330,12 +330,12 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     elif grass_normal:
         grass_metadata['grass_normal_texture'] = len(scene.textures)
         scene = add_grass_normal(scene, romfs, untiler, extras['grass_mesh'])
+    runtime_hud = any((stream_clothing, stream_faces, stream_terrain, stream_world, stream_field_props,
+                       stream_facilities, stream_rooms))
     if clock_hud:
         from ..hud_capture.live_assets import add_clock_catalog
 
-        runtime = any((stream_clothing, stream_faces, stream_terrain, stream_world, stream_field_props,
-                       stream_facilities, stream_rooms))
-        scene, clock_metadata = add_clock_catalog(scene, romfs, untiler, output, runtime=runtime)
+        scene, clock_metadata = add_clock_catalog(scene, romfs, untiler, output, runtime=runtime_hud)
     else:
         (output / 'live-clock-atlas-slot.txt').unlink(missing_ok=True)
     if minimap_from is not None:
@@ -360,8 +360,10 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
         (output / 'live_room_catalog.h').write_text(room_assets.cpp_catalog(*descriptions), encoding='ascii')
     dialogue_metadata = {}
     if dialogue:
-        scene, dialogue_profile = add_dialogue_catalog(scene, output)
+        scene, dialogue_profile = add_dialogue_catalog(scene, output, romfs, runtime=runtime_hud)
         dialogue_metadata['dialogue'] = dialogue_profile
+    else:
+        (output / 'live-dialogue-atlas.txt').unlink(missing_ok=True)
     if expression_families:
         scene, families = append_expression_families(scene, romfs, untiler, face_metadata,
                                                       skin_metadata['skin_const_color0'])

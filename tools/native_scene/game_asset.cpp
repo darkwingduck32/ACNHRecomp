@@ -3010,29 +3010,37 @@ struct GameLayout::Archive {
     std::vector<BinaryView> blocks;
 };
 
-std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs) {
-    constexpr std::string_view font_name = "nintendoP_Seurat-B.bfttf";
+static std::vector<uint8_t> read_scalable_font(const std::filesystem::path& romfs, std::string_view font_name,
+                                              uint32_t signature) {
     const auto data = load_zstd_asset(romfs / "Font/ScalableFont.sarc.zs");
     const auto members = archive_members(data);
     const auto font = std::ranges::find(members, font_name, &ArchiveMember::name);
     if (font == members.end() || font->data.size() < 12 || font->data.size() % 4)
-        throw std::invalid_argument("missing or invalid authored Bells font");
+        throw std::invalid_argument("missing or invalid authored scalable font");
     const BinaryView wrapped(font->data);
     const uint32_t key = wrapped.u32(0) ^ 0x18029a7fu;
     const uint32_t length_word = wrapped.u32(4) ^ key;
     const uint32_t length = ((length_word & 0xff) << 24) | ((length_word & 0xff00) << 8) |
                             ((length_word & 0xff0000) >> 8) | (length_word >> 24);
     if (length < 12 || length > wrapped.size() - 8 || wrapped.size() - 8 - length > 3)
-        throw std::invalid_argument("invalid authored Bells font length");
+        throw std::invalid_argument("invalid authored scalable font length");
     std::vector<uint8_t> decoded(length);
     for (size_t start = 0; start < length; start += 4) {
         const auto word = wrapped.u32(8 + start) ^ key;
         const auto remaining = std::min<size_t>(4, length - start);
         for (size_t i = 0; i < remaining; ++i) decoded[start + i] = static_cast<uint8_t>(word >> (8 * i));
     }
-    if (BinaryView(decoded).u32(0) != 0x00000100u)
-        throw std::invalid_argument("expected a TrueType Bells font");
+    if (BinaryView(decoded).u32(0) != signature)
+        throw std::invalid_argument("unexpected authored scalable font signature");
     return decoded;
+}
+
+std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs) {
+    return read_scalable_font(romfs, "nintendoP_Seurat-B.bfttf", 0x00000100u);
+}
+
+std::vector<uint8_t> read_dialogue_font(const std::filesystem::path& romfs) {
+    return read_scalable_font(romfs, "nintendoP_RodinNTLG-EB_003_Park.bfotf", 0x4f54544fu);  // OTTO
 }
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)
@@ -3053,23 +3061,26 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
     const bool sea_pattern = kind == GameLayoutArt::sea_pattern;
     const bool marker = kind == GameLayoutArt::minimap_marker;
     const bool clock_mask = kind == GameLayoutArt::clock_mask;
+    const bool dialogue_mask = kind == GameLayoutArt::dialogue_mask;
+    const bool dialogue_body = dialogue_mask && pane == "P_Base_00";
     const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker ||
-                            ((bell || clock_mask) && pane.starts_with("P_"));
+                            ((bell || clock_mask || dialogue_mask) && pane.starts_with("P_"));
     const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
     if (is_picture) {
-        if (picture.size() != 136 || picture.u8(102) != 1 ||
+        if (picture.size() != (dialogue_body ? 168u : 136u) || picture.u8(102) != (dialogue_body ? 2 : 1) ||
             picture.u32(84) != picture.u32(88) || picture.u32(92) != picture.u32(96))
-            throw std::invalid_argument("unsupported minimap picture geometry");
+            throw std::invalid_argument("unsupported authored picture geometry");
         for (size_t i = 0; i < full_picture_uv.size(); ++i)
-            if (picture.f32(104 + 4 * i) != full_picture_uv[i])
-                throw std::invalid_argument("unsupported minimap picture UV");
+            if (picture.f32(104 + 4 * i) != full_picture_uv[i] * (dialogue_body && i % 2 == 0 ? 2.f : 1.f) ||
+                (dialogue_body && picture.f32(136 + 4 * i) != full_picture_uv[i]))
+                throw std::invalid_argument("unsupported authored picture UV");
         material_index = picture.u16(100);
     } else {
         const bool cap = kind == GameLayoutArt::bridge_cap || clock_mask;
         const auto entry = cap ? 136u : 168u;
         if (picture.size() != (cap ? 140u : 172u) || picture.u8(100) != 1 ||
-            picture.u8(101) != (cap || bell ? 11 : 3) || picture.u32(104) != 112 ||
+            picture.u8(101) != (cap || bell || dialogue_mask ? 11 : 3) || picture.u32(104) != 112 ||
             picture.u32(108) != entry - 4 || picture.u32(entry - 4) != entry ||
             (kind == GameLayoutArt::bridge_cap && picture.u8(entry + 2) != 0))
             throw std::invalid_argument("unsupported minimap window frame");
@@ -3144,6 +3155,18 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
     if (entry == records.end()) throw std::invalid_argument("missing authored minimap texture");
     const auto& [asset, info, label] = *entry;
     const auto format = asset.u32(info + 0x1c);
+    if (dialogue_mask) {
+        std::array<uint32_t, 2> extent{};
+        if (dialogue_body && name == "MsgWinBaseBU^s") extent = {700, 420};
+        else if (dialogue_body && name == "MsgWinSelfBaseBU^s") extent = {640, 420};
+        else if (pane == "W_NameBase_00" && name == "MsgWinNameBase^s") extent = {64, 96};
+        else if (pane == "P_pict_00" && name == "MsgWinCursor_00^s") extent = {64, 64};
+        if (!extent[0] || format != 0x1d01 || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
+            asset.u32(info + 0x58) != 0x02010101u || asset.u32(info + 0x24) != extent[0] ||
+            asset.u32(info + 0x28) != extent[1])
+            throw std::invalid_argument("unsupported authored dialogue mask binding " + std::string(label));
+        return tint_opacity(decode_color(*entry, false), {1, 1, 1});
+    }
     if (bell_icon) {
         if (format != 0x2d06 || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
             asset.u32(info + 0x24) != 96 || asset.u32(info + 0x28) != 96 ||

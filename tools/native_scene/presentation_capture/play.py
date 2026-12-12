@@ -36,6 +36,18 @@ def read_profile(assets, player):
         clock_slot = assets.with_name('live-clock-atlas-slot.txt')
         if not clock_slot.is_file() or clock_slot.read_text(encoding='ascii').strip() != str(profile['clock_texture']):
             raise ValueError('The runtime clock slot differs from the scene catalog')
+    dialogue = profile.get('dialogue', {})
+    if dialogue.get('runtime'):
+        path = assets.with_name('live-dialogue-atlas.txt')
+        if not path.is_file():
+            raise ValueError('The runtime dialogue glyph table is missing')
+        with path.open('rb') as glyphs:
+            slot = glyphs.readline().strip()
+            glyphs.seek(0)
+            if file_digest(glyphs, 'sha256').hexdigest() != dialogue.get('atlas_sha256'):
+                raise ValueError('The runtime dialogue glyph table differs from the scene catalog')
+        if slot != str(dialogue['texture']).encode('ascii'):
+            raise ValueError('The runtime dialogue slot differs from the scene catalog')
     with player.open('rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
         if image.find(MANAGED_PLAYER) < 0:
             raise ValueError('Link the player with the managed native scene overlay before launching')
@@ -242,7 +254,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props',
                  'stream_facilities', 'stream_rooms')
     stream_assets = (live_assets or furniture_untiler is not None or any(profile.get(flag) for flag in streaming) or
-                     profile.get('clock_runtime') or live_minimap or live_shoreline or live_roads or live_house or
+                     profile.get('clock_runtime') or profile.get('dialogue', {}).get('runtime') or
+                     live_minimap or live_shoreline or live_roads or live_house or
                      live_field_props or reaction_particles)
     if stream_assets and not (game / 'romfs/Model').is_dir():
         raise ValueError('Live asset loading requires loose game Model archives')

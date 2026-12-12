@@ -58,9 +58,10 @@ struct GameLayoutPane {
     uint8_t origin;
 };
 
-enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask };
+enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask };
 
 std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs);
+std::vector<uint8_t> read_dialogue_font(const std::filesystem::path& romfs);
 
 class GameLayout {
 public:

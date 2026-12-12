@@ -685,11 +685,17 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             scene = load_snapshot(catalog_path);
         }
-        std::optional<LiveClockAtlas> clock;
-        if (const auto slot = LiveClockAtlas::slot(catalog_path, scene.textures)) {
-            if (!game_assets) throw std::invalid_argument("runtime clock atlas requires --follow with --game-assets <romfs>");
-            clock.emplace(*game_assets, *slot);
-        }
+        std::array<std::optional<LiveHudAtlas>, 2> hud_atlases;
+        const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
+            const auto manifest = catalog_path.parent_path() / filename;
+            if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
+                if (!follow || !game_assets)
+                    throw std::invalid_argument("runtime HUD atlases require --follow with --game-assets <romfs>");
+                hud_atlases[index].emplace(*game_assets, manifest, *slot, kind);
+            }
+        };
+        start_hud_atlas(0, "live-clock-atlas-slot.txt", LiveHudAtlas::Kind::clock);
+        start_hud_atlas(1, "live-dialogue-atlas.txt", LiveHudAtlas::Kind::dialogue);
         if (follow && game_assets) {
             const auto manifest = catalog_path.parent_path() / "live-bell-atlas-slot.txt";
             if (std::filesystem::is_regular_file(manifest)) {
@@ -782,7 +788,8 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
-                    if (clock) clock->poll(renderer);
+                    for (auto& atlas : hud_atlases)
+                        if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->poll(renderer, live_meshes);
                     if (island_layout) island_layout->poll(renderer, live_meshes);
                     if (terrain) terrain->poll(renderer, live_meshes);
@@ -831,9 +838,12 @@ int wmain(int argc, wchar_t** argv) {
                     if (world_models) world_models->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame, live_meshes);
-                    if (clock) clock->resolve(live_frame);
-                    const auto texture_limit = std::max({catalog_textures, island_layout ? island_layout->texture_limit() : 0,
-                                                         clock ? clock->texture_limit() : 0});
+                    auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
+                    for (const auto& atlas : hud_atlases) {
+                        if (!atlas) continue;
+                        atlas->resolve(live_frame);
+                        texture_limit = std::max(texture_limit, atlas->texture_limit());
+                    }
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     if (live_title) {
                         title_source_frame = progress.frame;

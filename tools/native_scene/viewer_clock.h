@@ -1,8 +1,10 @@
 #pragma once
 
 #include "hud_capture/clock_runtime_atlas.h"
+#include "hud_capture/dialogue_runtime_atlas.h"
 #include "frame_stream.h"
 #include "render.h"
+#include "windows_catalog.h"
 
 #include <chrono>
 #include <fstream>
@@ -11,26 +13,37 @@
 
 namespace native_scene {
 
-class LiveClockAtlas {
+class LiveHudAtlas {
 public:
-    static std::optional<uint32_t> slot(const std::filesystem::path& catalog, std::span<const Texture> textures) {
-        const auto manifest = catalog.parent_path() / "live-clock-atlas-slot.txt";
+    enum class Kind { clock, dialogue };
+
+    static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
+                                        std::span<const Texture> textures, Kind kind) {
         if (!std::filesystem::exists(manifest)) return std::nullopt;
         std::ifstream input(manifest);
         uint32_t slot{};
-        if (!(input >> slot) || slot >= textures.size() || (input >> std::ws).peek() != std::char_traits<char>::eof() ||
+        if (!(input >> slot) || slot >= textures.size() ||
+            (kind == Kind::clock && (input >> std::ws).peek() != std::char_traits<char>::eof()) ||
             textures[slot].width != 1 || textures[slot].height != 1 || textures[slot].bc5_signed)
-            throw std::invalid_argument("runtime clock atlas slot differs from the asset catalog");
+            throw std::invalid_argument("runtime HUD atlas slot differs from the asset catalog");
+        if (kind == Kind::dialogue) {
+            const auto digest = catalog_digest::LockedFile(manifest).sha256();
+            if (!std::ranges::equal(textures[slot].rgba, std::span(digest).first(4)))
+                throw std::invalid_argument("runtime dialogue glyph table differs from the asset catalog");
+        }
         return slot;
     }
 
-    LiveClockAtlas(const std::filesystem::path& romfs, uint32_t slot)
-        : slot_(slot), prepared_(std::async(std::launch::async, load_clock_atlas, romfs)) {}
+    LiveHudAtlas(const std::filesystem::path& romfs, const std::filesystem::path& manifest, uint32_t slot, Kind kind)
+        : slot_(slot), kind_(kind), prepared_(std::async(std::launch::async, [=] {
+            return kind == Kind::clock ? load_clock_atlas(romfs) : load_dialogue_atlas(romfs, manifest, slot);
+        })) {}
 
     void poll(OffscreenRenderer& renderer) {
         if (prepared_.valid() && prepared_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             texture_ = renderer.register_texture(prepared_.get());
-            std::cout << "live clock atlas registered slot=" << slot_ << " texture=" << *texture_ << std::endl;
+            std::cout << "live " << (kind_ == Kind::clock ? "clock" : "dialogue") << " atlas registered slot="
+                      << slot_ << " texture=" << *texture_ << std::endl;
         }
     }
 
@@ -49,6 +62,7 @@ public:
 
 private:
     uint32_t slot_;
+    Kind kind_;
     std::future<Texture> prepared_;
     std::optional<uint32_t> texture_;
 };

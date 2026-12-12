@@ -20,46 +20,45 @@ struct GlyphMask {
     std::vector<uint8_t> alpha;
 };
 
-class SeuratFont {
+class LayoutFont {
 public:
-    SeuratFont() = default;
-    SeuratFont(const SeuratFont&) = delete;
-    SeuratFont& operator=(const SeuratFont&) = delete;
+    LayoutFont() = default;
+    LayoutFont(const LayoutFont&) = delete;
+    LayoutFont& operator=(const LayoutFont&) = delete;
 
-    ~SeuratFont() {
+    ~LayoutFont() {
         if (original_ && original_ != HGDI_ERROR) SelectObject(dc_, original_);
         if (font_) DeleteObject(font_);
         if (dc_) DeleteDC(dc_);
         if (memory_) RemoveFontMemResourceEx(memory_);
     }
 
-    void open(const std::filesystem::path& romfs) {
-        auto font = read_bell_number_font(romfs);
+    void open(std::vector<uint8_t> font, const wchar_t* family) {
         DWORD count{};
         memory_ = AddFontMemResourceEx(font.data(), static_cast<DWORD>(font.size()), nullptr, &count);
         dc_ = CreateCompatibleDC(nullptr);
+        family_ = family;
         if (!memory_ || !count || !dc_)
-            throw std::runtime_error("could not load the authored clock font");
+            throw std::runtime_error("could not load the authored layout font");
     }
 
     void set_size(int size) {
-        constexpr wchar_t family[] = L"nintendoP_Seurat-B_003";
         const auto font = CreateFontW(-size, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                       DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
-                                      ANTIALIASED_QUALITY, DEFAULT_PITCH, family);
-        if (!font) throw std::runtime_error("could not create the clock font context");
+                                      ANTIALIASED_QUALITY, DEFAULT_PITCH, family_);
+        if (!font) throw std::runtime_error("could not create the layout font context");
         const auto previous = SelectObject(dc_, font);
         if (!previous || previous == HGDI_ERROR) {
             DeleteObject(font);
-            throw std::runtime_error("could not select the authored clock font");
+            throw std::runtime_error("could not select the authored layout font");
         }
         if (font_) DeleteObject(font_);
         else original_ = previous;
         font_ = font;
         std::array<wchar_t, LF_FACESIZE> selected{};
         if (!GetTextFaceW(dc_, static_cast<int>(selected.size()), selected.data()) ||
-            std::wstring_view(selected.data()) != family)
-            throw std::runtime_error("could not select the authored clock font family");
+            std::wstring_view(selected.data()) != family_)
+            throw std::runtime_error("could not select the authored layout font family");
     }
 
     int ascent_minus_descent(int pixels) const {
@@ -79,10 +78,11 @@ public:
         return (ascent * pixels + units - 1) / units - (descent * pixels + units - 1) / units;
     }
 
-    GlyphMask glyph(uint32_t character) const {
+    GlyphMask glyph(uint32_t character, bool allow_empty = false) const {
         constexpr MAT2 identity{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
         GLYPHMETRICS metrics{};
         const DWORD length = GetGlyphOutlineW(dc_, character, GGO_GRAY8_BITMAP, &metrics, 0, nullptr, &identity);
+        if (!length && allow_empty) return {};
         const auto stride = (metrics.gmBlackBoxX + 3u) & ~3u;
         if (!length || length == GDI_ERROR || metrics.gmBlackBoxX > 128 || metrics.gmBlackBoxY > 128 ||
             length != stride * metrics.gmBlackBoxY)
@@ -105,6 +105,7 @@ private:
     HDC dc_{};
     HFONT font_{};
     HGDIOBJ original_{};
+    const wchar_t* family_{};
 };
 
 using clock_atlas::Rect;
@@ -138,7 +139,7 @@ inline uint8_t glyph_pixel(const GlyphMask& glyph, int x, int y) {
     return glyph.alpha[size_t(y) * glyph.width + x];
 }
 
-inline void paint_glyph(Texture& atlas, const Rect& cell, const GlyphMask& glyph) {
+inline void paint_glyph(Texture& atlas, const Rect& cell, const GlyphMask& glyph, bool strict_extent = true) {
     int left = glyph.width, right = 0, top = glyph.height, bottom = 0;
     for (int y = 0; y < glyph.height; ++y)
         for (int x = 0; x < glyph.width; ++x) {
@@ -148,8 +149,9 @@ inline void paint_glyph(Texture& atlas, const Rect& cell, const GlyphMask& glyph
             top = std::min(top, y);
             bottom = std::max(bottom, y + 1);
         }
-    if (left >= right || top >= bottom || std::abs(right - left - int(cell.width)) > 5 ||
-        std::abs(bottom - top - int(cell.height)) > 5)
+    if (!strict_extent && (left >= right || top >= bottom)) return;
+    if (left >= right || top >= bottom || (strict_extent && (std::abs(right - left - int(cell.width)) > 5 ||
+        std::abs(bottom - top - int(cell.height)) > 5)))
         throw std::invalid_argument("clock glyph coverage differs from the US English atlas cell");
 
     // Use the established ink extent so both the typed glyph box and the UV
@@ -177,7 +179,7 @@ inline void paint_colon(Texture& atlas, const Rect& cell, const Texture& source,
     });
 }
 
-inline void paint_weekday(Texture& atlas, const clock_atlas::Weekday& row, const Texture& cap, const SeuratFont& font,
+inline void paint_weekday(Texture& atlas, const clock_atlas::Weekday& row, const Texture& cap, const LayoutFont& font,
                           int ascent_minus_descent) {
     const auto& cell = row.cell;
     constexpr double pixel_ratio = 2, text_scale = 1.5;
@@ -227,8 +229,8 @@ inline Texture load_clock_atlas(const std::filesystem::path& romfs) {
     paint(atlas, line_right, [&](int x, int y) { return sample_mask(rule, rule.width - 1 - x, y); });
     paint(atlas, line_center, [&](int, int y) { return sample_mask(rule, rule.width - 1, y); });
 
-    SeuratFont font;
-    font.open(romfs);
+    LayoutFont font;
+    font.open(read_bell_number_font(romfs), L"nintendoP_Seurat-B_003");
     font.set_size(96);
     for (const auto& glyph : large_glyphs) paint_glyph(atlas, glyph.cell, font.glyph(glyph.character));
     font.set_size(48);

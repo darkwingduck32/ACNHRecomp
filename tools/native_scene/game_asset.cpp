@@ -440,6 +440,22 @@ struct ModelSection {
     bool alpha_blend{};
 };
 
+enum class BlendFaces { none, front, back, both };
+
+struct ActorPart {
+    uint64_t shape{};
+    std::string_view material, color, opacity, mode;
+    std::optional<float> cutoff;
+    BlendFaces blend{};
+};
+
+bool numbered_texture(std::string_view name, std::string_view suffix) {
+    if (name.ends_with(suffix)) return true;
+    const auto dot = name.rfind('.');
+    return dot != std::string_view::npos && name.substr(0, dot).ends_with(suffix) &&
+           dot + 1 < name.size() && name.substr(dot + 1).find_first_not_of("0123456789") == std::string_view::npos;
+}
+
 constexpr BoneMatrix identity_bind{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
 class ModelFile {
@@ -603,6 +619,53 @@ public:
         return file_.u8(shape + 90) ? std::nullopt : std::optional{file_.u16(shape + 84)};
     }
 
+    uint16_t attachment_bone(uint64_t shape) const { return file_.u16(shape + 84); }
+
+    std::optional<ActorPart> actor_part(uint64_t model, uint32_t ordinal, bool special) const {
+        const auto count = file_.u16(model + 106);
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        if (ordinal >= count) return std::nullopt;
+        const auto shape = shapes + uint64_t{ordinal} * 96;
+        if (!file_.is(shape, "FSHP") || !file_.u8(shape + 91)) return std::nullopt;
+        const auto material_record_id = material_record(model, shape);
+        if (!material_record_id) return std::nullopt;
+        const auto material = *material_record_id;
+        const auto name = file_.name(file_.u64(material + 8));
+        if (name == "mCapVis" || name == "mOutside" || name == "mShadow" || name == "mWinterSnow")
+            return std::nullopt;
+        const auto mode = render_string(material, "gsys_render_state_mode");
+        const auto blend = mode == "translucent" ? alpha_faces(material) : BlendFaces::none;
+        if (mode != "opaque" && mode != "mask" && blend == BlendFaces::none) return std::nullopt;
+        if (blend != BlendFaces::none && blend != BlendFaces::front && !special) return std::nullopt;
+
+        const auto count_textures = file_.u8(material + 157);
+        const auto textures = file_.u64(material + 48);
+        file_.bytes(textures, uint64_t{count_textures} * 8);
+        std::string_view color, opacity;
+        for (uint64_t i = 0; i < count_textures; ++i) {
+            const auto ref = file_.name(file_.u64(textures + i * 8));
+            if (color.empty() && numbered_texture(ref, "_Alb")) color = ref;
+            if (opacity.empty() && numbered_texture(ref, "_OP")) opacity = ref;
+        }
+        if (color.empty()) return std::nullopt;
+        if (blend != BlendFaces::none && opacity.empty()) {
+            const auto assignment = file_.u64(material + 32);
+            if (!special || blend != BlendFaces::back || name != "mSoftmesh" || count_textures != 1 ||
+                !assignment || shader_option(assignment, "material_alpha") != "1000" ||
+                shader_option(assignment, "material_alpha_channel") != "3") return std::nullopt;
+        }
+        std::optional<float> cutoff;
+        if (mode == "mask") {
+            const auto value = render_value(material, "gsys_alpha_test_value", 1);
+            if (!value || opacity.empty() || render_string(material, "gsys_alpha_test_func") != "gequal")
+                return std::nullopt;
+            cutoff = file_.f32(*value);
+            if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
+        }
+        return ActorPart{shape, name, color, opacity, mode, cutoff, blend};
+    }
+
     bool single_mesh(const ModelSection& part) const { return file_.u8(part.shape + 91) == 1; }
 
     bool tinted_headwear(uint64_t model, const ModelSection& part) const {
@@ -663,7 +726,7 @@ private:
         file_.bytes(assignment, 64);
         if (!assignment || !file_.u64(assignment + 40) || !file_.u64(assignment + 56)) return ModelSection{};
         const auto mode = render_string(material, "gsys_render_state_mode");
-        const bool blend = mode == "translucent" && straight_alpha(material);
+        const bool blend = mode == "translucent" && alpha_faces(material) == BlendFaces::front;
         if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
         const bool front_only = mode == "opaque" && render_string(material, "gsys_render_state_display_face") == "front" &&
             file_.name(file_.u64(assignment)) == "Park_UBER" &&
@@ -699,18 +762,23 @@ private:
                             cutoff, tint, front_only, blend};
     }
 
-    bool straight_alpha(uint64_t material) const {
+    BlendFaces alpha_faces(uint64_t material) const {
         constexpr std::pair<std::string_view, std::string_view> state[]{
-            {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "color"},
+            {"gsys_render_state_blend_mode", "color"},
             {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_func", "lequal"},
             {"gsys_depth_test_write", "false"}, {"gsys_alpha_test_enable", "false"},
             {"gsys_color_blend_rgb_op", "add"}, {"gsys_color_blend_rgb_src_func", "src_alpha"},
             {"gsys_color_blend_rgb_dst_func", "one_minus_src_alpha"}, {"gsys_color_blend_alpha_op", "add"},
             {"gsys_color_blend_alpha_src_func", "one"}, {"gsys_color_blend_alpha_dst_func", "zero"},
         };
-        return std::ranges::all_of(state, [&](const auto& field) {
+        if (!std::ranges::all_of(state, [&](const auto& field) {
             return render_string(material, field.first) == field.second;
-        });
+        })) return BlendFaces::none;
+        const auto faces = render_string(material, "gsys_render_state_display_face");
+        if (faces == "front") return BlendFaces::front;
+        if (faces == "back") return BlendFaces::back;
+        if (faces == "both") return BlendFaces::both;
+        return BlendFaces::none;
     }
 
     std::optional<uint64_t> dictionary_index(uint64_t dictionary, std::string_view key) const {
@@ -1032,14 +1100,18 @@ struct GameAssetArchive::Archive {
     Archive(const std::filesystem::path& root, std::string_view archive)
         : romfs(root), name(archive), bytes(load_archive(romfs, archive)), members(archive_members(bytes)) {}
 
-    const TextureRecord* texture(std::string_view name) const {
+    std::span<const TextureRecord> texture_records() const {
         std::call_once(index_textures, [&] {
             std::vector<TextureRecord> records;
             for (const auto& member : members) scan_textures(member.data, records);
             textures = std::move(records);
         });
+        return textures;
+    }
+
+    const TextureRecord* texture(std::string_view name) const {
         const TextureRecord* found = nullptr;
-        for (const auto& record : textures) {
+        for (const auto& record : texture_records()) {
             if (record.name != name) continue;
             if (found) throw std::invalid_argument("duplicate BNTX texture " + std::string(name));
             found = &record;
@@ -1057,6 +1129,8 @@ struct GameAssetArchive::Archive {
 
 GameAssetArchive::GameAssetArchive(const std::filesystem::path& romfs, std::string_view archive)
     : archive_(std::make_shared<Archive>(romfs, archive)) {}
+
+size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); }
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
@@ -1168,6 +1242,134 @@ Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_a
     scene.textures.push_back(std::move(bare));
     scene.meshes.push_back(file.resident_mesh("mSocks"));
     return scene;
+}
+
+std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAssetRequest& request) const {
+    const std::string_view name = archive_->name;
+    const bool special = name.starts_with("NpcSp");
+    const bool outfit = request.kind == ActorAssetKind::outfit;
+    const bool attachment = request.kind == ActorAssetKind::attachment;
+    if ((attachment ? !(name.starts_with("Tool") || name.starts_with("Cap") || name.starts_with("Accessory")) :
+                      !(special || name.starts_with("NpcNml"))) ||
+        (outfit && !request.color_binding) || (!outfit && request.opacity_binding) || request.shape > 255)
+        return std::nullopt;
+
+    const auto member = model_member(archive_->members);
+    const ModelFile file(member);
+    const auto model = file.model_record(name);
+    const auto skeleton = file.skeleton(model, request.bones, false);
+    if (!skeleton) return std::nullopt;
+    const auto part = file.actor_part(model, request.shape, special);
+    if (!part || file.attachment_bone(part->shape) >= request.bones) return std::nullopt;
+
+    auto albedo = part->color;
+    const bool expression = !outfit && !attachment && request.color_binding;
+    if (expression) {
+        if ((part->material != "mEye" && part->material != "mMouth") ||
+            request.color_binding >= member.size() - model) return std::nullopt;
+        const auto* record = member.data() + model + request.color_binding;
+        const auto textures = archive_->texture_records();
+        const auto match = std::ranges::find_if(textures, [&](const auto& texture) {
+            return texture.file.bytes(texture.info, 1).data() == record;
+        });
+        const auto prefix = std::string(part->material) + "_Alb.";
+        if (match == textures.end() || !match->name.starts_with(prefix) || !numbered_texture(match->name, "_Alb"))
+            return std::nullopt;
+        albedo = match->name;
+    }
+
+    std::optional<GameAssetArchive> maps;
+    if (outfit) {
+        std::string_view category, species, prefix;
+        if (special) {
+            constexpr std::pair<std::string_view, std::string_view> garments[]{
+                {"NpcSpTops", "mTops"}, {"NpcSpBottoms", "mBottoms"}, {"NpcSpShoes", "mShoes"},
+            };
+            const auto garment = std::ranges::find_if(garments, [&](const auto& entry) {
+                return name.starts_with(entry.first);
+            });
+            if (garment == std::end(garments) || name.size() <= garment->first.size() + 3) return std::nullopt;
+            category = garment->second;
+            species = name.substr(garment->first.size(), 3);
+            if (part->material != category && part->material != "mSoftmesh") return std::nullopt;
+        } else {
+            if (!name.starts_with("NpcNmlTops") || part->material != "mTops" || part->mode != "mask" ||
+                part->opacity.empty()) return std::nullopt;
+            category = "mTops";
+        }
+        const std::string category_name(category);
+        if (albedo != category_name + "_Alb" || (!part->opacity.empty() && part->opacity != category_name + "_OP") ||
+            (!part->opacity.empty()) != bool(request.opacity_binding)) return std::nullopt;
+        const auto match = [&](const GameAssetArchive& candidate) {
+            return candidate.matches_texture(albedo, request.color_binding) &&
+                   (part->opacity.empty() || candidate.matches_texture(part->opacity, request.opacity_binding));
+        };
+        if (category == "mShoes") {
+            if (!match(*this)) return std::nullopt;
+        } else {
+            prefix = category == "mBottoms" ? "BottomsTex" : "TopsTex";
+            std::vector<std::string_view> archives(request.opened_outfits.begin(), request.opened_outfits.end());
+            std::ranges::sort(archives);
+            const auto unique = std::ranges::unique(archives);
+            for (auto it = archives.begin(); it != unique.begin(); ++it) {
+                const auto candidate = *it;
+                if (!archive_name(candidate) || !candidate.starts_with(prefix) ||
+                    (special && (candidate.size() < 5 || candidate.substr(candidate.size() - 5, 3) != species)))
+                    continue;
+                const auto path = archive_->romfs / "Model" / (std::string(candidate) + ".Nin_NX_NVN.zs");
+                if (!std::filesystem::is_regular_file(path)) continue;
+                GameAssetArchive source(archive_->romfs, candidate);
+                if (!match(source)) continue;
+                maps = std::move(source);
+                break;
+            }
+            if (!maps) return std::nullopt;
+        }
+    } else if (attachment && request.color_binding) {
+        if (part->material == "mReBody" && albedo == "mReBody_Alb")
+            maps = select_variant({{}, request.color_binding}, "ReBody", true);
+        else if (part->material == "mReFabric" && albedo == "mReFabric_Alb")
+            maps = select_variant({{}, request.color_binding}, "ReFabric", true);
+        else return std::nullopt;
+    }
+
+    const auto& source = maps ? *maps : *this;
+    auto color = source.texture(albedo);
+    if (!color) return std::nullopt;
+    if (!part->opacity.empty()) {
+        auto opacity = source.texture(part->opacity, true);
+        if (!opacity && attachment && maps) opacity = texture(part->opacity, true);
+        if (!opacity) return std::nullopt;
+        color = apply_opacity(std::move(*color), *opacity);
+    }
+
+    DecodedActorSection result{{}, std::string(part->material), std::string(albedo), source.archive_->name};
+    auto mesh = file.geometry(part->shape, true);
+    if (const auto rigid = file.rigid_attachment(part->shape)) {
+        result.model.attachment = *rigid;
+    } else {
+        size_t authored_bindings = 0;
+        file.attach_skin(mesh, part->shape, *skeleton, result.model.bindings, authored_bindings);
+        mesh.joint_count = static_cast<uint32_t>(result.model.bindings.size());
+        result.model.attachment = -1;
+    }
+    mesh.texture = 0;
+    mesh.alpha_cutoff = part->cutoff;
+    mesh.alpha_blend = part->blend != BlendFaces::none;
+    if (part->blend == BlendFaces::back) {
+        for (size_t i = 0; i < mesh.indices.size(); i += 3) std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
+    } else if (part->blend == BlendFaces::both) {
+        std::vector<uint32_t> both;
+        both.reserve(mesh.indices.size() * 2);
+        for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+            const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+            both.insert(both.end(), {a, b, c, a, c, b});
+        }
+        mesh.indices = std::move(both);
+    }
+    result.model.scene.meshes.push_back(std::move(mesh));
+    result.model.scene.textures.push_back(std::move(*color));
+    return result;
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,

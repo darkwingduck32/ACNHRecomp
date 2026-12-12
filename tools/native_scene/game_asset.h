@@ -41,12 +41,27 @@ struct ResidentExpression {
     std::string texture_archive;
 };
 
+enum class ActorAssetKind { body, outfit, attachment };
+
+struct ActorAssetRequest {
+    ActorAssetKind kind;
+    uint32_t bones, shape;
+    uint64_t color_binding{}, opacity_binding{};
+    std::span<const std::string> opened_outfits;
+};
+
+struct DecodedActorSection {
+    DecodedGameModel model;
+    std::string material, albedo, texture_archive;
+};
+
 // Reads original game archives. Each immutable archive can serve multiple
 // concurrent requests for sections of the same model.
 class GameAssetArchive {
 public:
     GameAssetArchive(const std::filesystem::path& romfs, std::string_view archive);
 
+    size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                 std::string_view finish) const;
@@ -63,6 +78,7 @@ public:
                                                           uint64_t mix_binding) const;
     Scene resident_skin(uint32_t selector) const;
     Scene resident_socks(uint32_t skin, std::string_view texture_archive) const;
+    std::optional<DecodedActorSection> actor_section(const ActorAssetRequest& request) const;
 
 private:
     enum class ModelUse { furniture, tool, wearable };

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -366,10 +367,64 @@ private:
         return std::move(decoded->scene);
     }
 
+    GameAssetArchive open_actor_archive(std::string_view name) {
+        const auto cached = std::ranges::find_if(actor_archives_, [&](const auto& entry) { return entry.first == name; });
+        if (cached != actor_archives_.end()) {
+            actor_archives_.splice(actor_archives_.begin(), actor_archives_, cached);
+            return cached->second;
+        }
+        GameAssetArchive archive(romfs_, name);
+        constexpr size_t archive_budget = 64ull << 20;
+        const auto bytes = archive.storage_bytes();
+        if (bytes <= archive_budget) {
+            while (actor_archive_bytes_ > archive_budget - bytes) {
+                actor_archive_bytes_ -= actor_archives_.back().second.storage_bytes();
+                actor_archives_.pop_back();
+            }
+            actor_archives_.emplace_front(std::string(name), archive);
+            actor_archive_bytes_ += bytes;
+        }
+        return archive;
+    }
+
+    std::optional<Scene> fetch_actor(Result& request) {
+        using asset_channel::Asset;
+        const auto& asset = request.asset;
+        const auto name = Asset::name(asset.model);
+        const auto kind = asset.kind == asset_channel::Kind::villager_outfit ? ActorAssetKind::outfit :
+            asset.kind == asset_channel::Kind::npc_attachment ? ActorAssetKind::attachment : ActorAssetKind::body;
+        std::vector<std::string> opened;
+        if (kind == ActorAssetKind::outfit) {
+            std::lock_guard lock(mutex_);
+            opened = outfit_archives_;
+        }
+        const auto archive = open_actor_archive(Asset::name(asset.archive));
+        auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
+                                              asset.fabric_digest, opened});
+        if (!decoded) return std::nullopt;
+        const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
+            kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";
+        std::ostringstream trace;
+        trace << "live " << label << " decoded " << name << " shape=" << asset.item_id
+              << " material=" << decoded->material << " albedo=" << decoded->albedo
+              << " archive=" << decoded->texture_archive << " in C++\n";
+        request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
+        std::cout << trace.str() << std::flush;
+        return std::move(decoded->model.scene);
+    }
+
     Scene fetch(Result& request, std::stop_token stop) {
         namespace fs = std::filesystem;
         using asset_channel::Asset;
         const auto& asset = request.asset;
+        if (asset.kind == asset_channel::Kind::villager || asset.kind == asset_channel::Kind::villager_outfit ||
+            asset.kind == asset_channel::Kind::npc_attachment) {
+            try {
+                if (auto scene = fetch_actor(request)) return std::move(*scene);
+            } catch (const std::exception& error) {
+                std::cerr << "live native asset decoder " << Asset::name(asset.model) << ' ' << error.what() << std::endl;
+            }
+        }
         if (asset.kind == asset_channel::Kind::clothing || asset.kind == asset_channel::Kind::custom_shirt) {
             try {
                 if (auto scene = fetch_wardrobe(request)) return std::move(*scene);
@@ -641,6 +696,8 @@ private:
     std::filesystem::path romfs_, cache_, python_, untiler_;
     std::optional<GameAssetArchive> player_body_;
     std::optional<GameItemResources> item_resources_;
+    std::list<std::pair<std::string, GameAssetArchive>> actor_archives_;
+    size_t actor_archive_bytes_{};
     std::optional<catalog_digest::Digest> reaction_archive_digest_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

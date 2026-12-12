@@ -850,6 +850,7 @@ struct HairSection {
 
 enum class BlendFaces { none, front, back, both };
 enum class SectionUse { standard, field, facility };
+enum class SamplerAddress : uint8_t { repeat = 0, clamp = 2, unchecked = 255 };
 
 bool localized_albedo(std::string_view name) {
     constexpr std::string_view slots[]{"mSignBoard_Alb", "mWallSign_Alb", "mSign_Alb", "mBlackfridayDeco2_Alb"};
@@ -880,6 +881,7 @@ struct ActorPart {
     std::string_view material, color, opacity, mode;
     std::optional<float> cutoff;
     BlendFaces blend{};
+    bool mix_alpha{};
 };
 
 bool numbered_texture(std::string_view name, std::string_view suffix) {
@@ -1326,7 +1328,8 @@ public:
         if (!std::ranges::all_of(state, [&](const auto& entry) {
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
-        const auto image = sampler_texture(*material, assignment, "_e0", furniture);
+        const auto image = sampler_texture(*material, assignment, "_e0",
+                                           furniture ? SamplerAddress::repeat : SamplerAddress::unchecked);
         const auto fog_ignore = option("enable_emission_fog_ignore");
         if (image.empty() || (fog_ignore != "0" && fog_ignore != "1")) return std::nullopt;
         const auto offset = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
@@ -1362,7 +1365,7 @@ public:
             !std::ranges::all_of(edge_options, [&](const auto& entry) {
                 return option(entry.first) == entry.second;
             })) return std::nullopt;
-        source.normal = sampler_texture(*material, assignment, "_n0", true);
+        source.normal = sampler_texture(*material, assignment, "_n0", SamplerAddress::repeat);
         if (source.normal.empty()) return std::nullopt;
         const auto color = material_parameter(*material, "const_color4", 15, 16);
         const auto weight = file_.f32(color + 12);
@@ -1479,14 +1482,19 @@ public:
                 shader_option(assignment, "material_alpha_channel") != "3") return std::nullopt;
         }
         std::optional<float> cutoff;
+        bool mix_alpha = false;
         if (mode == "mask") {
             const auto value = render_value(material, "gsys_alpha_test_value", 1);
-            if (!value || opacity.empty() || render_string(material, "gsys_alpha_test_func") != "gequal")
+            if (!value || render_string(material, "gsys_alpha_test_func") != "gequal")
                 return std::nullopt;
             cutoff = file_.f32(*value);
             if (!std::isfinite(*cutoff) || *cutoff < 0 || *cutoff > 1) return std::nullopt;
+            if (opacity.empty()) {
+                mix_alpha = special && actor_mix_alpha(material, name, color, *cutoff);
+                if (!mix_alpha) return std::nullopt;
+            }
         }
-        return ActorPart{shape, name, color, opacity, mode, cutoff, blend};
+        return ActorPart{shape, name, color, opacity, mode, cutoff, blend, mix_alpha};
     }
 
     bool single_mesh(const ModelSection& part) const { return file_.u8(part.shape + 91) == 1; }
@@ -1651,7 +1659,7 @@ private:
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
-                                     bool require_repeat = false) const {
+                                     SamplerAddress address = SamplerAddress::unchecked) const {
         const auto alias = shader_alias(assignment, role);
         const auto dictionary = file_.u64(material + 72);
         if (alias.empty() || !dictionary) return {};
@@ -1659,13 +1667,49 @@ private:
         if (file_.u32(dictionary + 4) != count) return {};
         const auto index = dictionary_index(dictionary, alias);
         if (!index) return {};
-        if (require_repeat) {
+        if (address != SamplerAddress::unchecked) {
             const auto samplers = file_.u64(material + 64);
-            if (!samplers || file_.u8(samplers + *index * 32) != 0 || file_.u8(samplers + *index * 32 + 1) != 0) return {};
+            const auto mode = static_cast<uint8_t>(address);
+            if (!samplers || file_.u8(samplers + *index * 32) != mode || file_.u8(samplers + *index * 32 + 1) != mode)
+                return {};
         }
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{count} * 8);
         return file_.name(file_.u64(textures + *index * 8));
+    }
+
+    bool actor_mix_alpha(uint64_t material, std::string_view name, std::string_view color, float cutoff) const {
+        if ((name != "mEye" && name != "mMouth") || color != std::string(name) + "_Alb.0") return false;
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "none"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_write", "true"}, {"gsys_alpha_test_enable", "true"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) {
+                return render_string(material, entry.first) == entry.second;
+            })) return false;
+        const auto assignment = file_.u64(material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            sampler_texture(material, assignment, "_a0", SamplerAddress::clamp) != color ||
+            sampler_texture(material, assignment, "_s0", SamplerAddress::clamp) != std::string(name) + "_Mix.0" ||
+            !sampler_texture(material, assignment, "_op0").empty()) return false;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"material_alpha", "2"}, {"material_alpha_channel", "3"},
+            {"albed_texcoord", "0"}, {"spec_texcoord", "0"}, {"tex_coord0_uv", "0"},
+            {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+        };
+        if (!std::ranges::all_of(options, [&](const auto& entry) {
+                return shader_option(assignment, entry.first) == entry.second;
+            })) return false;
+        const auto transform = material_parameter(material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(transform), file_.f32(transform + 4), file_.f32(transform + 8),
+                             file_.f32(transform + 12), file_.f32(transform + 16), file_.f32(transform + 20)};
+        const auto uv = axis_aligned_texture_transform(srt);
+        return uv == std::array{1.f, 1.f, 0.f, 0.f} &&
+            file_.f32(material_parameter(material, "gsys_alpha_test_ref_value", 12, 4)) == cutoff &&
+            file_.f32(material_parameter(material, "material_force_alpha", 12, 4)) == 1.f &&
+            file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 15, 16)) == 1.f;
     }
 
     bool masked_garment_material(uint64_t material, const ModelSection& part, bool design) const {
@@ -3002,7 +3046,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     const bool attachment = request.kind == ActorAssetKind::attachment;
     if ((attachment ? !(name.starts_with("Tool") || name.starts_with("Cap") || name.starts_with("Accessory")) :
                       !(special || name.starts_with("NpcNml"))) ||
-        (outfit && !request.color_binding) || (!outfit && request.opacity_binding) || request.shape > 255)
+        (outfit && !request.color_binding) || (attachment && request.opacity_binding) || request.shape > 255)
         return std::nullopt;
 
     const auto member = model_member(archive_->members);
@@ -3013,19 +3057,26 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     const auto part = file.actor_part(model, request.shape, special);
     if (!part || file.attachment_bone(part->shape) >= request.bones) return std::nullopt;
 
-    auto albedo = part->color;
-    const bool expression = !outfit && !attachment && request.color_binding;
-    if (expression) {
-        if ((part->material != "mEye" && part->material != "mMouth") ||
-            request.color_binding >= member.size() - model) return std::nullopt;
-        const auto* record = member.data() + model + request.color_binding;
+    if (!outfit && (part->mix_alpha ? bool(request.color_binding) != bool(request.opacity_binding)
+                                  : bool(request.opacity_binding)))
+        return std::nullopt;
+    const auto live_face_texture = [&](uint64_t binding, std::string_view role) -> const TextureRecord* {
+        if (!binding || binding >= member.size() - model) return nullptr;
+        const auto* record = member.data() + model + binding;
         const auto textures = archive_->texture_records();
         const auto match = std::ranges::find_if(textures, [&](const auto& texture) {
             return texture.file.bytes(texture.info, 1).data() == record;
         });
-        const auto prefix = std::string(part->material) + "_Alb.";
-        if (match == textures.end() || !match->name.starts_with(prefix) || !numbered_texture(match->name, "_Alb"))
-            return std::nullopt;
+        const auto prefix = std::string(part->material) + std::string(role) + ".";
+        return match != textures.end() && match->name.starts_with(prefix) && numbered_texture(match->name, role)
+            ? &*match : nullptr;
+    };
+    auto albedo = part->color;
+    const bool expression = !outfit && !attachment && request.color_binding;
+    if (expression) {
+        if (part->material != "mEye" && part->material != "mMouth") return std::nullopt;
+        const auto* match = live_face_texture(request.color_binding, "_Alb");
+        if (!match) return std::nullopt;
         albedo = match->name;
     }
 
@@ -3076,6 +3127,18 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
         if (!opacity && attachment && maps) opacity = texture(part->opacity, true);
         if (!opacity) return std::nullopt;
         color = apply_opacity(std::move(*color), *opacity);
+    } else if (part->mix_alpha) {
+        const auto* albedo_record = source.archive_->texture(albedo);
+        const auto* mix = expression ? live_face_texture(request.opacity_binding, "_Mix") :
+            source.archive_->texture(std::string(part->material) + "_Mix.0");
+        if (!albedo_record || albedo_record->file.u32(albedo_record->info + 0x1c) != 0x2006 ||
+            albedo_record->file.u32(albedo_record->info + 0x58) != 0x05040302 ||
+            !mix || mix->file.u32(mix->info + 0x1c) != 0x2001 || mix->file.u32(mix->info + 0x58) != 0x05040302 ||
+            mix->file.u16(mix->info + 0x18) != 1) return std::nullopt;
+        const auto mask = decode_color(*mix, false);
+        if (color->width != mask.width || color->height != mask.height) return std::nullopt;
+        for (size_t i = 3; i < color->rgba.size(); i += 4) color->rgba[i] = mask.rgba[i];
+        color->clamp = true;
     }
 
     DecodedActorSection result{{}, std::string(part->material), std::string(albedo), source.archive_->name};
@@ -3091,6 +3154,10 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     mesh.texture = 0;
     mesh.alpha_cutoff = part->cutoff;
     mesh.alpha_blend = part->blend != BlendFaces::none;
+    if (part->mix_alpha) {
+        mesh.front_faces_only = true;
+        mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+    }
     if (part->blend == BlendFaces::back || part->blend == BlendFaces::both)
         reverse_blend_faces(mesh.indices, part->blend == BlendFaces::both);
     result.model.scene.meshes.push_back(std::move(mesh));

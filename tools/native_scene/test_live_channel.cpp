@@ -98,6 +98,26 @@ void check_face_archive_hint(const std::wstring& name) {
     require(registry.enroll(face) == (dynamic_bit | 1u), "a different Mix binding retained the expression ID");
 }
 
+void check_npc_face_mask(const std::wstring& name) {
+    using namespace asset_channel;
+    Registry registry(name, true);
+    Asset face;
+    face.kind = Kind::villager;
+    face.bone_count = 34;
+    face.item_id = 2;
+    require(face.assign(face.archive, "NpcSpGstB") && face.assign(face.model, "NpcSpGstB"),
+            "Wisp expression identifier was rejected");
+    require(registry.enroll(face) == dynamic_bit, "Wisp neutral expression was rejected");
+    face.fabric_digest = 0x20380;
+    require(!registry.enroll(face), "Wisp accepted a Mix binding without an albedo binding");
+    face.body_digest = 0x1d500;
+    require(registry.enroll(face) == (dynamic_bit | 1u), "Wisp lost its independently observed Mix binding");
+    face.fabric_digest = 0x20668;
+    require(registry.enroll(face) == (dynamic_bit | 2u), "Wisp retained the asset ID when the Mix binding changed");
+    face.item_id = 0;
+    require(!registry.enroll(face), "Wisp's body back accepted a facial Mix binding");
+}
+
 void check_input(const std::wstring& name) {
     namespace input = viewer_input;
     input::Reader reader(name);
@@ -165,6 +185,7 @@ int main() try {
     check_island_layout(name);
     check_design(name);
     check_face_archive_hint(name);
+    check_npc_face_mask(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

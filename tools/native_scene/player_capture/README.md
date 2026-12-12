@@ -98,6 +98,8 @@ The copied-save desktop route and a reaction exercised four distinct eye pairs a
 
 Pass `--npc-expressions` with an outdoor model or facility capture to catalog the authored eye and mouth albedo variants in each observed NPC's BFRES. The evaluator matches the active material's texture and view to the embedded BNTX entry. Each variant uses the section's existing geometry and evaluated skeleton. The preview uses the native albedo pass for these NPC materials.
 
+The viewer can load Wisp’s independently bound albedo and Mix textures from `NpcSpGstB`. Mix alpha sets the authored front-face cutout at 0.5, and the eyes and mouth use the evaluated pose. The translucent shell needs the scene-depth fade used by the stock material.
+
 The daytime desktop archive contains 25 alternate expression meshes across seven NPC models. The same catalog rendered the announcement presenter and the staff in Resident Services. Replacing only the presenter's eye or mouth mesh with its neutral version changed the corresponding face region in the Vulkan image. [Outdoor frame and deadline report](../../../private/native-room-route/proof/native-npc-expressions/native-present-native-npc-expressions-day.json) · [Studio comparison](../../../private/native-room-route/proof/native-npc-expressions/native-npc-interiors-image-pairs.json)
 
 ## Evaluated shape visibility

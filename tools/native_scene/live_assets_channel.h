@@ -114,6 +114,10 @@ inline bool npc_body_model(std::string_view name) {
     return villager_model(name) || special_npc_model(name);
 }
 
+inline bool npc_face_mix_mask(std::string_view name, uint32_t shape) {
+    return name == "NpcSpGstB" && (shape == 2 || shape == 3);
+}
+
 inline bool villager_outfit_model(std::string_view name) {
     constexpr std::string_view prefix = "NpcNmlTops";
     if (name.size() <= prefix.size() + 3 || !name.starts_with(prefix)) return false;
@@ -250,7 +254,9 @@ struct Asset {
                                        name(body).size() == 24 && !fabric.front()))) ||
                                     (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_body_model(name(model)) &&
-                                     !body.front() && !fabric.front() && body_digest < (1u << 27) && !fabric_digest) ||
+                                     !body.front() && !fabric.front() && body_digest < (1u << 27) &&
+                                     (!fabric_digest || (body_digest && fabric_digest < (1u << 27) &&
+                                                         npc_face_mix_mask(name(model), item_id)))) ||
                                     (kind == Kind::villager_outfit && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && !body.front() && !fabric.front() && body_digest &&
                                      ((villager_outfit_model(name(model)) && fabric_digest) || special_outfit_model(name(model)))) ||

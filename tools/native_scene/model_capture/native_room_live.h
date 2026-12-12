@@ -656,8 +656,9 @@ inline std::optional<RoomShellPose> find_surfaces(const native_models::Evaluated
     return pose;
 }
 
-inline U villager_expression(U resource, U material, std::string_view prefix) {
-    const U info = native_furniture_source::active_texture(material, 0);
+inline U villager_expression(U resource, U material, std::string_view prefix, size_t slot = 0,
+                             bool include_neutral = false) {
+    const U info = native_furniture_source::active_texture(material, slot);
     if (info <= resource || info - resource >= (1u << 27)) return 0;
     U directory = 0, label = 0;
     uint16_t size = 0;
@@ -666,7 +667,9 @@ inline U villager_expression(U resource, U material, std::string_view prefix) {
         !read(label, info + 0x60) || !read(size, label) || size <= prefix.size() || size >= name.size() ||
         !native_capture::read_metadata(name.data(), label + 2, size)) return 0;
     const std::string_view texture(name.data(), size);
-    if (!texture.starts_with(prefix) || texture.substr(prefix.size()) == "0") return 0;
+    if (!texture.starts_with(prefix)) return 0;
+    const auto selector = texture.substr(prefix.size());
+    if ((!include_neutral && selector == "0") || selector.find_first_not_of("0123456789") != selector.npos) return 0;
     return info - resource;
 }
 
@@ -731,11 +734,15 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
         }
         const auto neutral = native_furniture_source::villager_reference(model.name(), model.bone_count, index, 0);
         if (!neutral) continue;
-        U offset = 0;
-        if (mat == "mEye") offset = villager_expression(resource, material, "mEye_Alb.");
-        if (mat == "mMouth") offset = villager_expression(resource, material, "mMouth_Alb.");
-        const auto active = offset ? native_furniture_source::villager_reference(model.name(), model.bone_count, index, offset)
-                                   : neutral;
+        U color = 0, mix = 0;
+        const bool eyes = mat == "mEye";
+        const bool mix_mask = native_scene::asset_channel::npc_face_mix_mask(model.name(), index);
+        if (eyes || mat == "mMouth") {
+            color = villager_expression(resource, material, eyes ? "mEye_Alb." : "mMouth_Alb.", 0, mix_mask);
+            if (mix_mask) mix = villager_expression(resource, material, eyes ? "mEye_Mix." : "mMouth_Mix.", 2, true);
+        }
+        const auto active = color && (!mix_mask || mix)
+            ? native_furniture_source::villager_reference(model.name(), model.bone_count, index, color, mix) : neutral;
         pose.sections.push_back(active.value_or(*neutral));
     }
     return pose.sections.empty() ? std::nullopt : std::optional{std::move(pose)};

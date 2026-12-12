@@ -165,6 +165,59 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     }
 }
 
+void check_actor_mix_alpha(const std::filesystem::path& romfs) {
+    using native_scene::ActorAssetKind;
+    const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
+    const auto back = archive.actor_section({ActorAssetKind::body, 34, 0});
+    if (!back || back->material != "mBodyBack" || back->model.scene.meshes.size() != 1 ||
+        back->model.scene.meshes.front().alpha_cutoff || back->model.scene.meshes.front().alpha_blend)
+        throw std::runtime_error("Wisp lost its opaque body back");
+
+    struct Fixture {
+        uint32_t shape;
+        uint64_t albedo_offset, mix_offset;
+        std::string_view albedo;
+        std::array<uint32_t, 2> sample_position;
+        std::array<uint8_t, 4> sample;
+        size_t visible_texels;
+    };
+    constexpr Fixture fixtures[]{
+        {2, 0, 0, "mEye_Alb.0", {78, 22}, {152, 156, 158, 255}, 2329},
+        {2, 0x1d7e8, 0x20668, "mEye_Alb.1", {78, 22}, {152, 157, 158, 0}, 1398},
+        {2, 0x1d500, 0x20668, "mEye_Alb.0", {78, 22}, {152, 156, 158, 0}, 1398},
+        {2, 0x1d7e8, 0x20380, "mEye_Alb.1", {78, 22}, {152, 157, 158, 255}, 2329},
+        {3, 0, 0, "mMouth_Alb.0", {71, 15}, {158, 188, 194, 0}, 7314},
+        {3, 0x26368, 0x27d90, "mMouth_Alb.1", {71, 15}, {158, 188, 194, 255}, 8294},
+        {3, 0x26080, 0x27d90, "mMouth_Alb.0", {71, 15}, {158, 188, 194, 255}, 8294},
+        {3, 0x26368, 0x27aa8, "mMouth_Alb.1", {71, 15}, {158, 188, 194, 0}, 7314},
+    };
+    for (const auto& fixture : fixtures) {
+        const auto face = archive.actor_section({ActorAssetKind::body, 34, fixture.shape,
+                                                  fixture.albedo_offset, fixture.mix_offset});
+        const auto name = std::string(fixture.albedo);
+        if (!face || face->albedo != fixture.albedo || face->model.scene.meshes.size() != 1 ||
+            face->model.scene.textures.size() != 1)
+            throw std::runtime_error("Wisp lost its evaluated expression " + name);
+        const auto& mesh = face->model.scene.meshes.front();
+        if (!mesh.front_faces_only || mesh.alpha_blend || mesh.alpha_cutoff != 0.5f || mesh.joint_count != 1 ||
+            !native_scene::valid_vertex_coverage(mesh))
+            throw std::runtime_error("Wisp lost its authored face cutoff, winding or skin for " + name);
+        const auto& pixels = face->model.scene.textures.front();
+        const auto [x, y] = fixture.sample_position;
+        if (!pixels.clamp || pixels.width != 256 || pixels.height != 128 ||
+            pixels.rgba.size() != native_scene::texture_payload_bytes(pixels) ||
+            !std::ranges::equal(fixture.sample, std::span(pixels.rgba).subspan(4 * (size_t{y} * pixels.width + x), 4)))
+            throw std::runtime_error("Wisp lost the authored albedo and Mix alpha for " + name);
+        size_t visible_texels = 0;
+        for (size_t i = 3; i < pixels.rgba.size(); i += 4) visible_texels += pixels.rgba[i] >= 128;
+        if (visible_texels != fixture.visible_texels)
+            throw std::runtime_error("Wisp's selected Mix alpha yields a different cutout for " + name);
+    }
+    if (archive.actor_section({ActorAssetKind::body, 34, 2, 0x1d7e8, 0}) ||
+        archive.actor_section({ActorAssetKind::body, 34, 2, 0x1d7e8, 0x27d90}))
+        throw std::runtime_error("Wisp admitted a missing or wrong-material Mix binding");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -225,6 +278,7 @@ int main(int argc, char** argv) {
             check_resident_preload(argv[1]);
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
+            check_actor_mix_alpha(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

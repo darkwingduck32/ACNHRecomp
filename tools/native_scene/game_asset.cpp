@@ -954,6 +954,11 @@ bool bulletin_board(std::string_view model) {
     return model == "EvtobjBbs" || model == "EvtobjBbsWood";
 }
 
+bool hall_decoration_assembly(std::string_view model) {
+    return model == "StrcOfficeA01" || model == "StrcOfficeA01Door0" ||
+           model == "EvtobjChristmasDecorations" || model == "EvtobjChristmasGarland";
+}
+
 void reverse_blend_faces(std::vector<uint32_t>& indices, bool both) {
     if (!both) {
         for (size_t i = 0; i < indices.size(); i += 3) std::swap(indices[i + 1], indices[i + 2]);
@@ -1055,6 +1060,16 @@ public:
         const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
                              file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
         return axis_aligned_texture_transform(srt) == std::array{1.f, 1.f, 0.f, 0.f} ? "_u1" : "_u0";
+    }
+
+    bool drum_without_wave(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material) return false;
+        const auto assignment = file_.u64(*material + 32);
+        return assignment && file_.name(file_.u64(assignment)) == "Park_UBER" &&
+               file_.name(file_.u64(assignment + 8)) == "park_uber" &&
+               shader_option(assignment, "enable_drum") == "1" &&
+               shader_option(assignment, "enable_wave_simulation") == "0";
     }
 
     EmissiveSection countdown_section(uint32_t ordinal) const {
@@ -3073,7 +3088,8 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     mesh.alpha_blend = recipe.blend;
     mesh.front_faces_only = recipe.front_faces_only;
     // The pinned paper and the cork use different tessellation at nearly the same depth.
-    mesh.rigid_wave = bulletin_board(recipe.model);
+    mesh.rigid_wave = bulletin_board(recipe.model) ||
+        (hall_decoration_assembly(recipe.model) && file.drum_without_wave(model, shape));
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
     if (recipe.faces != WorldFaces::front) reverse_blend_faces(mesh.indices, recipe.faces == WorldFaces::both);
     scene.meshes.push_back(std::move(mesh));
@@ -4335,7 +4351,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             if (!sign) mesh.surface_emission = load_emission(section);
             // The countdown display and pinned notes sit close to their backing geometry.
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
-            mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model);
+            mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
+                (hall_decoration_assembly(model) && file.drum_without_wave(record, section.shape));
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

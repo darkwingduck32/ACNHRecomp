@@ -281,6 +281,43 @@ void check_bulletin_board_surfaces(const std::filesystem::path& romfs) {
     }
 }
 
+void check_resident_services_decorations(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        std::string_view archive, model;
+        uint32_t bones, sections;
+        size_t cutouts;
+    };
+    constexpr Fixture fixtures[]{
+        {"EvtobjChristmasDecorations", "EvtobjChristmasDecorations", 1, 3, 2},
+        {"EvtobjChristmasGarland", "EvtobjChristmasGarland", 4, 5, 3},
+        {"StrcOfficeA01", "StrcOfficeA01Door0", 3, 1, 0},
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive asset(romfs, fixture.archive);
+        const auto decoded = asset.field_model(fixture.model, fixture.bones, {}, {});
+        if (!decoded || decoded->scene.meshes.size() != fixture.sections)
+            throw std::runtime_error("Missing Resident Services sections for " + std::string(fixture.model));
+        size_t cutouts = 0;
+        for (const auto& mesh : decoded->scene.meshes) {
+            if (!mesh.rigid_wave || mesh.alpha_blend || (mesh.alpha_cutoff && mesh.alpha_cutoff != 0.5f))
+                throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
+                                         std::string(fixture.model));
+            if (mesh.alpha_cutoff) ++cutouts;
+        }
+        if (cutouts != fixture.cutouts)
+            throw std::runtime_error("Resident Services cutout count differs for " + std::string(fixture.model));
+    }
+
+    const WorldMeshRecipe facade{
+        .archive = "StrcOfficeA01", .model = "StrcOfficeA01", .shape = "EntranceParts01_low__mWall",
+        .material = {.color = WorldTextureSource{"StrcOfficeA01", "mWall_Alb"}},
+    };
+    const auto shell = GameWorldAssets(romfs).decode(facade);
+    if (shell.meshes.size() != 1 || !shell.meshes.front().rigid_wave)
+        throw std::runtime_error("Resident Services facade lost its authored wave setting");
+}
+
 void check_furniture_cutouts(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, variant;
@@ -823,6 +860,7 @@ int main(int argc, char** argv) {
             check_furniture_emission(argv[1]);
             check_festive_bulb_emission(argv[1]);
             check_bulletin_board_surfaces(argv[1]);
+            check_resident_services_decorations(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

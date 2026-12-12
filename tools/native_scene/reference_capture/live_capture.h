@@ -1361,7 +1361,7 @@ struct FramePublication {
         }
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
-        const auto road_picker = native_road_picker::append(frame_id, sprites);
+        const auto road_picker = native_road_picker::append(frame_id, sprites, grass ? grass->season : 0.f);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         const auto ui = append_text_overlays(frame_id, sprites);

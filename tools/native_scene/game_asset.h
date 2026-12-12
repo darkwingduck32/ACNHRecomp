@@ -58,6 +58,14 @@ struct GameLayoutPane {
     uint8_t origin;
 };
 
+struct RoadPickerArtwork {
+    Texture panel, tile_mask, permit_base, locked_dot, cursor;
+    std::array<Texture, 12> icons;
+    std::array<Texture, 2> gradients, occlusion;
+};
+
+RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs);
+
 enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask };
 
 std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs);

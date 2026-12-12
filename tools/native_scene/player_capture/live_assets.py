@@ -320,9 +320,13 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if roads:
         scene, path_catalog = append_roads(scene, romfs, untiler)
         road_metadata = dict(road_models=path_catalog)
+    runtime_hud = any((stream_clothing, stream_faces, stream_terrain, stream_world, stream_field_props,
+                       stream_facilities, stream_rooms))
     if road_picker:
-        scene, picker = add_road_picker(scene, output)
+        scene, picker = add_road_picker(scene, output, runtime=runtime_hud)
         road_metadata['road_picker'] = picker
+    else:
+        (output / 'live-road-picker-atlas-slot.txt').unlink(missing_ok=True)
     if grass_edge:
         grass_metadata['grass_normal_texture'] = len(scene.textures)
         extras['grass_edge_texture'] = len(scene.textures) + 1
@@ -330,8 +334,6 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     elif grass_normal:
         grass_metadata['grass_normal_texture'] = len(scene.textures)
         scene = add_grass_normal(scene, romfs, untiler, extras['grass_mesh'])
-    runtime_hud = any((stream_clothing, stream_faces, stream_terrain, stream_world, stream_field_props,
-                       stream_facilities, stream_rooms))
     if clock_hud:
         from ..hud_capture.live_assets import add_clock_catalog
 

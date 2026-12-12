@@ -1,4 +1,4 @@
-"""Build the native viewer's text-based Island Designer picker."""
+"""Reserve the live Island Designer artwork slot or build the legacy picker."""
 from dataclasses import replace
 
 from ..snapshot import Texture
@@ -12,7 +12,17 @@ OPTIONS = (
 )
 
 
-def add_road_picker(scene, output):
+def add_road_picker(scene, output, *, runtime=False):
+    slot = len(scene.textures)
+    manifest = output / 'live-road-picker-atlas-slot.txt'
+    if runtime:
+        manifest.write_text(f'{slot}\n', encoding='ascii')
+        (output / 'live_road_picker_catalog.h').write_text(
+            f'#define NX_RUNTIME_ROAD_PICKER 1\ninline constexpr uint32_t atlas_texture = {slot};\n', encoding='ascii')
+        return replace(scene, textures=(*scene.textures, Texture(1, 1, b'RPK1'))), dict(
+            texture=slot, option_count=len(OPTIONS), runtime=True)
+    manifest.unlink(missing_ok=True)
+
     from PIL import Image, ImageDraw, ImageFont
 
     atlas = Image.new('RGBA', (1152, 496))
@@ -56,7 +66,6 @@ def add_road_picker(scene, output):
             textures.append(coordinates((x, y, x + width, y + height), *atlas.size))
         rows.append('    {' + target((left, top, left + width, top + height)) + ', {{' + ', '.join(textures) + '}}},')
 
-    slot = len(scene.textures)
     header = '\n'.join((
         f'inline constexpr uint32_t atlas_texture = {slot};',
         f'inline constexpr Panel panel{{{target(panel)}, {coordinates(panel, *atlas.size)}}};',

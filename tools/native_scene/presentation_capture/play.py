@@ -36,6 +36,11 @@ def read_profile(assets, player):
         clock_slot = assets.with_name('live-clock-atlas-slot.txt')
         if not clock_slot.is_file() or clock_slot.read_text(encoding='ascii').strip() != str(profile['clock_texture']):
             raise ValueError('The runtime clock slot differs from the scene catalog')
+    picker = profile.get('road_picker', {})
+    if picker.get('runtime'):
+        picker_slot = assets.with_name('live-road-picker-atlas-slot.txt')
+        if not picker_slot.is_file() or picker_slot.read_text(encoding='ascii').strip() != str(picker['texture']):
+            raise ValueError('The runtime road picker slot differs from the scene catalog')
     dialogue = profile.get('dialogue', {})
     if dialogue.get('runtime'):
         path = assets.with_name('live-dialogue-atlas.txt')
@@ -255,6 +260,7 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
                  'stream_facilities', 'stream_rooms')
     stream_assets = (live_assets or furniture_untiler is not None or any(profile.get(flag) for flag in streaming) or
                      profile.get('clock_runtime') or profile.get('dialogue', {}).get('runtime') or
+                     profile.get('road_picker', {}).get('runtime') or
                      live_minimap or live_shoreline or live_roads or live_house or
                      live_field_props or reaction_particles)
     if stream_assets and not (game / 'romfs/Model').is_dir():

@@ -2,6 +2,7 @@
 
 #include "hud_capture/clock_runtime_atlas.h"
 #include "hud_capture/dialogue_runtime_atlas.h"
+#include "hud_capture/road_picker_runtime_atlas.h"
 #include "frame_stream.h"
 #include "render.h"
 #include "windows_catalog.h"
@@ -15,7 +16,7 @@ namespace native_scene {
 
 class LiveHudAtlas {
 public:
-    enum class Kind { clock, dialogue };
+    enum class Kind { clock, dialogue, road_picker };
 
     static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
                                         std::span<const Texture> textures, Kind kind) {
@@ -23,7 +24,7 @@ public:
         std::ifstream input(manifest);
         uint32_t slot{};
         if (!(input >> slot) || slot >= textures.size() ||
-            (kind == Kind::clock && (input >> std::ws).peek() != std::char_traits<char>::eof()) ||
+            (kind != Kind::dialogue && (input >> std::ws).peek() != std::char_traits<char>::eof()) ||
             textures[slot].width != 1 || textures[slot].height != 1 || textures[slot].bc5_signed)
             throw std::invalid_argument("runtime HUD atlas slot differs from the asset catalog");
         if (kind == Kind::dialogue) {
@@ -31,18 +32,22 @@ public:
             if (!std::ranges::equal(textures[slot].rgba, std::span(digest).first(4)))
                 throw std::invalid_argument("runtime dialogue glyph table differs from the asset catalog");
         }
+        if (kind == Kind::road_picker && !std::ranges::equal(textures[slot].rgba, std::string_view("RPK1")))
+            throw std::invalid_argument("runtime road picker atlas differs from the asset catalog");
         return slot;
     }
 
     LiveHudAtlas(const std::filesystem::path& romfs, const std::filesystem::path& manifest, uint32_t slot, Kind kind)
         : slot_(slot), kind_(kind), prepared_(std::async(std::launch::async, [=] {
+            if (kind == Kind::road_picker) return load_road_picker_atlas(romfs);
             return kind == Kind::clock ? load_clock_atlas(romfs) : load_dialogue_atlas(romfs, manifest, slot);
         })) {}
 
     void poll(OffscreenRenderer& renderer) {
         if (prepared_.valid() && prepared_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             texture_ = renderer.register_texture(prepared_.get());
-            std::cout << "live " << (kind_ == Kind::clock ? "clock" : "dialogue") << " atlas registered slot="
+            const auto name = kind_ == Kind::clock ? "clock" : kind_ == Kind::dialogue ? "dialogue" : "road picker";
+            std::cout << "live " << name << " atlas registered slot="
                       << slot_ << " texture=" << *texture_ << std::endl;
         }
     }

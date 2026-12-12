@@ -3065,6 +3065,67 @@ std::vector<uint8_t> read_dialogue_font(const std::filesystem::path& romfs) {
     return read_scalable_font(romfs, "nintendoP_RodinNTLG-EB_003_Park.bfotf", 0x4f54544fu);  // OTTO
 }
 
+RoadPickerArtwork read_road_picker_artwork(const std::filesystem::path& romfs) {
+    const auto panel = load_archive(romfs, "Road", "Layout");
+    const auto tiles = load_archive(romfs, "LRoadTex", "Layout");
+    const auto permits = load_archive(romfs, "LRoadCreationSelectBtn", "Layout");
+    const auto buttons = load_archive(romfs, "LRoadSelectBtn", "Layout");
+    const auto cursor = load_archive(romfs, "LCursor", "Layout");
+    std::vector<TextureRecord> records;
+    scan_textures(layout_member(layout_member(panel, "Road.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(tiles, "LRoadTex.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(permits, "LRoadCreationSelectBtn.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(buttons, "LRoadSelectBtn.arc"), "timg/__Combined.bntx"), records);
+    scan_textures(layout_member(layout_member(cursor, "LCursor.arc"), "timg/__Combined.bntx"), records);
+
+    const auto texture = [&](std::string_view name, uint32_t encoding, uint32_t swizzle) -> const TextureRecord& {
+        const auto record = std::ranges::find(records, name, &TextureRecord::name);
+        if (record == records.end() || record->file.u32(record->info + 0x1c) != encoding ||
+            record->file.u32(record->info + 0x58) != swizzle || record->file.u16(record->info + 0x18) != 1 ||
+            record->file.u32(record->info + 0x24) > 1024 || record->file.u32(record->info + 0x28) > 512)
+            throw std::invalid_argument("invalid authored road picker texture " + std::string(name));
+        return *record;
+    };
+    const auto mask = [&](std::string_view name) {
+        return tint_opacity(decode_color(texture(name, 0x1d01, 0x02010101), false), {1, 1, 1});
+    };
+    const auto color = [&](std::string_view name, uint32_t encoding, uint32_t side) {
+        auto [width, height, blocks] = untile_base_level(texture(name, encoding, 0x05040302), side, 16);
+        Texture result{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+        if (nx::nvn::astc_decode_image(blocks.data(), width, height, 1, side, side, true, result.rgba.data()))
+            throw std::invalid_argument("invalid authored road picker ASTC block " + std::string(name));
+        return result;
+    };
+    const auto gradient = [&](std::string_view name) {
+        auto [width, height, source] = untile_base_level(texture(name, 0x0701, 0x01040302), 1, 2);
+        Texture result{width, height, std::vector<uint8_t>(size_t(width) * height * 4, 255)};
+        for (size_t i = 0; i < size_t(width) * height; ++i) {
+            const auto packed = uint32_t(source[2*i]) | (uint32_t(source[2*i+1]) << 8);
+            result.rgba[4*i] = uint8_t(((packed >> 11) & 31) * 255 / 31);
+            result.rgba[4*i+1] = uint8_t(((packed >> 5) & 63) * 255 / 63);
+            result.rgba[4*i+2] = uint8_t((packed & 31) * 255 / 31);
+        }
+        return result;
+    };
+
+    RoadPickerArtwork out{};
+    out.panel = mask("RoadBase^s");
+    out.tile_mask = mask("RoadMask^s");
+    out.permit_base = mask("RoadCreationBaseL^s");
+    out.locked_dot = mask("Maru64_00^s");
+    out.cursor = color("Cursor_00^w", 0x2d06, 4);
+    constexpr std::array paths{"mGrass_AlbGry^_A", "mRoadSoil_AlbGry^_A", "RoadTexC^_A", "RoadTexD^_A",
+                               "RoadTexE^_A", "RoadTexF^_A", "RoadTexG^_A", "RoadTexH^_A", "RoadTexI^_A",
+                               "RoadMyDesignIcon^_A"};
+    for (size_t i = 0; i < paths.size(); ++i) out.icons[i] = color(paths[i], 0x3106, 6);
+    out.icons[10] = color("RoadCreationIconRiver^w", 0x2d06, 4);
+    out.icons[11] = color("RoadCreationIconCriff^w", 0x2d06, 4);
+    out.gradients = {gradient("mGrass_Grd^h"), gradient("mRoadSoil_Grd^h")};
+    out.occlusion = {decode_color(texture("mGrass_Ocl^r", 0x1d01, 0x01020202), false),
+                     decode_color(texture("mRoadSoil_Ocl^r", 0x1d01, 0x01020202), false)};
+    return out;
+}
+
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)
     : archive_(std::make_shared<const Archive>(romfs, name)) {}
 

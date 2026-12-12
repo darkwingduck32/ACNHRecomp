@@ -866,7 +866,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool stream_facilities = enabled() && native_furniture_source::stream_facilities();
     const auto shell = stream_facilities ? native_scene::asset_channel::facility_shell(evaluated->name()) : std::string_view{};
     const bool fixture = stream_facilities && evaluated->name().starts_with("IdrObj");
-    const U scene_heap = scene_owner && (facility_actor || facility_shell || !shell.empty() || fixture)
+    const U scene_heap = scene_owner && (attachment || facility_actor || facility_shell || !shell.empty() || fixture)
         ? scene_owner(wrapper, component, assembly, base) : 0;
     const auto streamed_shell = scene_heap ? shell : std::string_view{};
     if (scene_heap && (!streamed_shell.empty() || fixture)) {

@@ -320,12 +320,7 @@ inline U evaluated_actor(U model, U component, U assembly) {
     return actor && value_at<U>(actor, 0x60) == component ? actor : 0;
 }
 
-inline U evaluated_scene_heap(U model, U component, U assembly, U base) {
-    const U actor = evaluated_actor(model, component, assembly);
-    if (!actor) return 0;
-    const U table = native_player_capture::actor_table(base);
-    const auto handle = value_at<uint32_t>(actor, 0x230);
-    if (!table || live_actor(table, handle) != actor) return 0;
+inline U actor_scene_heap(U actor, U base) {
     // Actors have individual heaps under the scene heap. Check the allocation type and both parent links.
     const U heap = value_at<U>(actor, 0x240);
     if (value_at<U>(heap) != base + 0x4a64448) return 0;
@@ -333,14 +328,37 @@ inline U evaluated_scene_heap(U model, U component, U assembly, U base) {
     return parent && parent == value_at<U>(heap, 0x40) ? parent : 0;
 }
 
+inline U evaluated_scene_heap(U model, U component, U assembly, U base) {
+    const U actor = evaluated_actor(model, component, assembly);
+    if (!actor) return 0;
+    const U table = native_player_capture::actor_table(base);
+    const auto handle = value_at<uint32_t>(actor, 0x230);
+    if (!table || live_actor(table, handle) != actor) return 0;
+
+    constexpr U npc_cap_type = 0x4974a80;
+    if (value_at<U>(actor) == base + npc_cap_type) {
+        // NPC caps can be allocated outside the wearer's scene. The live actor
+        // binding connects the cap's owner handle to the wearer's cap slot.
+        const U wearer = live_actor(table, value_at<uint32_t>(actor, 0x234));
+        const U wearer_component = value_at<U>(wearer, 0x60);
+        if (wearer != actor && wearer_component && value_at<U>(wearer_component, 0x48) == wearer &&
+            value_at<uint32_t>(wearer_component, 0x6c50) == handle)
+            return actor_scene_heap(wearer, base);
+    }
+    return actor_scene_heap(actor, base);
+}
+
 inline bool field_attachment(U model, U component, U assembly, U base) {
     const U actor = evaluated_actor(model, component, assembly);
     if (!actor) return false;
-    const auto [table, resident, handle] = resident_zero(base);
+    const auto resident = resident_zero(base);
+    const U table = resident.table ? resident.table : native_player_capture::actor_table(base);
     const auto actor_handle = value_at<uint32_t>(actor, 0x230);
-    if (!table || !resident || actor == resident || live_actor(table, actor_handle) != actor)
+    if (!table || actor == resident.actor || live_actor(table, actor_handle) != actor)
         return false;
-    const U resident_component = value_at<U>(resident, 0x60);
+    // Intro scenes can have live NPC equipment before the resident is instantiated.
+    if (!resident.actor) return true;
+    const U resident_component = value_at<U>(resident.actor, 0x60);
     if (!resident_component) return false;
     // Both records belong to the resident during a held-tool switch.
     const U held = value_at<U>(resident_component, held_tool_slot);

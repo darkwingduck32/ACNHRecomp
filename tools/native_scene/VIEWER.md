@@ -20,6 +20,16 @@ The scene channel holds the latest frame and one consecutive predecessor. The vi
 
 **Shelved experiment.** Frame interpolation is on hold. The desktop trial reached 72 camera updates per second with about 37 ms of camera buffering. The live trial recorded 35 late game frames. Keep the original 30 Hz game camera path for play and retain those results for any future revisit.
 
+## Stock-renderer acceptance in motion
+
+Compare native playback side by side with the stock renderer over matched game state, camera motion, and actions. Include representative object families, materials, expressions, and animations. Enable all graphical features the native viewer supports and play both captures at 30 fps with interpolation disabled.
+
+Accept a change when placement, silhouettes, material cutouts, animation and effect timing, and stability during camera movement look consistent with the stock renderer. Minor color differences are acceptable when they are hard to notice in normal play.
+
+Drive native rendering from scene data. Reuse translated shader logic when supplying its inputs is simpler. When a visible mismatch points to missing state, capture the specific game input that drives the effect. The native path must run without guest command recording or replay.
+
+Run tests in the background and parallelize independent runs with up to four test instances. Record p99 time per frame, p99 deadline slack, and missed deadlines for each measured run against the 30 fps frame budget.
+
 ## On-demand furniture and held tools
 
 Install the discovery hooks on a composed exclusive player overlay before relinking.

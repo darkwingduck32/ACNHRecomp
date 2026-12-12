@@ -303,7 +303,7 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if foreground:
         scene, objects = foreground_assets.append_foreground_catalog(scene, romfs, untiler,
                                                                      keep_mature_oak=oak_canopy is not None or stream_oak,
-                                                                     stream=stream_world)
+                                                                     stream=stream_world, hanging_fruit=stream_oak)
         foreground_recipes = objects.pop('recipes', {})
         (output / 'live_foreground_catalog.h').write_text(foreground_assets.cpp_catalog(objects), encoding='ascii')
         foreground_metadata = dict(foreground=objects)

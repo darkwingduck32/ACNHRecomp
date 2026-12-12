@@ -17,6 +17,14 @@ RENDER_FIELDS = ('gsys_render_state_mode', 'gsys_render_state_blend_mode',
                  'gsys_depth_test_enable', 'gsys_depth_test_write',
                  'gsys_alpha_test_func', 'gsys_alpha_test_value')
 FENCE_FORMS = 'ABCDGH'
+# FgMainParam's harvest-item column supplies these attached fruit item IDs.
+HANGING_FRUIT = {
+    2213: 'UnitIconPltFruitApple',
+    2214: 'UnitIconPltFruitOrange',
+    2285: 'UnitIconPltFruitPear',
+    2286: 'UnitIconPltFruitPeach',
+    2287: 'UnitIconPltFruitCherry',
+}
 
 
 def sections(asset, name, *, include_skin=False, include_attachments=False, require_identity_root=True):
@@ -48,7 +56,7 @@ def sections(asset, name, *, include_skin=False, include_attachments=False, requ
 def decode_foreground_texture(source, untiler, *, gradient=False, mask=None, channel=None):
     from PIL import Image
 
-    if source.format in (0x1a01, 0x1a06):
+    if source.format in (0x1a01, 0x1a06, 0x2006):
         albedo = decode_albedo(source, untiler)
         image = Image.frombytes('RGBA', (albedo.width, albedo.height), albedo.rgba)
     else:
@@ -93,7 +101,7 @@ def foreground_material(asset, model, section, shape, material, assignment, text
     return color, opacity, gradient if use_grade else None, cutoff, channel
 
 
-def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, stream=False):
+def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, stream=False, hanging_fruit=False):
     labels = foreground_labels(romfs)
     candidates = {name.casefold(): item_id for item_id, name in labels.items()
                   if name.startswith(('Plt', 'Stone', 'Fence')) and (not keep_mature_oak or item_id != 60000)}
@@ -170,12 +178,41 @@ def append_foreground_catalog(scene, romfs, untiler, *, keep_mature_oak=True, st
                 skipped[name] = omitted or ['no supported rigid sections']
     if not entries:
         raise ValueError('no authored rigid foreground objects were decoded')
+    if stream and hanging_fruit:
+        _append_hanging_fruit(romfs, meshes, textures, entries, recipes)
     fences = _append_fence_recipes(romfs, meshes, textures, recipes) if stream else {}
     report = dict(first_mesh=len(scene.meshes), mesh_count=len(meshes) - len(scene.meshes), entries=entries, skipped=skipped)
     if stream:
         report['recipes'] = recipes
         report['fences'] = fences
     return replace(scene, meshes=tuple(meshes), textures=tuple(textures)), report
+
+
+def _append_hanging_fruit(romfs, meshes, textures, entries, recipes):
+    texture_index = len(textures)
+    textures.append(PLACEHOLDER_TEXTURE)
+    for item, model in HANGING_FRUIT.items():
+        path = romfs / 'Model' / (model + SUFFIX)
+        asset = _Bfres(_resource_member(path, 'output.bfres'))
+        bntx = asset.data.find(b'BNTX\0\0\0\0')
+        if bntx < 0:
+            raise GeometryError(f'missing hanging fruit texture table for {model}')
+        maps = {texture.name: texture for texture in parse_bntx(asset.data, bntx)}
+        material_sections = list(sections(asset, model))
+        if len(material_sections) != 1:
+            raise GeometryError(f'expected one rigid hanging fruit section for {model}')
+        section, shape, material, assign = material_sections[0]
+        textures_used = foreground_material(asset, asset.model(model), section, shape, material, assign, maps)
+        if textures_used is None or any(value is not None for value in textures_used[1:]):
+            raise GeometryError(f'expected an opaque hanging fruit material for {model}')
+        color = textures_used[0]
+        positions, indices, uv, _ = section_geometry(asset, model, section.name, shape, True, True)
+        slot = len(meshes)
+        entries[item] = dict(name=model, archive=path.name, first_mesh=slot, graded=[False],
+                             hanging_fruit=model, omitted_sections=[])
+        meshes.append(Mesh(positions, indices, uv, texture_index))
+        recipes[slot] = dict(archive=model, model=model, shape=section.name, foreground=True,
+                             color=(model, color), cutoff=None, blend=False, joints=0)
 
 
 def _append_fence_recipes(romfs, meshes, textures, recipes):
@@ -245,7 +282,8 @@ def cpp_catalog(report):
     lines = ['inline constexpr ObjectMesh foreground_meshes[] = {']
     for item_id, entry in sorted(report['entries'].items()):
         for offset, graded in enumerate(entry['graded']):
-            lines.append(f'    {{{item_id}, {entry["first_mesh"] + offset}, {str(graded).lower()}}},')
+            binding = f', "{entry["hanging_fruit"]}"' if 'hanging_fruit' in entry else ''
+            lines.append(f'    {{{item_id}, {entry["first_mesh"] + offset}, {str(graded).lower()}{binding}}},')
     lines.extend(('};', ''))
     if fences := report.get('fences'):
         lines.extend(('#define NX_LIVE_FENCE_CATALOG',

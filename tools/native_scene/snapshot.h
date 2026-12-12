@@ -186,6 +186,7 @@ struct Mesh {
     uint32_t house_window_shape = UINT32_MAX;
     bool room_environment{};
     float aquarium_back_reflectance{};
+    bool water_mask{};
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {
@@ -207,6 +208,11 @@ inline bool valid_alpha_blend_mesh(const Mesh& mesh) {
 }
 
 inline bool valid_water_mesh(const Mesh& mesh) {
+    if (mesh.water_mask)
+        return mesh.water == WaterSurface::none && !mesh.texture && !mesh.alpha_cutoff && !mesh.grass &&
+               !mesh.foliage && !mesh.alpha_blend && mesh.joint_count && mesh.rigid_wave && !mesh.emissive &&
+               !mesh.surface_emission && !mesh.resident_face && !mesh.soft_depth && !mesh.house_window &&
+               !mesh.room_environment;
     return mesh.water == WaterSurface::none ||
            ((mesh.water == WaterSurface::river || mesh.water == WaterSurface::ocean ||
              mesh.water == WaterSurface::waterfall) &&

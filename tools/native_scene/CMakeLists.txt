@@ -52,6 +52,22 @@ add_custom_command(OUTPUT "${water_frag}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
     VERBATIM)
 list(APPEND shader_headers "${water_vert}" "${water_frag}")
+set(water_fish_frag "${CMAKE_CURRENT_BINARY_DIR}/water_fish_frag_spv.h")
+set(water_fish_depth_vert "${CMAKE_CURRENT_BINARY_DIR}/water_fish_depth_vert_spv.h")
+add_custom_command(OUTPUT "${water_fish_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_WATER_FISH=1
+            --vn water_fish_frag_spv -o "${water_fish_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
+    VERBATIM)
+add_custom_command(OUTPUT "${water_fish_depth_vert}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1
+            -DNATIVE_SCENE_SKINNING=1 -DNATIVE_SCENE_PALETTE_SET=0
+            --vn water_fish_depth_vert_spv -o "${water_fish_depth_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/water_fish_depth.vert"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_fish_depth.vert" "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"
+    VERBATIM)
+list(APPEND shader_headers "${water_fish_frag}" "${water_fish_depth_vert}")
 
 set(masked_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.frag")
 set(masked_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_masked_frag_spv.h")

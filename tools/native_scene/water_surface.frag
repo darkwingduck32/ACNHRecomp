@@ -7,6 +7,17 @@ layout(location = 3) in vec3 light_position;
 layout(location = 4) flat in vec3 water_view;
 layout(location = 0) out vec4 color;
 
+#ifdef NATIVE_SCENE_WATER_FISH
+layout(set = 0, binding = 0) uniform sampler2D fish_depth;
+
+float fish_coverage() {
+    // The fish pass contains the animated mesh at its evaluated depth. The
+    // water reads that mask in screen space, so the fish cannot cover land.
+    float depth = texelFetch(fish_depth, ivec2(gl_FragCoord.xy), 0).r;
+    return depth < 1.0 && depth >= gl_FragCoord.z - 0.001 ? 0.72 : 0.0;
+}
+#endif
+
 const vec3 luma_weights = vec3(0.2126, 0.7152, 0.0722);
 
 // World-space phase keeps independently published tiles continuous. Fade
@@ -73,5 +84,9 @@ void main() {
     float ripple_light = 1.0 + 0.45 * wave.z + 0.42 * dot(normal.xz, normalize(vec2(0.7, -0.3)));
     vec3 linear = mix(body * diffuse * ripple_light, reflected, fresnel) +
                   diffuse * vec3(0.16, 0.19, 0.21) * glint;
+#ifdef NATIVE_SCENE_WATER_FISH
+    // The stock mask absorbs green and adds a slight blue tint relative to the lit water.
+    linear = mix(linear, linear * vec3(0.75, 0.39, 1.11), fish_coverage());
+#endif
     color = vec4(linear_to_display(max(linear, vec3(0.0))), instance_color.a);
 }

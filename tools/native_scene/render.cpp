@@ -33,6 +33,8 @@
 #include "terrain_grass_edge_frag_spv.h"
 #include "terrain_grass_edge_vert_spv.h"
 #include "water_surface_frag_spv.h"
+#include "water_fish_frag_spv.h"
+#include "water_fish_depth_vert_spv.h"
 #include "water_surface_vert_spv.h"
 #include "terrain_grass_vert_spv.h"
 #include "terrain_masked_frag_spv.h"
@@ -63,7 +65,7 @@ constexpr VkImageUsageFlags color_usage(bool transfer_source) {
     return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (transfer_source ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
 }
 constexpr VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-constexpr VkImageUsageFlags shadow_usage = depth_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+constexpr VkImageUsageFlags sampled_depth_usage = depth_usage | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkExtent2D shadow_extent{2048, 2048};
 constexpr VkPipelineStageFlags depth_tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -326,6 +328,7 @@ struct MeshOffsets {
     std::optional<uint32_t> house_window;
     uint32_t surface_emission_shape = UINT32_MAX;
     bool room_environment{};
+    bool water_mask{};
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -346,7 +349,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    house_entrance, house_window, room_environment
+    soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, fish_mask
 };
 
 struct Pipeline {
@@ -714,7 +717,9 @@ private:
     void write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer, VkDeviceSize size);
     void write_texture_descriptor(VkDescriptorSet set, std::uint32_t binding, std::uint32_t texture, VkSampler sampler);
     void create_targets();
+    void create_sampled_depth_target(Image& image, VkRenderPass& pass, VkFramebuffer& framebuffer, VkExtent2D size);
     void create_shadow_targets();
+    void create_fish_targets();
     void create_soft_depth_resources();
     void create_shadow_pipelines();
     void create_sky_resources();
@@ -743,6 +748,7 @@ private:
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
         RenderReport& report);
     void draw_shadows(const VertexConstants& constants, RenderReport& report);
+    bool draw_fish_mask(const VertexConstants& constants, std::span<const Instance> instances);
     std::optional<GpuRenderTiming> gpu_timing() const;
     void destroy_buffer(const Buffer& buffer) const;
     void destroy_image(const Image& image) const;
@@ -768,6 +774,16 @@ private:
     VkFramebuffer framebuffer_{};
     Pipeline flat_;
     Pipeline water_;
+    Pipeline water_fish_;
+    Pipeline fish_mask_;
+    Image fish_depth_;
+    VkRenderPass fish_pass_{};
+    VkFramebuffer fish_framebuffer_{};
+    VkSampler fish_sampler_{};
+    VkDescriptorSetLayout fish_layout_{};
+    VkDescriptorPool fish_pool_{};
+    VkDescriptorSet fish_set_{};
+    bool fish_mask_active_{};
     Pipeline textured_;
     Pipeline masked_;
     Pipeline alpha_blend_;
@@ -953,6 +969,14 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
+        destroy_pipeline(water_fish_);
+        destroy_pipeline(fish_mask_);
+        vkDestroyDescriptorPool(device_, fish_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, fish_layout_, nullptr);
+        vkDestroySampler(device_, fish_sampler_, nullptr);
+        vkDestroyFramebuffer(device_, fish_framebuffer_, nullptr);
+        vkDestroyRenderPass(device_, fish_pass_, nullptr);
+        destroy_image(fish_depth_);
         destroy_pipeline(shadow_apply_);
         destroy_pipeline(shadow_skinned_masked_);
         destroy_pipeline(shadow_skinned_);
@@ -1081,7 +1105,7 @@ bool OffscreenRenderer::Impl::supports_scene(VkPhysicalDevice device,
            supports_image(device, color_format, color_usage(options_.read_pixels || borrowed_), extent_) &&
            supports_image(device, depth_format, depth_usage | (reads_opaque_depth() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
                           extent_) &&
-           (!options_.shadows || supports_image(device, depth_format, shadow_usage, shadow_extent)) &&
+           (!options_.shadows || supports_image(device, depth_format, sampled_depth_usage, shadow_extent)) &&
            supports_textures(device, textures);
 }
 
@@ -1307,6 +1331,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
+        if (mesh.water_mask) throw std::invalid_argument("water mask requires a streamed asset");
         if (mesh.emissive || mesh.surface_emission)
             throw std::invalid_argument("emission material requires a streamed asset");
         if (mesh.resident_face)
@@ -1723,8 +1748,9 @@ void OffscreenRenderer::Impl::create_targets() {
     check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &framebuffer_), "vkCreateFramebuffer");
 }
 
-void OffscreenRenderer::Impl::create_shadow_targets() {
-    create_image(shadow_depth_, depth_format, shadow_usage, VK_IMAGE_ASPECT_DEPTH_BIT, shadow_extent);
+void OffscreenRenderer::Impl::create_sampled_depth_target(Image& image, VkRenderPass& render_pass,
+                                                         VkFramebuffer& target, VkExtent2D size) {
+    create_image(image, depth_format, sampled_depth_usage, VK_IMAGE_ASPECT_DEPTH_BIT, size);
     VkAttachmentDescription depth{};
     depth.format = depth_format;
     depth.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1750,17 +1776,21 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
     pass.pSubpasses = &subpass;
     pass.dependencyCount = 1;
     pass.pDependencies = &to_sample;
-    check(vkCreateRenderPass(device_, &pass, nullptr, &shadow_pass_), "vkCreateRenderPass (shadow)");
+    check(vkCreateRenderPass(device_, &pass, nullptr, &render_pass), "vkCreateRenderPass (sampled depth)");
 
     VkFramebufferCreateInfo framebuffer{};
     framebuffer.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    framebuffer.renderPass = shadow_pass_;
+    framebuffer.renderPass = render_pass;
     framebuffer.attachmentCount = 1;
-    framebuffer.pAttachments = &shadow_depth_.view;
-    framebuffer.width = shadow_extent.width;
-    framebuffer.height = shadow_extent.height;
+    framebuffer.pAttachments = &image.view;
+    framebuffer.width = size.width;
+    framebuffer.height = size.height;
     framebuffer.layers = 1;
-    check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &shadow_framebuffer_), "vkCreateFramebuffer (shadow)");
+    check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &target), "vkCreateFramebuffer (sampled depth)");
+}
+
+void OffscreenRenderer::Impl::create_shadow_targets() {
+    create_sampled_depth_target(shadow_depth_, shadow_pass_, shadow_framebuffer_, shadow_extent);
 
     VkSamplerCreateInfo sampler{};
     sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1793,6 +1823,24 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
         else writes[i].pBufferInfo = &uniform;
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
+void OffscreenRenderer::Impl::create_fish_targets() {
+    create_sampled_depth_target(fish_depth_, fish_pass_, fish_framebuffer_, extent_);
+    VkSamplerCreateInfo sampler{};
+    sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sampler.magFilter = VK_FILTER_NEAREST;
+    sampler.minFilter = VK_FILTER_NEAREST;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device_, &sampler, nullptr, &fish_sampler_), "vkCreateSampler (fish depth)");
+    const std::array bindings{VkDescriptorSetLayoutBinding{
+        0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    create_descriptor(bindings, fish_layout_, fish_pool_, fish_set_);
+    const VkDescriptorImageInfo image{fish_sampler_, fish_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = fish_set_,
+        .descriptorCount = 1, .descriptorType = bindings.front().descriptorType, .pImageInfo = &image};
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 }
 
 void OffscreenRenderer::Impl::create_soft_depth_resources() {
@@ -1840,15 +1888,19 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
-    const bool soft_depth = material == MaterialPass::soft_depth || house_entrance;
+    const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
+    const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
+    const bool fish_mask = material == MaterialPass::fish_mask;
+    const bool depth_only = caster || fish_mask;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
                           surface_emission || resident_face || house_window || room_environment;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
     const bool sprite = material == MaterialPass::sprite;
-    const bool water = material == MaterialPass::water;
+    const bool water_fish = material == MaterialPass::water_fish;
+    const bool water = material == MaterialPass::water || water_fish;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
     auto vertex_code = sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? Bytecode(water_surface_vert_spv) :
@@ -1860,7 +1912,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
     auto fragment_code = sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
-                                     water ? Bytecode(water_surface_frag_spv) :
+                                     water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      grass_edge ? Bytecode(terrain_grass_edge_frag_spv) :
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
@@ -1874,8 +1926,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
                                      surface_emission ? Bytecode(surface_emission_frag_spv) :
                                      textured ? Bytecode(terrain_textured_frag_spv) : Bytecode(terrain_frag_spv);
-    if (caster) {
-        vertex_code = skinned ? (masked ? Bytecode(shadow_skin_mask_vert_spv) : Bytecode(shadow_skin_vert_spv))
+    if (depth_only) {
+        vertex_code = fish_mask ? Bytecode(water_fish_depth_vert_spv) :
+            skinned ? (masked ? Bytecode(shadow_skin_mask_vert_spv) : Bytecode(shadow_skin_vert_spv))
                              : (masked ? Bytecode(shadow_rigid_mask_vert_spv) : Bytecode(shadow_rigid_vert_spv));
         fragment_code = masked ? Bytecode(shadow_mask_frag_spv) : Bytecode{};
     }
@@ -1956,7 +2009,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(sprite_attributes.size());
         vertex_input.pVertexAttributeDescriptions = sprite_attributes.data();
     }
-    if (caster) {
+    if (depth_only) {
         vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(shadow_end - shadow_attributes.begin());
         vertex_input.pVertexAttributeDescriptions = shadow_attributes.data();
     }
@@ -2017,7 +2070,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     }
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = caster ? 0 : 1;
+    blend.attachmentCount = depth_only ? 0 : 1;
     blend.pAttachments = &rgba;
 
     const std::array<VkPushConstantRange, 2> constants{{
@@ -2037,6 +2090,12 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (shadow_apply) {
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &shadow_layout_;
+    } else if (water_fish) {
+        layout.setLayoutCount = 1;
+        layout.pSetLayouts = &fish_layout_;
+    } else if (fish_mask) {
+        layout.setLayoutCount = 1;
+        layout.pSetLayouts = &palette_layout_;
     } else if (ground) {
         layout.setLayoutCount = grass_edge || grass_detail ? 4 : 3;
         layout.pSetLayouts = grass_layouts.data();
@@ -2075,7 +2134,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     pipeline.pDepthStencilState = &depth;
     pipeline.pColorBlendState = &blend;
     pipeline.layout = program.layout;
-    pipeline.renderPass = caster ? shadow_pass_ : render_pass_;
+    pipeline.renderPass = caster ? shadow_pass_ : fish_mask ? fish_pass_ : render_pass_;
     pipeline.subpass = (reads_opaque_depth() && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &program.handle),
           "vkCreateGraphicsPipelines");
@@ -2146,6 +2205,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         while (end < stop && instances[end].mesh == mesh_index)
             ++end;
         const MeshOffsets& offsets = offsets_[mesh_index];
+        if (offsets.water_mask) {
+            first = end;
+            continue;
+        }
         if (offsets.soft_depth && offsets.soft_depth->house_entrance && !house_entrance_ready_) {
             first = end;
             continue;
@@ -2193,7 +2256,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         else if (offsets.texture)
             selected = offsets.joint_count ? &skinned_textured_ : &textured_;
         else if (offsets.water != WaterSurface::none)
-            selected = &water_;
+            selected = fish_mask_active_ ? &water_fish_ : &water_;
         const Pipeline& program = *selected;
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
@@ -2215,6 +2278,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.house_window)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &house_window_set_, 0, nullptr);
+            if (selected == &water_fish_)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
+                                        &fish_set_, 0, nullptr);
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
@@ -2387,7 +2453,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     // Water receives shadows as part of the scene.
     for (const Instance& instance : instances) {
         const MeshOffsets& mesh = offsets_[instance.mesh];
-        if (mesh.water != WaterSurface::none || mesh.alpha_blend || mesh.room_environment) continue;
+        if (mesh.water != WaterSurface::none || mesh.water_mask || mesh.alpha_blend || mesh.room_environment) continue;
         Bounds local = bounds_[instance.mesh];
         if (mesh.joint_count) local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
         WorldBounds world = affine_bounds(local, instance);
@@ -2533,6 +2599,41 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
     vkCmdEndRenderPass(commands_);
 }
 
+bool OffscreenRenderer::Impl::draw_fish_mask(const VertexConstants& constants, std::span<const Instance> instances) {
+    if (!has_water_ || !fish_mask_.handle) return false;
+    bool active = false;
+    uint32_t batch = UINT32_MAX;
+    for (uint32_t first = 0; first < instances.size();) {
+        const auto id = instances[first].mesh;
+        const auto& mesh = offsets_[id];
+        uint32_t end = first + 1;
+        while (end < instances.size() && instances[end].mesh == id) ++end;
+        if (mesh.water_mask) {
+            if (!active) {
+                const VkClearValue clear{.depthStencil = {1.f, 0}};
+                const VkRenderPassBeginInfo pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                    .renderPass = fish_pass_, .framebuffer = fish_framebuffer_, .renderArea = {{0, 0}, extent_},
+                    .clearValueCount = 1, .pClearValues = &clear};
+                vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, fish_mask_.handle);
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, fish_mask_.layout, 0, 1,
+                                        &palette_set_, 0, nullptr);
+                const auto rigid = constants.without_wave();
+                vkCmdPushConstants(commands_, fish_mask_.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(rigid), &rigid);
+                active = true;
+            }
+            if (batch != mesh.geometry_batch) {
+                batch = mesh.geometry_batch;
+                bind_geometry(batch, instances_.handle);
+            }
+            vkCmdDrawIndexed(commands_, mesh.index_count, end - first, mesh.first_index, mesh.first_vertex, first);
+        }
+        first = end;
+    }
+    if (active) vkCmdEndRenderPass(commands_);
+    return active;
+}
+
 double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const Instance> instances, std::span<const Sprite> sprites,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -2554,6 +2655,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (timestamps_)
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
     if (sky) record_sky_atlas(sky->parameters.scatter);
+    fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};
     clear[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -2575,7 +2677,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting),
                            lighting.data());
         if (has_water_)
-            vkCmdPushConstants(commands_, water_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
+            vkCmdPushConstants(commands_, fish_mask_active_ ? water_fish_.layout : water_.layout,
+                               VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
                                sizeof(water_phase), &water_phase);
         draw_instances(constants, instances.first(opaque_count), 0, edge_texture, lighting, surface_emission, report);
     }
@@ -2632,6 +2735,7 @@ Clock::time_point OffscreenRenderer::Impl::submit_commands(bool wait) {
 }
 
 void OffscreenRenderer::Impl::wait_for_submission() {
+    if (!submission_unfinished_) return;
     check(vkWaitForFences(device_, 1, &finished_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     submission_unfinished_ = false;
 }
@@ -2742,7 +2846,8 @@ void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) 
 }
 
 uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials) {
-    if (!texture_layout_ || asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
+    if ((!texture_layout_ && (!asset.textures.empty() || !std::ranges::all_of(asset.meshes, &Mesh::water_mask))) ||
+        asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
         asset.textures.size() > UINT32_MAX - texture_images_.size())
         throw std::invalid_argument("invalid streamed asset catalog");
 
@@ -2767,7 +2872,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             (mesh.texture && (*mesh.texture >= texture_limit ||
                              (!resident_materials && asset.textures[*mesh.texture].bc5_signed))) ||
-            (!textured && (mesh.joint_count || mesh.alpha_cutoff)) ||
+            (!textured && !mesh.water_mask && (mesh.joint_count || mesh.alpha_cutoff)) ||
             mesh.texcoords.size() != (textured ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
@@ -2901,7 +3006,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
-                           mesh.room_environment});
+                           mesh.room_environment, mesh.water_mask});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2967,7 +3072,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     }
     for (const auto& mesh : offsets) {
         const bool skin = mesh.joint_count != 0;
-        if (mesh.water != WaterSurface::none) {
+        if (mesh.water_mask) {
+            if (!fish_layout_) create_fish_targets();
+            ensure_pipeline(fish_mask_, MaterialPass::fish_mask, true);
+            ensure_pipeline(water_fish_, MaterialPass::water_fish);
+        } else if (mesh.water != WaterSurface::none) {
             ensure_pipeline(water_, MaterialPass::water);
         } else if (mesh.foliage) {
             if (mesh.alpha_cutoff) {

@@ -456,6 +456,25 @@ void check_bulletin_birds(const std::filesystem::path& romfs) {
     }
 }
 
+void check_swimming_fish(const std::filesystem::path& romfs) {
+    constexpr std::pair<const char*, uint32_t> models[]{
+        {"FishShadowSS", 3}, {"FishShadowS", 3}, {"FishShadowM", 3}, {"FishShadowL", 4},
+        {"FishShadowLL", 4}, {"FishShadowLLL", 4}, {"FishShadowJ", 4}, {"FishShadowK", 4},
+        {"FishShadowU", 6}, {"FishShadowSSSea", 3}, {"FishShadowSSea", 3}, {"FishShadowMSea", 3},
+        {"FishShadowLSea", 4}, {"FishShadowLLSea", 4}, {"FishShadowLLLSea", 4},
+    };
+    for (const auto& [model, bones] : models) {
+        const native_scene::GameAssetArchive archive(romfs, model);
+        const auto decoded = archive.field_model(model, bones, {}, {}, 1);
+        if (!decoded || decoded->scene.meshes.size() != 1 || decoded->bindings.size() < 2 ||
+            !decoded->scene.textures.empty() || archive.field_model(model, bones, {}, {}, 2))
+            throw std::runtime_error(std::string("Fish lost its authored bone layout or visibility for ") + model);
+        const auto& mesh = decoded->scene.meshes.front();
+        if (!mesh.water_mask || !native_scene::valid_water_mesh(mesh) || mesh.skin.size() != mesh.positions.size())
+            throw std::runtime_error(std::string("Fish lost its authored water mask for ") + model);
+    }
+}
+
 void check_wild_insects(const std::filesystem::path& romfs) {
     struct Insect {
         const char* model;
@@ -1109,6 +1128,7 @@ int main(int argc, char** argv) {
             check_bulletin_board_surfaces(argv[1]);
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
+            check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);
             check_insect_cages(argv[1]);

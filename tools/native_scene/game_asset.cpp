@@ -1296,6 +1296,25 @@ public:
                shader_option(assignment, "enable_wave_simulation") == "0";
     }
 
+    std::optional<DecodedGameModel> fish_water_mask(uint64_t model, uint64_t skeleton) const {
+        if (file_.u16(model + 106) != 1) return std::nullopt;
+        const auto shape = file_.u64(model + 40);
+        const auto material = material_record(model, shape);
+        if (!material || !drum_without_wave(model, shape) || file_.name(file_.u64(*material + 8)) != "mFishShadow" ||
+            shader_option(file_.u64(*material + 32), "enable_water_mask_pass") != "1") return std::nullopt;
+        auto mesh = geometry(shape, false);
+        DecodedGameModel result{};
+        size_t authored_bindings = 0;
+        attach_skin(mesh, shape, skeleton, result.bindings, authored_bindings);
+        if (mesh.skin.empty() || result.bindings.empty()) return std::nullopt;
+        mesh.rigid_wave = true;
+        mesh.water_mask = true;
+        mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+        result.attachment = -1;
+        result.scene.meshes.push_back(std::move(mesh));
+        return result;
+    }
+
     EmissiveSection countdown_section(uint32_t ordinal) const {
         const auto model = model_record(countdown_board);
         if (!skeleton(model, 1) || file_.u16(model + 106) != countdown_sections || ordinal >= countdown_sections)
@@ -4748,6 +4767,11 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, false);
     if (!skeleton) return std::nullopt;
+    if (swimming_fish_model(model)) {
+        if (!body.archive.empty() || body.fingerprint || !fabric.archive.empty() || fabric.fingerprint || sign ||
+            (shape_mask && shape_mask != 1)) return std::nullopt;
+        return file.fish_water_mask(record, *skeleton);
+    }
     const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
         sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask);
     const auto body_archive = select_variant(body, "ReBody", false);

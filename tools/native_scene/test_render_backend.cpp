@@ -469,6 +469,44 @@ void test_water_material() {
     require(render(17).rgba == river.rgba, "water surface parameters leaked between frames");
 }
 
+void test_swimming_fish_water_mask() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -1, 0, .5f,
+        0, 0, 0, 1,
+    };
+    Mesh water{{{-.8f, 0, -.8f}, {.25f, 0, -.8f}, {-.8f, 0, .8f}, {.25f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
+    water.water = native_scene::WaterSurface::river;
+    OffscreenRenderer renderer(128, 96, std::span(&water, 1));
+    native_scene::Scene asset;
+    Mesh fish{{{-.16f, -.2f, -.15f}, {.16f, -.2f, -.15f}, {-.16f, -.2f, .15f}, {.16f, -.2f, .15f}},
+              {0, 2, 1, 1, 2, 3}};
+    fish.rigid_wave = fish.water_mask = true;
+    fish.joint_count = 1;
+    fish.skin.assign(fish.positions.size(), native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    asset.meshes.push_back(std::move(fish));
+    const auto slot = renderer.register_asset(asset);
+    auto swimmer = place(slot, red, 0, 0);
+    swimmer.palette_offset = 0;
+    const std::array instances{place(0, {54, 128, 204, 255}, 0, 0), swimmer};
+    const auto reference = renderer.render(top_down, std::span(instances).first(1));
+    std::array<native_scene::BoneMatrix, 1> pose{place(0, red, -.35f, 0).model};
+    const auto left = renderer.render(top_down, instances, {}, pose);
+    require(pixel(left, 42, 48)[1] < pixel(reference, 42, 48)[1] &&
+            pixel(left, 62, 48) == pixel(reference, 62, 48), "fish mask missed its animated water placement");
+    pose[0][3] = .28f;
+    const auto right = renderer.render(top_down, instances, {}, pose);
+    require(pixel(right, 42, 48) == pixel(reference, 42, 48) &&
+            pixel(right, 78, 48)[1] < pixel(reference, 78, 48)[1] && pixel(right, 84, 48) == black,
+            "fish mask did not move with its bone or affected pixels beyond the water surface");
+    pose[0][7] = .4f;
+    require(renderer.render(top_down, instances, {}, pose).rgba == reference.rgba,
+            "fish in front of the water contributed to the submerged mask");
+    require(renderer.render(top_down, std::span(instances).first(1)).rgba == reference.rgba,
+            "a fish mask persisted after the actor left the frame");
+}
+
 void test_directional_shadows() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0,
@@ -1057,6 +1095,7 @@ int main() {
         test_resident_skinning();
         test_grass_material();
         test_water_material();
+        test_swimming_fish_water_mask();
         test_directional_shadows();
 #ifdef _WIN32
         test_streamed_rigid_geometry();

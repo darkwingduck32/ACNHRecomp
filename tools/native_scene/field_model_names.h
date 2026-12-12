@@ -25,8 +25,17 @@ inline constexpr bool wild_insect_model(std::string_view name) {
            name != "InsectSakurapetal" && !name.starts_with("InsectSnowCrystal") && name != "InsectYutaroWisp";
 }
 
+inline constexpr bool swimming_fish_model(std::string_view name) {
+    constexpr std::string_view prefix = "FishShadow";
+    if (!name.starts_with(prefix)) return false;
+    const auto size = name.substr(prefix.size());
+    return size == "J" || size == "K" || size == "L" || size == "LL" || size == "LLL" ||
+           size == "M" || size == "S" || size == "SS" || size == "U" || size == "LSea" ||
+           size == "LLSea" || size == "LLLSea" || size == "MSea" || size == "SSea" || size == "SSSea";
+}
+
 inline constexpr bool field_model_visibility(std::string_view name) {
-    return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name);
+    return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name) || swimming_fish_model(name);
 }
 
 inline constexpr bool countdown_locale(std::string_view name) {

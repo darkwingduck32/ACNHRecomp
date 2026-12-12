@@ -12,7 +12,10 @@ struct BoneMatrix {
     vec4 rows[3];
 };
 
-layout(set = 1, binding = 0, std430) readonly buffer BonePalette {
+#ifndef NATIVE_SCENE_PALETTE_SET
+#define NATIVE_SCENE_PALETTE_SET 1
+#endif
+layout(set = NATIVE_SCENE_PALETTE_SET, binding = 0, std430) readonly buffer BonePalette {
     BoneMatrix matrices[];
 } palette;
 

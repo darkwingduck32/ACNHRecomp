@@ -20,7 +20,9 @@ using native_scene::reaction_particles::BillboardPattern;
 using native_scene::reaction_particles::Effect;
 using native_scene::reaction_particles::Emitter;
 using native_scene::reaction_particles::effects;
+using native_scene::reaction_particles::max_uv_sway_degrees;
 using native_scene::reaction_particles::no_binding;
+using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
 using native_scene::reaction_particles::sprite_model;
 inline constexpr size_t max_particles = 128, emitter_limit = 64;
@@ -34,6 +36,7 @@ struct ParticlePlacement {
     bool billboard;
     Vector billboard_direction{};
     Vector billboard_stretch{};
+    float origin_y{}, uv_roll{};
 };
 
 inline std::mutex capture_lock;
@@ -52,7 +55,7 @@ inline bool read_attributes(Address emitter, size_t slot, std::span<Attribute> v
 }
 
 struct BillboardCurve {
-    std::array<Attribute, 4> keys;
+    std::array<Attribute, 5> keys;
     uint32_t count;
 
     Attribute evaluate(float progress) const {
@@ -113,6 +116,7 @@ struct BillboardPlayback {
     uint32_t size;
     float ticks_per_tile;
     BillboardCurve scale_curve, alpha_curve, color_curve;
+    BillboardCurve uv_sway;
     float brightness;
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
@@ -147,7 +151,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<uint32_t>(resource + 0x70) != profile.scale_keys ||
         (profile.color_keys && nx::ld<float>(resource + 0x80) != 0.f) ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
-        nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != 0.f ||
+        nx::ld<float>(resource + 0xd0) != 0.f || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
         nx::ld<float>(resource + 0xd8) != 0.f || nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     if (profile.birth_roll) {
@@ -185,6 +189,11 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (!read_billboard_curve(resource + 0x600, result.scale_curve, profile.scale_keys) ||
         !read_billboard_curve(resource + 0x440, result.alpha_curve, profile.alpha_keys) ||
         !read_billboard_color(resource + 0x3c0, result.color_curve, profile.color_keys)) return std::nullopt;
+    if (profile.uv_sway_keys &&
+        (nx::ld<uint32_t>(resource + 0x74) != profile.uv_sway_keys ||
+         !read_billboard_curve(resource + 0x680, result.uv_sway, profile.uv_sway_keys) ||
+         !std::ranges::all_of(std::span(result.uv_sway.keys).first(result.uv_sway.count),
+                              [](const Attribute& key) { return key[1] <= max_uv_sway_degrees; }))) return std::nullopt;
     // The subtractive program shares the regular soft-depth pass when the game evaluates its threshold to zero.
     const float alpha_limit = profile.alpha == BillboardAlpha::subtract ? 0.f : 1.f;
     if (!std::ranges::all_of(std::span(result.alpha_curve.keys).first(result.alpha_curve.count),
@@ -336,6 +345,11 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
         if (playback) {
+            item.origin_y = binding.authored_billboard->origin_y;
+            if (playback->uv_sway.count) {
+                const auto sway = playback->uv_sway.evaluate(progress);
+                item.uv_roll = std::sin(sway[0] * radians_per_degree) * sway[1] * radians_per_degree;
+            }
             const auto color = playback->color_curve.evaluate(progress);
             for (size_t channel = 0; channel < billboard_frame.rgb.size(); ++channel)
                 item.rgba[channel] = (color[channel] * billboard_frame.rgb[channel]) * playback->brightness;
@@ -395,13 +409,14 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
 }
 
 inline const Emitter* emitter_binding(const Effect& effect, Address emitter, size_t index) {
-    // The active list drops emitters as they finish. The remaining billboard keeps its material program.
+    // The active list drops emitters as they finish. Each billboard keeps its program and source texture.
     const auto resource = nx::ld<Address>(emitter + 0xa0);
     if (!resource) return nullptr;
     const auto program = nx::ld<uint32_t>(resource + 0x954);
+    const auto texture = nx::ld<uint64_t>(resource + 0xa40);
     const auto bindings = std::span(effect.emitters).first(effect.emitter_count);
     const auto billboard = std::ranges::find_if(bindings, [&](const auto& binding) {
-        return binding.authored_billboard && binding.authored_billboard->program == program;
+        return binding.authored_billboard && binding.authored_billboard->program == program && binding.primary == texture;
     });
     if (billboard != bindings.end()) return &*billboard;
     if (index < bindings.size() && bindings[index].primary && !bindings[index].authored_billboard)
@@ -496,10 +511,15 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             const auto& billboard_right = perpendicular != Vector{} ? perpendicular : right;
             const float cosine = particle.roll ? std::cos(particle.roll) : 1.f;
             const float sine = particle.roll ? std::sin(particle.roll) : 0.f;
+            const float uv_cosine = particle.uv_roll ? std::cos(particle.uv_roll) : 1.f;
+            const float uv_sine = particle.uv_roll ? std::sin(particle.uv_roll) : 0.f;
             for (size_t row = 0; row < 3; ++row) {
-                instance.model[4 * row] = (billboard_right[row] * cosine + billboard_up[row] * sine) * particle.billboard_scale[0];
-                instance.model[4 * row + 1] = (billboard_up[row] * cosine - billboard_right[row] * sine) * particle.billboard_scale[1];
+                const float x = (billboard_right[row] * cosine + billboard_up[row] * sine) * particle.billboard_scale[0];
+                const float y = (billboard_up[row] * cosine - billboard_right[row] * sine) * particle.billboard_scale[1];
+                instance.model[4 * row] = x * uv_cosine + y * uv_sine;
+                instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
+                instance.model[4 * row + 3] += y * particle.origin_y;
             }
             if (particle.billboard_stretch != Vector{}) {
                 const auto axis = unit_axis(particle.billboard_stretch);

@@ -790,6 +790,25 @@ bool particle_sprite_edges(const Texture& texture) {
     return true;
 }
 
+bool particle_sway_fits(const Texture& texture) {
+    const float angle = reaction_particles::max_uv_sway_degrees * reaction_particles::radians_per_degree;
+    const float cosine = std::cos(angle), sine = std::sin(angle);
+    const auto maximum = [&](float x, float y) {
+        return y * cosine <= x * sine ? std::hypot(x, y) : x * cosine + y * sine;
+    };
+    const float step_x = 2.f / texture.width, step_y = 2.f / texture.height;
+    for (uint32_t y = 0; y < texture.height; ++y) {
+        for (uint32_t x = 0; x < texture.width; ++x) {
+            if (!texture.rgba[4 * (y * texture.width + x) + 3]) continue;
+            // A texel's bilinear footprint extends one texel beyond its center in each axis.
+            const float u = std::abs((float(x) + .5f) * step_x - 1.f) + step_x;
+            const float v = std::abs((float(y) + .5f) * step_y - 1.f) + step_y;
+            if (maximum(u, v) >= 1.f || maximum(v, u) >= 1.f) return false;
+        }
+    }
+    return true;
+}
+
 Mesh particle_quad(std::array<float, 2> origin = {}) {
     const auto [x, y] = origin;
     Mesh mesh;
@@ -2487,6 +2506,8 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
         if (profile.sampling != 0x0202 && (columns != 1 || rows != 1 || !particle_sprite_edges(image)))
             throw std::invalid_argument("unsupported patterned billboard addressing at a visible edge");
+        if (profile.uv_sway_keys && (columns != 1 || rows != 1 || !particle_sway_fits(image)))
+            throw std::invalid_argument("billboard UV sway would clip visible texels");
         auto mesh = particle_quad();
         mesh.soft_depth = file.billboard_soft_depth(emitter);
         for (auto& uv : mesh.texcoords) {

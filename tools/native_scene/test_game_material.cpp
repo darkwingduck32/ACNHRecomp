@@ -555,6 +555,16 @@ void check_house_window(const std::filesystem::path& romfs) {
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
+    for (uint32_t note = 0; note < 4; ++note) {
+        const auto scene = reactions.decode("Mnp_Cheerful", note, 0);
+        const auto& mesh = scene.meshes.at(0);
+        const auto& image = scene.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mesh.soft_depth->fade_range != 4.f || mesh.soft_depth->alpha_reference != 0.f ||
+            !image.srgb || !image.clamp || image.width != 128 || image.height != 128 ||
+            mesh.texcoords.front() != std::array{0.f, 0.f} || mesh.texcoords[2] != std::array{1.f, 1.f})
+            throw std::runtime_error("Glee lost its authored musical note texture or depth fade");
+    }
     for (uint32_t cell = 0; cell < 6; ++cell) {
         const auto sparkle = reactions.decode("Mnp_SmugFace", cell, 0);
         const auto& mesh = sparkle.meshes.at(0);

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <string_view>
 
@@ -9,6 +10,8 @@ namespace native_scene::reaction_particles {
 
 inline constexpr uint64_t no_binding = UINT64_MAX;
 inline constexpr std::string_view sprite_model = "Mnp_Billboard";
+inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
+inline constexpr float max_uv_sway_degrees = 10.f;
 
 inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
@@ -28,6 +31,8 @@ struct AuthoredBillboard {
     uint32_t sampling{0x0202};
     bool opacity_mask{};
     bool damped_motion{};
+    float origin_y{};
+    uint32_t uv_sway_keys{};
 };
 
 struct Emitter {
@@ -45,6 +50,14 @@ struct Effect {
 
 inline constexpr Emitter shock_line{.material = 0, .primitive = no_binding, .primary = 0xb408baaf,
                                     .secondary = 0x06ec2a36, .tertiary = 0xdf70f86d};
+
+inline constexpr Emitter cheerful_note(uint32_t material, uint32_t program, uint64_t texture) {
+    return {.material = material, .primitive = no_binding, .primary = texture, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+                .scale_keys = 5, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .birth_roll = true,
+                .color_keys = 2, .damped_motion = true, .origin_y = 1.f, .uv_sway_keys = 2}};
+}
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
 // Multiple emitters can share the same uploaded material.
@@ -111,6 +124,10 @@ inline constexpr std::array effects{
              .program = 0x288, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
              .scale_keys = 4, .alpha_keys = 4, .pattern = BillboardPattern::fixed,
              .sampling = 0x0101, .opacity_mask = true, .damped_motion = true}},
+    }}},
+    Effect{"Mnp_Cheerful", 0x3b5, 4, 4, {{
+        cheerful_note(0, 0x181, 0xa3aa1c60), cheerful_note(1, 0x180, 0x0102a7c5),
+        cheerful_note(2, 0x180, 0x465190fb), cheerful_note(3, 0x180, 0xe8f90596),
     }}},
 };
 

@@ -646,7 +646,11 @@ inline std::optional<RoomShellPose> find_surfaces(const native_models::Evaluated
         const auto finish = native_furniture_source::active_room_finish(material, header, finish_name);
         if (!finish) continue;
         const auto mesh = native_furniture_source::room_surface_reference(name, model.bone_count, index, *finish);
-        if (mesh) pose.surfaces.push_back({*mesh, wall || (name.starts_with("RoomMdlEntrance") && mat == "mDummyWall"), index});
+        const bool entrance_wall = name.starts_with("RoomMdlEntrance") && mat == "mDummyWall";
+        // This landing is the inward-facing surround and soffit. The separate room floor stays visible.
+        const bool standard_entrance = name == "RoomMdlEntranceNml2m" || name == "RoomMdlEntranceNml4m";
+        const bool entrance_surround = standard_entrance && mat == "mDummyLanding";
+        if (mesh) pose.surfaces.push_back({*mesh, wall || entrance_wall || entrance_surround, index});
     }
     if (localized && pose.surfaces.empty()) return {};
     return pose;

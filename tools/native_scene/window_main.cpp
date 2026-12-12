@@ -704,7 +704,7 @@ int wmain(int argc, wchar_t** argv) {
         if (terrain_manifest) terrain.emplace(*furniture_paths, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
-            island_layout.emplace(*channel_name, *furniture_paths, live_minimap, live_shoreline);
+            island_layout.emplace(*channel_name, (*furniture_paths)[0], live_minimap, live_shoreline);
         if (furniture_paths) {
             const auto& [romfs, cache, python, untiler] = *furniture_paths;
             furniture.emplace(*channel_name, romfs, cache, python, untiler);

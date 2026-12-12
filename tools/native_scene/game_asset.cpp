@@ -137,11 +137,12 @@ std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t
     return bytes;
 }
 
-std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::string_view archive) {
+std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::string_view archive,
+                                  const char* folder = "Model") {
     if (!archive_name(archive)) throw std::invalid_argument("invalid game archive name");
-    const auto directory = std::filesystem::canonical(romfs / "Model");
+    const auto directory = std::filesystem::canonical(romfs / folder);
     const auto path = std::filesystem::canonical(directory / (std::string(archive) + ".Nin_NX_NVN.zs"));
-    if (path.parent_path() != directory) throw std::invalid_argument("game archive is outside Model");
+    if (path.parent_path() != directory) throw std::invalid_argument("game archive is outside its resource directory");
     const auto compressed = read_asset_file(path, max_archive_bytes);
     const auto expected = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
     if (expected == ZSTD_CONTENTSIZE_ERROR || expected == ZSTD_CONTENTSIZE_UNKNOWN ||
@@ -1253,7 +1254,12 @@ GameRoadResources::GameRoadResources(const std::filesystem::path& romfs) {
     }
 }
 
-GameRoadModel GameRoadResources::model(uint32_t key) const {
+std::string_view GameRoadResources::name(uint16_t selector) const {
+    const auto found = names_.find(selector);
+    return found == names_.end() ? std::string_view{} : std::string_view(found->second);
+}
+
+std::optional<GameRoadModel> GameRoadResources::find_model(uint32_t key) const {
     constexpr std::array<std::string_view, 8> families{
         "Brick", "DarkSoil", "FanPattern", "Sand", "Soil", "Stone", "Tile", "Wood"};
     const auto match = names_.find(static_cast<uint16_t>(key >> 16));
@@ -1261,9 +1267,14 @@ GameRoadModel GameRoadResources::model(uint32_t key) const {
         const auto suffix = std::string_view(match->second).substr(4);
         for (const auto family : families) {
             if (suffix.starts_with(family))
-                return {match->second + '_' + std::to_string(key & 0xffff), family};
+                return GameRoadModel{match->second + '_' + std::to_string(key & 0xffff), family};
         }
     }
+    return std::nullopt;
+}
+
+GameRoadModel GameRoadResources::model(uint32_t key) const {
+    if (auto found = find_model(key)) return std::move(*found);
     throw std::invalid_argument("no authored road family for the live selector");
 }
 
@@ -1377,6 +1388,157 @@ bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerpri
     return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
 }
 
+namespace {
+
+std::string_view layout_string(Bytes data) {
+    const auto zero = std::ranges::find(data, uint8_t{});
+    if (zero == data.end()) throw std::invalid_argument("unterminated game layout name");
+    return {reinterpret_cast<const char*>(data.data()), static_cast<size_t>(zero - data.begin())};
+}
+
+Bytes layout_member(Bytes data, std::string_view name) {
+    Bytes result;
+    for (const auto& member : archive_members(data)) {
+        if (member.name != name) continue;
+        if (!result.empty() || member.data.empty()) throw std::invalid_argument("invalid game layout member");
+        result = member.data;
+    }
+    if (result.empty()) throw std::invalid_argument("missing game layout member " + std::string(name));
+    return result;
+}
+
+constexpr std::array<float, 8> full_picture_uv{0, 0, 1, 0, 0, 1, 1, 1};
+
+}  // namespace
+
+struct GameLayout::Archive {
+    Archive(const std::filesystem::path& romfs, std::string_view name)
+        : bytes(load_archive(romfs, name, "Layout")), sarc(layout_member(bytes, std::string(name) + ".arc")),
+          file(layout_member(sarc, "blyt/" + std::string(name) + ".bflyt")) {
+        if (!file.is(0, "FLYT") || file.u16(4) != 0xfeff || file.u16(6) != 20 || file.u32(12) != file.size())
+            throw std::invalid_argument("unsupported authored layout header");
+        uint64_t offset = 20;
+        for (uint32_t i = 0; i < file.u16(16); ++i) {
+            const auto size = file.u32(offset + 4);
+            if (size < 8) throw std::invalid_argument("invalid authored layout block size");
+            blocks.emplace_back(file.bytes(offset, size));
+            offset += size;
+        }
+        if (offset != file.size()) throw std::invalid_argument("invalid authored layout block count");
+    }
+
+    BinaryView block(std::string_view tag, std::string_view pane = {}) const {
+        std::optional<BinaryView> match;
+        constexpr std::string_view pane_tags[]{"pan1", "pic1", "txt1", "prt1", "bnd1", "wnd1"};
+        for (const auto& current : blocks) {
+            if (!tag.empty() && !current.is(0, tag)) continue;
+            if (!pane.empty()) {
+                if (!std::ranges::any_of(pane_tags, [&](auto kind) { return current.is(0, kind); })) continue;
+                if (layout_string(current.bytes(12, 24)) != pane) continue;
+            }
+            if (match) throw std::invalid_argument("duplicate authored layout block");
+            match = current;
+        }
+        if (!match) throw std::invalid_argument("missing authored layout block " + std::string(pane.empty() ? tag : pane));
+        return *match;
+    }
+
+    const std::vector<uint8_t> bytes;
+    Bytes sarc;
+    BinaryView file;
+    std::vector<BinaryView> blocks;
+};
+
+GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)
+    : archive_(std::make_shared<const Archive>(romfs, name)) {}
+
+GameLayoutPane GameLayout::pane(std::string_view name) const {
+    const auto pane = archive_->block("", name);
+    GameLayoutPane result{{pane.f32(44), pane.f32(48)}, {pane.f32(76), pane.f32(80)}, pane.u8(9)};
+    const auto finite = [](float value) { return std::isfinite(value); };
+    if (!std::ranges::all_of(result.position, finite) || !std::ranges::all_of(result.extent, finite))
+        throw std::invalid_argument("nonfinite authored layout pane");
+    return result;
+}
+
+Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
+    const auto picture = archive_->block(kind == GameLayoutArt::picture ? "pic1" : "wnd1", pane);
+    uint16_t material_index{};
+    if (kind == GameLayoutArt::picture) {
+        if (picture.size() != 136 || picture.u8(102) != 1 ||
+            picture.u32(84) != picture.u32(88) || picture.u32(92) != picture.u32(96))
+            throw std::invalid_argument("unsupported minimap picture geometry");
+        for (size_t i = 0; i < full_picture_uv.size(); ++i)
+            if (picture.f32(104 + 4 * i) != full_picture_uv[i])
+                throw std::invalid_argument("unsupported minimap picture UV");
+        material_index = picture.u16(100);
+    } else {
+        const bool bridge = kind == GameLayoutArt::bridge_cap;
+        const auto entry = bridge ? 136u : 168u;
+        if (picture.size() != (bridge ? 140u : 172u) || picture.u8(100) != 1 ||
+            picture.u8(101) != (bridge ? 11 : 3) || picture.u32(104) != 112 ||
+            picture.u32(108) != entry - 4 || picture.u32(entry - 4) != entry ||
+            (bridge && picture.u8(entry + 2) != 0))
+            throw std::invalid_argument("unsupported minimap window frame");
+        material_index = picture.u16(entry);
+    }
+    const auto materials = archive_->block("mat1");
+    const auto count = materials.u16(8);
+    if (material_index >= count) throw std::invalid_argument("invalid minimap material slot");
+    const auto offset = materials.u32(12 + 4 * material_index);
+    const auto limit = material_index + 1 < count ? materials.u32(16 + 4 * material_index) : materials.size();
+    if (offset < 12u + 4u * count || limit < offset + 46ull)
+        throw std::invalid_argument("invalid minimap material extent");
+    const BinaryView material(materials.bytes(offset, limit - offset));
+    const auto textures = archive_->block("txl1");
+    const auto texture_index = material.u16(44), texture_count = textures.u16(8);
+    if (texture_index >= texture_count) throw std::invalid_argument("invalid minimap texture slot");
+    const uint64_t start = 12ull + textures.u32(12 + 4 * texture_index);
+    if (start < 12u + 4u * texture_count || start >= textures.size())
+        throw std::invalid_argument("invalid minimap texture name");
+    const auto name = layout_string(textures.bytes(start, textures.size() - start));
+    if (kind == GameLayoutArt::frame && (name != "MiniMapBase^t" || !material.is(0, "W_Base_00LT")))
+        throw std::invalid_argument("unexpected minimap frame material");
+
+    std::vector<TextureRecord> records;
+    scan_textures(layout_member(archive_->sarc, "timg/__Combined.bntx"), records);
+    const auto entry = std::ranges::find(records, name, &TextureRecord::name);
+    if (entry == records.end()) throw std::invalid_argument("missing authored minimap texture");
+    const auto& [asset, info, label] = *entry;
+    const auto format = asset.u32(info + 0x1c);
+    const bool gray_alpha = format == 0x1e01;
+    if ((format != 0x1d01 && !gray_alpha) || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
+        asset.u32(info + 0x58) != (gray_alpha ? 0x03020202u : 0x02010101u) ||
+        asset.u32(info + 0x24) > 512 || asset.u32(info + 0x28) > 512 ||
+        material.u8(39) != 0 || material.u8(43) != 255)
+        throw std::invalid_argument("unsupported authored minimap color channels " + std::string(label));
+    auto image = decode_color(*entry, false);
+    if ((kind == GameLayoutArt::picture && (picture.f32(76) != image.width || picture.f32(80) != image.height)) ||
+        (kind == GameLayoutArt::bridge_cap && (picture.u16(92) != image.width || picture.u16(94) != image.width ||
+                                             picture.u16(96) != image.height || picture.u16(98) != image.height)))
+        throw std::invalid_argument("unexpected authored minimap artwork dimensions");
+
+    for (uint32_t y = 0; y < image.height; ++y) {
+        std::array<uint8_t, 4> gradient{255, 255, 255, 255};
+        if (kind == GameLayoutArt::picture) {
+            for (size_t c = 0; c < gradient.size(); ++c)
+                gradient[c] = static_cast<uint8_t>(std::nearbyint(std::lerp(
+                    double(picture.u8(84 + c)), double(picture.u8(92 + c)), (y + 0.5) / image.height)));
+        }
+        for (uint32_t x = 0; x < image.width; ++x) {
+            auto* pixel = image.rgba.data() + (y * image.width + x) * 4;
+            const auto gray = pixel[0], alpha = pixel[gray_alpha ? 1 : 0];
+            for (size_t c = 0; c < 3; ++c) {
+                const auto low = material.u8(36 + c), high = material.u8(40 + c);
+                const auto value = gray_alpha ? std::lround(std::lerp(double(low), double(high), gray / 255.0)) : high;
+                pixel[c] = static_cast<uint8_t>(value * gradient[c] / 255);
+            }
+            pixel[3] = static_cast<uint8_t>(unsigned(alpha) * gradient[3] / 255);
+        }
+    }
+    return image;
+}
+
 GameShoreline::GameShoreline(const std::filesystem::path& romfs) : field_(romfs, "FldUnit") {
     const auto data = read_asset_file(romfs / "Bcsv/FieldOutsideParts.bcsv", 64ull << 20);
     const BcsvTable table(data);
@@ -1396,17 +1558,31 @@ GameShoreline::GameShoreline(const std::filesystem::path& romfs) : field_(romfs,
 }
 
 Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop) const {
+    return compose(acres, stop, nullptr);
+}
+
+MinimapCoast GameShoreline::minimap(const ShorelineAcres& acres, std::stop_token stop) const {
+    MinimapCoast map;
+    map.scene = compose(acres, stop, &map);
+    return map;
+}
+
+Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, MinimapCoast* map) const {
     struct Material {
         std::string_view name, texture;
         std::array<float, 4> color{1, 1, 1, 1};
         WaterSurface water{WaterSurface::none};
+        std::array<uint8_t, 4> map_shade{};
     };
     constexpr std::array<float, 4> ocean{0.12f, 0.42f, 0.62f, 1};
     constexpr Material materials[]{
-        {"mSand", "mSand_Alb"}, {"mBeach", "mSand_Alb"}, {"mSandStone", "mSandStone_Alb"},
-        {"mGrass", "", {0.43f, 0.64f, 0.25f, 1}},
-        {"mFldoutReef", "mFldoutReef_Alb"}, {"mFldoutSeaReef", "mFldoutSeaReef_Alb"},
-        {"mFldOutBridge", "mFldOutBridge_Alb"},
+        {"mSand", "mSand_Alb", {1, 1, 1, 1}, {}, {236, 218, 157, 2}},
+        {"mBeach", "mSand_Alb", {1, 1, 1, 1}, {}, {230, 218, 163, 3}},
+        {"mSandStone", "mSandStone_Alb", {1, 1, 1, 1}, {}, {158, 151, 138, 4}},
+        {"mGrass", "", {0.43f, 0.64f, 0.25f, 1}, {}, {68, 116, 78, 1}},
+        {"mFldoutReef", "mFldoutReef_Alb", {1, 1, 1, 1}, {}, {104, 115, 124, 5}},
+        {"mFldoutSeaReef", "mFldoutSeaReef_Alb"},
+        {"mFldOutBridge", "mFldOutBridge_Alb", {1, 1, 1, 1}, {}, {167, 137, 101, 6}},
         {"mSeaWave", "", ocean, WaterSurface::ocean}, {"mSeaWaveXlu", "", ocean, WaterSurface::ocean},
     };
     struct Surface {
@@ -1427,6 +1603,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop) 
         if (name == parts_.end())
             throw std::invalid_argument("unknown shoreline acre selector " + std::to_string(acres[i]));
         const auto existing = std::ranges::find(parts, name->second, &Part::archive);
+        if (map) map->sea[i] = name->second.starts_with("FldOutSea");
         assignments[i] = static_cast<size_t>(existing - parts.begin());
         if (existing == parts.end()) parts.push_back({name->second});
     }
@@ -1444,8 +1621,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop) 
                 const ModelFile file(model_member(asset.archive_->members));
                 for (const auto& section : file.single_mesh_surfaces(file.model_record(part.archive))) {
                     const auto material = std::ranges::find(materials, section.material_name, &Material::name);
-                    if (material == std::end(materials)) continue;
-                    const bool textured = !material->texture.empty();
+                    if (material == std::end(materials) || (map && !material->map_shade[3])) continue;
+                    const bool textured = !map && !material->texture.empty();
                     if (textured) {
                         const auto refs = file.surface_textures(section);
                         if (std::ranges::find(refs, material->texture) == refs.end())
@@ -1474,7 +1651,9 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop) 
         part.first_mesh = static_cast<uint32_t>(scene.meshes.size());
         for (auto& surface : part.surfaces) {
             const auto texture = surface.material->texture;
-            if (!texture.empty()) {
+            if (map) {
+                map->materials.push_back(surface.material->map_shade);
+            } else if (!texture.empty()) {
                 const auto [slot, inserted] = textures.try_emplace(texture, static_cast<uint32_t>(scene.textures.size()));
                 if (inserted) {
                     auto color = field_.texture(texture);

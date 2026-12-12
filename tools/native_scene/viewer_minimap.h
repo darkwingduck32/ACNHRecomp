@@ -1,13 +1,12 @@
 #pragma once
 
-#include "asset_decoder_process.h"
-#include "game_asset.h"
+#include "game_minimap.h"
 #include "island_layout_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
+#include "windows_catalog.h"
 
 #include <condition_variable>
-#include <fstream>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -19,17 +18,17 @@ namespace native_scene {
 
 class LiveIslandLayout {
 public:
-    LiveIslandLayout(std::wstring_view channel, const std::array<std::filesystem::path, 4>& paths,
+    LiveIslandLayout(std::wstring_view channel, const std::filesystem::path& romfs,
                      bool minimap, bool shoreline)
-        : mailbox_(channel, false), romfs_(paths[0]), cache_(paths[1]), python_(paths[2]), untiler_(paths[3]),
+        : mailbox_(channel, false), romfs_(romfs),
           minimap_(minimap), shoreline_(shoreline),
           map_worker_(minimap ? std::jthread([this](std::stop_token stop) { decode_maps(stop); }) : std::jthread{}),
           shore_worker_(shoreline ? std::jthread([this](std::stop_token stop) { decode_shores(stop); }) : std::jthread{}) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         if (auto update = mailbox_.updated(requested_)) {
-            requested_ = update->revision;
             std::lock_guard lock(mutex_);
+            requested_ = update->revision;
             if (shoreline_) {
                 requested_acres_ = update->layout.acres;
                 if (shore_acres_ == requested_acres_) {
@@ -44,7 +43,10 @@ public:
                 else
                     pending_shore_ = requested_acres_;
             }
-            if (minimap_) pending_map_.emplace(std::move(*update));
+            if (minimap_) {
+                ready_map_.reset();
+                pending_map_.emplace(std::move(*update));
+            }
             changed_.notify_all();
         }
         std::optional<ShoreResult> shore;
@@ -103,8 +105,8 @@ private:
     struct MapResult {
         uint32_t revision;
         std::string key;
-        Scene scene;
-        std::optional<Scene> icons;
+        std::optional<Texture> texture;
+        std::optional<MinimapMarkers> icons;
     };
     struct ShoreResult {
         ShorelineAcres acres;
@@ -113,22 +115,27 @@ private:
     using UploadedShores = std::map<ShorelineAcres, std::vector<NativeSceneLiveInstance>>;
 
     void upload_minimap(OffscreenRenderer& renderer, const MapResult& ready) {
-        if (ready.scene.textures.size() != 1) throw std::invalid_argument("invalid cached minimap texture");
-        const auto match = uploaded_maps_.find(ready.key);
-        if (match != uploaded_maps_.end()) {
-            texture_ = match->second;
-        } else {
-            texture_ = renderer.register_texture(ready.scene.textures.front());
+        std::optional<uint32_t> cached;
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto match = uploaded_maps_.find(ready.key); match != uploaded_maps_.end()) cached = match->second;
+        }
+        if (cached) texture_ = *cached;
+        else {
+            if (!ready.texture) throw std::logic_error("missing new minimap texture");
+            texture_ = renderer.register_texture(*ready.texture);
+            std::lock_guard lock(mutex_);
             uploaded_maps_.emplace(ready.key, texture_);
         }
         texture_limit_ = std::max(texture_limit_, size_t(texture_) + 1);
         map_revision_ = ready.revision;
         std::cout << "live minimap registered revision=" << map_revision_ << " texture=" << texture_ << std::endl;
-        if (!icons_texture_ && ready.icons && ready.icons->textures.size() == 1 && !ready.icons->sprites.empty() &&
-            ready.icons->sprites.size() <= 32) {
-            icons_texture_ = renderer.register_texture(ready.icons->textures.front());
+        if (!icons_texture_ && ready.icons) {
+            const auto texture = renderer.register_texture(ready.icons->texture);
+            std::lock_guard lock(mutex_);
+            icons_texture_ = texture;
             texture_limit_ = std::max(texture_limit_, size_t(*icons_texture_) + 1);
-            for (const auto& sprite : ready.icons->sprites) icons_.push_back(sprite.uv);
+            icons_ = ready.icons->uv;
             std::cout << "live minimap icons registered count=" << icons_.size() << std::endl;
         }
     }
@@ -187,58 +194,19 @@ private:
         }
     }
 
-    MapResult fetch_map(const island_layout::Update& update, std::stop_token stop) const {
-        namespace fs = std::filesystem;
-        fs::create_directories(cache_);
-        const auto job = cache_ / (L"layout-job-" + std::to_wstring(GetCurrentProcessId()) +
-                                   L"-" + std::to_wstring(update.revision));
-        const auto source = fs::path(job).replace_extension(L".bin");
-        const auto result = fs::path(job).replace_extension(L".txt");
-        struct Cleanup {
-            fs::path source, result;
-            ~Cleanup() {
-                std::error_code error;
-                fs::remove(source, error);
-                fs::remove(result, error);
-            }
-        } cleanup{source, result};
-        {
-            std::ofstream out(source, std::ios::binary | std::ios::trunc);
-            const auto& layout = update.layout;
-            out.write(reinterpret_cast<const char*>(layout.tiles.data()), sizeof(layout.tiles));
-            out.write(reinterpret_cast<const char*>(layout.acres.data()), sizeof(layout.acres));
-            out.write(reinterpret_cast<const char*>(layout.infrastructure.data()), sizeof(layout.infrastructure));
-            if (!out)
-                throw std::runtime_error("could not pass live island data to the decoder");
-        }
-        std::wstring command = L"\"" + python_.wstring() + L"\" -m tools.native_scene.stream_minimap";
-        const auto path = [&](std::wstring_view flag, const fs::path& value) {
-            command += L" " + std::wstring(flag) + L" \"" + value.wstring() + L"\"";
+    static std::string map_key(island_layout::Layout& layout) {
+        catalog_digest::Sha256 digest;
+        const auto append = [&](auto& values) {
+            digest.update({reinterpret_cast<UCHAR*>(values.data()), sizeof(values)});
         };
-        path(L"--romfs", romfs_);
-        path(L"--untiler", untiler_);
-        path(L"--cache", cache_);
-        path(L"--input", source);
-        path(L"--result", result);
-        run_asset_decoder(python_, std::move(command), stop);
-        std::ifstream response(result);
-        std::string key;
-        if (!(response >> key) || !frame_stream::valid_digest(key))
-            throw std::runtime_error("island asset decoder did not return a cache key");
-        auto snapshot = load_snapshot(cache_ / ("map-" + key + ".nxs"));
-        std::optional<Scene> icons;
-        std::string icon_key;
-        if (response >> icon_key && frame_stream::valid_digest(icon_key)) {
-            try {
-                icons.emplace(load_snapshot(cache_ / ("map-icons-" + icon_key + ".nxs")));
-            } catch (const std::exception& error) {
-                std::cerr << "live minimap marker cache unavailable " << error.what() << std::endl;
-            }
-        }
-        return {update.revision, std::move(key), std::move(snapshot), std::move(icons)};
+        append(layout.tiles);
+        append(layout.acres);
+        append(layout.infrastructure);
+        return catalog_digest::digest_hex(digest.finish());
     }
 
     void decode_maps(std::stop_token stop) {
+        std::optional<GameMinimap> resources;
         while (!stop.stop_requested()) {
             std::optional<island_layout::Update> next;
             {
@@ -247,9 +215,41 @@ private:
                 next = std::exchange(pending_map_, std::nullopt);
             }
             try {
-                auto asset = fetch_map(*next, stop);
+                auto& layout = next->layout;
+                MapResult asset{next->revision, map_key(layout)};
+                bool has_map, has_icons;
+                {
+                    std::lock_guard lock(mutex_);
+                    has_map = uploaded_maps_.contains(asset.key);
+                    has_icons = icons_texture_.has_value();
+                }
+                if (!resources) resources.emplace(romfs_);
+                if (!has_map) {
+                    asset.texture = resources->compose(layout.tiles, layout.acres, layout.infrastructure, stop);
+                    if (stop.stop_requested()) return;
+                    std::ostringstream trace;
+                    trace << "live minimap decoded " << asset.key << " in C++\n";
+                    if (std::ranges::any_of(layout.infrastructure, [](const auto& item) {
+                            return item.structure != minimap::Structure::empty;
+                        })) {
+                        trace << "live minimap infrastructure composed";
+                        for (const auto& item : layout.infrastructure)
+                            if (item.structure != minimap::Structure::empty)
+                                trace << ' ' << static_cast<uint32_t>(item.structure);
+                        trace << " in C++\n";
+                    }
+                    std::cout << trace.str() << std::flush;
+                }
+                if (!has_icons) {
+                    try {
+                        asset.icons = resources->markers();
+                        std::cout << "live minimap icons decoded in C++\n" << std::flush;
+                    } catch (const std::exception& error) {
+                        std::cerr << "live minimap markers unavailable " << error.what() << std::endl;
+                    }
+                }
                 std::lock_guard lock(mutex_);
-                ready_map_.emplace(std::move(asset));
+                if (next->revision == requested_) ready_map_.emplace(std::move(asset));
             } catch (const std::exception& error) {
                 if (!stop.stop_requested()) std::cerr << "live minimap unavailable " << error.what() << std::endl;
             }
@@ -286,7 +286,7 @@ private:
     }
 
     island_layout::Mailbox mailbox_;
-    std::filesystem::path romfs_, cache_, python_, untiler_;
+    std::filesystem::path romfs_;
     bool minimap_, shoreline_;
     std::mutex mutex_;
     std::condition_variable_any changed_;

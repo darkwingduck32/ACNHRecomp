@@ -45,10 +45,30 @@ struct GameRoadModel {
 class GameRoadResources {
 public:
     explicit GameRoadResources(const std::filesystem::path& romfs);
+    std::string_view name(uint16_t selector) const;
+    std::optional<GameRoadModel> find_model(uint32_t key) const;
     GameRoadModel model(uint32_t key) const;
 
 private:
     std::unordered_map<uint16_t, std::string> names_;
+};
+
+struct GameLayoutPane {
+    std::array<float, 2> position, extent;
+    uint8_t origin;
+};
+
+enum class GameLayoutArt { picture, frame, bridge_cap };
+
+class GameLayout {
+public:
+    GameLayout(const std::filesystem::path& romfs, std::string_view name);
+    GameLayoutPane pane(std::string_view name) const;
+    Texture art(std::string_view pane, GameLayoutArt kind = GameLayoutArt::picture) const;
+
+private:
+    struct Archive;
+    std::shared_ptr<const Archive> archive_;
 };
 
 struct ResidentExpression {
@@ -119,12 +139,20 @@ private:
 
 using ShorelineAcres = std::array<uint16_t, 9 * 8>;
 
+struct MinimapCoast {
+    Scene scene;
+    std::vector<std::array<uint8_t, 4>> materials;  // RGB and coplanar priority, indexed by mesh
+    std::array<bool, std::tuple_size_v<ShorelineAcres>> sea{};
+};
+
 class GameShoreline {
 public:
     explicit GameShoreline(const std::filesystem::path& romfs);
     Scene compose(const ShorelineAcres& acres, std::stop_token stop = {}) const;
+    MinimapCoast minimap(const ShorelineAcres& acres, std::stop_token stop = {}) const;
 
 private:
+    Scene compose(const ShorelineAcres& acres, std::stop_token stop, MinimapCoast* map) const;
     GameAssetArchive field_;
     std::unordered_map<uint16_t, std::string> parts_;
 };

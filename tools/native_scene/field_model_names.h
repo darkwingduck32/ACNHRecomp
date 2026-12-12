@@ -55,6 +55,14 @@ inline constexpr bool field_model_visibility(std::string_view name) {
            diving_creature_model(name);
 }
 
+inline constexpr bool construction_model(std::string_view name) {
+    return name.starts_with("Strc") || name.starts_with("Bridge") || name.starts_with("Slope");
+}
+
+inline constexpr bool field_section_mask_model(std::string_view name) {
+    return field_model_visibility(name) || construction_model(name);
+}
+
 inline constexpr bool countdown_locale(std::string_view name) {
     if (!name.starts_with(countdown_board) || name.size() != countdown_board.size() + 5) return false;
     const auto suffix = name.substr(countdown_board.size());

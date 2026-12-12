@@ -225,7 +225,7 @@ struct Asset {
                                      television_program::model(name(model)) && bone_count && bone_count <= 256 &&
                                      item_id && item_id <= television_program::max_frames &&
                                      !fabric.front() && fabric_digest) ||
-                                    (kind == Kind::field && (!item_id || field_model_visibility(name(model)))) ||
+                                    (kind == Kind::field && (!item_id || field_section_mask_model(name(model)))) ||
                                     (kind == Kind::room_environment && bone_count == 1 &&
                                      name(archive) == name(model) && room_environment::model(name(model)) &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest &&

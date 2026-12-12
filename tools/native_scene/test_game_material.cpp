@@ -816,6 +816,45 @@ void check_house_snow(const std::filesystem::path& romfs) {
     }
 }
 
+void check_construction_snow(const std::filesystem::path& romfs) {
+    struct Case {
+        std::string_view archive, model, shape;
+        uint32_t bones, ordinal;
+        bool skinned;
+    };
+    constexpr std::array cases{
+        Case{"StrcOfficeA01", "StrcOfficeA01", "Snow19__mWinterSnow", 12, 6, true},
+        Case{"StrcHotelA00", "StrcHotelA00", "Roof_Snow__mWinterSnow", 3, 6, false},
+        Case{"StrcAirPortA00", "StrcAirPortA00", "SBb1_low2__mWinterSnow", 2, 5, false},
+        Case{"BridgeLog", "BridgeLog03", "Snow_Side3__mWinterSnow", 1, 1, false},
+        Case{"BridgeBricks", "BridgeBricksDiagonal025", "Snow_Pillar1_1__mWinterSnow", 1, 2, false},
+        Case{"BridgeBricks", "BridgeBricksDiagonal025", "Snow_Road1__mWinterSnow", 1, 3, false},
+        Case{"BridgeSuspension", "BridgeSuspension03", "pCube16__mWinterSnow", 5, 1, true},
+        Case{"SlopeStoneStair", "SlopeStoneStair", "pCube10__mWinterSnow", 1, 1, false},
+    };
+    for (const auto& [archive, model, shape, bones, ordinal, skinned] : cases) {
+        const native_scene::GameAssetArchive asset(romfs, archive);
+        const auto snow = asset.field_model(model, bones, {}, {}, 1u << ordinal);
+        if (!snow || snow->scene.meshes.size() != 1 || snow->scene.textures.size() != 1 ||
+            snow->scene.textures.front().rgba.size() != 4)
+            throw std::runtime_error("Missing selected construction snow for " + std::string(model));
+        const auto authored = asset.mesh(model, shape, true);
+        const auto& mesh = snow->scene.meshes.front();
+        if (mesh.positions != authored.positions || mesh.indices != authored.indices ||
+            mesh.texcoords != authored.texcoords || mesh.alpha_cutoff || mesh.alpha_blend || !mesh.rigid_wave ||
+            (!mesh.skin.empty() != skinned) || (!snow->bindings.empty() != skinned))
+            throw std::runtime_error("Construction snow lost its geometry or pose binding for " + std::string(model));
+        const auto base = asset.field_model(model, bones, {}, {});
+        if (base && std::ranges::any_of(base->scene.meshes, [&](const auto& part) {
+                return part.positions == authored.positions && part.indices == authored.indices;
+            })) throw std::runtime_error("Construction snow was loaded without live shape selection");
+    }
+    const native_scene::GameAssetArchive bricks(romfs, "BridgeBricks");
+    const auto assembled = bricks.field_model("BridgeBricksDiagonal025", 1, {}, {}, (1u << 2) | (1u << 3));
+    if (!assembled || assembled->scene.meshes.size() != 2)
+        throw std::runtime_error("The winter bridge lost one of its two visible snow sections");
+}
+
 void check_winter_plants(const std::filesystem::path& romfs) {
     constexpr std::array families{
         std::pair{"PltTreeOakSnow", "PltTreeOak4Snow"},
@@ -1392,6 +1431,7 @@ int main(int argc, char** argv) {
             check_stucco_house_wall(argv[1]);
             check_tiled_house_roof(argv[1]);
             check_house_snow(argv[1]);
+            check_construction_snow(argv[1]);
             check_winter_plants(argv[1]);
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);

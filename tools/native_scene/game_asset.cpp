@@ -1833,6 +1833,13 @@ public:
         return color;
     }
 
+    Texture construction_snow_color(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != "mWinterSnow")
+            throw std::invalid_argument("missing authored construction snow material");
+        return winter_snow_color({shape, *material, "mWinterSnow"}, "200");
+    }
+
     bool rigid_plant_root(uint64_t model) const {
         const auto source = file_.u64(model + 24);
         file_.bytes(source, 64);
@@ -2316,7 +2323,8 @@ public:
     }
 
     std::vector<ModelSection> field_sections(uint64_t model, bool animated, bool facility,
-                                             std::optional<uint32_t> ordinal, std::string_view albedo, uint32_t mask) const {
+                                             std::optional<uint32_t> ordinal, std::string_view albedo, uint32_t mask,
+                                             bool include_snow = false) const {
         const auto count = file_.u16(model + 106);
         if (mask && (count > 32 || (count < 32 && (mask >> count))))
             throw std::invalid_argument("active field shape mask exceeds the authored sections");
@@ -2326,7 +2334,8 @@ public:
         const auto use = facility ? SectionUse::facility : SectionUse::field;
         for (uint32_t i = 0; i < count; ++i) {
             if ((ordinal && i != *ordinal) || (mask && !(mask & (1u << i)))) continue;
-            if (auto part = section(model, shapes + uint64_t{i} * 96, animated, use, albedo); part && !part->name.empty()) {
+            if (auto part = section(model, shapes + uint64_t{i} * 96, animated, use, albedo, {}, include_snow);
+                part && !part->name.empty()) {
                 part->ordinal = i;
                 result.push_back(*part);
             }
@@ -2620,7 +2629,7 @@ private:
     // filtered by both the native and the reference paths.
     std::optional<ModelSection> section(uint64_t model, uint64_t shape, bool animated,
                                         SectionUse use = SectionUse::standard, std::string_view albedo = {},
-                                        std::string_view embedded_alpha = {}) const {
+                                        std::string_view embedded_alpha = {}, bool include_snow = false) const {
         if (!file_.is(shape, "FSHP")) return std::nullopt;
         if ((!animated && (file_.u16(shape + 84) || file_.u8(shape + 90))) || !file_.u8(shape + 91))
             return ModelSection{};
@@ -2634,7 +2643,11 @@ private:
         if (material_name == "mShadow" || material_name == "mOutside" || material_name == "mDummyCeling")
             return ModelSection{};
         const bool field = use == SectionUse::field || use == SectionUse::facility;
-        if (field && (material_name == "mDummy" || material_name == "mCapVis" || material_name == "mWinterSnow"))
+        if (field && material_name == "mWinterSnow") {
+            if (!include_snow) return ModelSection{};
+            return ModelSection{.shape = shape, .name = file_.name(file_.u64(shape + 8)), .material = material_name};
+        }
+        if (field && (material_name == "mDummy" || material_name == "mCapVis"))
             return ModelSection{};
         if (use == SectionUse::facility && (material_name == "mAirportMap" || material_name == "mOfficeMap" ||
                                              material_name == "mTailorMap" || material_name == "mWallMap"))
@@ -5325,7 +5338,7 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
                                                             uint32_t shape_mask) const {
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
-        (shape_mask && !field_model_visibility(model))) return std::nullopt;
+        (shape_mask && !field_section_mask_model(model))) return std::nullopt;
     return assemble_field(model, bones, body, fabric, nullptr, shape_mask);
 }
 
@@ -5383,8 +5396,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             (shape_mask && shape_mask != 1)) return std::nullopt;
         return file.fish_water_mask(record, *skeleton);
     }
+    const bool construction = construction_model(model);
     const auto sections = file.field_sections(record, bones > 1, model.starts_with("Idr"),
-        sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask);
+        sign ? std::optional{sign->shape} : std::nullopt, sign ? sign->albedo : std::string_view{}, shape_mask,
+        construction && shape_mask);
     const auto body_archive = select_variant(body, "ReBody", false);
     const auto fabric_archive = select_variant(fabric, "ReFabric", false);
     const bool indoor = archive_->name.starts_with("Idr");
@@ -5449,11 +5464,13 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         if (sign && section.color != sign->albedo) continue;
         if (section.alpha_blend && section.opacity.empty() && !sign) continue;
         try {
-            const auto key = std::tuple{section.color, section.opacity, section.tint};
+            const bool snow = section.material == "mWinterSnow";
+            const auto key = std::tuple{snow ? section.material : section.color, section.opacity, section.tint};
             auto material = materials.find(key);
             std::optional<Texture> pixels;
             if (material == materials.end()) {
-                if (!section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
+                if (snow) pixels = file.construction_snow_color(record, section.shape);
+                else if (!section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
                 if (!pixels && !section.tint) continue;
                 if (!section.opacity.empty()) {
                     const auto opacity = resolve(section.opacity, FieldTexture::opacity);
@@ -5478,7 +5495,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // The countdown display and pinned notes sit close to their backing geometry.
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
-                ((hall_decoration_assembly(model) || bulletin_bird_model(model) || wild_insect_model(model)) &&
+                ((construction || hall_decoration_assembly(model) || bulletin_bird_model(model) || wild_insect_model(model)) &&
                  file.drum_without_wave(record, section.shape));
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);

@@ -148,6 +148,9 @@ struct Frame {
 
 inline std::mutex lock;
 inline std::array<Frame, 3> frames;
+#ifdef NX_LIVE_FURNITURE
+inline std::array<std::map<U, AssetPose>, frames.size()> construction_snow_frames;
+#endif
 
 inline bool enabled() {
     static const bool requested = [] {
@@ -567,6 +570,46 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
         pose.television = television_power(evaluated, wrapper, remakes);
     }
+    return pose;
+}
+
+inline std::optional<AssetPose> find_construction_snow(const native_models::EvaluatedModel& model, U wrapper) {
+    U shapes{}, materials{};
+    uint16_t shape_count{}, material_count{};
+    if (!read(shapes, model.resource + 40) || !shapes || !read(materials, model.resource + 56) || !materials ||
+        !read(shape_count, model.resource + 106) || !shape_count || shape_count > 32 ||
+        !read(material_count, model.resource + 108) || !material_count || material_count > 96) return {};
+
+    std::optional<uint16_t> snow;
+    for (uint16_t i = 0; i < material_count; ++i) {
+        const U material = materials + 168 * i;
+        uint32_t magic{};
+        U name{};
+        if (read(magic, material) && magic == 0x54414d46u && read(name, material + 8) &&
+            material_name(name, "mWinterSnow")) {
+            snow = i;
+            break;
+        }
+    }
+    if (!snow) return {};
+    const auto visible = native_models::read_visibility(wrapper, model.resource, shape_count);
+    if (!visible) return {};
+    uint32_t mask = 0;
+    for (uint16_t i = 0; i < shape_count; ++i) {
+        if (!visible->visible(i)) continue;
+        const U shape = shapes + 96 * i;
+        uint32_t magic{};
+        uint16_t material{};
+        if (read(magic, shape) && magic == 0x50485346u && read(material, shape + 82) && material == *snow)
+            mask |= 1u << i;
+    }
+    if (!mask) return {};
+
+    AssetPose pose{};
+    if (!read_asset_world(model, pose.transform, pose.palette, model.bone_count > 1)) return {};
+    const auto reference = native_furniture_source::model_reference(model.name(), model.bone_count, {}, true, mask);
+    if (!reference) return {};
+    pose.mesh = *reference;
     return pose;
 }
 
@@ -1067,6 +1110,9 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     // A hung door ornament has its own actor and an evaluated root that follows the hinge.
     const bool door_ornament = evaluated->name().starts_with("FtrDoorOrnament");
     const bool stream_outdoor = field_enabled() && native_furniture_source::stream_field();
+    const bool construction = stream_outdoor && native_scene::construction_model(evaluated->name()) &&
+                              !field_marker(*evaluated);
+    auto construction_snow = construction ? find_construction_snow(*evaluated, wrapper) : std::nullopt;
     const U furniture_heap = stream_outdoor && ordinary_furniture && !field && scene_owner &&
         (door_ornament || furniture_actor(component, base)) ? scene_owner(wrapper, component, assembly, base) : 0;
     // The permanent buildings and placed furniture share the island's scene heap.
@@ -1083,7 +1129,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         }
     }
     if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
-        !island_heap && streamed_shell.empty())
+        !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
         return;
@@ -1104,6 +1150,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
 #ifdef NX_LIVE_FURNITURE
         frame.furniture.clear();
         frame.field_assets.clear();
+        construction_snow_frames[id % frames.size()].clear();
         frame.countdown.clear();
         frame.facility_assets.clear();
         frame.field_designs.clear();
@@ -1131,6 +1178,11 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.island_heap = island_heap;
     }
     if (furniture) (field_asset ? frame.field_assets : frame.furniture).insert_or_assign(wrapper, std::move(*furniture));
+    if (construction) {
+        auto& snow = construction_snow_frames[id % frames.size()];
+        if (construction_snow) snow.insert_or_assign(wrapper, std::move(*construction_snow));
+        else snow.erase(wrapper);
+    }
     if (countdown_model) {
         frame.countdown.erase(wrapper);
         for (auto& pose : countdown) frame.countdown.emplace(wrapper, std::move(pose));
@@ -1307,7 +1359,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
         return true;
     };
-    if (!append_assets(dynamic) || (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown))) ||
+    if (!append_assets(dynamic) || (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown) ||
+        !append_assets(construction_snow_frames[id % frames.size()]))) ||
         (!view && frame.island_heap && !frame.conflicting_island_heaps &&
          !append_assets(frame.furniture, frame.island_heap)) ||
         ((!view || frame.floor) && !append_assets(frame.placed_designs))) return restore();

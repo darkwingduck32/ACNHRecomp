@@ -196,11 +196,14 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (layered) std::fill_n(tint.begin(), 3, 1.f); // The layered texture already contains the authored colors.
     }
 
-    // Each birth position carries its lifespan and each velocity carries the birth time.
+    // The authored billboard's CPU evaluator has written the birth by this point.
+    // Its draw streams can still hold prior contents until the first particle upload.
+    // Position.w carries lifespan and velocity.w carries birth time in both stream sets.
+    const auto position_stream = playback ? 0x1d0 : 0xc8;
     std::array<Attribute, emitter_limit> positions, velocities, scales, basis_x, basis_y, basis_z;
-    if (!read_attributes(emitter, 0xc8, {positions.data(), count}) ||
-        !read_attributes(emitter, 0xd0, {velocities.data(), count}) ||
-        !read_attributes(emitter, 0xe0, {scales.data(), count})) return 0;
+    if (!read_attributes(emitter, position_stream, {positions.data(), count}) ||
+        !read_attributes(emitter, position_stream + 0x08, {velocities.data(), count}) ||
+        !read_attributes(emitter, position_stream + 0x18, {scales.data(), count})) return 0;
     const bool has_roll = layered || (sprite && nx::ld<Address>(emitter + 0xf0));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, 0xf0, {rotations.data(), count})) return 0;

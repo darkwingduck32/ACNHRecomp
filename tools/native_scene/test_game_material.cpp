@@ -1,5 +1,6 @@
 #include "game_asset.h"
 #include "game_material.h"
+#include "game_world.h"
 
 #include <algorithm>
 #include <iostream>
@@ -248,6 +249,33 @@ void check_festive_bulb_emission(const std::filesystem::path& romfs) {
             !std::ranges::equal(fixture.texel, std::span(image.rgba).first<4>()) ||
             !std::ranges::equal(unlit, std::span(image.rgba).subspan<48 * 4, 4>()))
             throw std::runtime_error("Festive bulb emission lost the original lit and unlit texels for " + name);
+    }
+}
+
+void check_bulletin_board_surfaces(const std::filesystem::path& romfs) {
+    struct Fixture { const char* model; const char* shape; const char* texture; };
+    constexpr Fixture boards[]{
+        {"EvtobjBbs", "back_low__mBbs", "mBbs_Alb"},
+        {"EvtobjBbsWood", "EvtobjBbsWood_pCube805__mBbsWood", "mBbsWood_Alb"},
+    };
+    native_scene::GameWorldAssets world(romfs);
+    for (const auto& board : boards) {
+        const native_scene::WorldMeshRecipe recipe{
+            .archive = board.model, .model = board.model, .shape = board.shape,
+            .material = {.color = native_scene::WorldTextureSource{board.model, board.texture}},
+        };
+        const auto streamed = world.decode(recipe);
+        const native_scene::GameAssetArchive asset(romfs, board.model);
+        const auto placed = asset.field_model(board.model, 1, {}, {}, 1);
+        if (!placed || streamed.meshes.size() != 1 || placed->scene.meshes.size() != 1)
+            throw std::runtime_error(std::string("Missing the authored bulletin board surface for ") + board.model);
+        const auto& base = streamed.meshes.front();
+        const auto& field = placed->scene.meshes.front();
+        if (!base.rigid_wave || !field.rigid_wave || !base.texture || !field.texture || base.alpha_cutoff ||
+            field.alpha_cutoff || base.alpha_blend || field.alpha_blend || base.positions != field.positions ||
+            base.indices != field.indices || base.texcoords != field.texcoords ||
+            streamed.textures.at(*base.texture).rgba != placed->scene.textures.at(*field.texture).rgba)
+            throw std::runtime_error(std::string("Bulletin board lost its original opaque geometry or paper ordering for ") + board.model);
     }
 }
 
@@ -525,6 +553,7 @@ int main(int argc, char** argv) {
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
             check_festive_bulb_emission(argv[1]);
+            check_bulletin_board_surfaces(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

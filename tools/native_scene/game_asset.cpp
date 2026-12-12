@@ -890,6 +890,10 @@ bool field_resource(std::string_view name) {
     return event_field_model(name) || std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
+bool bulletin_board(std::string_view model) {
+    return model == "EvtobjBbs" || model == "EvtobjBbsWood";
+}
+
 void reverse_blend_faces(std::vector<uint32_t>& indices, bool both) {
     if (!both) {
         for (size_t i = 0; i < indices.size(); i += 3) std::swap(indices[i + 1], indices[i + 2]);
@@ -2765,6 +2769,8 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     mesh.alpha_cutoff = recipe.cutoff;
     mesh.alpha_blend = recipe.blend;
     mesh.front_faces_only = recipe.front_faces_only;
+    // The pinned paper and the cork use different tessellation at nearly the same depth.
+    mesh.rigid_wave = bulletin_board(recipe.model);
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
     if (recipe.faces != WorldFaces::front) reverse_blend_faces(mesh.indices, recipe.faces == WorldFaces::both);
     scene.meshes.push_back(std::move(mesh));
@@ -3765,9 +3771,9 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             mesh.front_faces_only = section.front_faces_only;
             if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
             if (!sign) mesh.surface_emission = load_emission(section);
-            // The display planes sit just in front of the cabinet. The field wave bends their
-            // differently tessellated surfaces apart, so draw the set with the same drum bend only.
-            mesh.rigid_wave = model == "EvtobjCountdownStall";
+            // The countdown display and pinned notes sit close to their backing geometry.
+            // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
+            mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model);
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

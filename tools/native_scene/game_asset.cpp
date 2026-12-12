@@ -2,6 +2,7 @@
 #include "field_model_names.h"
 #include "game_material.h"
 #include "game_world.h"
+#include "nvn_astc.h"
 #include "nvn_bc_decode.h"
 #include "nvn_tiling.h"
 #include "reaction_particle_profiles.h"
@@ -144,12 +145,7 @@ std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t
     return bytes;
 }
 
-std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::string_view archive,
-                                  const char* folder = "Model") {
-    if (!archive_name(archive)) throw std::invalid_argument("invalid game archive name");
-    const auto directory = std::filesystem::canonical(romfs / folder);
-    const auto path = std::filesystem::canonical(directory / (std::string(archive) + ".Nin_NX_NVN.zs"));
-    if (path.parent_path() != directory) throw std::invalid_argument("game archive is outside its resource directory");
+std::vector<uint8_t> load_zstd_asset(const std::filesystem::path& path) {
     const auto compressed = read_asset_file(path, max_archive_bytes);
     const auto expected = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
     if (expected == ZSTD_CONTENTSIZE_ERROR || expected == ZSTD_CONTENTSIZE_UNKNOWN ||
@@ -158,8 +154,17 @@ std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::strin
     std::vector<uint8_t> decoded(static_cast<size_t>(expected));
     const auto actual = ZSTD_decompress(decoded.data(), decoded.size(), compressed.data(), compressed.size());
     if (ZSTD_isError(actual) || actual != decoded.size())
-        throw std::invalid_argument("could not decompress game archive " + std::string(archive));
+        throw std::invalid_argument("could not decompress game archive " + path.filename().string());
     return decoded;
+}
+
+std::vector<uint8_t> load_archive(const std::filesystem::path& romfs, std::string_view archive,
+                                  const char* folder = "Model") {
+    if (!archive_name(archive)) throw std::invalid_argument("invalid game archive name");
+    const auto directory = std::filesystem::canonical(romfs / folder);
+    const auto path = std::filesystem::canonical(directory / (std::string(archive) + ".Nin_NX_NVN.zs"));
+    if (path.parent_path() != directory) throw std::invalid_argument("game archive is outside its resource directory");
+    return load_zstd_asset(path);
 }
 
 std::vector<uint8_t> load_particle_archive(const std::filesystem::path& romfs) {
@@ -2657,6 +2662,31 @@ struct GameLayout::Archive {
     std::vector<BinaryView> blocks;
 };
 
+std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs) {
+    constexpr std::string_view font_name = "nintendoP_Seurat-B.bfttf";
+    const auto data = load_zstd_asset(romfs / "Font/ScalableFont.sarc.zs");
+    const auto members = archive_members(data);
+    const auto font = std::ranges::find(members, font_name, &ArchiveMember::name);
+    if (font == members.end() || font->data.size() < 12 || font->data.size() % 4)
+        throw std::invalid_argument("missing or invalid authored Bells font");
+    const BinaryView wrapped(font->data);
+    const uint32_t key = wrapped.u32(0) ^ 0x18029a7fu;
+    const uint32_t length_word = wrapped.u32(4) ^ key;
+    const uint32_t length = ((length_word & 0xff) << 24) | ((length_word & 0xff00) << 8) |
+                            ((length_word & 0xff0000) >> 8) | (length_word >> 24);
+    if (length < 12 || length > wrapped.size() - 8 || wrapped.size() - 8 - length > 3)
+        throw std::invalid_argument("invalid authored Bells font length");
+    std::vector<uint8_t> decoded(length);
+    for (size_t start = 0; start < length; start += 4) {
+        const auto word = wrapped.u32(8 + start) ^ key;
+        const auto remaining = std::min<size_t>(4, length - start);
+        for (size_t i = 0; i < remaining; ++i) decoded[start + i] = static_cast<uint8_t>(word >> (8 * i));
+    }
+    if (BinaryView(decoded).u32(0) != 0x00000100u)
+        throw std::invalid_argument("expected a TrueType Bells font");
+    return decoded;
+}
+
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)
     : archive_(std::make_shared<const Archive>(romfs, name)) {}
 
@@ -2670,9 +2700,12 @@ GameLayoutPane GameLayout::pane(std::string_view name) const {
 }
 
 Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
-    const auto picture = archive_->block(kind == GameLayoutArt::picture ? "pic1" : "wnd1", pane);
+    const bool bell = kind == GameLayoutArt::bell;
+    const bool bell_icon = bell && pane == "P_Icon_00";
+    const bool is_picture = kind == GameLayoutArt::picture || (bell && pane.starts_with("P_"));
+    const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
-    if (kind == GameLayoutArt::picture) {
+    if (is_picture) {
         if (picture.size() != 136 || picture.u8(102) != 1 ||
             picture.u32(84) != picture.u32(88) || picture.u32(92) != picture.u32(96))
             throw std::invalid_argument("unsupported minimap picture geometry");
@@ -2684,7 +2717,7 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
         const bool bridge = kind == GameLayoutArt::bridge_cap;
         const auto entry = bridge ? 136u : 168u;
         if (picture.size() != (bridge ? 140u : 172u) || picture.u8(100) != 1 ||
-            picture.u8(101) != (bridge ? 11 : 3) || picture.u32(104) != 112 ||
+            picture.u8(101) != (bridge || bell ? 11 : 3) || picture.u32(104) != 112 ||
             picture.u32(108) != entry - 4 || picture.u32(entry - 4) != entry ||
             (bridge && picture.u8(entry + 2) != 0))
             throw std::invalid_argument("unsupported minimap window frame");
@@ -2707,6 +2740,17 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
     const auto name = layout_string(textures.bytes(start, textures.size() - start));
     if (kind == GameLayoutArt::frame && (name != "MiniMapBase^t" || !material.is(0, "W_Base_00LT")))
         throw std::invalid_argument("unexpected minimap frame material");
+    if (bell) {
+        constexpr std::array<std::pair<std::string_view, std::string_view>, 4> bindings{{
+            {"P_Icon_00", "IconBell^w"}, {"P_IconBase_00", "PocketMenuIconBellBase^s"},
+            {"W_BaseL_00", "PocketMenuBellBaseCornerL^s"}, {"W_BaseStripe_00", "PocketMenuBellBaseCorner^s"},
+        }};
+        const auto bound = std::ranges::find(bindings, pane, &decltype(bindings)::value_type::first);
+        if (bound == bindings.end() || bound->second != name ||
+            (!is_picture && (picture.u16(92) != 128 || picture.u16(94) != 128 ||
+                             picture.u16(96) != 128 || picture.u16(98) != 128)))
+            throw std::invalid_argument("unexpected authored Bells artwork binding");
+    }
 
     std::vector<TextureRecord> records;
     scan_textures(layout_member(archive_->sarc, "timg/__Combined.bntx"), records);
@@ -2714,6 +2758,18 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
     if (entry == records.end()) throw std::invalid_argument("missing authored minimap texture");
     const auto& [asset, info, label] = *entry;
     const auto format = asset.u32(info + 0x1c);
+    if (bell_icon) {
+        if (format != 0x2d06 || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
+            asset.u32(info + 0x24) != 96 || asset.u32(info + 0x28) != 96 ||
+            asset.u32(info + 0x58) != 0x05040302u || picture.u32(84) != 0xffffffffu ||
+            picture.u32(92) != 0xffffffffu)
+            throw std::invalid_argument("unsupported authored Bells icon channels");
+        auto [width, height, linear] = untile_base_level(*entry, 4, 16);
+        Texture icon{width, height, std::vector<uint8_t>(size_t{width} * height * 4), false, true};
+        if (nx::nvn::astc_decode_image(linear.data(), width, height, 1, 4, 4, true, icon.rgba.data()))
+            throw std::invalid_argument("invalid ASTC block in the authored Bells icon");
+        return icon;
+    }
     const bool gray_alpha = format == 0x1e01;
     if ((format != 0x1d01 && !gray_alpha) || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
         asset.u32(info + 0x58) != (gray_alpha ? 0x03020202u : 0x02010101u) ||
@@ -2721,14 +2777,22 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind) const {
         material.u8(39) != 0 || material.u8(43) != 255)
         throw std::invalid_argument("unsupported authored minimap color channels " + std::string(label));
     auto image = decode_color(*entry, false);
-    if ((kind == GameLayoutArt::picture && (picture.f32(76) != image.width || picture.f32(80) != image.height)) ||
+    if ((is_picture && (picture.f32(76) != image.width || picture.f32(80) != image.height)) ||
+        (bell && !is_picture && (image.width != 128 || image.height != 128)) ||
         (kind == GameLayoutArt::bridge_cap && (picture.u16(92) != image.width || picture.u16(94) != image.width ||
                                              picture.u16(96) != image.height || picture.u16(98) != image.height)))
         throw std::invalid_argument("unexpected authored minimap artwork dimensions");
+    if (bell) {
+        if (format != 0x1d01 || (is_picture && (picture.u32(84) != 0xffffffffu || picture.u32(92) != 0xffffffffu)))
+            throw std::invalid_argument("unexpected authored Bells mask format");
+        image = tint_opacity(image, {material.u8(40) / 255.f, material.u8(41) / 255.f, material.u8(42) / 255.f});
+        image.clamp = true;
+        return image;
+    }
 
     for (uint32_t y = 0; y < image.height; ++y) {
         std::array<uint8_t, 4> gradient{255, 255, 255, 255};
-        if (kind == GameLayoutArt::picture) {
+        if (is_picture) {
             for (size_t c = 0; c < gradient.size(); ++c)
                 gradient[c] = static_cast<uint8_t>(std::nearbyint(std::lerp(
                     double(picture.u8(84 + c)), double(picture.u8(92 + c)), (y + 0.5) / image.height)));

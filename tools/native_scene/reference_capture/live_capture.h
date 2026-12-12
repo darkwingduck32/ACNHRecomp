@@ -56,6 +56,9 @@
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #include "native_dialogue_choices.h"
 #include "native_pockets.h"
+#if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
+#include "native_bell.h"
+#endif
 #endif
 
 #ifdef NX_COMPILED_NATIVE_PRESENT
@@ -108,6 +111,9 @@ struct TextOverlays {
 inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     TextOverlays ui;
     native_dialogue::append(frame, sprites);
+#if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
+    native_bell::append(frame, sprites);
+#endif
     ui.choices = native_dialogue_choices::append(frame, sprites);
     ui.pockets = native_pockets::append(frame, sprites);
     if (ui.pockets)

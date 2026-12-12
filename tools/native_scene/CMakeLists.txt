@@ -230,7 +230,7 @@ if(NATIVE_SCENE_BUILD_VIEWER)
     enable_language(C)
     set(nvn_source "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/src/nvn")
     add_library(native_scene_game_asset STATIC game_asset.cpp game_material.cpp game_minimap.cpp game_world.cpp
-        ../maxwell/yaz0_fast.c "${nvn_source}/nvn_tiling.cpp" "${nvn_source}/nvn_bc.cpp")
+        ../maxwell/yaz0_fast.c "${nvn_source}/nvn_tiling.cpp" "${nvn_source}/nvn_bc.cpp" "${nvn_source}/nvn_astc.cpp")
     target_include_directories(native_scene_game_asset PRIVATE "${nvn_source}")
     target_compile_definitions(native_scene_game_asset PRIVATE NX_BC_DECODE_ONLY)
     target_compile_features(native_scene_game_asset PUBLIC cxx_std_20)

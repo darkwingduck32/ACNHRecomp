@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 
 from ..house_capture import overlay as house
-from ..hud_capture import dialogue_overlay, glyph_probe, minimap_overlay, road_picker_overlay, overlay as hud
+from ..hud_capture import bell_glyphs, dialogue_overlay, glyph_probe, minimap_overlay, road_picker_overlay, overlay as hud
 from ..model_capture import overlay as room
 from ..player_capture import overlay as player
 from ..reference_capture import overlay as terrain
@@ -57,6 +57,8 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         road_picker_overlay.install(main, analysis, generated, output, catalog)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)
+        bell_glyphs.build(game / 'romfs', catalog, meta['texture_count'])
+        bell_glyphs.install(output, catalog)
     extras = catalog / 'live_scene_extras.h'
     presentation.generate(main, analysis, output, live_player=True, extras_catalog=extras if extras.is_file() else None,
                           live_house='house' in meta, live_clock='clock_texture' in meta,

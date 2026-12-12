@@ -275,6 +275,30 @@ void check_furniture_uvs(const std::filesystem::path& romfs) {
     }
 }
 
+void check_bells_art(const std::filesystem::path& romfs) {
+    const native_scene::GameLayout bell(romfs, "LBellCounterRT");
+    for (const std::string_view pane : {"P_Icon_00", "P_IconBase_00", "W_BaseL_00", "W_BaseStripe_00"}) {
+        const auto art = bell.art(pane, native_scene::GameLayoutArt::bell);
+        const uint32_t edge = pane.starts_with("P_") ? 96 : 128;
+        if (art.width != edge || art.height != edge || art.rgba.size() != size_t(edge) * edge * 4)
+            throw std::runtime_error("wrong authored Bells artwork dimensions");
+        bool transparent = false, covered = false;
+        const std::array<uint8_t, 3> display_color = pane == "W_BaseStripe_00" ?
+            std::array<uint8_t, 3>{189, 166, 71} : std::array<uint8_t, 3>{255, 249, 227};
+        for (size_t i = 3; i < art.rgba.size(); i += 4) {
+            transparent |= art.rgba[i] == 0;
+            covered |= art.rgba[i] == 255;
+            if (pane != "P_Icon_00" && art.rgba[i] == 255 &&
+                !std::ranges::equal(display_color, std::span(art.rgba).subspan(i - 3, 3)))
+                throw std::runtime_error("Bells mask tint does not match the displayed stock color");
+        }
+        if (!transparent || !covered) throw std::runtime_error("missing Bells artwork coverage");
+    }
+    const auto font = native_scene::read_bell_number_font(romfs);
+    if (font.size() < 12 || !std::ranges::equal(std::array<uint8_t, 4>{0, 1, 0, 0}, std::span(font).first(4)))
+        throw std::runtime_error("missing original scalable Bells digit font");
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -417,6 +441,7 @@ int main(int argc, char** argv) {
             check_furniture_emission(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
+            check_bells_art(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
         } catch (const std::exception& error) {

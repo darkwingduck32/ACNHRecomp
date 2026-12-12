@@ -7,6 +7,7 @@
 #include <windows.h>
 #include "live_channel.h"
 #include "render_vulkan.h"
+#include "hud_capture/bell_runtime_atlas.h"
 #include "scene_status.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
@@ -682,6 +683,18 @@ int wmain(int argc, wchar_t** argv) {
             scene = std::move(catalog);
         } else {
             scene = load_snapshot(catalog_path);
+        }
+        if (follow && game_assets) {
+            const auto manifest = catalog_path.parent_path() / "live-bell-atlas-slot.txt";
+            if (std::filesystem::is_regular_file(manifest)) {
+                std::ifstream slot_file(manifest);
+                std::size_t slot{};
+                if (!(slot_file >> slot) || slot != scene.textures.size() ||
+                    (slot_file >> std::ws).peek() != std::char_traits<char>::eof())
+                    throw std::invalid_argument("Bells texture index differs from the asset catalog");
+                scene.textures.push_back(load_bell_atlas(*game_assets));
+                std::cout << "live Bells atlas texture=" << slot << '\n';
+            }
         }
         auto live_meshes = follow ? mesh_uses(scene.meshes) : std::vector<MeshUse>{};
         const auto catalog_textures = scene.textures.size();

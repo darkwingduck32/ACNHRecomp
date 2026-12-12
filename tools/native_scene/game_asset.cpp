@@ -1236,6 +1236,69 @@ public:
         return geometry(surface.shape, true);
     }
 
+    std::optional<Mesh> house_entrance(uint64_t model) const {
+        const auto surfaces = single_mesh_surfaces(model);
+        const auto panel = std::ranges::find(surfaces, "mSoftMesh", &SurfaceSection::material_name);
+        if (panel == surfaces.end() ||
+            std::ranges::count(surfaces, "mSoftMesh", &SurfaceSection::material_name) != 1)
+            return std::nullopt;
+
+        const auto material = panel->material;
+        const auto assignment = file_.u64(material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            !surface_textures(*panel).empty() || alpha_faces(material) != BlendFaces::front)
+            return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "100"}, {"material_emission_color", "3"}, {"material_alpha", "100"},
+            {"enable_fog", "1"}, {"enable_drum", "1"}, {"enable_soft_mesh", "1"}, {"enable_game_fill_color", "1"},
+            {"enable_tev0_color", "1"}, {"tev_tev0_calc_mode", "12"}, {"tev_tev0_color_a", "101"},
+            {"tev_tev0_color_b", "102"}, {"tev_tev0_color_c", "300"}, {"tev_tev0_color_c_channel", "3"},
+            {"enable_tev1_color", "1"}, {"tev_tev1_calc_mode", "12"}, {"tev_tev1_color_a", "103"},
+            {"tev_tev1_color_b", "104"}, {"tev_tev1_color_c", "300"}, {"tev_tev1_color_c_channel", "3"},
+            {"enable_tev2_color", "1"}, {"tev_tev2_calc_mode", "12"}, {"tev_tev2_color_a", "200"},
+            {"tev_tev2_color_b", "201"}, {"tev_tev2_color_c", "406"}
+        };
+        if (!std::ranges::all_of(options, [&](const auto& option) {
+                return shader_option(assignment, option.first) == option.second;
+            })) return std::nullopt;
+
+        const auto skeleton_record = file_.u64(model + 24);
+        file_.bytes(skeleton_record, 64);
+        if (!skeleton(model, file_.u16(skeleton_record + 56)) ||
+            file_.u16(panel->shape + 84) || file_.u8(panel->shape + 90))
+            return std::nullopt;
+        auto mesh = geometry(panel->shape, false);
+        const auto stream = vertex_stream(file_.u64(panel->shape + 16), "_c0");
+        if (stream.format != VertexFormat::unorm8x4 || stream.count != mesh.positions.size())
+            return std::nullopt;
+        const auto color = [&](std::string_view name) {
+            const auto offset = material_parameter(material, name, 15, 16);
+            return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8), file_.f32(offset + 12)};
+        };
+        const auto scalar = [&](std::string_view name) {
+            return file_.f32(material_parameter(material, name, 12, 4));
+        };
+        const HouseEntranceMaterial entrance{
+            {color("const_color0"), color("const_color1"), color("const_color2"), color("const_color3"), color("const_color4")},
+            color("material_game_fill_color"), scalar("material_game_fill_ratio"), scalar("material_emission_intensity"),
+            scalar("material_force_alpha"), color("gsys_xlu_zprepass_alpha")[0]};
+        const auto range = scalar("soft_mesh_far_range");
+        const auto valid_color = [](const auto& values) {
+            return std::ranges::all_of(values, [](float v) { return v >= 0.f && v <= 1.f; });
+        };
+        if (!std::ranges::all_of(entrance.colors, valid_color) || !valid_color(entrance.fill_color) ||
+            !valid_color(std::array{entrance.fill_ratio, entrance.force_alpha, entrance.prepass_alpha}) ||
+            !std::isfinite(range) || range <= 0.f || !std::isfinite(entrance.emission) || entrance.emission < 0.f)
+            return std::nullopt;
+        mesh.texcoords.reserve(stream.count);
+        for (uint64_t index = 0; index < stream.count; ++index)
+            mesh.texcoords.push_back({file_.u8(stream.offset + index * stream.stride) / 255.f, 0.f});
+        mesh.alpha_blend = true;
+        mesh.soft_depth = SoftDepthMaterial{range, 0.f, false, entrance};
+        return mesh;
+    }
+
     Mesh house_door_attachment(uint64_t model, const SurfaceSection& surface, uint32_t bones,
                                uint32_t attachment) const {
         const auto source = file_.u64(model + 24);
@@ -2429,7 +2492,15 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
     auto color = texture(albedo);
     if (!color) throw std::invalid_argument("missing authored house albedo texture");
     auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
-    return textured_surface(std::move(mesh), std::move(*color));
+    auto scene = textured_surface(std::move(mesh), std::move(*color));
+    if (wall) {
+        if (auto entrance = file.house_entrance(record)) {
+            entrance->texture = static_cast<uint32_t>(scene.textures.size());
+            scene.textures.push_back(Texture{1, 1, {255, 255, 255, 255}});
+            scene.meshes.push_back(std::move(*entrance));
+        }
+    }
+    return scene;
 }
 
 Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetArchive& field) const {

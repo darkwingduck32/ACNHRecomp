@@ -1,7 +1,10 @@
 #pragma once
 
+#include "house_capture/entrance_environment.h"
+
 #include "snapshot.h"
 #include "outdoor_lighting.h"
+#include "sky_capture/park_sky_atmosphere.h"
 #include "surface_emission_motion.h"
 
 #include <array>
@@ -43,6 +46,7 @@ struct RenderReport {
     std::uint32_t culled_shadow_casters{};
     bool shadow_projection_refitted{};
     double shadow_prepare_ms{};
+    bool sky_drawn{};
 };
 
 struct RenderedFrame {
@@ -90,7 +94,9 @@ public:
                          std::span<const Sprite> sprites = {},
                          const std::optional<GrassEdgeParameters>& grass_edge = std::nullopt,
                          const std::optional<OutdoorLighting>& lighting = std::nullopt, uint64_t source_frame = 0,
-                         std::span<const SurfaceEmissionMotion> surface_emission_motion = {});
+                         std::span<const SurfaceEmissionMotion> surface_emission_motion = {},
+                         std::optional<HouseEntranceEnvironment> entrance = std::nullopt,
+                         std::optional<ParkSkyAtmosphere> park_sky = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

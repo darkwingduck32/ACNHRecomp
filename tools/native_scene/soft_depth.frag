@@ -2,20 +2,22 @@
 #extension GL_GOOGLE_include_directive : require
 #define NATIVE_SCENE_SOFT_DEPTH 1
 #include "outdoor_lighting.glsl"
+#include "house_capture/soft_depth_view.glsl"
 
-layout(set = 0, binding = 0) uniform sampler2D albedo;
 layout(input_attachment_index = 0, set = 2, binding = 0) uniform subpassInput scene_depth;
-layout(set = 2, binding = 1, std140) uniform DepthView {
-    vec4 clip_to_world_w;
-    vec2 inverse_extent;
-    float orthographic_scale;
-    uint valid;
-} depth_view;
+layout(location = 0) out vec4 color;
 
+#ifdef NATIVE_SCENE_HOUSE_ENTRANCE
+layout(location = 0) in float vertex_red;
+layout(location = 1) in float fog_amount;
+layout(location = 2) in vec3 eye_ray;
+layout(location = 3) in float view_depth;
+#else
+layout(set = 0, binding = 0) uniform sampler2D albedo;
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
-layout(location = 0) out vec4 color;
+#endif
 
 float intersection_fade() {
     float background = subpassLoad(scene_depth).r;
@@ -36,6 +38,31 @@ float intersection_fade() {
 }
 
 void main() {
+#ifdef NATIVE_SCENE_HOUSE_ENTRANCE
+    const vec4 properties = depth_view.entrance_controls;
+    float alpha = properties.z * properties.w * depth_view.entrance_colors[0].a * intersection_fade();
+    if (alpha <= 0.0)
+        discard;
+
+    vec3 day = mix(depth_view.entrance_colors[1].rgb, depth_view.entrance_colors[2].rgb, vertex_red);
+    vec3 night = mix(depth_view.entrance_colors[3].rgb, depth_view.entrance_colors[4].rgb, vertex_red);
+    vec3 base = mix(depth_view.entrance_colors[0].rgb, depth_view.entrance_fill_color.rgb, properties.x);
+    vec3 rgb = mix(base, depth_view.dark_fog_color.rgb, fog_amount);
+    rgb += mix(day, night, depth_view.fog_controls.y) * properties.y;
+
+    // Park UBER's authored environment lobes are shared with the outdoor sky.
+    float angle = dot(normalize(eye_ray), -depth_view.sun_direction.xyz);
+    float angle_squared = angle * angle;
+    float sun_lobe = (0.9 * angle_squared + 0.05038761) / pow(abs(angle + 1.9024999), 1.5);
+    float color_lobe = 0.75 * (1.0 + angle_squared);
+    float range = depth_view.scatter_range.x;
+    float dist = clamp(view_depth - depth_view.scatter_range.y, 0.0, range);
+    vec3 scatter = (depth_view.scatter_controls.x * depth_view.scatter_color.rgb * color_lobe +
+                    depth_view.scatter_controls.y * sun_lobe) * depth_view.sun_color.rgb *
+                   (dist * depth_view.scatter_controls.z);
+    rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
+    color = vec4(linear_to_display(rgb), alpha);
+#else
     vec4 surface = texture(albedo, uv) * instance_color;
     vec3 display;
     if (material.optical_density != 0u) {
@@ -49,4 +76,5 @@ void main() {
     if (alpha <= material.alpha_reference)
         discard;
     color = vec4(display, alpha);
+#endif
 }

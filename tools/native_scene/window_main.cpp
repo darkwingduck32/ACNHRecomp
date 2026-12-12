@@ -504,7 +504,7 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (stages) stages->image_acquired = performance_counter_ns();
     const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
-                                        input.surface_emission_motion).report;
+                                        input.surface_emission_motion, input.entrance, input.park_sky).report;
     if (stages) stages->render_submitted = performance_counter_ns();
     record(renderer.gpu_image(), index);
     auto& target = images[index];

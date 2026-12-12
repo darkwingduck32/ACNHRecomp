@@ -198,6 +198,43 @@ void test_textures() {
     require(first.rgba == second.rgba, "mixed textured and flat output changed after fenced reuse");
 }
 
+void test_park_sky_atmosphere() {
+    constexpr std::array<float, 16> camera{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, -1.001f, -.1f,
+        0, 0, -1.f, 0,
+    };
+    const Mesh marker{{{-.35f, -.35f, 0}, {.35f, -.35f, 0}, {0, .35f, 0}}, {0, 1, 2}};
+    const std::array instances{place(0, red, 0, -2.f)};
+    OffscreenRenderer renderer(64, 64, std::span(&marker, 1));
+    const native_scene::ParkSkyAtmosphere daytime{
+        {{10.f, .0349616371f, .187979534f, 0.f}, {-.150993526f, -.985023797f, -.0832404718f, 0.f}},
+        {81.3554993f, 75.7584076f, 62.0257645f, 0.f},
+        {-.138583899f, 0.f, 0.f, 0.f},
+        {10.5677748f, 9.51099777f, 6.60283232f, 10.5677748f},
+        {-.400652587f, -.693378448f, -.598918855f, 0.f},
+        {.349616379f, .655626655f, 1.f, .1f},
+        {0, .15f, 103.957977f, 0},
+        {0, 0, 0, 0},
+    };
+    const auto render = [&](const native_scene::ParkSkyAtmosphere& sky) {
+        return renderer.render(camera, instances, {}, {}, {}, {}, {}, {}, 0, {}, {}, sky);
+    };
+    const auto clean = renderer.render(camera, instances);
+    const auto sky = render(daytime);
+    require(sky.report.sky_drawn && pixel(sky, 5, 5) != black && pixel(sky, 5, 5) != pixel(sky, 50, 30),
+            "authored atmosphere did not shade a perspective background");
+    require(pixel(clean, 32, 32) == red && pixel(sky, 32, 32) == red,
+            "the sky changed opaque foreground coverage");
+    require(render(daytime).rgba == sky.rgba, "the cached lookup changed an unchanged atmosphere");
+    auto later = daytime;
+    later.scatter.sun_direction = {-.7f, -.1f, -.7071068f, 0.f};
+    require(render(later).rgba != sky.rgba, "the sky ignored an updated sun direction");
+    require(renderer.render(camera, instances).rgba == clean.rgba,
+            "unpublished sky state leaked into a later frame");
+}
+
 void test_frustum_culling() {
     constexpr std::uint32_t width = 128, height = 96;
     const std::vector<std::array<float, 3>> positions{{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}};
@@ -844,6 +881,43 @@ void test_streamed_soft_depth() {
             "soft particle color did not use its authored optical-density transfer");
 }
 
+void test_streamed_house_entrance() {
+    const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1), {.soft_depth = true});
+    auto panel = triangle;
+    panel.texture = 0;
+    panel.texcoords.assign(3, {1.f, 0.f});
+    panel.alpha_blend = true;
+    native_scene::HouseEntranceMaterial colors{};
+    colors.colors[0][3] = 1.f;
+    colors.colors[2] = {1, 0, 0, 1};
+    colors.colors[4] = {0, 1, 0, 1};
+    colors.emission = colors.force_alpha = colors.prepass_alpha = 1.f;
+    panel.soft_depth = native_scene::SoftDepthMaterial{.8f, 0.f, false, colors};
+    native_scene::Scene asset;
+    asset.meshes = {panel};
+    asset.textures = {white};
+    const auto first = renderer.register_asset(asset);
+    constexpr std::array<float, 16> camera{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1, 0, 0, 1, 0};
+    const auto samples = std::array{place(0, blue, 0, 2.4f), place(first, red, 0, 2.f)};
+    native_scene::HouseEntranceEnvironment env{};
+    env.dark_fog_plane = {0, 0, -1, 0};
+    env.sun_direction = {0, 0, 1, 0};
+    env.scatter_range = {1, 100, 0, 0};
+    const auto center = [&](auto state) {
+        return pixel(renderer.render(camera, samples, {}, {}, {}, {}, {}, {}, 0, {}, state), 64, 48);
+    };
+    const auto day = center(std::optional{env});
+    env.fog_controls[1] = 1;
+    const auto night = center(std::optional{env});
+    require(day[0] >= 126 && day[0] <= 129 && day[1] == 0 && day[2] >= 126 && day[2] <= 129 &&
+            night[0] == 0 && night[1] == day[0] && night[2] == day[2],
+            "the entrance lost its authored ramp selector or sampled opaque depth");
+    require(center(std::optional<native_scene::HouseEntranceEnvironment>{}) == blue,
+            "the entrance drew without verified environment inputs");
+}
+
 void test_streamed_foliage() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
@@ -922,6 +996,7 @@ int main() {
     try {
         run();
         test_textures();
+        test_park_sky_atmosphere();
         test_frustum_culling();
         test_texture_alpha_mask();
         test_drum_bending();
@@ -936,6 +1011,7 @@ int main() {
         test_normal_mapped_surface_emission();
         test_resident_face_material();
         test_streamed_soft_depth();
+        test_streamed_house_entrance();
         test_streamed_foliage();
         test_viewer_status_cards();
 #endif

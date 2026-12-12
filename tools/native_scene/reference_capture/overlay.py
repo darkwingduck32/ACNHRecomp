@@ -168,6 +168,7 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
         shutil.copyfile(HERE.parent / 'outdoor_lighting.h', output / 'outdoor_lighting.h')
         for name, target in (('sky_parameters.h', 'sky_parameters.h'),
                              ('surface_emission_motion.h', 'surface_emission_motion.h'),
+                             ('native_house_entrance.h', 'house_capture/native_house_entrance.h'),
                              ('native_sky_source.h', 'sky_capture/native_sky_source.h')):
             header = (HERE.parent / target).as_posix()
             (output / name).write_text(f'#include "{header}"\n', encoding='ascii')

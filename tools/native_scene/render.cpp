@@ -24,6 +24,8 @@
 #include "surface_emission_edge_vert_spv.h"
 #include "resident_face_frag_spv.h"
 #include "soft_depth_frag_spv.h"
+#include "house_entrance_frag_spv.h"
+#include "house_entrance_vert_spv.h"
 #include "terrain_grass_frag_spv.h"
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
@@ -45,6 +47,9 @@
 #include "shadow_rigid_mask_vert_spv.h"
 #include "shadow_skin_vert_spv.h"
 #include "shadow_skin_mask_vert_spv.h"
+#include "sky_display_atlas_spv.h"
+#include "sky_atmosphere_vert_spv.h"
+#include "sky_atmosphere_frag_spv.h"
 
 namespace native_scene {
 namespace {
@@ -87,6 +92,12 @@ struct Image {
     VkDeviceMemory memory{};
     VkImageView view{};
 };
+
+struct SkyAtmosphereDraw {
+    std::array<float, 16> inverse_projection;
+    ParkSkyAtmosphere parameters;
+};
+static_assert(sizeof(SkyAtmosphereDraw) == 208);
 
 struct Bounds {
     std::array<float, 3> lo, hi;
@@ -329,7 +340,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth
+    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth, house_entrance
 };
 
 struct Pipeline {
@@ -554,8 +565,12 @@ struct alignas(16) SoftDepthView {
     std::array<float, 2> inverse_extent;
     float orthographic_scale{};
     uint32_t valid{};
+    std::array<float, 4> eye{};
+    HouseEntranceEnvironment entrance_environment{};
+    HouseEntranceMaterial entrance_material{};
 };
-static_assert(sizeof(SoftDepthConstants) == 12 && sizeof(SoftDepthView) == 32);
+static_assert(sizeof(SoftDepthConstants) == 12 && offsetof(SoftDepthView, eye) == 32 &&
+              sizeof(HouseEntranceMaterial) == 112 && sizeof(SoftDepthView) == 288);
 // One slot at the front of the buffer holds the current eye or view direction.
 constexpr uint32_t surface_frame_slots = 1;
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
@@ -655,7 +670,9 @@ public:
                          const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
                          const std::optional<GrassEdgeParameters>& grass_edge,
                          const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
-                         std::span<const SurfaceEmissionMotion> surface_emission_motion);
+                         std::span<const SurfaceEmissionMotion> surface_emission_motion,
+                         std::optional<HouseEntranceEnvironment> entrance,
+                         std::optional<ParkSkyAtmosphere> park_sky);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -692,6 +709,11 @@ private:
     void create_shadow_targets();
     void create_soft_depth_resources();
     void create_shadow_pipelines();
+    void create_sky_resources();
+    void create_sky_display_pipeline();
+    void record_sky_atlas(const SkyScatterParameters& parameters);
+    void draw_sky();
+    void destroy_sky_resources();
     bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
@@ -703,6 +725,7 @@ private:
                   std::span<const Sprite> sprites, std::optional<uint32_t> edge_texture,
                   const LightConstants& lighting, float water_phase, uint32_t opaque_count,
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
+                  const std::optional<SkyAtmosphereDraw>& sky,
                   RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -749,6 +772,8 @@ private:
     Pipeline skinned_resident_face_;
     Pipeline soft_depth_;
     Pipeline skinned_soft_depth_;
+    Pipeline house_entrance_;
+    bool house_entrance_ready_{};
     Pipeline skinned_textured_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
@@ -758,6 +783,17 @@ private:
     Pipeline foliage_;
     Pipeline masked_foliage_;
     Pipeline sprite_;
+    static constexpr VkExtent2D sky_atlas_extent_{256, 128};
+    Image sky_atlas_;
+    Buffer sky_uniform_;
+    void* sky_mapping_{};
+    VkSampler sky_sampler_{};
+    VkDescriptorSetLayout sky_descriptor_layout_{};
+    VkDescriptorPool sky_descriptor_pool_{};
+    VkDescriptorSet sky_descriptor_{};
+    VkPipeline sky_compute_{};
+    Pipeline sky_graphics_;
+    std::optional<SkyScatterParameters> sky_atlas_parameters_;
     Pipeline shadow_flat_;
     Pipeline shadow_masked_;
     Pipeline shadow_skinned_;
@@ -862,6 +898,8 @@ private:
     bool timed_shadows_{};
 };
 
+#include "sky_capture/atmosphere_vulkan.inc"
+
 OffscreenRenderer::Impl::~Impl() {
     if (device_) {
         if (!borrowed_)
@@ -871,6 +909,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyCommandPool(device_, command_pool_, nullptr);
         vkDestroyFence(device_, finished_, nullptr);
         vkDestroyQueryPool(device_, timestamps_, nullptr);
+        destroy_sky_resources();
         destroy_pipeline(grass_);
         destroy_pipeline(grass_detail_);
         destroy_pipeline(grass_edge_);
@@ -891,6 +930,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
         destroy_pipeline(skinned_soft_depth_);
+        destroy_pipeline(house_entrance_);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -1716,7 +1756,8 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
 void OffscreenRenderer::Impl::create_soft_depth_resources() {
     const std::array bindings{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, soft_depth_layout_, soft_depth_pool_, soft_depth_set_);
     create_buffer(soft_depth_uniform_, sizeof(SoftDepthView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -1754,7 +1795,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool surface_basis = surface_edge || resident_face;
-    const bool soft_depth = material == MaterialPass::soft_depth;
+    const bool house_entrance = material == MaterialPass::house_entrance;
+    const bool soft_depth = material == MaterialPass::soft_depth || house_entrance;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend ||
                           surface_emission || resident_face;
@@ -1770,6 +1812,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              ground ? Bytecode(terrain_grass_vert_spv) :
                              surface_basis ? (skinned ? Bytecode(surface_emission_edge_skinned_vert_spv) :
                                                         Bytecode(surface_emission_edge_vert_spv)) :
+                             house_entrance ? Bytecode(house_entrance_vert_spv) :
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
     auto fragment_code = sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
@@ -1779,6 +1822,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      ground ? Bytecode(terrain_grass_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
+                                     house_entrance ? Bytecode(house_entrance_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      resident_face ? Bytecode(resident_face_frag_spv) :
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
@@ -2051,6 +2095,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         while (end < stop && instances[end].mesh == mesh_index)
             ++end;
         const MeshOffsets& offsets = offsets_[mesh_index];
+        if (offsets.soft_depth && offsets.soft_depth->house_entrance && !house_entrance_ready_) {
+            first = end;
+            continue;
+        }
         auto surface_binding = offsets.surface_emission;
         if (animated) {
             surface_binding->material = surface_emission.front().material;
@@ -2072,7 +2120,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         else if (offsets.resident_face)
             selected = offsets.joint_count ? &skinned_resident_face_ : &resident_face_;
         else if (offsets.soft_depth)
-            selected = offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_;
+            selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
+                (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
             if (surface_binding->edge_textures)
                 selected = offsets.joint_count ? &skinned_surface_emission_edge_ : &surface_emission_edge_;
@@ -2410,7 +2459,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                                        float water_phase, uint32_t opaque_count,
                                        const std::optional<VertexConstants>& shadow,
-                                       std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report) {
+                                       std::span<const SurfaceEmissionDraw> surface_emission,
+                                       const std::optional<SkyAtmosphereDraw>& sky, RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo recording{};
@@ -2424,6 +2474,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (shadow) draw_shadows(*shadow, report);
     if (timestamps_)
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
+    if (sky) record_sky_atlas(sky->parameters.scatter);
 
     std::array<VkClearValue, 2> clear{};
     clear[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -2436,6 +2487,10 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     pass.clearValueCount = static_cast<std::uint32_t>(clear.size());
     pass.pClearValues = clear.data();
     vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (sky) {
+        draw_sky();
+        report.sky_drawn = true;
+    }
     if (!instances.empty()) {
         // World pipelines share the fragment push-constant range.
         vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting),
@@ -2710,10 +2765,22 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                !std::isfinite(mesh.soft_depth->alpha_reference) || mesh.soft_depth->alpha_reference < 0.f ||
                                mesh.soft_depth->alpha_reference > 1.f))
             throw std::invalid_argument("invalid streamed soft depth material");
+        if (mesh.soft_depth && mesh.soft_depth->house_entrance) {
+            const auto& panel = *mesh.soft_depth->house_entrance;
+            const auto unit = [](float x) { return x >= 0.f && x <= 1.f; };
+            const auto unit_color = [&](const auto& color) { return std::ranges::all_of(color, unit); };
+            if (mesh.joint_count || mesh.soft_depth->optical_density ||
+                !std::ranges::all_of(panel.colors, unit_color) || !unit_color(panel.fill_color) ||
+                !unit(panel.force_alpha) || !unit(panel.prepass_alpha) || !unit(panel.fill_ratio) ||
+                !std::isfinite(panel.emission) || panel.emission < 0.f ||
+                !std::ranges::all_of(mesh.texcoords, [&](const auto& uv) { return unit(uv[0]); }))
+                throw std::invalid_argument("invalid streamed house entrance material");
+        }
         offsets.push_back({static_cast<int32_t>(vertices), indices, static_cast<uint32_t>(mesh.indices.size()),
                            texture, mesh.alpha_cutoff, mesh.joint_count, mesh.grass, foliage, mesh.water,
                            mesh.alpha_blend, batch, mesh.front_faces_only, emissive, mesh.rigid_wave, surface_emission,
-                           resident_face, options_.soft_depth ? mesh.soft_depth : std::nullopt});
+                           resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
+                                              ? mesh.soft_depth : std::nullopt});
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -2791,7 +2858,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             ensure_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
         } else if (options_.soft_depth && mesh.soft_depth) {
             if (!soft_depth_layout_) create_soft_depth_resources();
-            ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
+            if (mesh.soft_depth->house_entrance)
+                ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
+            else
+                ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
             if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
         } else if (mesh.surface_emission) {
             if (mesh.surface_emission->normal != UINT32_MAX)
@@ -2969,7 +3039,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               std::span<const Sprite> sprites,
                                               const std::optional<GrassEdgeParameters>& grass_edge,
                                               const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
-                                              std::span<const SurfaceEmissionMotion> surface_emission_motion) {
+                                              std::span<const SurfaceEmissionMotion> surface_emission_motion,
+                                              std::optional<HouseEntranceEnvironment> entrance,
+                                              std::optional<ParkSkyAtmosphere> park_sky) {
     const auto light = light_constants(lighting);
     if (submission_unfinished_) {
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
@@ -2998,6 +3070,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (sprites.size() > max_sprites || !std::ranges::all_of(sprites, [&](const Sprite& sprite) {
             return valid_sprite(sprite, texture_sets_.size());
         })) throw std::invalid_argument("invalid native scene sprites");
+    const HouseEntranceMaterial* entrance_material = nullptr;
+    bool multiple_entrances = false;
     for (const Instance& instance : instances) {
         if (instance.mesh >= offsets_.size() || !finite(instance.rgba) || !finite(instance.model))
             throw std::invalid_argument("invalid native scene instance");
@@ -3007,6 +3081,11 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             throw std::invalid_argument("native scene grass instance lacks frame parameters");
         if (!valid_foliage_ordinate(instance.foliage_v, offsets_[instance.mesh].foliage.has_value()))
             throw std::invalid_argument("invalid native foliage ordinate for instance");
+        const auto& depth = offsets_[instance.mesh].soft_depth;
+        if (depth && depth->house_entrance) {
+            multiple_entrances |= entrance_material != nullptr;
+            entrance_material = &*depth->house_entrance;
+        }
     }
     if (surface_emission_motion.size() > max_surface_emission_motion)
         throw std::invalid_argument("too many native scene surface emission overrides");
@@ -3183,6 +3262,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             std::memcpy(resident_face_mapping_, eye.data(), sizeof(eye));
         }
     }
+    house_entrance_ready_ = false;
     if (soft_depth_mapping_) {
         SoftDepthView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height}};
         if (const auto clip_to_world = inverse(camera)) {
@@ -3191,6 +3271,15 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)
                 view.orthographic_scale = std::hypot(inverse[2], inverse[6], inverse[10]);
             view.valid = finite(view.clip_to_world_w) && std::isfinite(view.orthographic_scale);
+            if (view.valid && options_.soft_depth && inverse[14] != 0.f && entrance_material && !multiple_entrances &&
+                entrance && valid_house_entrance_environment(*entrance)) {
+                view.eye = {inverse[2] / inverse[14], inverse[6] / inverse[14], inverse[10] / inverse[14], 1.f};
+                if (finite(view.eye)) {
+                    view.entrance_environment = *entrance;
+                    view.entrance_material = *entrance_material;
+                    house_entrance_ready_ = true;
+                }
+            }
         }
         std::memcpy(soft_depth_mapping_, &view, sizeof(view));
     }
@@ -3211,8 +3300,19 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     // Integer harmonics in the shader wrap at one full turn.
     const float water_phase = float(source_frame % 3600) * (2.0f * std::numbers::pi_v<float> / 3600.0f);
     timed_shadows_ = shadow.has_value();
+    std::optional<SkyAtmosphereDraw> sky;
+    if (park_sky) {
+        if (!valid_park_sky_atmosphere(*park_sky))
+            throw std::invalid_argument("invalid native ParkVR atmosphere");
+        if (const auto clip_to_world = inverse(camera); clip_to_world && (*clip_to_world)[14] != 0.f) {
+            if (!sky_graphics_.handle) create_sky_resources();
+            sky = SkyAtmosphereDraw{*clip_to_world, *park_sky};
+            std::memcpy(sky_mapping_, &*sky, sizeof(*sky));
+        }
+    }
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
-                                            opaque_count, shadow, animated_draws, frame.report);
+                                            opaque_count, shadow, animated_draws, sky, frame.report);
+    if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
     if (options_.read_pixels) {
@@ -3288,9 +3388,11 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
                                         const std::optional<GrassEdgeParameters>& grass_edge,
                                         const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
-                                        std::span<const SurfaceEmissionMotion> surface_emission_motion) {
+                                        std::span<const SurfaceEmissionMotion> surface_emission_motion,
+                                        std::optional<HouseEntranceEnvironment> entrance,
+                                        std::optional<ParkSkyAtmosphere> park_sky) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion);
+                         surface_emission_motion, entrance, park_sky);
 }
 
 }  // namespace native_scene

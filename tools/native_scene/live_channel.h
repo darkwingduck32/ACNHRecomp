@@ -22,7 +22,8 @@ constexpr unsigned slot_count = 3;
 static_assert(capacity > 512 + NATIVE_SCENE_LIVE_MAX_INSTANCES *
     (sizeof(NativeSceneLiveInstance) + sizeof(uint32_t) + sizeof(float)) +
     frame_stream::max_bones * sizeof(NativeSceneLiveBone) + frame_stream::max_overlays * sizeof(NativeSceneLiveSprite) +
-    sizeof(uint32_t) + max_surface_emission_motion * sizeof(SurfaceEmissionMotion));
+    sizeof(uint32_t) + max_surface_emission_motion * sizeof(SurfaceEmissionMotion) +
+    sizeof(HouseEntranceEnvironment) + sizeof(ParkSkyAtmosphere));
 
 struct LegacyFrame {
     uint32_t signature;

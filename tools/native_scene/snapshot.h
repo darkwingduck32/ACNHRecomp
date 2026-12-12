@@ -133,10 +133,17 @@ struct ResidentFaceMaterial {
     bool eye;
 };
 
+struct HouseEntranceMaterial {
+    std::array<std::array<float, 4>, 5> colors;
+    std::array<float, 4> fill_color;
+    float fill_ratio, emission, force_alpha, prepass_alpha;
+};
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
     bool optical_density{};
+    std::optional<HouseEntranceMaterial> house_entrance;
 };
 
 struct Mesh {

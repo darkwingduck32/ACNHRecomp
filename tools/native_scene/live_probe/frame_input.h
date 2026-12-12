@@ -1,7 +1,9 @@
 #pragma once
 
 #include "live_render.h"
+#include "../house_capture/entrance_environment.h"
 #include "../outdoor_lighting.h"
+#include "../sky_capture/park_sky_atmosphere.h"
 #include "../snapshot.h"
 #include "../surface_emission_motion.h"
 
@@ -21,6 +23,8 @@ struct RenderFrameInput {
     std::optional<GrassEdgeParameters> grass_edge;
     std::optional<OutdoorLighting> lighting;
     std::vector<SurfaceEmissionMotion> surface_emission_motion;
+    std::optional<HouseEntranceEnvironment> entrance;
+    std::optional<ParkSkyAtmosphere> park_sky;
 };
 
 template<size_t N>

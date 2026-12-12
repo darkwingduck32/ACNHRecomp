@@ -98,9 +98,35 @@ set(soft_depth_frag "${CMAKE_CURRENT_BINARY_DIR}/soft_depth_frag_spv.h")
 add_custom_command(OUTPUT "${soft_depth_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn soft_depth_frag_spv
             -o "${soft_depth_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps}
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps} "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
     VERBATIM)
 list(APPEND shader_headers "${soft_depth_frag}")
+
+function(compile_native_scene_shader source name)
+    cmake_parse_arguments(PARSE_ARGV 2 shader "" "" "DEFINES;INCLUDES")
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
+    list(TRANSFORM shader_DEFINES PREPEND "-D")
+    list(TRANSFORM shader_INCLUDES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${shader_DEFINES}
+                --vn "${name}_spv" -o "${header}" "${source}"
+        DEPENDS "${source}" ${shader_INCLUDES}
+        VERBATIM)
+    set(shader_headers ${shader_headers} "${header}" PARENT_SCOPE)
+endfunction()
+
+compile_native_scene_shader(soft_depth.frag house_entrance_frag
+    DEFINES NATIVE_SCENE_HOUSE_ENTRANCE=1 INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(house_capture/entrance.vert house_entrance_vert
+    DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
+    INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(sky_scatter.comp sky_display_atlas
+    DEFINES NATIVE_SCENE_SKY_DISPLAY_ATLAS=1 INCLUDES sky_scatter.glsl)
+compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
+compile_native_scene_shader(sky_capture/atmosphere.frag sky_atmosphere_frag
+    INCLUDES display_color.glsl sky_capture/park_sky.glsl)
+
 
 set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")
 set(surface_edge_vertex_deps "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"

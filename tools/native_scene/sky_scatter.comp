@@ -16,5 +16,9 @@ void main() {
     if (any(greaterThanEqual(texel, extent))) return;
     vec2 uv = (vec2(texel) + vec2(0.5)) / vec2(extent);
     vec3 color = sky_scatter(sky_lookup_direction(uv), sky.atmosphere, sky.sun_direction.xyz);
+#ifdef NATIVE_SCENE_SKY_DISPLAY_ATLAS
+    // Match the runtime's half-float SkyScatter attachment before sampling.
+    color = vec3(unpackHalf2x16(packHalf2x16(color.xy)), unpackHalf2x16(packHalf2x16(vec2(color.z, 0))).x);
+#endif
     imageStore(sky_atlas, texel, vec4(color, 1.0));
 }

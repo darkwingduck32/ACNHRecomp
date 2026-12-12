@@ -352,6 +352,22 @@ void check_actor_mix_alpha(const std::filesystem::path& romfs) {
         throw std::runtime_error("Wisp admitted a missing or wrong-material Mix binding");
 }
 
+void check_house_entrance(const std::filesystem::path& romfs) {
+    const native_scene::GameAssetArchive wall(romfs, "HouseWallPA00StandardA");
+    const auto exterior = wall.house_exterior("HouseWallPA00StandardA", 1, 0);
+    if (exterior.meshes.size() != 2 || exterior.meshes.front().soft_depth)
+        throw std::runtime_error("The resident house wall lost its authored entrance section");
+    const auto& panel = exterior.meshes.back();
+    if (panel.positions.size() != 8 || panel.indices.size() != 18 || !panel.soft_depth ||
+        panel.soft_depth->fade_range != 4.f || !panel.alpha_blend || panel.joint_count ||
+        panel.texcoords.size() != panel.positions.size())
+        throw std::runtime_error("The entrance lost its rigid geometry or authored depth fade");
+    constexpr std::array ramp{204.f / 255.f, 1.f, 77.f / 255.f, 0.f};
+    for (std::size_t pair = 0; pair < ramp.size(); ++pair)
+        if (panel.texcoords[2 * pair][0] != ramp[pair] || panel.texcoords[2 * pair + 1][0] != ramp[pair])
+            throw std::runtime_error("The entrance lost its perspective-interpolated vertex red");
+}
+
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
@@ -444,6 +460,7 @@ int main(int argc, char** argv) {
             check_bells_art(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
+            check_house_entrance(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';
             return 1;

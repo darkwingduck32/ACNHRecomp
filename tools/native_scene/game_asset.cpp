@@ -1615,9 +1615,9 @@ private:
         const auto mode = render_string(material, "gsys_render_state_mode");
         const bool blend = mode == "translucent" && alpha_faces(material) == BlendFaces::front;
         if (mode != "opaque" && mode != "mask" && !blend) return std::nullopt;
-        const bool front_only = mode == "opaque" && render_string(material, "gsys_render_state_display_face") == "front" &&
-            file_.name(file_.u64(assignment)) == "Park_UBER" &&
-            shader_alias(assignment, "_a0") == "_albgry0";
+        const bool authored_front = render_string(material, "gsys_render_state_display_face") == "front";
+        const bool front_only = authored_front && (mode == "mask" || (mode == "opaque" &&
+            file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{texture_count} * 8);
@@ -1626,6 +1626,10 @@ private:
             const auto ref = file_.name(file_.u64(textures + i * 8));
             if (opacity.empty() && ref.ends_with("_OP")) opacity = ref;
             if (color.empty() && (ref.ends_with("_Alb") || ref.ends_with("_AlbGry") || ref == albedo)) color = ref;
+        }
+        if (opacity.empty() && (mode == "mask" || blend)) {
+            const auto bound = sampler_texture(material, assignment, "_op0");
+            if (bound.ends_with("_Op")) opacity = bound;
         }
         std::optional<std::array<float, 3>> tint;
         if (color.empty()) {

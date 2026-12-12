@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <ranges>
 #include <stdexcept>
 
 namespace {
@@ -212,6 +213,41 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     }
 }
 
+void check_furniture_cutouts(const std::filesystem::path& romfs) {
+    struct Fixture {
+        std::string_view model, variant;
+        uint32_t bones;
+        size_t section;
+        bool front_only;
+        bool blend;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrCarnation", {}, 7, 0, true, false},
+        {"FtrCarnation", {}, 7, 1, false, false},
+        {"FtrBonsaiPine", {}, 1, 1, false, false},
+        {"FtrSanrioMymDresser", {}, 1, 0, true, false},
+        {"FtrCarExpensive", "FtrCarExpensiveReBody0", 6, 2, false, true},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto decoded = archive.furniture(fixture.model, fixture.bones, {fixture.variant}, {});
+        if (!decoded || decoded->scene.meshes.size() <= fixture.section)
+            throw std::runtime_error("Missing furniture cutout for " + std::string(fixture.model));
+        const auto& mesh = decoded->scene.meshes[fixture.section];
+        const auto cutoff = fixture.blend ? std::nullopt : std::optional{0.5f};
+        if (!mesh.texture || mesh.alpha_cutoff != cutoff || mesh.alpha_blend != fixture.blend ||
+            mesh.front_faces_only != fixture.front_only)
+            throw std::runtime_error("Furniture cutout lost its authored mask or face direction for " + std::string(fixture.model));
+        const auto& pixels = decoded->scene.textures.at(*mesh.texture).rgba;
+        const auto texels = std::views::iota(size_t{0}, pixels.size() / 4);
+        const uint8_t transparent_limit = fixture.blend ? 255 : 128;
+        const uint8_t visible_minimum = fixture.blend ? 1 : 128;
+        if (!std::ranges::any_of(texels, [&](size_t i) { return pixels[4 * i + 3] < transparent_limit; }) ||
+            !std::ranges::any_of(texels, [&](size_t i) { return pixels[4 * i + 3] >= visible_minimum; }))
+            throw std::runtime_error("Furniture cutout lost its coverage for " + std::string(fixture.model));
+    }
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -352,6 +388,7 @@ int main(int argc, char** argv) {
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);
             check_furniture_emission(argv[1]);
+            check_furniture_cutouts(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
         } catch (const std::exception& error) {

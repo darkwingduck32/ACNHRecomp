@@ -734,6 +734,17 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             std::abs(mesh.texcoords[3][0] - mesh.texcoords[0][0] - u_span) > 1e-6f)
             throw std::runtime_error("Ta-da lost its authored sparkle map, tumble faces, or depth fade");
     }
+    for (const auto name : {"Mnp_CryL", "Mnp_CryR", "Mnp_Cry_DropL", "Mnp_Cry_DropR"}) {
+        const bool held = std::string_view(name).starts_with("Mnp_Cry_Drop");
+        const auto first = reactions.decode(name, 0, 0);
+        const auto later = reactions.decode(name, held ? 1 : 5, 0);
+        const auto& mesh = first.meshes.at(0);
+        const auto& mask = first.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->optical_density ||
+            mask.srgb || mask.width != 64 || mask.height != 64 ||
+            mask.rgba == later.textures.at(later.meshes.at(0).texture.value()).rgba)
+            throw std::runtime_error("Sorrow lost its original warped opacity or depth fade");
+    }
     const auto flourish = reactions.decode("Mnp_Dance", 0, 0);
     const auto& circle = flourish.meshes.at(0);
     const auto& circle_mask = flourish.textures.at(circle.texture.value());

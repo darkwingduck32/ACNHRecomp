@@ -19,6 +19,10 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
 
 enum class BillboardPattern : uint32_t { fixed = 0, clamped = 0x20, repeating = 0x40 };
 enum class BillboardAlpha { multiply, subtract };
+enum class TearMotion { held, falling };
+
+inline constexpr uint32_t tear_seed_bands = 2, tear_age_bands = 3;
+inline constexpr float tear_age_step = 10.f / tear_age_bands;
 
 struct TumblingSpark {
     float view_origin, uv_scale;
@@ -43,8 +47,12 @@ struct AuthoredBillboard {
     bool mirror_birth_yaw{};
     bool tumbling_paper{};
     std::optional<TumblingSpark> tumbling_spark{};
+    std::optional<TearMotion> tears{};
 
-    constexpr uint32_t material_count() const { return cells * (mirror_birth_yaw ? 2 : 1); }
+    constexpr uint32_t material_count() const {
+        if (tears) return tear_seed_bands * (*tears == TearMotion::falling ? tear_age_bands : 1);
+        return cells * (mirror_birth_yaw ? 2 : 1);
+    }
 };
 
 struct Emitter {
@@ -86,6 +94,18 @@ inline constexpr Emitter flourish_star(uint32_t program) {
                 .program = program, .cells = 9, .columns = 3, .rows = 3, .width = 192, .height = 192,
                 .scale_keys = 2, .alpha_keys = 4, .birth_roll = true, .color_keys = 3, .damped_motion = true,
                 .mirror_birth_yaw = true}};
+}
+
+inline constexpr Effect sorrow(std::string_view name, uint32_t ordinal, TearMotion motion) {
+    const bool falling = motion == TearMotion::falling;
+    const AuthoredBillboard profile{
+        .program = falling ? 0x1c1u : 0x3c7u, .cells = 1, .columns = 1, .rows = 1, .width = 64, .height = 64,
+        .scale_keys = falling ? 4u : 1u, .alpha_keys = falling ? 4u : 2u, .pattern = BillboardPattern::fixed,
+        .sampling = 0, .damped_motion = true, .tears = motion};
+    return {name, ordinal, profile.material_count(), 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0x2041f8bc, .secondary = 0xf1bc8dea,
+         .authored_billboard = profile},
+    }}};
 }
 
 // Effect ordinals, textures and primitives from the 3.0.3 Park_Static archive.
@@ -195,6 +215,10 @@ inline constexpr std::array effects{
              .opacity_mask = true, .damped_motion = true,
              .tumbling_spark = TumblingSpark{1.7f, 1.3f, 3, true}}},
     }}},
+    sorrow("Mnp_Cry_DropL", 0x3bb, TearMotion::held),
+    sorrow("Mnp_Cry_DropR", 0x3bc, TearMotion::held),
+    sorrow("Mnp_CryL", 0x3bd, TearMotion::falling),
+    sorrow("Mnp_CryR", 0x3be, TearMotion::falling),
 };
 
 inline constexpr uint32_t max_materials = [] {

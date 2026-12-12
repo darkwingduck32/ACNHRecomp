@@ -638,6 +638,30 @@ public:
                particle_values<2>(file_, data + 0x358) == std::array{1.f, 1.f};
     }
 
+    struct TearMaskControls {
+        std::array<float, 2> scale, scale_rate, seed_range, noise_offset, mask_offset, distortion;
+    };
+
+    TearMaskControls tear_mask_controls(const ParticleEmitter& emitter, uint32_t program) const {
+        const auto data = emitter.section.data;
+        const auto position = particle_values<4>(file_, data + 0x2c0);
+        const auto random = particle_values<4>(file_, data + 0x2d0);
+        const auto scale = particle_values<4>(file_, data + 0x2e0);
+        const auto mask = particle_values<4>(file_, data + 0x310);
+        const auto strength = particle_values<2>(file_, data + 0x100);
+        if (file_.u32(data + 0x954) != program || position[0] != 0.f || position[1] != (program == 0x3c7 ? .03f : 0.f) ||
+            random[0] != .5f || random[1] != .5f || scale[2] != 0.f || scale[3] != 0.f ||
+            mask[0] != 0.f || mask[1] != 0.f || mask[3] != 0.f ||
+            particle_values<2>(file_, data + 0x330) != std::array{1.f, 1.f} ||
+            strength != std::array{.1f, .1f} || file_.u32(data + 0x74) != 4u)
+            throw std::invalid_argument("unsupported animated tear opacity inputs");
+        for (size_t key = 0; key < 4; ++key)
+            if (particle_values<1>(file_, data + 0x680 + 16 * key).front() != 1.f)
+                throw std::invalid_argument("unsupported animated tear warp strength");
+        return {{scale[0], scale[1]}, {random[2], random[3]}, {random[0], random[1]},
+                {position[0] - position[2], position[1] + position[3]}, {-mask[2], mask[3]}, strength};
+    }
+
     std::array<std::array<float, 3>, 2> palette(const ParticleEmitter& emitter) const {
         return {particle_values<3>(file_, emitter.section.data + 0x9f0),
                 particle_values<3>(file_, emitter.section.data + 0xa00)};
@@ -813,25 +837,56 @@ Texture particle_image(const TextureRecord& source, bool white_mask) {
     return result;
 }
 
+float particle_mask_sample(const Texture& layer, float u, float v, bool repeat = false) {
+    const auto position = [repeat](float coord, uint32_t dimension) {
+        const auto texel = coord * dimension - .5f;
+        if (!repeat) return std::clamp(texel, 0.f, float(dimension - 1));
+        return texel - std::floor(texel / dimension) * dimension;
+    };
+    const float x = position(u, layer.width);
+    const float y = position(v, layer.height);
+    const auto x0 = std::min(uint32_t(x), layer.width - 1);
+    const auto y0 = std::min(uint32_t(y), layer.height - 1);
+    const auto x1 = repeat ? (x0 + 1) % layer.width : std::min(x0 + 1, layer.width - 1);
+    const auto y1 = repeat ? (y0 + 1) % layer.height : std::min(y0 + 1, layer.height - 1);
+    const auto opacity = [&](uint32_t a, uint32_t b) { return float(layer.rgba[4 * (size_t(b) * layer.width + a) + 3]); };
+    return std::lerp(std::lerp(opacity(x0, y0), opacity(x1, y0), x - x0),
+                     std::lerp(opacity(x0, y1), opacity(x1, y1), x - x0), y - y0);
+}
+
 Texture particle_star_glow(const Texture& star, const Texture& glow, float uv_scale) {
     auto result = star;
-    const auto sample = [](const Texture& layer, float u, float v) {
-        const float x = std::clamp(u * layer.width - .5f, 0.f, float(layer.width - 1));
-        const float y = std::clamp(v * layer.height - .5f, 0.f, float(layer.height - 1));
-        const auto x0 = uint32_t(x), y0 = uint32_t(y);
-        const auto x1 = std::min(x0 + 1, layer.width - 1);
-        const auto y1 = std::min(y0 + 1, layer.height - 1);
-        const auto opacity = [&](uint32_t a, uint32_t b) { return float(layer.rgba[4 * (size_t(b) * layer.width + a) + 3]); };
-        return std::lerp(std::lerp(opacity(x0, y0), opacity(x1, y0), x - x0),
-                         std::lerp(opacity(x0, y1), opacity(x1, y1), x - x0), y - y0);
-    };
     for (uint32_t y = 0; y < result.height; ++y) {
         for (uint32_t x = 0; x < result.width; ++x) {
             const float u = (float(x) + .5f) / result.width;
             const float v = (float(y) + .5f) / result.height;
-            const auto core = sample(star, std::fma(u - .5f, uv_scale, .5f), std::fma(v - .5f, uv_scale, .5f));
+            const auto core = particle_mask_sample(star, std::fma(u - .5f, uv_scale, .5f), std::fma(v - .5f, uv_scale, .5f));
             // Both source masks contribute opacity in the stock fragment program.
-            result.rgba[4 * (size_t(y) * result.width + x) + 3] = uint8_t(std::lround(std::min(255.f, core + sample(glow, u, v))));
+            result.rgba[4 * (size_t(y) * result.width + x) + 3] =
+                uint8_t(std::lround(std::min(255.f, core + particle_mask_sample(glow, u, v))));
+        }
+    }
+    return result;
+}
+
+Texture particle_tear_mask(const Texture& noise, const Texture& circle,
+                           const ParticleFile::TearMaskControls& controls, uint32_t material) {
+    using namespace reaction_particles;
+    const float age = (float(material / tear_seed_bands) + .5f) * tear_age_step;
+    const float seed = ((float(material % tear_seed_bands) + .5f) / tear_seed_bands - .5f) * 2.f;
+    const auto noise_uv = [&](float uv, size_t axis) {
+        return (uv - .5f) * std::fma(age, controls.scale_rate[axis], controls.scale[axis]) +
+               .5f + seed * controls.seed_range[axis] + controls.noise_offset[axis];
+    };
+    auto result = circle;
+    for (uint32_t y = 0; y < result.height; ++y) {
+        const float v = (float(y) + .5f) / result.height;
+        for (uint32_t x = 0; x < result.width; ++x) {
+            const float u = (float(x) + .5f) / result.width;
+            const float displacement = particle_mask_sample(noise, noise_uv(u, 0), noise_uv(v, 1), true) * (2.f / 255.f) - 1.f;
+            const float a = particle_mask_sample(circle, u + controls.mask_offset[0] + displacement * controls.distortion[0],
+                                                   v + controls.mask_offset[1] + displacement * controls.distortion[1]);
+            result.rgba[4 * (size_t(y) * result.width + x) + 3] = uint8_t(std::lround(a));
         }
     }
     return result;
@@ -2724,6 +2779,17 @@ struct GameReactionArchive::Archive {
         if (primary.identifier != binding.primary || primary.sampling != profile.sampling ||
             secondary.identifier != binding.secondary || tertiary.identifier != binding.tertiary)
             throw std::invalid_argument("unexpected patterned billboard atlas binding");
+        if (profile.tears) {
+            const auto& noise = atlas(primary.name, true);
+            const auto& circle = atlas(secondary.name, true);
+            if (noise.width != 128 || noise.height != 128 || secondary.sampling != 0x0202 ||
+                circle.width != profile.width || circle.height != profile.height)
+                throw std::invalid_argument("unexpected tear opacity textures");
+            const auto controls = file.tear_mask_controls(emitter, profile.program);
+            auto mesh = particle_quad();
+            mesh.soft_depth = file.billboard_soft_depth(emitter);
+            return particle_surface(std::move(mesh), particle_tear_mask(noise, circle, controls, material_offset));
+        }
         const auto [columns, rows, u_scale, v_scale] = file.billboard_atlas_grid(emitter, profile);
         const auto& image = atlas(primary.name, profile.opacity_mask);
         if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||

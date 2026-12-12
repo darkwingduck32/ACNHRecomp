@@ -25,6 +25,10 @@ using native_scene::reaction_particles::no_binding;
 using native_scene::reaction_particles::radians_per_degree;
 using native_scene::reaction_particles::reaction_ordinal;
 using native_scene::reaction_particles::sprite_model;
+using native_scene::reaction_particles::TearMotion;
+using native_scene::reaction_particles::tear_age_bands;
+using native_scene::reaction_particles::tear_age_step;
+using native_scene::reaction_particles::tear_seed_bands;
 inline constexpr size_t max_particles = 128, emitter_limit = 64;
 
 struct ParticlePlacement {
@@ -378,12 +382,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto rotation_stream = position_stream + 0x28;
     const auto* angular = playback && playback->angular_motion ? &*playback->angular_motion : nullptr;
     const bool random_tile = playback && playback->random_tile;
+    const auto tears = binding.authored_billboard ? binding.authored_billboard->tears : std::nullopt;
     const bool has_roll = billboard_roll || angular || layered || (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile) &&
+    if ((roll_variance || angular || random_tile || tears) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -413,6 +418,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         if (!(tile_seed >= 0.f && tile_seed <= 1.f)) continue;
         const auto cell = playback ? playback->tile(elapsed, tile_seed) : 0u;
         auto material = binding.material + cell;
+        if (tears) {
+            const auto seed = random[i][0];
+            if (!(seed >= 0.f && seed <= 1.f)) continue;
+            const auto age = *tears == TearMotion::falling
+                ? uint32_t(std::min(elapsed / tear_age_step, float(tear_age_bands - 1))) : 0u;
+            material += age * tear_seed_bands + std::min(uint32_t(seed * tear_seed_bands), tear_seed_bands - 1);
+        }
         if (billboard_roll) {
             if (rotations[i][0] != 0.f) continue;
             const float yaw = rotations[i][1];

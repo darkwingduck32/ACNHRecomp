@@ -327,7 +327,11 @@ def generate(raw, romfs, untiler, output, *, frame=None, river=False, oak_canopy
     if clock_hud:
         from ..hud_capture.live_assets import add_clock_catalog
 
-        scene, clock_metadata = add_clock_catalog(scene, romfs, untiler, output)
+        runtime = any((stream_clothing, stream_faces, stream_terrain, stream_world, stream_field_props,
+                       stream_facilities, stream_rooms))
+        scene, clock_metadata = add_clock_catalog(scene, romfs, untiler, output, runtime=runtime)
+    else:
+        (output / 'live-clock-atlas-slot.txt').unlink(missing_ok=True)
     if minimap_from is not None:
         from ..hud_capture.minimap_atlas import add_minimap_sprite
 
@@ -465,7 +469,7 @@ def main():
     parser.add_argument('--grass-edge', action='store_true', help='Include the authored Base_0 normal and edge atlases')
     parser.add_argument('--shoreline-from', type=Path, help='Include static coast and ocean from this copied exterior save')
     parser.add_argument('--house-from', type=Path, help='Include the primary house shell and closed door from this copied save')
-    parser.add_argument('--clock-hud', action='store_true', help='Compile the authored US English clock atlas and glyph map')
+    parser.add_argument('--clock-hud', action='store_true', help='Include the US English clock in the live scene')
     parser.add_argument('--minimap-from', type=Path, help='Compile a static minimap atlas for this copied device save')
     parser.add_argument('--minimap-geography', action='store_true', help='Include authored exterior geography in the map atlas')
     parser.add_argument('--skin-base', action='store_true',

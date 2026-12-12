@@ -32,6 +32,10 @@ def read_profile(assets, player):
         digest = file_digest(snapshot, 'sha256').hexdigest()
     if digest != profile.get('asset_sha256'):
         raise ValueError('The native scene catalog differs from its manifest')
+    if profile.get('clock_runtime'):
+        clock_slot = assets.with_name('live-clock-atlas-slot.txt')
+        if not clock_slot.is_file() or clock_slot.read_text(encoding='ascii').strip() != str(profile['clock_texture']):
+            raise ValueError('The runtime clock slot differs from the scene catalog')
     with player.open('rb') as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
         if image.find(MANAGED_PLAYER) < 0:
             raise ValueError('Link the player with the managed native scene overlay before launching')
@@ -238,7 +242,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
     streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props',
                  'stream_facilities', 'stream_rooms')
     stream_assets = (live_assets or furniture_untiler is not None or any(profile.get(flag) for flag in streaming) or
-                     live_minimap or live_shoreline or live_roads or live_house or live_field_props or reaction_particles)
+                     profile.get('clock_runtime') or live_minimap or live_shoreline or live_roads or live_house or
+                     live_field_props or reaction_particles)
     if stream_assets and not (game / 'romfs/Model').is_dir():
         raise ValueError('Live asset loading requires loose game Model archives')
     terrain_manifest = assets.with_name('live-terrain-models.tsv') if profile.get('stream_terrain') else None

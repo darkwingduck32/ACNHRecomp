@@ -3052,7 +3052,9 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
     const bool bell_icon = bell && pane == "P_Icon_00";
     const bool sea_pattern = kind == GameLayoutArt::sea_pattern;
     const bool marker = kind == GameLayoutArt::minimap_marker;
-    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker || (bell && pane.starts_with("P_"));
+    const bool clock_mask = kind == GameLayoutArt::clock_mask;
+    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker ||
+                            ((bell || clock_mask) && pane.starts_with("P_"));
     const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
     if (is_picture) {
@@ -3064,12 +3066,12 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
                 throw std::invalid_argument("unsupported minimap picture UV");
         material_index = picture.u16(100);
     } else {
-        const bool bridge = kind == GameLayoutArt::bridge_cap;
-        const auto entry = bridge ? 136u : 168u;
-        if (picture.size() != (bridge ? 140u : 172u) || picture.u8(100) != 1 ||
-            picture.u8(101) != (bridge || bell ? 11 : 3) || picture.u32(104) != 112 ||
+        const bool cap = kind == GameLayoutArt::bridge_cap || clock_mask;
+        const auto entry = cap ? 136u : 168u;
+        if (picture.size() != (cap ? 140u : 172u) || picture.u8(100) != 1 ||
+            picture.u8(101) != (cap || bell ? 11 : 3) || picture.u32(104) != 112 ||
             picture.u32(108) != entry - 4 || picture.u32(entry - 4) != entry ||
-            (bridge && picture.u8(entry + 2) != 0))
+            (kind == GameLayoutArt::bridge_cap && picture.u8(entry + 2) != 0))
             throw std::invalid_argument("unsupported minimap window frame");
         material_index = picture.u16(entry);
     }
@@ -3114,6 +3116,26 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
             (!is_picture && (picture.u16(92) != 128 || picture.u16(94) != 128 ||
                              picture.u16(96) != 128 || picture.u16(98) != 128)))
             throw std::invalid_argument("unexpected authored Bells artwork binding");
+    }
+    std::array<uint32_t, 2> clock_size{};
+    if (clock_mask) {
+        if (is_picture) {
+            if ((pane != "P_Colon_00" && pane != "P_Colon_01") || name != "ClockColon^s" || material.size() != 92 ||
+                material.f32(48) != 0 || material.f32(52) != 0 ||
+                material.f32(56) != (pane == "P_Colon_00" ? 0.f : 90.f) ||
+                material.f32(60) != 1.7f || material.f32(64) != 1.7f ||
+                picture.u32(84) != UINT32_MAX || picture.u32(92) != UINT32_MAX)
+                throw std::invalid_argument("unsupported clock colon layout mask");
+            clock_size = {20, 20};
+        } else {
+            if (pane == "W_Line_00" && name == "ClockLineCorner^s") clock_size = {6, 7};
+            else if (pane == "W_WeekBase_00_USenEUen" && name == "ClockWeekBase^s") clock_size = {46, 69};
+            else throw std::invalid_argument("unexpected authored clock window mask");
+            const auto [width, height] = clock_size;
+            if (picture.u16(92) != width || picture.u16(94) != width ||
+                picture.u16(96) != height || picture.u16(98) != height)
+                throw std::invalid_argument("unsupported authored clock window cap");
+        }
     }
 
     std::vector<TextureRecord> records;
@@ -3167,6 +3189,11 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
         (kind == GameLayoutArt::bridge_cap && (picture.u16(92) != image.width || picture.u16(94) != image.width ||
                                              picture.u16(96) != image.height || picture.u16(98) != image.height)))
         throw std::invalid_argument("unexpected authored minimap artwork dimensions");
+    if (clock_mask) {
+        if (format != 0x1d01 || clock_size != std::array{image.width, image.height})
+            throw std::invalid_argument("invalid authored clock alpha mask");
+        return tint_opacity(image, {1, 1, 1});
+    }
     if (bell) {
         if (format != 0x1d01 || (is_picture && (picture.u32(84) != 0xffffffffu || picture.u32(92) != 0xffffffffu)))
             throw std::invalid_argument("unexpected authored Bells mask format");

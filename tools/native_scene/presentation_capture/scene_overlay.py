@@ -49,6 +49,11 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         grass.generate(main, analysis, generated, grass_inputs=output)
     if 'clock_texture' in meta:
         hud.generate(main, analysis, generated, output, live_catalog=catalog / 'live_clock_catalog.h')
+        if meta.get('clock_runtime'):
+            header = output / 'native_clock_live.h'
+            text = header.read_text(encoding='utf-8')
+            layout = hud.HERE / 'clock_atlas_layout.h'
+            header.write_text(f'#include "{layout.as_posix()}"\n' + text, encoding='utf-8')
         glyph_probe.generate(main, analysis, output)
     if 'minimap_texture' in meta:
         minimap_overlay.generate(main, analysis, generated, output, live=True)

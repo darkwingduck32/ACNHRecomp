@@ -9,6 +9,7 @@
 #include "render_vulkan.h"
 #include "hud_capture/bell_runtime_atlas.h"
 #include "scene_status.h"
+#include "viewer_clock.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
 #include "viewer_status_card.h"
@@ -684,6 +685,11 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             scene = load_snapshot(catalog_path);
         }
+        std::optional<LiveClockAtlas> clock;
+        if (const auto slot = LiveClockAtlas::slot(catalog_path, scene.textures)) {
+            if (!game_assets) throw std::invalid_argument("runtime clock atlas requires --follow with --game-assets <romfs>");
+            clock.emplace(*game_assets, *slot);
+        }
         if (follow && game_assets) {
             const auto manifest = catalog_path.parent_path() / "live-bell-atlas-slot.txt";
             if (std::filesystem::is_regular_file(manifest)) {
@@ -776,6 +782,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
+                    if (clock) clock->poll(renderer);
                     if (furniture) furniture->poll(renderer, live_meshes);
                     if (island_layout) island_layout->poll(renderer, live_meshes);
                     if (terrain) terrain->poll(renderer, live_meshes);
@@ -824,7 +831,9 @@ int wmain(int argc, wchar_t** argv) {
                     if (world_models) world_models->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame, live_meshes);
-                    const auto texture_limit = island_layout ? std::max(catalog_textures, island_layout->texture_limit()) : catalog_textures;
+                    if (clock) clock->resolve(live_frame);
+                    const auto texture_limit = std::max({catalog_textures, island_layout ? island_layout->texture_limit() : 0,
+                                                         clock ? clock->texture_limit() : 0});
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     if (live_title) {
                         title_source_frame = progress.frame;

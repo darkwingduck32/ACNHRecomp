@@ -476,21 +476,27 @@ void check_common_park_furniture(const std::filesystem::path& romfs) {
     struct Fixture {
         const char* model;
         const char* shape;
-        std::string_view fabric;
+        std::string_view body, fabric;
         uint32_t width, height, mix_width, mix_height;
         size_t indices;
     };
     constexpr Fixture fixtures[]{
-        {"FtrRadioExercise", "radiobase__mBody", {}, 768, 384, 512, 256, 3489},
-        {"FtrBenchJapan", "wood_low__mBody", "FtrBenchJapanReFabric0", 384, 384, 256, 256, 624},
-        {"FtrGardenrock", "rock__mBody", {}, 384, 384, 256, 256, 1800},
+        {"FtrRadioExercise", "radiobase__mBody", {}, {}, 768, 384, 512, 256, 3489},
+        {"FtrBenchJapan", "wood_low__mBody", {}, "FtrBenchJapanReFabric0", 384, 384, 256, 256, 624},
+        {"FtrGardenrock", "rock__mBody", {}, {}, 384, 384, 256, 256, 1800},
+        {"FtrGardenrockMoss", "FtrGardenrockMoss__mBody", {}, {}, 480, 480, 320, 320, 2742},
+        {"FtrGardenrockTall", "rock__mBody", {}, {}, 384, 384, 256, 256, 2430},
+        {"FtrStoneChair", "Chair_low__mBody", {}, {}, 576, 576, 256, 256, 798},
+        {"FtrStoneTable", "TablePillar_low__mBody", {}, {}, 768, 768, 512, 512, 3930},
+        {"FtrWorkbenchS", "hammer_low__mBody", "FtrWorkbenchSReBody0", {}, 288, 288, 192, 192, 1728},
     };
     for (const auto& fixture : fixtures) {
         const GameAssetArchive archive(romfs, fixture.model);
-        const auto fallback = archive.furniture(fixture.model, 1, {}, {fixture.fabric});
-        const auto enabled = archive.furniture(fixture.model, 1, {}, {fixture.fabric}, true);
+        const auto fallback = archive.furniture(fixture.model, 1, {fixture.body}, {fixture.fabric});
+        const auto enabled = archive.furniture(fixture.model, 1, {fixture.body}, {fixture.fabric}, true);
         if (!enabled || !fallback || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
             enabled->scene.textures.size() != fallback->scene.textures.size() + 3 ||
+            enabled->variants[0] != fixture.body ||
             enabled->variants[1] != fixture.fabric || enabled->variants != fallback->variants)
             throw std::runtime_error(std::string("Park furniture changed the assembly or recolor for ") + fixture.model);
         const auto geometry = archive.mesh(fixture.model, fixture.shape, true);
@@ -525,6 +531,16 @@ void check_common_park_furniture(const std::filesystem::path& romfs) {
         }
         if (admitted != 1) throw std::runtime_error("Park furniture did not isolate the verified opaque body");
     }
+
+    constexpr std::string_view cacao = "FtrPlantCacao";
+    const GameAssetArchive animated(romfs, cacao);
+    const auto fallback = animated.furniture(cacao, 7, {}, {});
+    const auto enabled = animated.furniture(cacao, 7, {}, {}, true);
+    if (!enabled || !fallback || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
+        enabled->scene.textures != fallback->scene.textures || enabled->bindings.size() != fallback->bindings.size() ||
+        enabled->bindings.empty() ||
+        std::ranges::any_of(enabled->scene.meshes, [](const Mesh& mesh) { return mesh.park_surface.has_value(); }))
+        throw std::runtime_error("Park furniture did not preserve the animated cacao fallback");
 }
 
 void check_park_plaza_admission(const std::filesystem::path& romfs) {

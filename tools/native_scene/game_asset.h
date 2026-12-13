@@ -236,7 +236,8 @@ private:
                                                        uint64_t color_binding, uint64_t opacity_binding,
                                                        std::string_view species = {}) const;
     void attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model, std::string_view shape,
-                             std::string_view albedo) const;
+                             std::string_view albedo, const GameAssetArchive* body_remake = nullptr,
+                             const GameAssetArchive* fabric_remake = nullptr) const;
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;
     bool matches_texture(std::string_view name, uint64_t fingerprint) const;
     struct Archive;

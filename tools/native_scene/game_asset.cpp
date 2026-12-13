@@ -1672,6 +1672,15 @@ public:
             throw std::invalid_argument("invalid BFRES GPU buffer base");
     }
 
+    bool has_animations() const {
+        const auto populated = [](Bytes fields) {
+            return std::ranges::any_of(fields, [](uint8_t byte) { return byte != 0; });
+        };
+        // BFRES 9 stores five value/dictionary pointer pairs, then five counts
+        // for skeletal, material, bone visibility, shape, and scene animation.
+        return populated(file_.bytes(0x58, 5 * 16)) || populated(file_.bytes(0xe2, 5 * 2));
+    }
+
     Mesh mesh(std::string_view model_name, std::string_view shape_name, bool texcoords,
               bool opacity_stream = false) const {
         const auto model = model_record(model_name);
@@ -5264,14 +5273,15 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
 }
 
 void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model_name,
-                                          std::string_view shape_name, std::string_view albedo_name) const {
+                                          std::string_view shape_name, std::string_view albedo_name,
+                                          const GameAssetArchive* body_remake,
+                                          const GameAssetArchive* fabric_remake) const {
     const bool facility = archive_->name.starts_with("Strc") && model_name.starts_with("Strc");
     const bool house_shell = archive_->name == model_name &&
         (model_name.starts_with("HouseWall") || model_name.starts_with("HouseRoof"));
     const bool plaza = archive_->name == "PlazaA01" && model_name == "PlazaA01";
     const bool board = archive_->name == model_name && bulletin_board(model_name);
-    const bool furniture = archive_->name == model_name && (model_name == "FtrRadioExercise" ||
-        model_name == "FtrBenchJapan" || model_name == "FtrGardenrock");
+    const bool furniture = archive_->name == model_name && model_name.starts_with("Ftr");
     if ((!facility && !house_shell && !plaza && !board && !furniture) || !mesh.texture ||
         *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
@@ -5287,9 +5297,15 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     try {
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
+        if (furniture && (!mesh.skin.empty() || !file.skeleton(model, 1) || file.has_animations())) return;
         auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, !mesh.skin.empty());
         if (!surface) return;
 
+        for (const auto name : {albedo_name, surface->maps.normal, surface->maps.mix}) {
+            if ((body_remake && name.starts_with("mReBody_") && body_remake->archive_->texture(name)) ||
+                (fabric_remake && name.starts_with("mReFabric_") && fabric_remake->archive_->texture(name)))
+                return;
+        }
         const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
                                           uint32_t facade_size, uint32_t facade_levels) -> const TextureRecord* {
             const auto* record = archive_->texture(name);
@@ -7204,9 +7220,9 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         }
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
         if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section);
-        if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty() &&
-            &texture_archive(section->color) == this)
-            attach_park_surface(result.scene, mesh, model, section->name, section->color);
+        if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty())
+            attach_park_surface(result.scene, mesh, model, section->name, section->color,
+                                body_archive ? &*body_archive : nullptr, fabric_archive ? &*fabric_archive : nullptr);
         result.scene.meshes.push_back(std::move(mesh));
     }
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||

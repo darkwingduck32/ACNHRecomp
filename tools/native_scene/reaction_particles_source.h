@@ -399,6 +399,7 @@ struct BillboardFrame {
     std::optional<std::array<Attribute, 3>> projection_axes;
     std::optional<std::array<Attribute, 3>> local_basis;
     float emitter_alpha{1.f};
+    float particle_alpha{1.f};
 };
 
 inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Address resource,
@@ -472,7 +473,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
     const float subframe = dynamic[2][3];
     if (profile.damped_motion && !(subframe >= 0.f && subframe <= 1.f)) return std::nullopt;
     return BillboardFrame{age, particle_alpha * emitter_alpha, {scale_x, scale_y, scale_z}, rgb, subframe,
-                          projection_axes, local_basis, emitter_alpha};
+                          projection_axes, local_basis, emitter_alpha, particle_alpha};
 }
 
 inline uint64_t sprite_texture(Address emitter) {
@@ -497,7 +498,7 @@ inline bool joy_sparkle_resource(Address resource) {
            nx::ld<uint64_t>(resource + 0xa60) == no_binding && nx::ld<uint64_t>(resource + 0xa80) == no_binding;
 }
 
-inline bool read_joy_uv_stream(Address emitter, std::span<Attribute> values) {
+inline bool read_particle_uv_offsets(Address emitter, std::span<Attribute> values) {
     // NwFX custom slot 0 is copied to stage-0 storage binding 1 after the evaluator (main+0x21ee2c).
     return (nx::ld<uint8_t>(emitter + 0x8bc) & 1) && nx::ld<uint32_t>(emitter + 0x8b8) == 2 &&
            nx::ld<uint64_t>(emitter + 0x8c0) >= values.size_bytes() &&
@@ -545,7 +546,7 @@ inline std::optional<size_t> sample_joy_sparkles(Address emitter, Address resour
         !read_attributes(emitter, 0x108, {row_x.data(), count}) ||
         !read_attributes(emitter, 0x110, {row_y.data(), count}) ||
         !read_attributes(emitter, 0x118, {row_z.data(), count}) ||
-        !read_joy_uv_stream(emitter, {custom_uv.data(), count})) return {};
+        !read_particle_uv_offsets(emitter, {custom_uv.data(), count})) return {};
 
     static const auto mesh = native_furniture_source::reaction_reference("Mnp_HappySparkle", 0);
     if (!mesh) return {};
@@ -620,7 +621,7 @@ inline std::optional<JoyLayerFrame> read_joy_layer(Address emitter, Address reso
         !read_billboard_curve(resource + 0x440, joy.threshold, 3) ||
         !read_billboard_curve(resource + 0x540, joy.opacity, flower ? 2u : 1u) ||
         !read_billboard_curve(resource + 0x680, joy.texture_mix, mix_keys) ||
-        !read_joy_uv_stream(emitter, {joy.uv.data(), count})) return {};
+        !read_particle_uv_offsets(emitter, {joy.uv.data(), count})) return {};
 
     const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
     const auto angular = read_billboard_angular_motion(resource, flags);
@@ -713,6 +714,47 @@ inline Vector cross(Vector a, Vector b);
 inline float dot(Vector a, Vector b);
 inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation);
 
+struct LoveSparkleMaterial {
+    uint32_t mesh;
+    std::array<Attribute, 2> palette;
+    float u_scale;
+};
+
+inline std::optional<LoveSparkleMaterial> read_love_sparkle_material(Address emitter, Address resource,
+                                                                   std::span<Attribute> offsets) {
+    // v01456 chooses a discrete primary color with the first birth seed and uses one full texture cell.
+    if (nx::ld<uint32_t>(resource + 0x954) != 0x24c || nx::ld<uint32_t>(resource + 0x60) != 2 ||
+        nx::ld<uint32_t>(resource + 0xa48) != 0x0202 ||
+        nx::ld<std::array<float, 2>>(resource + 0x308) != std::array{1.f, 1.f} ||
+        !read_particle_uv_offsets(emitter, offsets)) return {};
+    LoveSparkleMaterial result{};
+    result.u_scale = nx::ld<float>(resource + 0x2e0);
+    if (!std::isfinite(result.u_scale) || !read(result.palette.data(), resource + 0x3c0, sizeof(result.palette))) return {};
+    for (const auto& color : result.palette)
+        if (!std::ranges::all_of(std::span(color).first<3>(), [](float v) { return v >= 0.f && v <= 1.f; })) return {};
+
+    static const auto mesh = native_furniture_source::reaction_reference(native_scene::reaction_particles::love_sparkle_model, 0);
+    if (!mesh) return {};
+    result.mesh = *mesh;
+    return result;
+}
+
+inline void apply_love_sparkle_material(ParticlePlacement& item, const LoveSparkleMaterial& material,
+                                        const BillboardFrame& frame, float brightness, float curve_alpha, float seed,
+                                        float custom_u) {
+    const float offset = custom_u * material.u_scale;
+    if (!(seed >= 0.f && seed < 1.f) || !std::isfinite(offset)) return;
+    const auto& color = material.palette[uint32_t(seed * material.palette.size())];
+    item.mesh = material.mesh;
+    for (size_t channel = 0; channel < 3; ++channel)
+        item.rgba[channel] = color[channel] * frame.rgb[channel] * brightness;
+    item.rgba[3] = 1.f;
+    auto& shading = item.material_motion.emplace();
+    shading.primary_uv[2] = offset;
+    shading.opacity[2] = curve_alpha * frame.particle_alpha;
+    shading.opacity[3] = frame.emitter_alpha;
+}
+
 inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t effect,
                              std::span<const std::optional<uint32_t>> references,
                              std::span<ParticlePlacement> output, bool sprite = false) {
@@ -747,6 +789,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto chill = binding.authored_billboard ? binding.authored_billboard->chill : std::nullopt;
     const auto oops = binding.authored_billboard ? binding.authored_billboard->oops : std::nullopt;
     const auto love = binding.authored_billboard ? binding.authored_billboard->love : std::nullopt;
+    std::array<Attribute, emitter_limit> custom_uv;
+    auto love_sparkle = love == LoveLayer::sparkles
+        ? read_love_sparkle_material(emitter, resource, std::span(custom_uv).first(count)) : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
     const bool billboard = joy || (binding.primitive == no_binding && !water_ring);
     const bool layered = billboard && binding.tertiary != no_binding;
@@ -788,8 +833,12 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((joy || roll_variance || angular || random_tile || random_color_phase || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
-        !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
+    const bool needs_seed = joy || roll_variance || angular || random_tile || random_color_phase || tears || scare_aura ||
+                            palette_pairs || love == LoveLayer::glow;
+    if ((needs_seed || love_sparkle) && !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) {
+        if (needs_seed) return 0;
+        love_sparkle.reset();
+    }
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
     const auto y = nx::ld<Address>(emitter + 0x110);
@@ -970,6 +1019,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             if (love == LoveLayer::glow)
                 item.rgba = {progress, random[i][0], random[i][1] - .01f * elapsed, billboard_frame.alpha};
+            if (love_sparkle)
+                apply_love_sparkle_material(item, *love_sparkle, billboard_frame, playback->brightness,
+                                            playback->alpha(progress), random[i][0], custom_uv[i][0]);
             if (binding.authored_billboard->sleep_bubble)
                 item.rgba = {elapsed, item.rgba[0], float(playback->bubble_tile(elapsed)), item.rgba[3]};
             if (!std::ranges::all_of(item.rgba, [](float v) { return std::isfinite(v); })) continue;

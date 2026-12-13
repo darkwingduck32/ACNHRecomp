@@ -3920,6 +3920,31 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene mapped_circle_sparkle(float fade_range) {
+        constexpr ParticleTexture sparkle{0x6bcf3719, "circle07", 0x0202};
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{
+            .fade_range = fade_range, .alpha_reference = 0.f, .optical_density = true,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::optical_sprite, 0},
+        };
+        return particle_surface(std::move(mesh), joy_texture(sparkle, 256, 0x1d01, 0x02020202));
+    }
+
+    Scene love_sparkle(std::span<const ParticleEmitter> emitters) {
+        constexpr std::array bindings{ParticleTexture{0x6bcf3719, "circle07", 0x0202},
+                                      ParticleTexture{}, ParticleTexture{}};
+        const auto sparkle = [&](const auto& emitter) {
+            return emitter.primitive == reaction_particles::no_binding && emitter.textures == bindings &&
+                   file.emitter_program(emitter) == 0x24c &&
+                   file.reaction_values<2>(emitter, 0x308) == std::array{1.f, 1.f} &&
+                   file.reaction_values<1>(emitter, 0x5e8).front() == 0.f &&
+                   file.reaction_values<1>(emitter, 0x5f4).front() == 1.f;
+        };
+        if (std::ranges::count_if(emitters, sparkle) != 2)
+            throw std::invalid_argument("unexpected Love sparkle material");
+        return mapped_circle_sparkle(1.f);
+    }
+
     Scene joy_ripple(std::span<const ParticleEmitter> emitters, uint32_t material) {
         constexpr ParticleTexture noise{0x2041f8bc, "noiz02", 0x0101};
         constexpr ParticleTexture sparkle{0x6bcf3719, "circle07", 0x0202};
@@ -3937,14 +3962,8 @@ struct GameReactionArchive::Archive {
                 file.reaction_values<1>(emitter, 0x5f4).front() != (is_sparkle ? 0.f : 1.f))
                 throw std::invalid_argument("unexpected ripple or sparkle material");
         }
+        if (material == masks.size()) return mapped_circle_sparkle(0.f);
         auto mesh = particle_quad();
-        if (material == masks.size()) {
-            mesh.soft_depth = SoftDepthMaterial{
-                .fade_range = 0.f, .alpha_reference = 0.f, .optical_density = true,
-                .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::optical_sprite, 0},
-            };
-            return particle_surface(std::move(mesh), joy_texture(sparkle, 256, 0x1d01, 0x02020202));
-        }
         mesh.soft_depth = SoftDepthMaterial{
             .fade_range = 1.f, .alpha_reference = 0.f, .optical_density = true,
             .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::warped_mask, 1},
@@ -4421,6 +4440,11 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (model == love_sparkle_model && !item && !texture) {
+        constexpr uint32_t ordinal = 0x3d0;
+        if (archive_->file.name(ordinal) != "Mnp_Love") throw std::invalid_argument("missing authored Love effect");
+        return archive_->love_sparkle(archive_->file.emitters(ordinal));
+    }
     if (model == "Mnp_HappyFlowerLayered" && !item && !texture) {
         constexpr uint32_t ordinal = 0x3c8;
         if (archive_->file.name(ordinal) != "Mnp_HappyFlower")

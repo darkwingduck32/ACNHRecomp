@@ -1752,12 +1752,25 @@ void check_joy_materials(const std::filesystem::path& romfs) {
     for (size_t i = 3; i < generic.textures[0].rgba.size(); i += 4)
         if (generic.textures[0].rgba[i] != sparkle.textures[0].rgba[i])
             throw std::runtime_error("Joy sparkle alpha differs from the original circle07 mask");
+    const auto love = archive.decode("Mnp_LoveSparkle", 0, 0);
+    const auto& love_quad = love.meshes.at(0);
+    if (love.meshes.size() != 1 || love.textures.size() != 1 || !love_quad.alpha_blend ||
+        love_quad.texcoords != quad.texcoords || love.textures[0].rgba != sparkle.textures[0].rgba ||
+        love.textures[0].lower_mips != sparkle.textures[0].lower_mips || !love_quad.soft_depth ||
+        !love_quad.soft_depth->optical_density || love_quad.soft_depth->fade_range != 1.f ||
+        love_quad.soft_depth->alpha_reference != 0.f || !love_quad.soft_depth->particle_surface ||
+        love_quad.soft_depth->particle_surface->mode != ParticleSurfaceMode::optical_sprite)
+        throw std::runtime_error("Love sparkle lost its original mask or depth fade");
     for (const auto model : {"Mnp_HappyFlowerLayered", "Mnp_HappyRippleWarped", "Mnp_HappySparkle"}) {
         bool rejected = false;
         try { archive.decode(model, 2, 0); }
         catch (const std::invalid_argument&) { rejected = true; }
         if (!rejected) throw std::runtime_error("unsupported Joy asset material was admitted");
     }
+    bool rejected = false;
+    try { archive.decode("Mnp_LoveSparkle", 1, 0); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    if (!rejected) throw std::runtime_error("unsupported Love sparkle material was admitted");
 }
 
 void check_soft_depth_materials(const std::filesystem::path& romfs) {

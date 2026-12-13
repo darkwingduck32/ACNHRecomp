@@ -6,6 +6,7 @@
 #include "live_render.h"
 #include "outdoor_lighting.h"
 #include "room_probe.h"
+#include "room_probe_scene.h"
 #include "home_room_probe_scene.h"
 #include "room_shade_projection.h"
 #include "room_shadow_camera.h"
@@ -67,6 +68,7 @@ struct TypedSceneFrame {
     std::optional<HomeRoomProbeScene> home_room_probe{};
     std::optional<ParkGroundLight> park_ground_light{};
     std::optional<ParkShadowZone> park_shadow_zone{};
+    std::optional<RoomProbeScene> room_probe_scene{};
 };
 
 struct FrameStreamInfo {
@@ -109,6 +111,7 @@ inline constexpr uint32_t has_indoor_lighting = 131072;
 inline constexpr uint32_t has_indoor_surface = 262144;
 inline constexpr uint32_t has_room_probe = 524288;
 inline constexpr uint32_t has_room_shade = 1048576;
+inline constexpr uint32_t has_room_probe_scene = 1u << 21;
 inline constexpr uint32_t has_room_shadow_camera = 1u << 23;
 inline constexpr uint32_t has_room_probe_illuminance = 1u << 24;
 inline constexpr uint32_t has_home_room_probe = 1u << 25;
@@ -170,8 +173,100 @@ template<class T> void take_many(std::istream& source, std::vector<T>& values, u
         throw std::runtime_error("truncated typed scene stream array");
 }
 
+inline constexpr uint32_t room_probe_wire_window_lighting = 1u << 6;
+inline constexpr uint32_t room_probe_wire_grass_controls = 1u << 7;
+inline constexpr uint32_t room_probe_wire_proc_grass_wind = 1u << 9;
+inline constexpr uint32_t room_probe_wire_face_extensions = room_probe_wire_window_lighting |
+    room_probe_wire_grass_controls | room_probe_wire_proc_grass_wind;
+static_assert((room_probe_wire_face_extensions & room_probe_known_pass_flags) == 0);
+
+inline void put_room_probe_scene(std::ostream& sink, const RoomProbeScene& scene) {
+    put(sink, scene.room_identity);
+    put(sink, scene.revision);
+    put(sink, scene.eye);
+    put(sink, static_cast<uint32_t>(scene.models.size()));
+    put_many(sink, std::span(scene.models));
+    for (const auto& face : scene.faces) {
+        const auto& env = face.environment;
+        put(sink, face.clip_from_world);
+        put(sink, env.lighting);
+        put(sink, std::array{env.depth_fog, env.distance_scatter, env.direct_compensation, env.horizon_probe_only, env.rim_strength});
+        put(sink, env.flags | (env.window_lighting ? room_probe_wire_window_lighting : 0u) |
+            (env.grass_controls ? room_probe_wire_grass_controls : 0u) |
+            (env.proc_grass_wind ? room_probe_wire_proc_grass_wind : 0u));
+        if (const auto& window = env.window_lighting)
+            put(sink, std::array{window->gradient_u, window->gradient_blend, window->exposure});
+        if (const auto& grass = env.grass_controls) {
+            put(sink, grass->projection);
+            put(sink, std::array{grass->season, grass->edge_ratio});
+        }
+        if (const auto& wind = env.proc_grass_wind) put(sink, *wind);
+        put(sink, static_cast<uint32_t>(face.culling.has_value()));
+        if (const auto& volume = face.culling) {
+            put(sink, volume->plane_count);
+            put_many(sink, std::span(volume->planes).first(volume->plane_count));
+            put(sink, static_cast<uint32_t>(volume->bounds.has_value()));
+            if (volume->bounds) put(sink, *volume->bounds);
+        }
+        put(sink, static_cast<uint32_t>(face.ranges.size()));
+        put_many(sink, std::span(face.ranges));
+    }
+}
+
+inline RoomProbeScene take_room_probe_scene(std::istream& source) {
+    RoomProbeScene scene;
+    scene.room_identity = take<uint64_t>(source);
+    scene.revision = take<uint64_t>(source);
+    scene.eye = take<decltype(scene.eye)>(source);
+    const auto models = take<uint32_t>(source);
+    if (!models || models > max_room_probe_models)
+        throw std::invalid_argument("invalid room probe scene model count");
+    take_many(source, scene.models, models);
+    for (auto& face : scene.faces) {
+        face.clip_from_world = take<decltype(face.clip_from_world)>(source);
+        auto& env = face.environment;
+        env.lighting = take<RoomProbeOpaqueLighting>(source);
+        const auto controls = take<std::array<float, 5>>(source);
+        env.depth_fog = controls[0];
+        env.distance_scatter = controls[1];
+        env.direct_compensation = controls[2];
+        env.horizon_probe_only = controls[3];
+        env.rim_strength = controls[4];
+        const auto flags = take<uint32_t>(source);
+        env.flags = flags & ~room_probe_wire_face_extensions;
+        if (flags & room_probe_wire_window_lighting) {
+            const auto window = take<std::array<float, 3>>(source);
+            env.window_lighting = RoomProbeWindowControls{window[0], window[1], window[2]};
+        }
+        if (flags & room_probe_wire_grass_controls) {
+            const auto projection = take<std::array<RoomProbeOpaqueRow, 2>>(source);
+            const auto grass = take<std::array<float, 2>>(source);
+            env.grass_controls = RoomProbeGrassControls{projection, grass[0], grass[1]};
+        }
+        if (flags & room_probe_wire_proc_grass_wind)
+            env.proc_grass_wind = take<RoomProbeProcGrassWind>(source);
+        const auto has_volume = take<uint32_t>(source);
+        if (has_volume > 1) throw std::invalid_argument("invalid room probe visibility volume indicator");
+        if (has_volume) {
+            auto& volume = face.culling.emplace();
+            volume.plane_count = take<uint32_t>(source);
+            if (volume.plane_count > volume.planes.size()) throw std::invalid_argument("invalid room probe culling plane count");
+            for (auto& plane : std::span(volume.planes).first(volume.plane_count)) plane = take<RoomProbeOpaqueRow>(source);
+            const auto has_bounds = take<uint32_t>(source);
+            if (has_bounds > 1) throw std::invalid_argument("invalid room probe culling bounds indicator");
+            if (has_bounds) volume.bounds = take<RoomProbeBounds>(source);
+        }
+        const auto ranges = take<uint32_t>(source);
+        if (ranges > max_room_probe_ranges_per_face)
+            throw std::invalid_argument("invalid room probe scene range count");
+        take_many(source, face.ranges, ranges);
+    }
+    if (!valid_room_probe_scene(scene)) throw std::invalid_argument("invalid room probe scene");
+    return scene;
+}
+
 inline const ParkProbeIlluminance* room_probe_illuminance(const TypedSceneFrame& frame) {
-    return frame.room_probe ? &frame.room_probe->illuminance : nullptr;
+    return frame.room_probe_scene ? &frame.room_probe_scene->illuminance : frame.room_probe ? &frame.room_probe->illuminance : nullptr;
 }
 
 inline void put_probe_illuminance(std::ostream& sink, const ParkProbeIlluminance& value) {
@@ -301,8 +396,13 @@ inline HomeRoomProbeScene take_home_room_probe(std::istream& source, bool extend
 }
 
 inline bool compatible_home_room_probe(const TypedSceneFrame& frame) {
-    return frame.indoor_surface && !frame.room_probe &&
+    return frame.indoor_surface && !frame.room_probe && !frame.room_probe_scene &&
            frame.home_room_probe->revision <= frame.id;
+}
+
+inline bool compatible_room_probe_scene(const TypedSceneFrame& frame) {
+    const auto& scene = *frame.room_probe_scene;
+    return frame.indoor_surface && scene.room_identity <= scene.revision && scene.revision <= frame.id;
 }
 
 }  // namespace frame_stream
@@ -340,6 +440,8 @@ public:
             (frame.indoor_lighting && (frame.lighting || !valid_indoor_lighting(*frame.indoor_lighting))) ||
             (frame.indoor_surface && (!frame.indoor_lighting || !valid_indoor_surface_environment(*frame.indoor_surface))) ||
             (frame.room_probe && (!frame.indoor_surface || !valid_room_probe_frame(*frame.room_probe))) ||
+            (frame.room_probe_scene && (frame.room_probe || !compatible_room_probe_scene(frame) ||
+                !valid_room_probe_scene(*frame.room_probe_scene))) ||
             (frame.home_room_probe && (!compatible_home_room_probe(frame) ||
                 !valid_home_room_probe_scene(*frame.home_room_probe))) ||
             (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade))) ||
@@ -380,6 +482,7 @@ public:
                                (frame.indoor_surface ? has_indoor_surface : 0) |
                                (frame.room_probe ? has_room_probe : 0) |
                                (frame.room_shade ? has_room_shade : 0) |
+                               (frame.room_probe_scene ? has_room_probe_scene : 0) |
                                (frame.room_shadow_camera ? has_room_shadow_camera : 0) |
                                (has_illuminance ? has_room_probe_illuminance : 0) |
                                (home_material_state ? has_home_room_probe_material_state : 0) |
@@ -416,8 +519,13 @@ public:
             put_many(sink_, std::span(frame.room_probe->placements));
         }
         if (frame.room_shade) put(sink_, *frame.room_shade);
+        // Full room scenes retain the earlier schema with illuminance before the camera.
+        if (frame.room_probe_scene) {
+            put_room_probe_scene(sink_, *frame.room_probe_scene);
+            if (has_illuminance) put_probe_illuminance(sink_, *illuminance);
+        }
         if (frame.room_shadow_camera) put(sink_, *frame.room_shadow_camera);
-        if (has_illuminance) put_probe_illuminance(sink_, *illuminance);
+        if (has_illuminance && !frame.room_probe_scene) put_probe_illuminance(sink_, *illuminance);
         if (frame.home_room_probe) put_home_room_probe(sink_, *frame.home_room_probe, extended_home_probe, home_material_state);
         if (!frame.surface_emission_motion.empty()) {
             put(sink_, static_cast<uint32_t>(frame.surface_emission_motion.size()));
@@ -479,11 +587,14 @@ public:
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
                        has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
                        has_park_facade_controls | has_particle_material_motion | has_indoor_lighting | has_indoor_surface |
-                       has_room_probe | has_room_shade | has_room_shadow_camera | has_room_probe_illuminance |
+                       has_room_probe | has_room_shade | has_room_probe_scene | has_room_shadow_camera |
+                       has_room_probe_illuminance |
                        has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state |
                        has_park_ground_light | has_park_shadow_zone)) ||
             ((flags & (has_home_room_probe | has_extended_home_room_probe)) == (has_home_room_probe | has_extended_home_room_probe)) ||
             ((flags & has_home_room_probe_material_state) && !(flags & has_extended_home_room_probe)) ||
+            ((flags & has_room_probe_scene) &&
+                (!(flags & has_indoor_surface) || (flags & (has_room_probe | has_home_room_probe | has_extended_home_room_probe)))) ||
             ((flags & has_park_ground_light) && (!(flags & has_lighting) || !(flags & has_park_probe_surface))) ||
             ((flags & has_park_shadow_zone) && (!(flags & has_lighting) || !(flags & has_park_probe_surface))) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
@@ -553,10 +664,18 @@ public:
         frame.room_shade = flags & has_room_shade ? std::optional{take<RoomShadeProjection>(source_)} : std::nullopt;
         if (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade)))
             throw std::invalid_argument("invalid room shade projection in typed frame");
+        frame.room_probe_scene.reset();
+        if (flags & has_room_probe_scene) {
+            frame.room_probe_scene = take_room_probe_scene(source_);
+            if (!compatible_room_probe_scene(frame))
+                throw std::invalid_argument("room probe scene must belong to the active indoor frame");
+            if (flags & has_room_probe_illuminance)
+                frame.room_probe_scene->illuminance = take_probe_illuminance(source_);
+        }
         frame.room_shadow_camera = flags & has_room_shadow_camera ? std::optional{take<RoomShadowCamera>(source_)}
                                                                   : std::nullopt;
         if (!valid_room_shadow(frame)) throw std::invalid_argument("invalid room shadow camera in typed frame");
-        if (flags & has_room_probe_illuminance) {
+        if ((flags & has_room_probe_illuminance) && !frame.room_probe_scene) {
             if (!frame.room_probe) throw std::invalid_argument("room probe illuminance lacks a probe");
             frame.room_probe->illuminance = take_probe_illuminance(source_);
         }

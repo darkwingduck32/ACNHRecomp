@@ -76,7 +76,7 @@ void check_particle_material_stream() {
 
 void check_indoor_lighting_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
-    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 3}, digest);
     const IndoorLighting indoor{{{.95f, .85f, .75f, 1}, {.65f, .55f, .45f, 1}, {.35f, .25f, .15f, 1},
                                  {0, -1, 0}, 21.8007f, 2.f}};
     auto outdoor = indoor.lights;
@@ -125,10 +125,40 @@ void check_indoor_lighting_stream() {
     require_rejection([&] { writer.append(frame); });
     frame.indoor_lighting = indoor;
     writer.append(frame);
+
+    ++frame.id;
+    frame.room_probe.reset();
+    auto& scene = frame.room_probe_scene.emplace();
+    scene.room_identity = 1;
+    scene.revision = frame.id;
+    scene.eye = probe.eye;
+    scene.illuminance = probe.illuminance;
+    constexpr std::string_view shell = "IdrMuseumInsect_0";
+    auto& model = scene.models.emplace_back();
+    std::ranges::copy(shell, model.archive.begin());
+    std::ranges::copy(shell, model.model.begin());
+    for (uint16_t index = 0; index < room_probe_face_count; ++index) {
+        auto& face = scene.faces[index];
+        face.clip_from_world[0] = {1, 0, 0, float(index)};
+        face.environment.flags = room_probe_complete_face | room_probe_neutral_pass;
+        face.environment.grass_controls = RoomProbeGrassControls{{}, .45f, .25f};
+        face.ranges.push_back({0, index, 0, 0, 1, identity});
+    }
+    frame.room_shadow_camera->source_frame = frame.id;
+    const auto greenhouse_shadow = *frame.room_shadow_camera;
+    ++scene.revision;
+    require_rejection([&] { writer.append(frame); });
+    --scene.revision;
+    scene.faces[0].ranges[0].model = 1;
+    require_rejection([&] { writer.append(frame); });
+    scene.faces[0].ranges[0].model = 0;
+    writer.append(frame);
+    const auto greenhouse = scene;
+
     ++frame.id;
     frame.indoor_lighting.reset();
     frame.indoor_surface.reset();
-    frame.room_probe.reset();
+    frame.room_probe_scene.reset();
     frame.room_shade.reset();
     require_rejection([&] { writer.append(frame); });
     frame.room_shadow_camera.reset();
@@ -143,10 +173,25 @@ void check_indoor_lighting_stream() {
         !decoded.indoor_surface || std::memcmp(&*decoded.indoor_surface, &surface, sizeof(surface)) != 0 ||
         decoded.room_probe != probe || !decoded.room_shade || decoded.room_shade->rows != shade.rows ||
         decoded.room_shade->strength != shade.strength || !decoded.room_shadow_camera ||
-        std::memcmp(&*decoded.room_shadow_camera, &shadow, sizeof(shadow)) != 0 ||
-        !reader.next(decoded) || decoded.indoor_lighting || decoded.indoor_surface || decoded.room_probe ||
-        decoded.room_shade || decoded.room_shadow_camera || !decoded.lighting || reader.next(decoded))
+        std::memcmp(&*decoded.room_shadow_camera, &shadow, sizeof(shadow)) != 0 || decoded.room_probe_scene)
         throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
+    if (!reader.next(decoded) || !decoded.room_probe_scene || !decoded.room_shadow_camera || decoded.room_probe ||
+        std::memcmp(&*decoded.room_shadow_camera, &greenhouse_shadow, sizeof(greenhouse_shadow)) != 0 ||
+        decoded.room_probe_scene->room_identity != greenhouse.room_identity ||
+        decoded.room_probe_scene->revision != greenhouse.revision || decoded.room_probe_scene->eye != greenhouse.eye ||
+        decoded.room_probe_scene->models != greenhouse.models || decoded.room_probe_scene->illuminance != greenhouse.illuminance)
+        throw std::runtime_error("greenhouse probe did not round-trip alongside indoor shadow and illuminance");
+    for (size_t index = 0; index < room_probe_face_count; ++index) {
+        const auto& actual = decoded.room_probe_scene->faces[index];
+        const auto& expected = greenhouse.faces[index];
+        if (actual.clip_from_world != expected.clip_from_world || actual.ranges != expected.ranges ||
+            actual.environment.flags != expected.environment.flags ||
+            actual.environment.grass_controls != expected.environment.grass_controls)
+            throw std::runtime_error("greenhouse probe face lost source inputs");
+    }
+    if (!reader.next(decoded) || decoded.indoor_lighting || decoded.indoor_surface || decoded.room_probe ||
+        decoded.room_probe_scene || decoded.room_shade || decoded.room_shadow_camera || !decoded.lighting || reader.next(decoded))
+        throw std::runtime_error("indoor material inputs survived an outdoor transition");
 }
 
 void check_home_room_probe_stream() {

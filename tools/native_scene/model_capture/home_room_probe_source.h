@@ -15,8 +15,11 @@ struct EvaluatedHomeProbeLayout {
     std::array<uint16_t, 2> room_size{};
     std::vector<HomeRoomProbeAssetRef> assets;
     std::vector<HomeRoomProbePlacement> placements;
+    std::vector<HomeRoomProbeMatrix> bone_palette;
 
-    bool operator==(const EvaluatedHomeProbeLayout&) const = default;
+    bool same_shell(const EvaluatedHomeProbeLayout& other) const {
+        return room_size == other.room_size && assets == other.assets && placements == other.placements;
+    }
 };
 
 class HomeRoomProbePublisher {
@@ -56,11 +59,11 @@ public:
             room_identity_ = source;
             room_eye_ = eye;
         }
-        if (layout_ != layout) {
-            layout_ = std::move(layout);
+        if (!layout_ || !layout_->same_shell(*layout)) {
             layout_first_ = source;
             ready_.reset();
         }
+        layout_ = std::move(layout);
         layout_source_ = source;
         if (!complete_ || !same_eye(complete_->eye, room_eye_) || complete_->frames.front() < layout_first_ ||
             (ready_ && ready_->revision > complete_->frames.back())) return ready_;
@@ -68,7 +71,7 @@ public:
         if (!generation) return ready_;
         HomeRoomProbeScene scene{room_identity_, generation->source_frame, complete_->eye, layout_->room_size,
                                  complete_->banks, *lighting, *environment, generation->lobes,
-                                 layout_->assets, layout_->placements};
+                                 layout_->assets, layout_->placements, layout_->bone_palette};
         if (valid_home_room_probe_scene(scene)) ready_ = std::move(scene);
         return ready_;
     }

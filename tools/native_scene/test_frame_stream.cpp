@@ -151,7 +151,7 @@ void check_indoor_lighting_stream() {
 void check_home_room_probe_stream() {
     using namespace native_scene;
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
-    FrameStreamWriter writer(stream, {1280, 720, 11, 2}, digest);
+    FrameStreamWriter writer(stream, {1280, 720, 11, 3}, digest);
     TypedSceneFrame frame{.id = 11, .width = 1280, .height = 720};
     const IndoorLighting light{{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, -1, 0}, 3.f, .5f}};
     frame.indoor_lighting = light;
@@ -183,6 +183,28 @@ void check_home_room_probe_stream() {
     writer.append(frame);
     const auto illuminance = scene.illuminance;
     ++frame.id;
+    HomeRoomProbeAssetRef ceiling, curtain, black;
+    std::ranges::copy(std::string_view{"RoomMdlCeling6x6"}, ceiling.model.begin());
+    std::ranges::copy(std::string_view{"RoomTexWallCommon00"}, ceiling.finish.begin());
+    std::ranges::copy(std::string_view{"RoomTexCelingWood00"}, ceiling.auxiliary_finish.begin());
+    std::ranges::copy(std::string_view{"RoomMdlCurtainNml"}, curtain.model.begin());
+    std::ranges::copy(std::string_view{"RoomTexCurtainCommon00"}, curtain.finish.begin());
+    std::ranges::copy(std::string_view{"BlackVR"}, black.model.begin());
+    scene.assets.insert(scene.assets.end(), {ceiling, curtain, black});
+    for (uint32_t index = 1; index < scene.assets.size(); ++index) {
+        auto additional = placement;
+        additional.asset = index;
+        if (index == 2) additional.palette_offset = 0;
+        scene.placements.push_back(additional);
+    }
+    require_rejection([&] { writer.append(frame); });
+    scene.bone_palette.assign(home_room_probe_curtain_bones, world);
+    scene.bone_palette.back()[5] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
+    scene.bone_palette.back()[5] = 2.f;
+    writer.append(frame);
+    const auto extended = scene;
+    ++frame.id;
     frame.home_room_probe.reset();
     writer.append(frame);
     writer.finish();
@@ -194,6 +216,8 @@ void check_home_room_probe_stream() {
         decoded.home_room_probe->faces[5] != clip || decoded.home_room_probe->eye != std::array{160.f, 30.f, 130.f} ||
         decoded.home_room_probe->room_identity != 3 || decoded.home_room_probe->revision != 10 ||
         decoded.home_room_probe->environment.probe_saturation != .6f || decoded.home_room_probe->illuminance != illuminance ||
+        !reader.next(decoded) || !decoded.home_room_probe || decoded.home_room_probe->assets != extended.assets ||
+        decoded.home_room_probe->placements != extended.placements || decoded.home_room_probe->bone_palette != extended.bone_palette ||
         !reader.next(decoded) || decoded.home_room_probe || reader.next(decoded))
         throw std::runtime_error("the home cube scene did not round-trip and clear");
 }

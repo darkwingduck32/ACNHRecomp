@@ -16,21 +16,26 @@ namespace native_scene {
 inline constexpr uint32_t home_room_probe_face_count = 6;
 inline constexpr uint32_t max_home_room_probe_assets = 512;
 inline constexpr uint32_t max_home_room_probe_placements = 4096;
+inline constexpr uint32_t max_home_room_probe_bones = 4096;
+inline constexpr uint32_t home_room_probe_curtain_bones = 10;
 using HomeRoomProbeRow = std::array<float, 4>;
 using HomeRoomProbeClip = std::array<HomeRoomProbeRow, 4>;
 using HomeRoomProbeName = std::array<char, 64>;
+using HomeRoomProbeMatrix = std::array<float, 12>;
 
 struct HomeRoomProbeAssetRef {
     HomeRoomProbeName model{}, finish{};
     uint32_t shape{};
+    HomeRoomProbeName auxiliary_finish{};
 
     bool operator==(const HomeRoomProbeAssetRef&) const = default;
 };
 
 struct HomeRoomProbePlacement {
     uint32_t asset{};
-    std::array<float, 12> world_from_model{};
+    HomeRoomProbeMatrix world_from_model{};
     HomeRoomProbeRow base_uv{}, ao_uv{}, uv_translation{};
+    uint32_t palette_offset{UINT32_MAX};
 
     bool operator==(const HomeRoomProbePlacement&) const = default;
 };
@@ -47,6 +52,7 @@ struct HomeRoomProbeScene {
     ParkProbeIlluminance illuminance;
     std::vector<HomeRoomProbeAssetRef> assets;
     std::vector<HomeRoomProbePlacement> placements;
+    std::vector<HomeRoomProbeMatrix> bone_palette;  // Evaluated world-from-bone rows in original skeleton order.
 };
 
 inline std::string_view home_room_probe_name(const HomeRoomProbeName& bytes) {
@@ -61,6 +67,36 @@ inline bool valid_home_room_probe_name(const HomeRoomProbeName& field, std::stri
         }) && std::all_of(field.begin() + name.size(), field.end(), [](char c) { return c == '\0'; });
 }
 
+enum class HomeRoomProbeAssetKind { finish, shell, black, invalid };
+
+inline HomeRoomProbeAssetKind home_room_probe_asset_kind(const HomeRoomProbeAssetRef& asset) {
+    using Kind = HomeRoomProbeAssetKind;
+    const auto model = home_room_probe_name(asset.model);
+    const auto shape = asset.shape;
+    const bool bare = asset.finish == HomeRoomProbeName{};
+    const bool no_auxiliary = asset.auxiliary_finish == HomeRoomProbeName{};
+    if (model == "BlackVR")
+        return !shape && bare && no_auxiliary && valid_home_room_probe_name(asset.model, "Black") ? Kind::black : Kind::invalid;
+    if (shape > UINT16_MAX || !valid_home_room_probe_name(asset.model, "RoomMdl")) return Kind::invalid;
+    if (model == "RoomMdlCeling6x6" || (model == "RoomMdlEntranceNml2m" && !shape))
+        return !shape && valid_home_room_probe_name(asset.finish, "RoomTexWall") &&
+               valid_home_room_probe_name(asset.auxiliary_finish, "RoomTexCeling") ? Kind::shell : Kind::invalid;
+    if (!no_auxiliary) return Kind::invalid;
+    if (model == "RoomMdlCurtainNml")
+        return !shape && valid_home_room_probe_name(asset.finish, "RoomTexCurtain") ? Kind::shell : Kind::invalid;
+    if (model == "RoomMdlEntranceBothCover" || model == "RoomMdlWindowSquareCrossWood03")
+        return bare && shape <= (model == "RoomMdlWindowSquareCrossWood03" ? 1u : 0u) ? Kind::shell : Kind::invalid;
+    if (model == "RoomMdlEntranceNml2m" && shape == 1)
+        return valid_home_room_probe_name(asset.finish, "RoomTexWall") ? Kind::shell : Kind::invalid;
+    return valid_home_room_probe_name(asset.finish, "RoomTex") ? Kind::finish : Kind::invalid;
+}
+
+inline bool extended_home_room_probe(const HomeRoomProbeScene& scene) {
+    return std::ranges::any_of(scene.assets, [](const auto& asset) {
+        return home_room_probe_asset_kind(asset) != HomeRoomProbeAssetKind::finish;
+    });
+}
+
 inline bool valid_home_room_probe_scene(const HomeRoomProbeScene& scene) {
     const auto finite = [](const auto& values) {
         return std::ranges::all_of(values, [](float lane) { return std::isfinite(lane); });
@@ -69,23 +105,31 @@ inline bool valid_home_room_probe_scene(const HomeRoomProbeScene& scene) {
         !scene.room_size[0] || !scene.room_size[1] ||
         scene.assets.empty() || scene.assets.size() > max_home_room_probe_assets ||
         scene.placements.empty() || scene.placements.size() > max_home_room_probe_placements ||
+        scene.bone_palette.size() > max_home_room_probe_bones || !std::ranges::all_of(scene.bone_palette, finite) ||
         !valid_indoor_lighting(scene.lighting) || !valid_indoor_surface_environment(scene.environment) ||
         !valid_park_probe_illuminance(scene.illuminance)) return false;
 
     for (const auto& face : scene.faces)
         if (!std::ranges::all_of(face, finite)) return false;
     for (const auto& asset : scene.assets)
-        if (!valid_home_room_probe_name(asset.model, "RoomMdl") ||
-            !valid_home_room_probe_name(asset.finish, "RoomTex") || asset.shape > UINT16_MAX)
-            return false;
-    for (const auto& placement : scene.placements)
+        if (home_room_probe_asset_kind(asset) == HomeRoomProbeAssetKind::invalid) return false;
+    bool skinned = false;
+    for (const auto& placement : scene.placements) {
         if (placement.asset >= scene.assets.size() || !finite(placement.world_from_model) ||
             !finite(placement.base_uv) || !finite(placement.ao_uv) || !finite(placement.uv_translation))
             return false;
-    return true;
+        const bool curtain = home_room_probe_name(scene.assets[placement.asset].model) == "RoomMdlCurtainNml";
+        const auto offset = placement.palette_offset;
+        if (curtain) {
+            if (offset > scene.bone_palette.size() || scene.bone_palette.size() - offset < home_room_probe_curtain_bones)
+                return false;
+            skinned = true;
+        } else if (offset != UINT32_MAX) return false;
+    }
+    return skinned || scene.bone_palette.empty();
 }
 
-static_assert(sizeof(HomeRoomProbeAssetRef) == 132);
-static_assert(sizeof(HomeRoomProbePlacement) == 100);
+static_assert(sizeof(HomeRoomProbeAssetRef) == 196);
+static_assert(sizeof(HomeRoomProbePlacement) == 104);
 
 }  // namespace native_scene

@@ -30,7 +30,7 @@ inline constexpr bool reaction_ordinal(uint32_t ordinal) {
     return ordinal >= 0x3a7 && ordinal <= 0x400;
 }
 
-enum class BillboardPattern : uint32_t { fixed = 0, lifetime = 0x10, clamped = 0x20, repeating = 0x40 };
+enum class BillboardPattern : uint32_t { fixed = 0, lifetime = 0x10, clamped = 0x20, repeating = 0x40, birth = 0x80 };
 enum class BillboardAlpha { multiply, subtract };
 enum class TearMotion { held, falling };
 enum class ScareLayer { aura, face_shade, face_strokes };
@@ -104,6 +104,7 @@ struct AuthoredBillboard {
     std::optional<OopsLayer> oops{};
     std::optional<LoveLayer> love{};
     std::optional<SleepBubble> sleep_bubble{};
+    bool cheering_lines{};
 
     constexpr uint32_t material_count() const {
         if (oops && *oops != OopsLayer::triangle) return 1;
@@ -328,6 +329,17 @@ inline constexpr Emitter sleep_bubble(bool sleepy, SleepBubble layer) {
                 .origin_x = outline ? .3f : 0.f, .sleep_bubble = layer}};
 }
 
+inline constexpr Emitter cheering_line(bool outer) {
+    return {.material = outer ? 3u : 0u, .primitive = no_binding,
+            .primary = outer ? 0xa21749eau : 0x44bebe85u, .secondary = no_binding,
+            .authored_billboard = AuthoredBillboard{
+                .program = 0xcb, .cells = outer ? 6u : 3u, .columns = outer ? 4u : 3u, .rows = 1,
+                .width = outer ? 400u : 300u, .height = 350, .scale_keys = 1, .alpha_keys = 1,
+                .pattern = outer ? BillboardPattern::birth : BillboardPattern::clamped,
+                .color_keys = 3, .opacity_mask = true, .damped_motion = true, .origin_y = 1.f,
+                .cheering_lines = true}};
+}
+
 inline constexpr std::array effects{
     Effect{"Mnp_HappyFlower", 0x3c8, 1, 2, {{
         {.material = 0, .primitive = 0x5f6dcea5, .primary = 0x46d2fa70, .secondary = 0x2761784f,
@@ -349,6 +361,9 @@ inline constexpr std::array effects{
         {.material = 0, .primitive = no_binding, .primary = 0xd7516ed1, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{0x152, 12, 3, 4, 576, 768, 1, 3}},
     }}},
+    Effect{"Mnp_Cheering", 0x3b6, 9, 4,
+           {cheering_line(false), cheering_line(false), cheering_line(true), cheering_line(true)}},
+    Effect{"Mnp_Cheering_side", 0x3b7, 9, 2, {cheering_line(false), cheering_line(true)}},
     Effect{"Mnp_IdeaBulb", 0x3cd, 5, 3, {{
         {.material = 3, .primitive = no_binding, .primary = 0xfc076d46, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{

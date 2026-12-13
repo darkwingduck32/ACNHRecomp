@@ -3887,7 +3887,10 @@ struct GameReactionArchive::Archive {
         }
         const auto [columns, rows, u_scale, v_scale] = file.billboard_atlas_grid(emitter, profile);
         const auto& image = atlas(primary.name, profile.opacity_mask);
-        if (image.width != profile.width || image.height != profile.height || profile.cells > columns * rows ||
+        // Cheering's outer strip addresses cells 4 and 5 beyond its single row. The stock sampler
+        // clamps these samples to the bottom edge, so keep the authored UVs outside the texture.
+        if (image.width != profile.width || image.height != profile.height ||
+            (!profile.cheering_lines && profile.cells > columns * rows) ||
             material_offset >= profile.material_count())
             throw std::invalid_argument("unexpected patterned billboard atlas dimensions or tile");
         const auto& spark = profile.tumbling_spark;

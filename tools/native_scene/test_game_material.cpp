@@ -1250,6 +1250,26 @@ void check_furnishing_water(const std::filesystem::path& romfs) {
     }
 }
 
+void check_cheering(const std::filesystem::path& romfs) {
+    native_scene::GameReactionArchive archive(romfs);
+    for (const auto effect : {"Mnp_Cheering", "Mnp_Cheering_side"}) {
+        for (uint32_t material = 0; material < 9; ++material) {
+            const auto decoded = archive.decode(effect, material, 0);
+            const auto& mesh = decoded.meshes.at(0);
+            const auto& mask = decoded.textures.at(mesh.texture.value());
+            const auto columns = material < 3 ? 3u : 4u;
+            const auto cell = material < 3 ? material : material - 3;
+            const float left = float(cell % columns) / columns;
+            const float bottom = float(cell / columns);
+            if (!mesh.soft_depth || !mesh.soft_depth->optical_density || mesh.soft_depth->fade_range != .5f ||
+                !mask.clamp || mask.width != 100 * columns || mask.height != 350 ||
+                mesh.texcoords.at(0) != std::array{left, bottom} ||
+                mesh.texcoords.at(2) != std::array{float(cell % columns + 1) / columns, bottom + 1.f})
+                throw std::runtime_error("Cheering lost its authored mask, atlas cells or depth fade");
+        }
+    }
+}
+
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
@@ -1828,6 +1848,7 @@ int main(int argc, char** argv) {
             check_bells_art(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
+            check_cheering(argv[1]);
             check_furnishing_water(argv[1]);
             check_house_entrance(argv[1]);
             check_stucco_house_wall(argv[1]);

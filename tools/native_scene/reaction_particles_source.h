@@ -169,7 +169,7 @@ struct BillboardPlayback {
     BillboardCurve opacity_curve;
     BillboardCurve star_mask_curve;
     float brightness, roll_variance;
-    float color_duration{};
+    float color_duration{}, color_phase_randomness{};
     BillboardPattern pattern;
     std::optional<DampedMotion> motion;
     std::optional<BillboardAngularMotion> angular_motion;
@@ -185,6 +185,10 @@ struct BillboardPlayback {
         if (pattern == BillboardPattern::fixed) return 0;
         if (pattern == BillboardPattern::lifetime)
             return tiles[std::min(uint32_t(progress * size), size - 1)];
+        if (pattern == BillboardPattern::birth) {
+            const float selection = seed * 7.345489978790283203125f;
+            return tiles[std::min(uint32_t((selection - std::floor(selection)) * size), size - 1)];
+        }
         const auto start = random_tile ? std::trunc((seed - std::floor(seed)) * float(size)) : 0.f;
         const auto tick = std::trunc(age * (1.f / ticks_per_tile)) + start;
         const auto slot = pattern == BillboardPattern::repeating ? uint32_t(std::fmod(tick, float(size))) :
@@ -224,11 +228,13 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         (profile.chill && nx::ld<uint64_t>(resource + 0x910) != chill_model(*profile.chill)) ||
         (flags & pattern_modes) != pattern ||
         (random_tile && !(nx::ld<uint32_t>(resource + 0x54) & 1u)) ||
+        (profile.pattern == BillboardPattern::birth && (nx::ld<uint32_t>(resource + 0x54) & 1u)) ||
         nx::ld<uint32_t>(resource + 0x60) != profile.color_keys ||
         nx::ld<uint32_t>(resource + 0x64) != profile.alpha_keys ||
         nx::ld<uint32_t>(resource + 0x70) != profile.scale_keys ||
         (profile.color_keys && color_duration != 0.f &&
-         (profile.fishing != FishingParticle::ring || !(color_duration > 0.f && color_duration <= 3600.f))) ||
+         ((!profile.cheering_lines && profile.fishing != FishingParticle::ring) ||
+          !(color_duration > 0.f && color_duration <= 3600.f))) ||
         nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x90) != 0.f ||
         nx::ld<float>(resource + 0xd0) != profile.origin_x || nx::ld<float>(resource + 0xd4) != profile.origin_y ||
         nx::ld<float>(resource + 0xd8) != (spark ? spark->view_origin : profile.fishing_surface_offset) ||
@@ -236,8 +242,12 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
         nx::ld<float>(resource + 0x308) != float(profile.columns) ||
         nx::ld<float>(resource + 0x30c) != float(profile.rows)) return std::nullopt;
     BillboardPlayback result{};
-    // The wait ripple can switch its color curve to a duration shared by the live emitter.
+    // The wait ripple and Cheering can use a color duration independent of particle lifetime.
     result.color_duration = profile.color_keys ? color_duration : 0.f;
+    if (profile.cheering_lines && color_duration > 0.f) {
+        result.color_phase_randomness = nx::ld<float>(resource + 0x94);
+        if (!(result.color_phase_randomness >= 0.f && result.color_phase_randomness <= 1.f)) return std::nullopt;
+    }
     if (profile.layered_smoke) {
         result.angular_motion = read_billboard_angular_motion(resource, flags);
         const auto keys = nx::ld<uint32_t>(resource + 0x6c);
@@ -529,9 +539,11 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         !read_attributes(emitter, position_stream + 0x18, {scales.data(), count})) return 0;
     const bool billboard_roll = binding.authored_billboard && binding.authored_billboard->birth_roll;
     const bool velocity_aligned = binding.authored_billboard && binding.authored_billboard->velocity_aligned_palette;
+    const bool cheering_lines = binding.authored_billboard && binding.authored_billboard->cheering_lines;
     const auto rotation_stream = position_stream + 0x28;
     const auto* angular = playback && playback->angular_motion ? &*playback->angular_motion : nullptr;
-    const bool random_tile = playback && playback->random_tile;
+    const bool random_tile = playback && (playback->random_tile || playback->pattern == BillboardPattern::birth);
+    const bool random_color_phase = playback && playback->color_phase_randomness != 0.f;
     const auto palette_pairs = binding.authored_billboard ? binding.authored_billboard->palette_pairs : 0u;
     const auto tears = binding.authored_billboard ? binding.authored_billboard->tears : std::nullopt;
     const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
@@ -543,7 +555,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
+    if ((roll_variance || angular || random_tile || random_color_phase || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -571,7 +583,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         const auto lifetime = playback ? std::trunc(positions[i][3]) : positions[i][3];
         if (!std::isfinite(lifetime) || !(elapsed >= 0 && elapsed < lifetime)) continue;
         const auto progress = elapsed / lifetime;
-        const float tile_seed = random_tile ? random[i][0] : 0.f;
+        const float tile_seed = random_tile || random_color_phase ? random[i][0] : 0.f;
         if (!(tile_seed >= 0.f && tile_seed <= 1.f)) continue;
         const auto cell = playback ? playback->tile(elapsed, progress, tile_seed) : 0u;
         const bool oops_star = playback && playback->star_mask_curve.count;
@@ -649,8 +661,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 const auto sway = playback->uv_sway.evaluate(progress);
                 item.uv_roll = std::sin(sway[0] * radians_per_degree) * sway[1] * radians_per_degree;
             }
-            const float color_progress = playback->color_duration > 0.f
+            float color_progress = playback->color_duration > 0.f
                 ? std::clamp(billboard_frame.age / playback->color_duration, 0.f, 1.f) : progress;
+            if (cheering_lines && playback->color_duration > 0.f) {
+                const auto duration = playback->color_duration;
+                const auto phase = std::fma(tile_seed * playback->color_phase_randomness, duration, elapsed) / duration;
+                color_progress = phase - std::floor(phase);
+            }
             const auto color = playback->color_curve.evaluate(color_progress);
             for (size_t channel = 0; channel < billboard_frame.rgb.size(); ++channel)
                 item.rgba[channel] = (color[channel] * billboard_frame.rgb[channel]) * playback->brightness;
@@ -672,6 +689,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             }
             const auto alpha = binding.authored_billboard->alpha;
             item.rgba[3] = billboard_frame.alpha * (alpha == BillboardAlpha::subtract ? 1.f : playback->alpha(progress));
+            if (cheering_lines) item.rgba[3] *= billboard_frame.emitter_alpha;
             if (chill && *chill != ChillLayer::leaf) item.rgba[0] = elapsed;
             if (fishing) {
                 Vector pigment{};
@@ -767,7 +785,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             auto position = basis[row][3];
             for (size_t axis = 0; axis < 3; ++axis) {
                 position += basis[row][axis] * (positions[i][axis] + displacement[axis]);
-                if (velocity_aligned) item.billboard_direction[row] += basis[row][axis] * velocities[i][axis];
+                if (velocity_aligned || cheering_lines)
+                    item.billboard_direction[row] += basis[row][axis] * velocities[i][axis];
                 if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
                 item.model[4 * row + axis] = axes[row][axis] * model_scale[axis];
             }

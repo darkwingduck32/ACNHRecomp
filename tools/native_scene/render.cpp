@@ -819,7 +819,8 @@ public:
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture, bool allow_block_texture = false);
-    uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, const Texture& texture);
+    uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
+                                            const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
     bool supports_streamed_block_texture(const Texture& texture) const;
     VulkanSceneImage gpu_image() const;
@@ -4303,22 +4304,27 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool 
     return slot;
 }
 
-uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t original, uint32_t shape, const Texture& texture) {
+uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t original, uint32_t shape,
+                                                                AnimatedTextureTarget target, const Texture& texture) {
+    const bool emission = target == AnimatedTextureTarget::emission;
     if (original >= offsets_.size() || original >= bounds_.size() || shape == UINT32_MAX ||
-        !texture.srgb || !texture.clamp || texture.bc5_signed)
+        !texture.srgb || texture.clamp == emission || texture.bc5_signed)
         throw std::invalid_argument("invalid animated texture view");
     auto view = offsets_[original];
     if (view.animated_texture_shape != shape || view.alpha_cutoff || view.alpha_blend ||
         view.park_surface || view.foliage || view.grass || view.water != WaterSurface::none ||
-        view.resident_face || view.soft_depth || view.furnishing_water)
-        throw std::invalid_argument("animated albedo is not supported by this shape's material");
+        view.resident_face || view.soft_depth || view.furnishing_water ||
+        (emission && (!view.surface_emission || view.surface_emission->edge_textures)))
+        throw std::invalid_argument("animated texture is not supported by this shape's material");
     const auto bounds = bounds_[original];
     auto skin = options_.frustum_culling ? skin_bounds_.at(original) : std::vector<JointRestBounds>{};
     const auto id = static_cast<uint32_t>(offsets_.size());
     offsets_.reserve(offsets_.size() + 1);
     bounds_.reserve(bounds_.size() + 1);
     if (options_.frustum_culling) skin_bounds_.reserve(skin_bounds_.size() + 1);
-    view.texture = register_texture(texture, true);
+    const auto slot = register_texture(texture, true);
+    if (emission) view.surface_emission->texture = slot;
+    else view.texture = slot;
     view.animated_texture_shape = UINT32_MAX;
     offsets_.push_back(view);
     bounds_.push_back(bounds);
@@ -4808,8 +4814,9 @@ std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
     return impl_->register_texture(texture);
 }
 
-std::uint32_t OffscreenRenderer::register_animated_texture_view(uint32_t mesh, uint32_t shape, const Texture& texture) {
-    return impl_->register_animated_texture_view(mesh, shape, texture);
+std::uint32_t OffscreenRenderer::register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
+                                                               const Texture& texture) {
+    return impl_->register_animated_texture_view(mesh, shape, target, texture);
 }
 
 void OffscreenRenderer::register_park_clouds(const ParkCloudAsset& asset) {

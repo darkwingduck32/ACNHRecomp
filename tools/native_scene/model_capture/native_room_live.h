@@ -576,10 +576,11 @@ inline bool emission_color_option(U material, std::string_view expected) {
 
 inline std::optional<native_scene::AnimatedTextureBinding> find_animated_texture_binding(
     const native_models::EvaluatedModel& evaluated, U wrapper) {
-    if (!native_scene::arcade_monitor_model(evaluated.name())) return {};
-    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, 3);
-    return native_scene::read_arcade_monitor_binding(evaluated.name(), evaluated.resource, wrapper,
-        visibility && visibility->visible(native_scene::arcade_monitor_shape), native_capture::read_metadata,
+    const auto* profile = native_scene::animated_texture_profile(evaluated.name());
+    if (!profile) return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, profile->section_count);
+    return native_scene::read_animated_texture_binding(*profile, evaluated.resource, wrapper,
+        visibility && visibility->visible(profile->shape), native_capture::read_metadata,
         native_furniture_source::active_texture, native_furniture_source::texture_fingerprint);
 }
 

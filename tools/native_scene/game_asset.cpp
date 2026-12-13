@@ -1705,34 +1705,46 @@ public:
         return populated(file_.bytes(0x58, 5 * 16)) || populated(file_.bytes(0xe2, 5 * 2));
     }
 
-    std::optional<AuthoredTextureSequence> arcade_monitor_texture_names(std::string_view model_name) const {
-        const auto model = model_record(model_name);
-        if (file_.u16(model + 106) != 3) return {};
-        const auto shape = shape_record(model, arcade_monitor_shape_name);
-        if (shape != file_.u64(model + 40) + 96ull * arcade_monitor_shape) return {};
+    std::optional<AuthoredTextureSequence> animated_texture_names(const AnimatedTextureProfile& profile) const {
+        const auto model = model_record(profile.model);
+        if (file_.u16(model + 106) != profile.section_count || file_.u16(model + 108) != profile.section_count) return {};
+        const auto shape = shape_record(model, profile.section);
+        if (shape != file_.u64(model + 40) + 96ull * profile.shape) return {};
         const auto material = material_record(model, shape);
-        if (shape_name(shape) != arcade_monitor_shape_name || file_.u8(shape + 90) || file_.u8(shape + 91) != 1 ||
-            !material || file_.name(file_.u64(*material + 8)) != arcade_monitor_material) return {};
+        if (file_.u8(shape + 90) || file_.u8(shape + 91) != 1 || !material ||
+            file_.name(file_.u64(*material + 8)) != profile.material) return {};
         const auto shader = file_.u64(*material + 32);
         if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" ||
             file_.name(file_.u64(shader + 8)) != "park_uber" ||
-            park_shader_fingerprint(shader) != 0xb8e6ff5c6e7e2fc6ull) return {};
-        const auto fallback = sampler_texture(*material, shader, "_a0", SamplerAddress::clamp);
-        if (fallback.empty() || !linear_anisotropic_sampler(*material, shader, "_a0", fallback, SamplerAddress::clamp, true))
+            park_shader_fingerprint(shader) != profile.shader ||
+            shader_alias(shader, profile.shader_sampler()) != profile.sampler_name()) return {};
+        const auto address = profile.emission() ? SamplerAddress::repeat : SamplerAddress::clamp;
+        const auto fallback = sampler_texture(*material, shader, profile.shader_sampler(), address);
+        if (fallback.empty() || !linear_anisotropic_sampler(*material, shader, profile.shader_sampler(), fallback, address, true))
             return {};
 
-        // FRES 9 holds the FMAA array and its dictionary at 0x68 and 0x70. The single
-        // authored material track binds _a0 and carries its arbitrary texture-name table.
+        // The FMAA clip can animate other materials' scalar parameters alongside this texture pattern.
         const auto clip = file_.u64(0x68);
-        const auto material_count = file_.u16(0xe4);
-        if (!clip || material_count != 1 || !file_.is(clip, "FMAA") || file_.u16(clip + 0x62) != 1) return {};
-        const auto binding = file_.u64(clip + 0x28);
-        if (!binding || file_.name(file_.u64(binding)) != arcade_monitor_material ||
-            file_.u16(binding + 0x32) || file_.u16(binding + 0x34) != 1) return {};
+        if (!clip || file_.u16(0xe4) != 1 || !file_.is(clip, "FMAA")) return {};
+        const auto tracks = file_.u64(clip + 0x28);
+        const auto track_count = file_.u16(clip + 0x62);
+        if (!tracks || !track_count || track_count > profile.section_count) return {};
+        file_.bytes(tracks, uint64_t{track_count} * 0x40);
+        uint64_t binding{};
+        for (uint32_t i = 0; i < track_count; ++i) {
+            const auto track = tracks + 0x40ull * i;
+            if (file_.name(file_.u64(track)) != profile.material) {
+                if (file_.u16(track + 0x34)) return {};
+                continue;
+            }
+            if (binding || file_.u16(track + 0x34) != 1) return {};
+            binding = track;
+        }
+        if (!binding) return {};
         const auto pattern = file_.u64(binding + 0x10);
         const auto names = file_.u64(clip + 0x38);
         const uint16_t count = file_.u16(clip + 0x6c);
-        if (!pattern || file_.name(file_.u64(pattern)) != "_a0" || !names || !count || count > 256) return {};
+        if (!pattern || file_.name(file_.u64(pattern)) != profile.sampler_name() || !names || !count || count > 256) return {};
         AuthoredTextureSequence textures{.initial = fallback};
         textures.names.reserve(count);
         for (uint64_t i = 0; i < count; ++i) {
@@ -3395,9 +3407,10 @@ private:
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{texture_count} * 8);
         std::string_view color, opacity;
-        if ((use == SectionUse::furniture || field) && arcade_monitor_model(model_name) &&
-            material_name == arcade_monitor_material && shape_name(shape) == arcade_monitor_shape_name &&
-            park_shader_fingerprint(assignment) == 0xb8e6ff5c6e7e2fc6ull)
+        if (const auto* animated = animated_texture_profile(model_name);
+            (use == SectionUse::furniture || field) && animated && !animated->emission() &&
+            material_name == animated->material && shape_name(shape) == animated->section &&
+            park_shader_fingerprint(assignment) == animated->shader)
             color = sampler_texture(material, assignment, "_a0", SamplerAddress::clamp);
         for (uint64_t i = 0; i < texture_count; ++i) {
             const auto ref = file_.name(file_.u64(textures + i * 8));
@@ -6834,25 +6847,28 @@ std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view mod
                                          .park_surfaces = park_surfaces});
 }
 
-static bool valid_arcade_monitor_texture(const TextureRecord& record) {
+static bool valid_animated_texture(const TextureRecord& record, const AnimatedTextureProfile& profile) {
     const auto& [file, info, name] = record;
-    return file.u32(info + 0x1c) == 0x1a06 && file.u32(info + 0x58) == 0x05040302 &&
-        file.u32(info + 0x24) == 192 && file.u32(info + 0x28) == 192 && file.u16(info + 0x16) == 8 &&
+    const auto channels = file.u32(info + 0x58);
+    return file.u32(info + 0x1c) == 0x1a06 && (channels == 0x05040302 || (profile.emission() && channels == 0x01040302)) &&
+        file.u32(info + 0x24) == profile.size && file.u32(info + 0x28) == profile.size &&
+        file.u16(info + 0x16) == std::bit_width(profile.size) &&
         file.u16(info + 0x18) == 1 && file.u32(info + 0x2c) == 1 && file.u32(info + 0x30) == 1;
 }
 
 std::vector<AnimatedTextureBinding> GameAssetArchive::animated_texture_bindings(std::string_view model, uint32_t shape) const {
-    if (model != archive_->name || !arcade_monitor_model(model) || shape != arcade_monitor_shape) return {};
+    const auto* profile = animated_texture_profile(model);
+    if (model != archive_->name || !profile || shape != profile->shape) return {};
     const ModelFile file(model_member(archive_->members));
-    auto sequence = file.arcade_monitor_texture_names(model);
+    auto sequence = file.animated_texture_names(*profile);
     if (!sequence) return {};
     if (std::ranges::find(sequence->names, sequence->initial) == sequence->names.end() && archive_->texture(sequence->initial))
         sequence->names.push_back(sequence->initial);
     std::vector<AnimatedTextureBinding> result;
     for (const auto name : sequence->names) {
         const auto* source = archive_->texture(name);
-        if (!source || !valid_arcade_monitor_texture(*source)) return {};
-        const AnimatedTextureBinding binding{shape, arcade_monitor_sampler, texture_fingerprint(texture_payload(*source))};
+        if (!source || !valid_animated_texture(*source, *profile)) return {};
+        const AnimatedTextureBinding binding{shape, profile->sampler, texture_fingerprint(texture_payload(*source))};
         if (!binding.fingerprint) return {};
         if (std::ranges::find(result, binding) == result.end()) result.push_back(binding);
     }
@@ -6860,19 +6876,20 @@ std::vector<AnimatedTextureBinding> GameAssetArchive::animated_texture_bindings(
 }
 
 std::optional<Texture> GameAssetArchive::animated_texture(std::string_view model, const AnimatedTextureBinding& binding) const {
-    if (model != archive_->name || !arcade_monitor_binding(model, binding)) return {};
+    if (model != archive_->name || !valid_animated_texture_binding(model, binding)) return {};
+    const auto& profile = *animated_texture_profile(model);
     const ModelFile file(model_member(archive_->members));
-    auto sequence = file.arcade_monitor_texture_names(model);
+    auto sequence = file.animated_texture_names(profile);
     if (!sequence) return {};
     if (std::ranges::find(sequence->names, sequence->initial) == sequence->names.end())
         sequence->names.push_back(sequence->initial);
     for (const auto name : sequence->names) {
         const auto* source = archive_->texture(name);
-        if (!source || !valid_arcade_monitor_texture(*source) ||
+        if (!source || !valid_animated_texture(*source, profile) ||
             texture_fingerprint(texture_payload(*source)) != binding.fingerprint) continue;
         auto texture = decode_park_color_blocks(*source);
-        texture.clamp = true;
-        if (valid_texture_mips(texture) && texture.lower_mips.size() == 7) return texture;
+        texture.clamp = !profile.emission();
+        if (valid_texture_mips(texture) && texture.lower_mips.size() + 1 == std::bit_width(profile.size)) return texture;
     }
     return {};
 }
@@ -7334,11 +7351,11 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>, uint32_t> materials;
     std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
-    const auto attach_emission = [&](Mesh& mesh, const ModelSection& section) {
+    const auto attach_emission = [&](Mesh& mesh, const ModelSection& section, bool animated) {
         try {
             auto source = file.surface_emission(record, section, true);
             if (!source) return;
-            const auto& resource = texture_archive(section.color);
+            const auto& resource = animated ? *this : texture_archive(section.color);
             const auto key = std::tuple{std::string_view(resource.archive_->name), source->name, source->normal};
             auto maps = surface_maps.find(key);
             if (maps == surface_maps.end()) {
@@ -7419,15 +7436,17 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             file.enclosure_glass(record, *section, aquarium ? "mGlass" : "mGlassOut") : std::nullopt;
         const auto tint = glass ? std::optional{glass->diffuse} : section->tint;
         const auto pigment = insect_cage ? file.insect_cage_pigment(record, *section) : std::nullopt;
-        const bool animated_monitor = model == archive_->name && arcade_monitor_model(model) &&
-            section->ordinal == arcade_monitor_shape && section->name == arcade_monitor_shape_name &&
-            section->material == arcade_monitor_material && !section->alpha_blend && !section->alpha_cutoff &&
-            file.arcade_monitor_texture_names(model).has_value();
-        if (animated_monitor && !archive_->texture(section->color)) {
+        const auto* animated = animated_texture_profile(model);
+        const bool animated_section = animated && model == archive_->name && section->ordinal == animated->shape &&
+            section->name == animated->section && section->material == animated->material &&
+            !section->alpha_blend && !section->alpha_cutoff && file.animated_texture_names(*animated).has_value();
+        const bool animated_albedo = animated_section && !animated->emission();
+        const bool animated_emission = animated_section && animated->emission();
+        if (animated_albedo && !archive_->texture(section->color)) {
             // Retain the authored geometry and UVs even when the FMAT has no default image.
             auto mesh = file.geometry(section->shape, true);
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
-            mesh.animated_texture_shape = arcade_monitor_shape;
+            mesh.animated_texture_shape = animated->shape;
             mesh.animated_texture_unbound = true;
             result.scene.meshes.push_back(std::move(mesh));
             continue;
@@ -7437,7 +7456,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
-            if (animated_monitor && color) {
+            if (animated_albedo && color) {
                 if (const auto* source = archive_->texture(section->color)) {
                     attach_authored_mips(*color, source);
                     color->clamp = true;
@@ -7481,7 +7500,6 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.alpha_cutoff = pigment ? (section->front_faces_only ? std::optional{0.f} : std::nullopt) : section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
-        if (animated_monitor) mesh.animated_texture_shape = arcade_monitor_shape;
         mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};
@@ -7495,7 +7513,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             mesh.aquarium_back_reflectance = reflectance / 255.f;
         }
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
-        if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section);
+        if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section, animated_emission);
+        if (animated_albedo || (animated_emission && mesh.surface_emission)) mesh.animated_texture_shape = animated->shape;
         if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty())
             attach_park_surface(result.scene, mesh, model, section->name, section->color,
                                 body_archive ? &*body_archive : nullptr, fabric_archive ? &*fabric_archive : nullptr);

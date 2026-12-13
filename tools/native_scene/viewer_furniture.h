@@ -611,13 +611,17 @@ private:
         if (found == parts.end()) return true;
         auto use = *found;
         const auto original = base.first + static_cast<uint32_t>(found - parts.begin());
+        const auto model = asset_channel::Asset::name(result.asset.model);
+        const auto* profile = animated_texture_profile(model);
+        if (!profile) return true;
         try {
-            const auto view = renderer.register_animated_texture_view(original, entry.animated_shape, *result.animated_texture);
+            const auto view = renderer.register_animated_texture_view(original, entry.animated_shape, profile->target,
+                                                                      *result.animated_texture);
             if (view != meshes.size()) throw std::logic_error("animated texture view IDs are misaligned");
             use.animated_texture_unbound = false;
             meshes.push_back(use);
             entry.animated_view = view;
-            std::cout << "live animated texture uploaded " << asset_channel::Asset::name(result.asset.model)
+            std::cout << "live animated texture uploaded " << model
                       << " shape=" << entry.animated_shape << " asset=" << result.index << " base=" << original
                       << " view=" << view << '\n';
         } catch (const std::length_error& error) {

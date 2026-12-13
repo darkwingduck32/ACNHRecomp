@@ -245,7 +245,7 @@ inline std::optional<uint32_t> museum_exhibit_reference(std::string_view model, 
 inline std::optional<uint32_t> animated_texture_reference(std::string_view model, uint32_t bones, uint32_t original,
                                                           native_scene::AnimatedTextureBinding binding) {
     using native_scene::asset_channel::dynamic_bit;
-    if (!enabled() || !(original & dynamic_bit) || !native_scene::arcade_monitor_binding(model, binding)) return {};
+    if (!enabled() || !(original & dynamic_bit) || !native_scene::valid_animated_texture_binding(model, binding)) return {};
     Asset request;
     request.kind = native_scene::asset_channel::Kind::animated_texture;
     request.bone_count = bones;

@@ -236,7 +236,7 @@ struct Asset {
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
                                     (kind == Kind::animated_texture && name(archive) == name(model) &&
                                      !body.front() && !fabric.front() && fabric_digest && fabric_digest <= dynamic_bit &&
-                                     arcade_monitor_binding(name(model), animated_binding())) ||
+                                     valid_animated_texture_binding(name(model), animated_binding())) ||
                                     (kind == Kind::television && name(archive) == name(model) &&
                                      television_program::model(name(model)) && bone_count && bone_count <= 256 &&
                                      item_id && item_id <= television_program::max_frames &&

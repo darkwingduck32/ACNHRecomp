@@ -1,5 +1,6 @@
 #pragma once
 
+#include "animated_texture_binding.h"
 #include "house_capture/entrance_environment.h"
 
 #include "snapshot.h"
@@ -116,7 +117,8 @@ public:
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
     // Add a texture view of an existing original shape without uploading its geometry again.
-    std::uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, const Texture& texture);
+    std::uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
+                                                const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);

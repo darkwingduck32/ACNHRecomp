@@ -6,19 +6,39 @@
 
 namespace native_scene {
 
-// The original archive and evaluated FSHP must agree before an animated binding is admitted.
-inline constexpr std::array<std::string_view, 3> arcade_monitor_models{
-    "FtrArcadegameShooting", "FtrArcadegameMahjong", "FtrArcadegameFight",
-};
-inline constexpr uint32_t arcade_monitor_shape = 2;
-inline constexpr uint32_t arcade_monitor_sampler = 0;
-inline constexpr std::string_view arcade_monitor_shape_name = "Monitor_low__mMonitor";
-inline constexpr std::string_view arcade_monitor_material = "mMonitor";
+enum class AnimatedTextureTarget : uint8_t { albedo, emission };
 
-inline constexpr bool arcade_monitor_model(std::string_view model) {
-    for (auto known : arcade_monitor_models)
-        if (model == known) return true;
-    return false;
+struct AnimatedTextureProfile {
+    std::string_view model, section, material;
+    uint32_t shape, section_count, sampler, size;
+    uint64_t shader;
+    AnimatedTextureTarget target;
+
+    constexpr bool emission() const { return target == AnimatedTextureTarget::emission; }
+    constexpr std::string_view sampler_name() const { return emission() ? "_emi0" : "_a0"; }
+    constexpr std::string_view shader_sampler() const { return emission() ? "_e0" : "_a0"; }
+};
+
+// Only profiles matching both the original material program and the evaluated shape can swap a texture.
+inline constexpr std::array animated_texture_profiles{
+    AnimatedTextureProfile{"FtrArcadegameShooting", "Monitor_low__mMonitor", "mMonitor", 2, 3, 0, 192,
+                           0xb8e6ff5c6e7e2fc6ull, AnimatedTextureTarget::albedo},
+    AnimatedTextureProfile{"FtrArcadegameMahjong", "Monitor_low__mMonitor", "mMonitor", 2, 3, 0, 192,
+                           0xb8e6ff5c6e7e2fc6ull, AnimatedTextureTarget::albedo},
+    AnimatedTextureProfile{"FtrArcadegameFight", "Monitor_low__mMonitor", "mMonitor", 2, 3, 0, 192,
+                           0xb8e6ff5c6e7e2fc6ull, AnimatedTextureTarget::albedo},
+    AnimatedTextureProfile{"FtrLegoArcadegame", "Display_low__mMonitor", "mMonitor", 1, 3, 0, 192,
+                           0xb8e6ff5c6e7e2fc6ull, AnimatedTextureTarget::albedo},
+    AnimatedTextureProfile{"FtrCrosswalksignal", "Body1_low__mReBody", "mReBody", 0, 2, 2, 192,
+                           0x5b7050953465d64dull, AnimatedTextureTarget::emission},
+    AnimatedTextureProfile{"FtrServer", "Back00_low__mBody", "mBody", 0, 2, 2, 384,
+                           0x5b7050953465d64dull, AnimatedTextureTarget::emission},
+};
+
+inline constexpr const AnimatedTextureProfile* animated_texture_profile(std::string_view model) {
+    for (const auto& profile : animated_texture_profiles)
+        if (model == profile.model) return &profile;
+    return nullptr;
 }
 
 struct AnimatedTextureBinding {
@@ -29,9 +49,9 @@ struct AnimatedTextureBinding {
     bool operator==(const AnimatedTextureBinding&) const = default;
 };
 
-inline constexpr bool arcade_monitor_binding(std::string_view model, const AnimatedTextureBinding& binding) {
-    return arcade_monitor_model(model) && binding.shape == arcade_monitor_shape &&
-           binding.sampler == arcade_monitor_sampler && binding.fingerprint;
+inline constexpr bool valid_animated_texture_binding(std::string_view model, const AnimatedTextureBinding& binding) {
+    const auto* profile = animated_texture_profile(model);
+    return profile && binding.shape == profile->shape && binding.sampler == profile->sampler && binding.fingerprint;
 }
 
 } // namespace native_scene

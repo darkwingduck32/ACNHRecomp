@@ -179,6 +179,14 @@ compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
 
 compile_native_scene_shader(soft_depth.frag house_entrance_frag
     DEFINES NATIVE_SCENE_HOUSE_ENTRANCE=1 INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(wisp.frag wisp_material_frag
+    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(wisp.frag wisp_depth_frag DEFINES NATIVE_SCENE_WISP_DEPTH=1
+    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(wisp_flame.vert wisp_flame_vert DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
+    INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(soft_depth.frag wisp_flame_frag DEFINES NATIVE_SCENE_WISP_FLAME=1
+    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
 compile_native_scene_shader(house_capture/entrance.vert house_entrance_vert
     DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
     INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)

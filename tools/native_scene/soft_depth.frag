@@ -138,6 +138,19 @@ vec4 love_glow_surface() {
     return vec4(pigment.rgb * 5.0, blend * coverage * (pigment.a / 16.0) * instance_color.a);
 }
 
+#ifdef NATIVE_SCENE_WISP_FLAME
+layout(set = 3, binding = 0) uniform sampler2D wisp_pattern;
+layout(set = 3, binding = 1) uniform sampler2D wisp_gradation;
+
+vec4 wisp_flame_surface() {
+    float pattern = texture(wisp_pattern, uv + vec2(0.0, instance_color.w)).r;
+    // The coordinates reach the clamped corner while retaining the authored LOD gradients.
+    float gradation = texture(wisp_gradation, uv + vec2(1.0, 2.34)).r;
+    vec4 sprite = texture(albedo, uv + vec2(pattern * gradation * 0.15, 0.0));
+    return vec4(sprite.rgb * instance_color.rgb, sprite.a);
+}
+#endif
+
 vec4 display_optical_contribution(vec3 density, float opacity) {
     // Fade in HDR before converting the light contribution for display-space blending.
     vec3 contribution = clamp(linear_to_display(density * opacity), 0.0, 1.0);
@@ -224,6 +237,15 @@ void main() {
         color = vec4(linear_to_display(vec3(density)), opacity);
         return;
     }
+#ifdef NATIVE_SCENE_WISP_FLAME
+    if (material.color_mode == 21u) {
+        vec4 flame = wisp_flame_surface();
+        flame.a *= intersection_fade();
+        if (flame.a <= material.alpha_reference) discard;
+        color = display_optical_contribution(flame.rgb, flame.a);
+        return;
+    }
+#endif
     if (material.color_mode == 19u) {
         vec4 glow = love_glow_surface();
         glow.a *= intersection_fade();

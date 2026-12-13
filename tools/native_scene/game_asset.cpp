@@ -1757,6 +1757,51 @@ public:
         return mesh;
     }
 
+    std::optional<Mesh> wisp_shell(uint64_t model, uint64_t skeleton, bool inner) const {
+        if (file_.u16(model + 106) != 2) return std::nullopt;
+        const auto shape = file_.u64(model + 40) + (inner ? 0 : 96);
+        const auto material = material_record(model, shape);
+        if (!material || file_.u8(shape + 90) != 1 ||
+            file_.name(file_.u64(shape + 8)) != (inner ? "Inside__mYutaro" : "Outside__mYutaroOut") ||
+            file_.name(file_.u64(*material + 8)) != (inner ? "mYutaro" : "mYutaroOut") ||
+            render_string(*material, "gsys_render_state_display_face") != "front" ||
+            render_string(*material, "gsys_render_state_mode") != (inner ? "translucent" : "opaque") ||
+            render_string(*material, "gsys_depth_test_func") != "lequal" ||
+            render_string(*material, "gsys_depth_test_write") != (inner ? "false" : "true") ||
+            (inner && alpha_faces(*material) != BlendFaces::front)) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        const std::string_view color = inner ? "mYutaro_Alb" : "mYutaroOut_Alb";
+        const std::string_view normal = inner ? "mYutaro_Nrm" : "mYutaroOut_Nrm";
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            shader_option(assignment, "enable_emission") != "1" ||
+            shader_option(assignment, "material_emission_color") != "200" ||
+            sampler_texture(*material, assignment, "_a0") != color ||
+            sampler_texture(*material, assignment, "_n0") != normal ||
+            (!inner && sampler_texture(*material, assignment, "_s0") != "mYutaroOut_Ocl")) return std::nullopt;
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        const auto rgb = [&](std::string_view name) {
+            const auto offset = material_parameter(*material, name, 15, 16);
+            return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8)};
+        };
+        if (inner && (scalar("soft_mesh_far_range") != 1.f || scalar("material_force_alpha") != 1.f))
+            return std::nullopt;
+        auto mesh = geometry(shape, true);
+        const auto bindings = matrix_bindings(skeleton, 2);
+        const auto weights = vertex_influences(file_.u64(shape + 16), 1, bindings.size());
+        // Both shells use the same evaluated bone at full weight. Publish that affine directly.
+        if (weights.size() != mesh.positions.size() || !std::ranges::all_of(weights, [&](const auto& weight) {
+                const auto& binding = bindings[weight.joints.front()];
+                return weight.weights.front() == 255 && binding.bone == 1 && binding.inverse == identity_bind;
+            })) return std::nullopt;
+        attach_surface_basis(mesh, shape);
+        mesh.rigid_wave = drum_without_wave(model, shape);
+        mesh.alpha_blend = inner;
+        mesh.wisp = WispMaterial{0, std::nullopt, rgb("const_color0"),
+                                 inner ? std::array<float, 3>{} : rgb("const_color2"),
+                                 scalar("const_float0"), scalar("material_emission_intensity")};
+        return mesh;
+    }
+
     std::optional<DecodedGameModel> fish_water_mask(uint64_t model, uint64_t skeleton) const {
         if (file_.u16(model + 106) != 1) return std::nullopt;
         const auto shape = file_.u64(model + 40);
@@ -3952,6 +3997,54 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (model == wisp_flame::model && !item && !texture) {
+        const auto& file = archive_->file;
+        if (file.name(wisp_flame::ordinal) != model)
+            throw std::invalid_argument("missing authored Wisp flame set");
+        const auto emitters = file.emitters(wisp_flame::ordinal);
+        if (emitters.size() != 1) throw std::invalid_argument("unexpected Wisp flame emitter count");
+        const auto& emitter = emitters.front();
+        for (size_t slot = 0; slot < wisp_flame::textures.size(); ++slot) {
+            const auto& binding = emitter.textures[slot];
+            if (binding.identifier != wisp_flame::texture_ids[slot] || binding.name != wisp_flame::textures[slot] ||
+                binding.sampling != wisp_flame::sampling[slot])
+                throw std::invalid_argument("unexpected Wisp flame texture binding");
+        }
+        if (file.reaction_values<4>(emitter, 0xd0) != std::array{0.f, .315f, -.3f, .5f} ||
+            file.reaction_values<4>(emitter, 0x2c0) != std::array{0.f, -.01f, 0.f, 0.f} ||
+            file.reaction_values<4>(emitter, 0x350) != std::array{0.f, 0.f, 1.f, 1.f} ||
+            file.reaction_values<4>(emitter, 0x360) != std::array{0.f, 0.f, 0.f, -.54f} ||
+            file.reaction_values<4>(emitter, 0x380) != std::array{1.f, 1.8f, 0.f, 0.f} ||
+            file.reaction_values<4>(emitter, 0x680) != std::array{.15f, 0.f, .27f, 0.f})
+            throw std::invalid_argument("unexpected Wisp flame projection or sampling controls");
+        auto mesh = ModelFile(file.embedded_model(wisp_flame::model_index, wisp_flame::geometry))
+            .mesh("sadspiral", "pPlane1__lambert1", true);
+        if (mesh.positions.size() != 121 || mesh.indices.size() != 600 || mesh.texcoords.size() != 121)
+            throw std::invalid_argument("unexpected Wisp flame geometry");
+        auto pattern = archive_->atlas(wisp_flame::textures[0]);
+        auto sprite = archive_->atlas(wisp_flame::textures[1]);
+        auto gradation = archive_->atlas(wisp_flame::textures[2]);
+        if (pattern.width != 128 || pattern.height != 128 || pattern.srgb ||
+            sprite.width != 256 || sprite.height != 384 || !sprite.srgb ||
+            gradation.width != 64 || gradation.height != 64 || gradation.srgb)
+            throw std::invalid_argument("unexpected Wisp flame texture extent or encoding");
+        attach_authored_mips(pattern, &file.texture(wisp_flame::textures[0]));
+        attach_authored_mips(sprite, &file.texture(wisp_flame::textures[1]));
+        attach_authored_mips(gradation, &file.texture(wisp_flame::textures[2]));
+        if (pattern.lower_mips.size() != 7 || sprite.lower_mips.size() != 8 || gradation.lower_mips.size() != 6)
+            throw std::invalid_argument("incomplete authored Wisp flame mip chain");
+        pattern.clamp = false;
+        sprite.clamp = true;
+        gradation.clamp = true;
+        const auto depth_fade = file.reaction_values<1>(emitter, 0x5f4).front();
+        const auto alpha_cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = depth_fade, .alpha_reference = alpha_cutoff,
+                                            .wisp_flame = WispFlameMaterial{1, 2}};
+        auto scene = particle_surface(std::move(mesh), std::move(sprite));
+        scene.textures.push_back(std::move(pattern));
+        scene.textures.push_back(std::move(gradation));
+        return scene;
+    }
     if (model == festivale_paper && !item && !texture) {
         const auto& file = archive_->file;
         if (file.name(festivale_paper_ordinal) != model)
@@ -5815,6 +5908,40 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
                                                             uint32_t shape_mask) const {
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model))) return std::nullopt;
+    if (model == field_wisp_model) {
+        if (archive_->name != model || bones != 2 || shape_mask > 3 || !body.archive.empty() || body.fingerprint ||
+            !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;
+        const ModelFile file(model_member(archive_->members));
+        const auto record = file.model_record(model);
+        const auto skeleton = file.skeleton(record, bones, false);
+        if (!skeleton) return std::nullopt;
+        DecodedGameModel result;
+        result.attachment = 1;
+        for (uint32_t shape = 0; shape < 2; ++shape) {
+            if (shape_mask && !(shape_mask & (1u << shape))) continue;
+            const bool inner = shape == 0;
+            auto mesh = file.wisp_shell(record, *skeleton, inner);
+            const auto* color_source = archive_->texture(inner ? "mYutaro_Alb" : "mYutaroOut_Alb");
+            const auto* normal_source = archive_->texture(inner ? "mYutaro_Nrm" : "mYutaroOut_Nrm");
+            if (!mesh || !color_source || !normal_source) return std::nullopt;
+            auto color = decode_surface_emission(*color_source);
+            auto normal = decode_surface_normal(*normal_source);
+            if (!color || !normal || color->width != 256 || color->height != 256 ||
+                normal->width != 256 || normal->height != 256) return std::nullopt;
+            mesh->texture = static_cast<uint32_t>(result.scene.textures.size());
+            result.scene.textures.push_back(std::move(*color));
+            mesh->wisp->normal = static_cast<uint32_t>(result.scene.textures.size());
+            result.scene.textures.push_back(std::move(*normal));
+            if (!inner) {
+                const auto* source = archive_->texture("mYutaroOut_Ocl");
+                if (!source || source->file.u32(source->info + 0x1c) != 0x1d01) return std::nullopt;
+                mesh->wisp->occlusion = static_cast<uint32_t>(result.scene.textures.size());
+                result.scene.textures.push_back(decode_color(*source, true));
+            }
+            result.scene.meshes.push_back(std::move(*mesh));
+        }
+        return result;
+    }
     if (model == field_feather_model) {
         if (archive_->name != model || bones != 2 || shape_mask > 1 || !body.archive.empty() || body.fingerprint ||
             !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;

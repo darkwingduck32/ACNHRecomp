@@ -4,7 +4,12 @@
 #include "display_color.glsl"
 
 layout(push_constant) uniform Material {
-#ifdef NATIVE_SCENE_SOFT_DEPTH
+#ifdef NATIVE_SCENE_WISP
+    layout(offset = 96) uint wisp_emission;
+    uint wisp_subtract;
+    float wisp_rim_power;
+    float wisp_intensity;
+#elif defined(NATIVE_SCENE_SOFT_DEPTH)
     layout(offset = 96) float fade_range;
     float alpha_reference;
     uint color_mode;

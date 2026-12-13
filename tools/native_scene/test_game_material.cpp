@@ -688,6 +688,56 @@ void check_seasonal_collectibles(const std::filesystem::path& romfs) {
     }
 }
 
+void check_wisp_shells(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr auto name = field_wisp_model;
+    const GameAssetArchive archive(romfs, name);
+    const auto combined = archive.field_model(name, 2, {}, {}, 3);
+    if (!combined || combined->scene.meshes.size() != 2 || combined->scene.textures.size() != 5 ||
+        combined->attachment != 1 || !combined->bindings.empty())
+        throw std::runtime_error("Wisp spirit lost a shell or its evaluated skeleton attachment");
+
+    constexpr std::array shapes{"Inside__mYutaro", "Outside__mYutaroOut"};
+    for (uint32_t i = 0; i < shapes.size(); ++i) {
+        const auto& mesh = combined->scene.meshes[i];
+        const auto source = archive.mesh(name, shapes[i], true);
+        const auto separate = archive.field_model(name, 2, {}, {}, 1u << i);
+        if (!mesh.wisp || !mesh.texture || mesh.positions != source.positions || mesh.indices != source.indices ||
+            mesh.texcoords != source.texcoords || mesh.indices.size() != 648 ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            mesh.alpha_blend != (i == 0) || mesh.alpha_cutoff || mesh.joint_count || !separate ||
+            separate->attachment != 1 || separate->scene.meshes.size() != 1 ||
+            separate->scene.meshes.front().positions != mesh.positions)
+            throw std::runtime_error("Wisp spirit lost its authored shell geometry, winding or visibility");
+        const auto& wisp = *mesh.wisp;
+        if (!combined->scene.textures.at(*mesh.texture).srgb || !combined->scene.textures.at(wisp.normal).bc5_signed ||
+            wisp.occlusion.has_value() != (i == 1) || wisp.emission != std::array{0.08f, 0.86f, 1.f} ||
+            wisp.rim_power != 1.33f || wisp.intensity != 1.3f ||
+            (wisp.occlusion && combined->scene.textures.at(*wisp.occlusion).width != 128))
+            throw std::runtime_error("Wisp spirit lost a material map or its authored emission constants");
+    }
+
+    const auto flame = GameReactionArchive(romfs).decode(wisp_flame::model, 0, 0);
+    if (flame.meshes.size() != 1 || flame.textures.size() != 3)
+        throw std::runtime_error("Wisp flame did not decode from the game archive");
+    const auto& shape = flame.meshes.front();
+    if (!shape.alpha_blend || !shape.soft_depth || !shape.soft_depth->wisp_flame || !shape.texture ||
+        shape.soft_depth->fade_range != 1.f || shape.soft_depth->alpha_reference != 0.f ||
+        shape.positions.size() != 121 || shape.indices.size() != 600 || shape.texcoords.size() != 121)
+        throw std::runtime_error("Wisp flame lost its curved mesh or soft depth");
+    const auto& maps = *shape.soft_depth->wisp_flame;
+    const auto texture_matches = [&](uint32_t slot, uint32_t width, uint32_t height, size_t mips, bool srgb, bool clamp) {
+        const auto& image = flame.textures.at(slot);
+        return image.width == width && image.height == height && image.srgb == srgb && image.clamp == clamp &&
+               !image.repeat_v && image.lower_mips.size() == mips && valid_texture_mips(image);
+    };
+    if (!texture_matches(*shape.texture, 256, 384, 8, true, true) ||
+        !texture_matches(maps.pattern, 128, 128, 7, false, false) ||
+        !texture_matches(maps.gradation, 64, 64, 6, false, true))
+        throw std::runtime_error("Wisp flame lost its authored sampler or mip chain");
+}
+
+
 void check_feather_palette(const std::filesystem::path& romfs) {
     constexpr auto model = native_scene::field_feather_model;
     const native_scene::GameAssetArchive archive(romfs, model);
@@ -1742,6 +1792,7 @@ int main(int argc, char** argv) {
             check_bulletin_birds(argv[1]);
             check_wild_insects(argv[1]);
             check_seasonal_collectibles(argv[1]);
+            check_wisp_shells(argv[1]);
             check_snowballs(argv[1]);
             check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);

@@ -145,6 +145,18 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if ((name == "NpcSpGstA" || name == "NpcSpGstB") && stream_field()) {
+        // The main Wisp loads before its collectible spirits scatter around the island.
+        reaction_reference(native_scene::wisp_flame::model, 0);
+        Asset spirit;
+        spirit.kind = native_scene::asset_channel::Kind::field;
+        spirit.bone_count = 2;
+        spirit.item_id = 3;
+        Asset::assign(spirit.archive, native_scene::field_wisp_model);
+        Asset::assign(spirit.model, native_scene::field_wisp_model);
+        std::lock_guard guard(lock);
+        enroll(spirit);
+    }
     if (name == "FtrFireplace") fireplace_reference();
     if (name.starts_with(native_scene::television_program::prefix)) {
         television_program_epoch.fetch_add(1, std::memory_order_relaxed);

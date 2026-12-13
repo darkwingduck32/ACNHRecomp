@@ -36,6 +36,7 @@ inline constexpr bool wild_insect_model(std::string_view name) {
 }
 
 inline constexpr std::string_view field_feather_model = "InsectFeather";
+inline constexpr std::string_view field_wisp_model = "InsectYutaroWisp";
 
 inline constexpr bool field_feather_palette_row(float row) {
     return row == 0.03125f || row == 0.09375f || row == 0.15625f || row == 0.21875f;
@@ -68,7 +69,7 @@ inline constexpr bool diving_creature_model(std::string_view name) {
 
 inline constexpr bool field_model_visibility(std::string_view name) {
     return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name) || swimming_fish_model(name) ||
-           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name);
+           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name) || name == field_wisp_model;
 }
 
 inline constexpr bool construction_model(std::string_view name) {

@@ -180,6 +180,17 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+struct WispMaterial {
+    uint32_t normal;
+    std::optional<uint32_t> occlusion;
+    std::array<float, 3> emission, subtract;
+    float rim_power, intensity;
+};
+
+struct WispFlameMaterial {
+    uint32_t pattern, gradation;
+};
+
 enum class FurnishingImpact { none, ring, splash };
 enum class ReactionWind { ribbon, wisp };
 
@@ -208,6 +219,7 @@ struct SoftDepthMaterial {
     std::optional<float> oops_star_depth_bias;
     bool love_glow{};
     std::optional<float> sleep_bubble_warp;
+    std::optional<WispFlameMaterial> wisp_flame;
 };
 
 struct Mesh {
@@ -238,6 +250,7 @@ struct Mesh {
     bool water_mask{};
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
+    std::optional<WispMaterial> wisp;
 };
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {

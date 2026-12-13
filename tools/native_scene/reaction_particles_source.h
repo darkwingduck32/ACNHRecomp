@@ -829,6 +829,52 @@ inline void publish(uint64_t frame, std::span<const ParticlePlacement> particles
     observed_count += copied;
 }
 
+inline void observe_wisp_flame(Address set, uint64_t frame) {
+    using namespace native_scene::wisp_flame;
+    const auto emitter = nx::ld<Address>(set + 0x160);
+    if (!emitter) return;
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    if (!count) {
+        publish(frame, {}, set);
+        return;
+    }
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    const auto slot = nx::ld<uint32_t>(emitter + 0x30);
+    if (!resource || count != 1 || slot >= 3 || nx::ld<uint32_t>(resource + 0x954) != program) return;
+    std::array<Attribute, 7> uniform{};
+    Attribute local{}, velocity{}, size{};
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * slot);
+    if (!read(uniform.data(), buffer, sizeof uniform) || !read_attributes(emitter, 0x1d0, {&local, 1}) ||
+        !read_attributes(emitter, 0x1d8, {&velocity, 1}) || !read_attributes(emitter, 0x1e8, {&size, 1})) return;
+    const auto age = uniform[2][0] - velocity[3];
+    if (!(age >= 0.f && age < std::trunc(local[3]))) return;
+    const auto damping = nx::ld<float>(resource + 0xc0);
+    if (!(damping > 0.f && damping <= 1.f)) return;
+    const auto elapsed = age + uniform[2][3];
+    const auto travel = damping == 1.f ? elapsed : (1.f - std::pow(damping, elapsed)) / (1.f - damping);
+    const Vector center{local[0] + velocity[0] * travel * size[3], local[1] + velocity[1] * travel * size[3],
+                        local[2] + velocity[2] * travel * size[3]};
+
+    // The original set has one fixed particle. VFX transforms it around each
+    // spirit while the emitter clock drives the scrolling distortion map.
+    static const auto mesh = native_furniture_source::reaction_reference(model, 0);
+    if (!mesh) return;
+    ParticlePlacement item{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()), .emitter_source = set};
+    const auto pigment = nx::ld<float>(resource + 0x3b0) * uniform[0][3] * uniform[3][0];
+    item.rgba[3] = std::fmod(age * .01f, 1.f);
+    for (size_t axis = 0; axis < 3; ++axis) {
+        const auto& row = uniform[4 + axis];
+        const auto scale = size[axis] * uniform[3][axis + 1];
+        if (!(scale > 0.f && scale < 100.f)) return;
+        item.model[axis * 4 + axis] = scale;
+        item.model[axis * 4 + 3] = row[3] + row[0] * center[0] + row[1] * center[1] + row[2] * center[2];
+        item.rgba[axis] = pigment * uniform[1][axis];
+    }
+    if (std::ranges::all_of(item.model, [](float value) { return std::isfinite(value); }) &&
+        std::ranges::all_of(item.rgba, [](float value) { return std::isfinite(value) && value >= 0.f; }))
+        publish(frame, {&item, 1}, set);
+}
+
 inline void observe_festivale_paper(Address set, uint64_t frame) {
     using namespace native_scene::reaction_particles;
     const auto emitter = nx::ld<Address>(set + 0x160);
@@ -1041,6 +1087,10 @@ namespace native_reaction_particles {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (ordinal == native_scene::wisp_flame::ordinal) {
+        observe_wisp_flame(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     if (ordinal == native_scene::reaction_particles::festivale_paper_ordinal) {
         observe_festivale_paper(set, nx::g_frame.load(std::memory_order_relaxed));
         return;

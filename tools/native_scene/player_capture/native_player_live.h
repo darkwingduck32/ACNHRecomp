@@ -5,6 +5,7 @@
 #include "native_player_capture.h"
 #include "native_face_binding_probe.h"
 #include "native_face_normal_probe.h"
+#include "../museum_rooms.h"
 
 #include <cmath>
 #include <cstdio>
@@ -340,8 +341,15 @@ inline U evaluated_scene_heap(U model, U component, U assembly, U base) {
     const auto handle = value_at<uint32_t>(actor, 0x230);
     if (!table || live_actor(table, handle) != actor) return 0;
 
+    const U actor_type = value_at<U>(actor);
+    constexpr U indoor_parts_type = 0x48c2b60;
+    // IndoorActorIdrParts mode 2 applies the fossil manager's visibility to the entire model component.
+    if (actor_type == base + indoor_parts_type && value_at<uint32_t>(actor, 0x274) == 2 &&
+        !(value_at<uint32_t>(component, 0x11a0) & 1u) &&
+        native_scene::museum_rooms::fossil_display(model_name(model).view())) return 0;
+
     constexpr U npc_cap_type = 0x4974a80;
-    if (value_at<U>(actor) == base + npc_cap_type) {
+    if (actor_type == base + npc_cap_type) {
         // NPC caps can be allocated outside the wearer's scene. The live actor
         // binding connects the cap's owner handle to the wearer's cap slot.
         const U wearer = live_actor(table, value_at<uint32_t>(actor, 0x234));

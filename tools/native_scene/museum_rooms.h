@@ -100,6 +100,18 @@ inline constexpr std::string_view shell(std::string_view model) {
     return found == shells.end() ? std::string_view{} : *found;
 }
 
+inline constexpr bool fossil_display(std::string_view model) {
+    constexpr std::string_view prefix = "IdrObjMuseumFossil", group = "Fossil";
+    constexpr std::array<size_t, 3> display_count{9, 54, 10};
+    constexpr size_t suffix = prefix.size() + 1 + group.size();
+    if (model.size() != suffix + 2 || !model.starts_with(prefix) ||
+        model.substr(prefix.size() + 1, group.size()) != group) return false;
+    const size_t room = static_cast<size_t>(model[prefix.size()] - '0');
+    const size_t tens = static_cast<size_t>(model[suffix] - '0');
+    const size_t ones = static_cast<size_t>(model[suffix + 1] - '0');
+    return room < display_count.size() && tens < 10 && ones < 10 && 10 * tens + ones < display_count[room];
+}
+
 inline constexpr std::string_view archive(std::string_view model) {
     if (!model.starts_with("IdrMuseum")) return {};
     if (const auto found = shell(model); !found.empty()) return found;

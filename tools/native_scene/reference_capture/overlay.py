@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 
 
@@ -134,6 +135,25 @@ def live_pass(text):
                   '    native_capture::live::FramePublication native_frame(c,NXB);', after=True)
 
 
+def bind_presentation_headers(output):
+    # Share paths for the portable types reached by both the frame stream and the game hooks.
+    for name in ('outdoor_lighting.h', 'frame_stream.h'):
+        header = HERE.parent / name
+        copy = output / name
+        if not copy.is_file() or copy.read_bytes() != header.read_bytes():
+            continue
+        if name == 'outdoor_lighting.h':
+            copy.write_text(f'#include "{header.as_posix()}"\n', encoding='ascii')
+            continue
+
+        def bind(match):
+            source = header.parent / match[1]
+            return f'#include "{source.as_posix()}"' if source.is_file() else match[0]
+
+        text = re.sub(r'^#include "([^"\n]+)"', bind, header.read_text(encoding='utf-8'), flags=re.MULTILINE)
+        copy.write_text(text, encoding='utf-8')
+
+
 def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_base_ground=False,
              live_terrain_romfs=None, live_river_bed=False, live_terrain_albedo=False, live_field_grass=False,
              live_waterfalls=False):
@@ -157,7 +177,10 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
     output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(HERE / "native_capture.h", output / "native_capture.h")
     if live_base_ground:
-        shutil.copyfile(HERE / 'live_capture.h', output / 'live_capture.h')
+        capture = (HERE / 'live_capture.h').read_text(encoding='utf-8')
+        shared_include = f'#include "{HERE.parent.as_posix()}/'
+        (output / 'live_capture.h').write_text(
+            capture.replace('#include "../', shared_include), encoding='utf-8')
         shutil.copyfile(HERE / 'live_window.h', output / 'live_window.h')
         layout_header = (HERE / 'streamed_minimap.h').read_text(encoding='utf-8')
         layout_channel = (HERE.parent / 'island_layout_channel.h').as_posix()
@@ -165,12 +188,14 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
             layout_header.replace('../island_layout_channel.h', layout_channel), encoding='utf-8')
         shutil.copyfile(HERE / 'native_drum_capture.h', output / 'native_drum_capture.h')
         shutil.copyfile(HERE.parent / 'live_probe/live_render.h', output / 'live_render.h')
-        shutil.copyfile(HERE.parent / 'outdoor_lighting.h', output / 'outdoor_lighting.h')
+        outdoor = HERE.parent / 'outdoor_lighting.h'
+        (output / outdoor.name).write_text(f'#include "{outdoor.as_posix()}"\n', encoding='ascii')
         for name, target in (('sky_parameters.h', 'sky_parameters.h'),
                              ('park_clouds.h', 'sky_capture/park_clouds.h'),
                              ('vr_moon.h', 'sky_capture/vr_moon.h'),
                              ('native_scene_tone_source.h', 'sky_capture/native_scene_tone_source.h'),
                              ('surface_emission_motion.h', 'surface_emission_motion.h'),
+                             ('home_room_probe_scene.h', 'home_room_probe_scene.h'),
                              ('native_house_entrance.h', 'house_capture/native_house_entrance.h'),
                              ('native_sky_source.h', 'sky_capture/native_sky_source.h')):
             header = (HERE.parent / target).as_posix()

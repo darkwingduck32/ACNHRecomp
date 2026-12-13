@@ -3434,12 +3434,9 @@ private:
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
     }
 
-    bool park_opaque_shader_options(uint64_t assignment, ParkOpaqueProfile profile) const {
-        // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
-        // (Resident Services wall), a30679e7f8e12246 (opaque exterior) and
-        // 364a1f65925a1ce3 (plaza paving) and 9a9f1ce023c5b9cd (opaque furniture).
+    uint64_t park_shader_fingerprint(uint64_t assignment) const {
         const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
-        if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return false;
+        if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return 0;
         std::vector<uint8_t> options;
         options.reserve(9588);
         for (uint64_t i = 0; i < 379; ++i) {
@@ -3448,7 +3445,14 @@ private:
                 options.push_back(0);
             }
         }
-        const auto fingerprint = texture_fingerprint(options);
+        return texture_fingerprint(options);
+    }
+
+    bool park_opaque_shader_options(uint64_t assignment, ParkOpaqueProfile profile) const {
+        // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
+        // (Resident Services wall), a30679e7f8e12246 (opaque exterior) and
+        // 364a1f65925a1ce3 (plaza paving) and 9a9f1ce023c5b9cd (opaque furniture).
+        const auto fingerprint = park_shader_fingerprint(assignment);
         switch (profile) {
         case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
         case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull;

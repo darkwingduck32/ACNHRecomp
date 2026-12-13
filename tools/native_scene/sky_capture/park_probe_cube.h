@@ -18,6 +18,7 @@ public:
     static constexpr VkFormat color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
     static constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
 
+    ParkProbeCube(VkPhysicalDevice physical, VkDevice device);
     ParkProbeCube(VkPhysicalDevice physical, VkDevice device, const VkDescriptorImageInfo& sky_scatter,
                   std::span<const uint32_t> vertex, std::span<const uint32_t> fragment);
     ~ParkProbeCube();
@@ -37,6 +38,8 @@ public:
     // this cube alive until submitted work completes.
     void record_face(VkCommandBuffer command, uint32_t layer, const ParkProbeAtmosphereDraw& atmosphere,
                      const DrawScene& draw_scene = {}) const;
+    // Clear the HDR face and draw explicitly supplied room proxy geometry.
+    void record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene) const;
 
 private:
     struct Image {

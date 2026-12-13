@@ -88,9 +88,23 @@ void check_indoor_lighting_stream() {
     frame.lighting = outdoor;
     require_rejection([&] { writer.append(frame); });
     frame.lighting.reset();
+    const IndoorSurfaceEnvironment surface{{.05f, 0, 0, .5f}, {0, 0, .05f, .5f}, {140, 30, 140, 1},
+                                           .45f, 0, .6f, .9f, {0, 0, .5f, 0}, {0, .02f, .3f, 0},
+                                           {262, 264, 150, 100}};
+    const std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const RoomProbeFrame probe{1, {140, 30, 140},
+        {{RoomProbeProxyId::fish2_env_only, identity}, {RoomProbeProxyId::fish2_wall, identity}}};
+    frame.room_probe = probe;
+    require_rejection([&] { writer.append(frame); });
+    frame.indoor_surface = surface;
+    frame.room_probe->placements[0].id = RoomProbeProxyId::fish2_wall;
+    require_rejection([&] { writer.append(frame); });
+    frame.room_probe = probe;
     writer.append(frame);
     ++frame.id;
     frame.indoor_lighting.reset();
+    frame.indoor_surface.reset();
+    frame.room_probe.reset();
     frame.lighting = outdoor;
     writer.append(frame);
     writer.finish();
@@ -99,8 +113,10 @@ void check_indoor_lighting_stream() {
     TypedSceneFrame decoded{};
     if (!reader.next(decoded) || !decoded.indoor_lighting || decoded.lighting ||
         std::memcmp(&*decoded.indoor_lighting, &indoor, sizeof(indoor)) != 0 ||
-        !reader.next(decoded) || decoded.indoor_lighting || !decoded.lighting || reader.next(decoded))
-        throw std::runtime_error("indoor light did not round-trip independently of outdoor lights");
+        !decoded.indoor_surface || std::memcmp(&*decoded.indoor_surface, &surface, sizeof(surface)) != 0 ||
+        decoded.room_probe != probe || !reader.next(decoded) || decoded.indoor_lighting ||
+        decoded.indoor_surface || decoded.room_probe || !decoded.lighting || reader.next(decoded))
+        throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
 }
 
 void check_stream() {

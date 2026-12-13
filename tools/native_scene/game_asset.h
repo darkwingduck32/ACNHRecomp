@@ -1,6 +1,7 @@
 #pragma once
 
 #include "snapshot.h"
+#include "room_probe.h"
 #include "sky_capture/park_cloud_asset.h"
 #include "sky_capture/probe_terrain_asset.h"
 #include "sky_capture/vr_moon_asset.h"
@@ -162,6 +163,7 @@ public:
 
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
+    std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;
     ParkCloudAsset park_clouds() const;
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;

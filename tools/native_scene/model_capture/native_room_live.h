@@ -2,6 +2,7 @@
 
 #include "native_capture.h"
 #include "native_models.h"
+#include "room_probe_source.h"
 #include "live_render.h"
 #include "live_window.h"
 #include "surface_emission_motion.h"
@@ -111,6 +112,7 @@ struct AssetPose {
     bool night_emission{};
     std::optional<PoweredTelevision> television;
     std::optional<MuseumExhibitPose> museum_exhibit;
+    std::optional<native_scene::RoomProbeProxyId> probe_proxy;
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -1342,6 +1344,16 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         if (facility_asset) {
             facility_asset->scene_heap = scene_heap;
             facility_asset->scene_parent = scene_heap_parent(scene_heap);
+            if (evaluated->name().starts_with("IdrMuseumFish2Structure")) {
+                uint16_t shapes{};
+                if (read(shapes, evaluated->resource + 106) && shapes && shapes <= 32) {
+                    if (const auto visibility = native_models::read_visibility(wrapper, evaluated->resource, shapes)) {
+                        if (const auto proxy = native_scene::fish2_probe_placement(native_scene::fish2_probe_room,
+                            evaluated->name(), evaluated->bone_count, visibility->shapes.front(), true,
+                            facility_asset->transform)) facility_asset->probe_proxy = proxy->id;
+                    }
+                }
+            }
         }
     }
     const bool museum_exhibit = !facility_asset && stream_facilities && scene_owner &&
@@ -1476,6 +1488,7 @@ inline bool has_room(U id) {
 struct RoomCounts {
     size_t objects{}, skinned_meshes{};
     std::string_view facility;
+    std::optional<native_scene::RoomProbeFrame> probe;
 };
 
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
@@ -1513,6 +1526,12 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         poses = frame.facility == no_facility ? &frame.poses : &frame.facility_poses[frame.facility];
     }
 #ifdef NX_LIVE_FURNITURE
+    static U probe_heap{}, probe_epoch{};
+    const bool fish2 = view && count.facility == native_scene::fish2_probe_room && frame.facility_heap;
+    if (fish2 && frame.facility_heap != probe_heap) probe_epoch = id;
+    probe_heap = fish2 ? frame.facility_heap : 0;
+    std::array<native_scene::RoomProbePlacement, native_scene::max_room_probe_placements> room_proxies{};
+    size_t proxy_count = 0;
     const auto* shells = view ? (frame.floor ? &frame.room_shells : nullptr) : &frame.field_signs;
     if (shells) {
         for (const auto& [wrapper, shell] : *shells) {
@@ -1581,6 +1600,10 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                                      (frame.facility_parent && asset.scene_parent == frame.facility_parent);
                 if (!belongs || poses->contains(wrapper)) continue;
             }
+            if (fish2 && asset.probe_proxy) {
+                if (proxy_count < room_proxies.size()) room_proxies[proxy_count] = {*asset.probe_proxy, asset.transform};
+                ++proxy_count;
+            }
             uint32_t mesh = asset.mesh;
             if (asset.museum_exhibit) {
                 const auto& exhibit = *asset.museum_exhibit;
@@ -1635,6 +1658,11 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         (!view && frame.island_heap && !frame.conflicting_island_heaps &&
          !append_assets(frame.furniture, frame.island_heap)) ||
         ((!view || frame.floor) && !append_assets(frame.placed_designs))) return restore();
+    if (proxy_count == room_proxies.size()) {
+        std::ranges::sort(room_proxies, {}, &native_scene::RoomProbePlacement::id);
+        native_scene::RoomProbeFrame probe{probe_epoch, {}, {room_proxies.begin(), room_proxies.end()}};
+        if (native_scene::valid_room_probe_frame(probe)) count.probe = std::move(probe);
+    }
 #endif
     for (const auto& [wrapper, pose] : *poses) {
         const auto& [model, resource, transform, palette] = pose;

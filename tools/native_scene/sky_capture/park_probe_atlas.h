@@ -24,7 +24,8 @@ struct ParkProbeLobe {
 // and finish using the atlas images before destroying the builder.
 class ParkProbeAtlas {
 public:
-    ParkProbeAtlas(VkDevice device, VkPhysicalDevice physical, const VkDescriptorImageInfo& cube);
+    ParkProbeAtlas(VkDevice device, VkPhysicalDevice physical, const VkDescriptorImageInfo& cube,
+                   VkSamplerAddressMode vertical_address = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     ~ParkProbeAtlas();
     ParkProbeAtlas(const ParkProbeAtlas&) = delete;
     ParkProbeAtlas& operator=(const ParkProbeAtlas&) = delete;
@@ -46,7 +47,7 @@ private:
         std::array<VkDescriptorSet, park_probe_atlas_levels> sets{};
     };
 
-    void create_slots();
+    void create_slots(VkSamplerAddressMode vertical_address);
     void create_descriptors(const VkDescriptorImageInfo& cube);
     VkPipeline create_pipeline(std::span<const uint32_t> shader, const VkSpecializationInfo* constants) const;
     uint32_t device_memory_type(uint32_t eligible) const;

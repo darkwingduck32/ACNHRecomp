@@ -1716,6 +1716,36 @@ public:
         return mesh;
     }
 
+    std::optional<RoomProbeProxySource> room_probe_proxy(const RoomProbeProxySpec& proxy) const {
+        const auto model = model_record(proxy.model);
+        if (proxy.ordinal >= file_.u16(model + 106)) return {};
+        const auto shape = shape_record(model, proxy.shape);
+        if (shape != file_.u64(model + 40) + proxy.ordinal * 96 || file_.u8(shape + 90) != 0 ||
+            file_.u8(shape + 91) != 1 || file_.u16(shape + 84) != 0) return {};
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != "mEnvWall" || file_.u8(*material + 157) != 0)
+            return {};
+        const auto assignment = file_.u64(*material + 32);
+        // The rigid Park program 4944 (v03576) outputs const_color0 when fill and scene scattering are zero.
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            park_shader_fingerprint(assignment) != 0xf36867e6aab75841ull) return {};
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_cube_map_only", "1"}, {"gsys_render_state_mode", "opaque"},
+            {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "none"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_write", "true"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(state, [&](auto entry) { return render_string(*material, entry.first) == entry.second; }) ||
+            file_.f32(material_parameter(*material, "material_game_fill_ratio", 12, 4)) != 0.f ||
+            file_.f32(material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16)) != 1.f) return {};
+        const auto rgba = material_parameter(*material, "const_color0", 15, 16);
+        auto mesh = geometry(shape, false);
+        RoomProbeProxySource source{std::move(mesh.positions), std::move(mesh.indices),
+                                   {file_.f32(rgba), file_.f32(rgba + 4), file_.f32(rgba + 8), file_.f32(rgba + 12)}};
+        return valid_room_probe_source(source) ? std::optional{std::move(source)} : std::nullopt;
+    }
+
     ParkCloudGeometry park_cloud_geometry(std::string_view model_name) const {
         const auto model = model_record(model_name);
         const auto shape = shape_record(model, "cloud_vr__ParkVR_m");
@@ -4909,6 +4939,16 @@ size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); 
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
+}
+
+std::optional<RoomProbeProxySource> GameAssetArchive::room_probe_proxy(RoomProbeProxyId id) const {
+    const auto* proxy = room_probe_proxy_spec(id);
+    if (!proxy || proxy->archive != archive_->name) return {};
+    try {
+        return ModelFile(model_member(archive_->members)).room_probe_proxy(*proxy);
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
 }
 
 ParkCloudAsset GameAssetArchive::park_clouds() const {

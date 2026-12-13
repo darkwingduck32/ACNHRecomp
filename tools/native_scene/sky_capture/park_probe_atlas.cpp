@@ -44,10 +44,12 @@ constexpr VkImageSubresourceRange all_levels{VK_IMAGE_ASPECT_COLOR_BIT, 0, park_
 
 }  // namespace
 
-ParkProbeAtlas::ParkProbeAtlas(VkDevice device, VkPhysicalDevice physical, const VkDescriptorImageInfo& cube)
+ParkProbeAtlas::ParkProbeAtlas(VkDevice device, VkPhysicalDevice physical, const VkDescriptorImageInfo& cube,
+                               VkSamplerAddressMode vertical_address)
     : device_(device) {
     if (!device_ || !physical || !cube.imageView || !cube.sampler ||
-        (cube.imageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && cube.imageLayout != VK_IMAGE_LAYOUT_GENERAL))
+        (cube.imageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && cube.imageLayout != VK_IMAGE_LAYOUT_GENERAL) ||
+        (vertical_address != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && vertical_address != VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT))
         throw std::invalid_argument("Park probe atlas requires a sampled cube and live Vulkan device");
     VkFormatProperties format{};
     vkGetPhysicalDeviceFormatProperties(physical, park_probe_radiance_format, &format);
@@ -65,7 +67,7 @@ ParkProbeAtlas::ParkProbeAtlas(VkDevice device, VkPhysicalDevice physical, const
             requirements.size, device_memory_type(requirements.memoryTypeBits)};
         check(vkAllocateMemory(device_, &allocation, nullptr, &scratch_memory_), "allocate Park probe scratch");
         check(vkBindBufferMemory(device_, scratch_, scratch_memory_, 0), "bind Park probe scratch");
-        create_slots();
+        create_slots(vertical_address);
         create_descriptors(cube);
 
         const VkPushConstantRange push_constant{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(AtlasDraw)};
@@ -95,10 +97,10 @@ uint32_t ParkProbeAtlas::device_memory_type(uint32_t eligible) const {
     throw std::runtime_error("device-local Park probe memory unavailable");
 }
 
-void ParkProbeAtlas::create_slots() {
+void ParkProbeAtlas::create_slots(VkSamplerAddressMode vertical_address) {
     const VkSamplerCreateInfo sampler{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
         .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeV = vertical_address,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = park_probe_atlas_levels - 1.f};
     check(vkCreateSampler(device_, &sampler, nullptr, &sampler_), "create Park probe atlas sampler");
     for (auto& slot : slots_) {

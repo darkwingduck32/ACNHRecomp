@@ -510,7 +510,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
                                         input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
-                                        input.park_probe_surface, input.park_facade_controls, input.particle_material_motion).report;
+                                        input.park_probe_surface, input.park_facade_controls, input.particle_material_motion,
+                                        input.room_probe).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
@@ -522,6 +523,10 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
     if (report.reflection_atlas_updated)
         std::cout << "live reflection atlas source=" << input.id << '\n';
+    if (report.room_probe_face)
+        std::cout << "live room probe face=" << *report.room_probe_face << " source=" << input.id << '\n';
+    if (report.room_probe_atlas_updated)
+        std::cout << "live room probe atlas source=" << input.id << '\n';
     if (report.sky_tone_applied && !reported_sky_tone) {
         std::cout << "live sky tone frame=" << input.id << " exposure=" << input.scene_tone->log_exposure
                   << " saturation=" << input.scene_tone->saturation << " clouds=" << report.clouds_drawn << '\n';
@@ -785,6 +790,9 @@ int wmain(int argc, wchar_t** argv) {
             probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {
                 return GameAssetArchive(romfs, "FldEnvMap").probe_terrain(GameAssetArchive(romfs, "FldUnit"));
             });
+        using RoomProxySources = std::array<std::optional<RoomProbeProxySource>, max_room_probe_placements>;
+        std::future<RoomProxySources> room_proxies;
+        bool requested_room_proxies = false;
         std::future<ParkCloudAsset> clouds;
         if (game_assets)
             clouds = std::async(std::launch::async, [romfs = *game_assets] {
@@ -899,6 +907,25 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
+                    if (live_frame.room_probe && reflection_probe && game_assets) {
+                        if (!requested_room_proxies) {
+                            room_proxies = std::async(std::launch::async, [romfs = *game_assets] {
+                                GameAssetArchive archive(romfs, fish2_probe_room);
+                                RoomProxySources sources;
+                                for (size_t i = 0; i < sources.size(); ++i)
+                                    sources[i] = archive.room_probe_proxy(room_probe_proxies[i].id);
+                                return sources;
+                            });
+                            requested_room_proxies = true;
+                        }
+                        if (room_proxies.valid() && room_proxies.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                            const auto sources = room_proxies.get();
+                            if (std::ranges::all_of(sources, [](const auto& source) { return source.has_value(); })) {
+                                for (size_t i = 0; i < sources.size(); ++i)
+                                    renderer.register_room_probe_proxy(room_probe_proxies[i].id, *sources[i]);
+                            } else std::cerr << "Unavailable authored room probe geometry\n";
+                        }
+                    } else if (!reflection_probe) live_frame.room_probe.reset();
                     live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
                     if (furniture && !live_title) {
                         const bool scene_indoors = furniture->indoors(live_frame);

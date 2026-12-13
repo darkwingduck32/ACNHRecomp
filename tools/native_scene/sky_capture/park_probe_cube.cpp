@@ -37,13 +37,9 @@ VkImageView make_view(VkDevice device, VkImage image, VkFormat format, VkImageVi
 
 }  // namespace
 
-ParkProbeCube::ParkProbeCube(VkPhysicalDevice physical, VkDevice device, const VkDescriptorImageInfo& sky_scatter,
-                             std::span<const uint32_t> vertex, std::span<const uint32_t> fragment)
+ParkProbeCube::ParkProbeCube(VkPhysicalDevice physical, VkDevice device)
     : device_(device) {
-    if (!physical || !device || !sky_scatter.sampler || !sky_scatter.imageView || vertex.empty() || fragment.empty() ||
-        (sky_scatter.imageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-         sky_scatter.imageLayout != VK_IMAGE_LAYOUT_GENERAL))
-        throw std::invalid_argument("invalid Park probe cube inputs");
+    if (!physical || !device) throw std::invalid_argument("invalid Park probe cube device");
     VkFormatProperties color_support{};
     vkGetPhysicalDeviceFormatProperties(physical, color_format, &color_support);
     constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
@@ -64,12 +60,21 @@ ParkProbeCube::ParkProbeCube(VkPhysicalDevice physical, VkDevice device, const V
             .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
         check(vkCreateSampler(device_, &sampler, nullptr, &sampler_), "vkCreateSampler (Park probe cube)");
         create_pass();
-        create_descriptors(physical, sky_scatter);
-        create_pipeline(vertex, fragment);
     } catch (...) {
         release();
         throw;
     }
+}
+
+ParkProbeCube::ParkProbeCube(VkPhysicalDevice physical, VkDevice device, const VkDescriptorImageInfo& sky_scatter,
+                             std::span<const uint32_t> vertex, std::span<const uint32_t> fragment)
+    : ParkProbeCube(physical, device) {
+    if (!sky_scatter.sampler || !sky_scatter.imageView || vertex.empty() || fragment.empty() ||
+        (sky_scatter.imageLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+         sky_scatter.imageLayout != VK_IMAGE_LAYOUT_GENERAL))
+        throw std::invalid_argument("invalid Park probe atmosphere inputs");
+    create_descriptors(physical, sky_scatter);
+    create_pipeline(vertex, fragment);
 }
 
 ParkProbeCube::~ParkProbeCube() { release(); }
@@ -223,7 +228,7 @@ void ParkProbeCube::create_pipeline(std::span<const uint32_t> vertex, std::span<
 
 void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const ParkProbeAtmosphereDraw& atmosphere,
                                 const DrawScene& draw_scene) const {
-    if (!command || layer >= park_probe_face_count)
+    if (!command || layer >= park_probe_face_count || !pipeline_)
         throw std::invalid_argument("invalid Park probe face");
     const auto offset = uniform_stride_ * layer;
     VkBufferMemoryBarrier uniform{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -238,16 +243,24 @@ void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const P
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, nullptr, 1, &uniform, 0, nullptr);
 
+    record_face(command, layer, [&](VkCommandBuffer face) {
+        vkCmdBindPipeline(face, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+        vkCmdBindDescriptorSets(face, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &descriptors_[layer], 0, nullptr);
+        vkCmdDraw(face, 3, 1, 0, 0);
+        if (draw_scene) draw_scene(face);
+    });
+}
+
+void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene) const {
+    if (!command || layer >= park_probe_face_count || !draw_scene)
+        throw std::invalid_argument("invalid Park probe face");
     const VkClearValue clear[]{VkClearValue{}, {.depthStencil = {1.f, 0}}};
     const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass_, .framebuffer = framebuffers_[layer], .renderArea = {{0, 0}, face_extent},
         .clearValueCount = 2, .pClearValues = clear};
     vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1, &descriptors_[layer], 0, nullptr);
-    vkCmdDraw(command, 3, 1, 0, 0);
     try {
-        if (draw_scene) draw_scene(command);
+        draw_scene(command);
     } catch (...) {
         vkCmdEndRenderPass(command);
         throw;

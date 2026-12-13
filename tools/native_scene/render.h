@@ -13,6 +13,7 @@
 #include "sky_capture/vr_moon_asset.h"
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
+#include "room_probe.h"
 
 #include <array>
 #include <cstdint>
@@ -66,6 +67,9 @@ struct RenderReport {
     bool reflection_atlas_updated{};
     uint32_t park_surface_draws{};
     uint32_t mapped_particle_draws{};
+    std::optional<uint32_t> room_probe_face;
+    bool room_probe_atlas_updated{};
+    bool room_probe_atlas_ready{};
 };
 
 struct RenderedFrame {
@@ -114,6 +118,7 @@ public:
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
+    void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
@@ -134,7 +139,8 @@ public:
                          const std::optional<ParkProbeSkyState>& probe = std::nullopt,
                          const std::optional<ParkProbeSurfaceState>& probe_surface = std::nullopt,
                          const std::optional<ParkFacadeControls>& park_facade = std::nullopt,
-                         std::span<const ParticleMaterialMotion> particle_material_motion = {});
+                         std::span<const ParticleMaterialMotion> particle_material_motion = {},
+                         const std::optional<RoomProbeFrame>& room_probe = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

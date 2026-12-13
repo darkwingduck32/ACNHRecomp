@@ -40,6 +40,7 @@
 #include "resident_face_frag_spv.h"
 #include "soft_depth_frag_spv.h"
 #include "view_glass_frag_spv.h"
+#include "furnishing_gradient_frag_spv.h"
 #include "depth_biased_particle_vert_spv.h"
 #include "house_entrance_frag_spv.h"
 #include "house_entrance_vert_spv.h"
@@ -465,6 +466,11 @@ struct ParkSurfaceBinding {
     VkDescriptorSet maps{};
 };
 
+struct FurnishingGradientBinding {
+    uint32_t mix, normal, material;
+    VkDescriptorSet maps{};
+};
+
 struct MeshOffsets {
     std::int32_t first_vertex;
     std::uint32_t first_index;
@@ -495,6 +501,7 @@ struct MeshOffsets {
     VkDescriptorSet particle_maps{};
     std::optional<ParkSurfaceBinding> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;
+    std::optional<FurnishingGradientBinding> furnishing_gradient;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -515,7 +522,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    soft_depth_multiply, view_glass, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
+    soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     mapped_particle, depth_biased_particle
 };
@@ -750,6 +757,13 @@ struct alignas(16) SoftDepthView {
 };
 static_assert(sizeof(SoftDepthConstants) == 16 && offsetof(SoftDepthView, eye) == 32 &&
               sizeof(HouseEntranceMaterial) == 112 && sizeof(SoftDepthView) == 288);
+struct FurnishingGradientConstants {
+    std::array<float, 2> indirect_scale;
+    float row, mix_blue_scale;
+    float emission_u_scale, emission_exponent, diffuse_probe_gain, emission_intensity;
+};
+static_assert(sizeof(FurnishingGradientConstants) == 32);
+
 // One slot at the front of the buffer holds the current eye or view direction.
 constexpr uint32_t surface_frame_slots = 1;
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
@@ -887,6 +901,7 @@ private:
     void upload_instances(std::span<const Instance> instances);
     void upload_palette(std::span<const BoneMatrix> palette);
     void upload_surface_emission(std::span<const SurfaceEmissionConstants> materials);
+    void upload_furnishing_gradients(std::span<const FurnishingGradientConstants> materials);
     void upload_resident_faces(std::span<const ResidentFaceConstants> materials);
     void upload_house_windows(std::span<const HouseWindowMaterial> materials);
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes,
@@ -1026,6 +1041,7 @@ private:
     Pipeline soft_depth_;
     Pipeline skinned_soft_depth_;
     Pipeline view_glass_, skinned_view_glass_;
+    Pipeline furnishing_gradient_, skinned_furnishing_gradient_;
     Pipeline depth_biased_particle_;
     Pipeline wisp_outer_, wisp_inner_;
     Pipeline wisp_flame_;
@@ -1204,6 +1220,13 @@ private:
     void* surface_emission_mapping_{};
     uint32_t surface_emission_capacity_{};
     std::vector<SurfaceEmissionConstants> surface_emission_materials_;
+    VkDescriptorSetLayout furnishing_gradient_layout_{};
+    VkDescriptorPool furnishing_gradient_pool_{};
+    VkDescriptorSet furnishing_gradient_set_{};
+    Buffer furnishing_gradient_buffer_;
+    void* furnishing_gradient_mapping_{};
+    uint32_t furnishing_gradient_capacity_{};
+    std::vector<FurnishingGradientConstants> furnishing_gradient_materials_;
     VkDescriptorSetLayout resident_face_layout_{};
     VkDescriptorPool resident_face_pool_{};
     VkDescriptorSet resident_face_set_{};
@@ -1307,6 +1330,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(resident_face_);
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
+        destroy_pipeline(skinned_furnishing_gradient_);
+        destroy_pipeline(furnishing_gradient_);
         destroy_pipeline(skinned_view_glass_);
         destroy_pipeline(view_glass_);
         destroy_pipeline(skinned_soft_depth_);
@@ -1371,6 +1396,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorPool(device_, surface_emission_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, surface_emission_layout_, nullptr);
         vkDestroyDescriptorSetLayout(device_, surface_map_layout_, nullptr);
+        vkDestroyDescriptorPool(device_, furnishing_gradient_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, furnishing_gradient_layout_, nullptr);
         vkDestroyDescriptorPool(device_, resident_face_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, resident_face_layout_, nullptr);
         vkDestroyDescriptorPool(device_, house_window_pool_, nullptr);
@@ -1422,6 +1449,9 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(sprites_);
         destroy_buffer(palette_buffer_);
         destroy_buffer(surface_emission_buffer_);
+        if (furnishing_gradient_mapping_)
+            vkUnmapMemory(device_, furnishing_gradient_buffer_.memory);
+        destroy_buffer(furnishing_gradient_buffer_);
         destroy_buffer(resident_face_buffer_);
         destroy_buffer(house_window_buffer_);
         destroy_buffer(soft_depth_uniform_);
@@ -1842,6 +1872,25 @@ void OffscreenRenderer::Impl::upload_surface_emission(std::span<const SurfaceEmi
     }
     auto* output = static_cast<SurfaceEmissionConstants*>(surface_emission_mapping_);
     std::memcpy(output + surface_frame_slots + surface_emission_materials_.size(), materials.data(), materials.size_bytes());
+}
+
+void OffscreenRenderer::Impl::upload_furnishing_gradients(std::span<const FurnishingGradientConstants> materials) {
+    const auto old_size = furnishing_gradient_materials_.size();
+    const auto count = surface_frame_slots + old_size + materials.size();
+    const auto limit = properties_.limits.maxStorageBufferRange / sizeof(FurnishingGradientConstants);
+    if (count > limit) throw std::length_error("too many furnishing gradient materials");
+    if (grow_upload(furnishing_gradient_buffer_, furnishing_gradient_mapping_, furnishing_gradient_capacity_,
+                    static_cast<uint32_t>(count), static_cast<uint32_t>(limit),
+                    sizeof(FurnishingGradientConstants), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        write_buffer_descriptor(furnishing_gradient_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, furnishing_gradient_buffer_,
+                                VkDeviceSize{furnishing_gradient_capacity_} * sizeof(FurnishingGradientConstants));
+        if (old_size)
+            std::memcpy(static_cast<FurnishingGradientConstants*>(furnishing_gradient_mapping_) + surface_frame_slots,
+                        furnishing_gradient_materials_.data(), old_size * sizeof(FurnishingGradientConstants));
+    }
+    auto* output = static_cast<FurnishingGradientConstants*>(furnishing_gradient_mapping_);
+    std::memcpy(output + surface_frame_slots + old_size, materials.data(), materials.size_bytes());
+    furnishing_gradient_materials_.insert(furnishing_gradient_materials_.end(), materials.begin(), materials.end());
 }
 
 void OffscreenRenderer::Impl::upload_resident_faces(std::span<const ResidentFaceConstants> materials) {
@@ -2479,7 +2528,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool park_surface = material == MaterialPass::park_surface;
     const bool view_glass = material == MaterialPass::view_glass;
-    const bool surface_basis = view_glass || surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
+    const bool furnishing_gradient = material == MaterialPass::furnishing_gradient;
+    const bool surface_basis = furnishing_gradient || view_glass || surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
@@ -2490,7 +2540,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
-    const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend || seabed ||
+    const bool textured = furnishing_gradient || material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend || seabed ||
                           surface_emission || resident_face || house_window || room_environment || furnishing_water || wisp || park_surface;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
@@ -2530,6 +2580,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      room_environment ? Bytecode(room_environment_frag_spv) :
                                      wisp_flame ? Bytecode(wisp_flame_frag_spv) :
                                      mapped_particle ? Bytecode(mapped_particle_frag_spv) :
+                                     furnishing_gradient ? Bytecode(furnishing_gradient_frag_spv) :
                                      view_glass ? Bytecode(view_glass_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      wisp ? (wisp_inner && reads_opaque_depth() ? Bytecode(wisp_depth_frag_spv) :
@@ -2659,7 +2710,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !shadow_apply && !furnishing_ring;
     depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
-    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
+    depth.depthCompareOp = (furnishing_gradient || masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState rgba{};
     rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -2703,6 +2754,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
     const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
+    const std::array furnishing_gradient_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
+                                                 surface_map_layout_, furnishing_gradient_layout_};
     const std::array view_glass_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                          soft_depth_layout_, texture_layout_};
     const std::array wisp_layouts{texture_layout_, texture_layout_, soft_depth_layout_, surface_map_layout_};
@@ -2748,6 +2801,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (surface_emission || resident_face) {
         layout.setLayoutCount = static_cast<uint32_t>(surface_layouts.size());
         layout.pSetLayouts = surface_layouts.data();
+    } else if (furnishing_gradient) {
+        layout.setLayoutCount = static_cast<uint32_t>(furnishing_gradient_layouts.size());
+        layout.pSetLayouts = furnishing_gradient_layouts.data();
     } else if (view_glass) {
         layout.setLayoutCount = static_cast<uint32_t>(view_glass_layouts.size());
         layout.pSetLayouts = view_glass_layouts.data();
@@ -2837,6 +2893,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     std::optional<SurfaceEmissionBinding> active_surface_emission;
     std::optional<uint32_t> active_house_window;
     const ResidentFaceBinding* active_face = nullptr;
+    const FurnishingGradientBinding* active_gradient = nullptr;
     const SoftDepthMaterial* active_soft_depth = nullptr;
     WaterSurface active_water{};
     const auto rigid = constants.without_wave();
@@ -2902,6 +2959,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &emissive_;
         else if (offsets.resident_face)
             selected = offsets.joint_count ? &skinned_resident_face_ : &resident_face_;
+        else if (offsets.furnishing_gradient)
+            selected = offsets.joint_count ? &skinned_furnishing_gradient_ : &furnishing_gradient_;
         else if (offsets.house_window)
             selected = &house_window_;
         else if (offsets.room_environment)
@@ -2952,6 +3011,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.surface_emission)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                         &surface_emission_set_, 0, nullptr);
+            if (offsets.furnishing_gradient)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                        &furnishing_gradient_set_, 0, nullptr);
             if (offsets.resident_face)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                         &resident_face_set_, 0, nullptr);
@@ -2976,6 +3038,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_surface_emission.reset();
             active_house_window.reset();
             active_face = nullptr;
+            active_gradient = nullptr;
             active_soft_depth = nullptr;
             rigid_wave.reset();
         }
@@ -3055,6 +3118,13 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(surface_binding->material), &surface_binding->material);
             active_surface_emission = surface_binding;
+        }
+        if (offsets.furnishing_gradient && &*offsets.furnishing_gradient != active_gradient) {
+            active_gradient = &*offsets.furnishing_gradient;
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                    &active_gradient->maps, 0, nullptr);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(active_gradient->material), &active_gradient->material);
         }
         if (offsets.resident_face && &*offsets.resident_face != active_face) {
             active_face = &*offsets.resident_face;
@@ -3716,6 +3786,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     std::vector<std::vector<JointRestBounds>> skin_bounds;
     if (options_.frustum_culling) skin_bounds.reserve(asset.meshes.size());
     std::vector<SurfaceEmissionConstants> surface_emission_materials;
+    std::vector<FurnishingGradientConstants> furnishing_gradient_materials;
     std::vector<ResidentFaceConstants> resident_face_materials;
     std::vector<HouseWindowMaterial> house_window_materials;
     std::vector<ParkSurfaceGrazing> park_grazing;
@@ -3965,6 +4036,31 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 throw std::invalid_argument("invalid streamed view-dependent glass material");
             if (options_.soft_depth) offsets.back().soft_depth->view_glass->normal += first_texture;
         }
+        if (const auto& gradient = mesh.furnishing_gradient) {
+            const std::array parameters{gradient->indirect_scale[0], gradient->indirect_scale[1],
+                gradient->row, gradient->mix_blue_scale, gradient->emission_u_scale, gradient->emission_exponent,
+                gradient->diffuse_probe_gain, gradient->emission_intensity};
+            if (resident_materials || !mesh.texture || mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage ||
+                mesh.grass || mesh.water != WaterSurface::none || mesh.water_mask || mesh.seabed || mesh.room_environment ||
+                mesh.emissive || mesh.surface_emission || mesh.resident_face || mesh.house_window || mesh.soft_depth ||
+                mesh.furnishing_water || mesh.wisp || mesh.park_surface || !valid_surface_basis(mesh) ||
+                gradient->normal >= asset.textures.size() || !asset.textures[gradient->normal].bc5_signed ||
+                gradient->mix >= asset.textures.size() || asset.textures[gradient->mix].bc5_signed ||
+                asset.textures[gradient->mix].srgb || !asset.textures[*mesh.texture].srgb ||
+                !asset.textures[*mesh.texture].clamp || !finite(parameters) ||
+                gradient->row < 0.f || gradient->row > 1.f || gradient->emission_exponent < 0.f ||
+                gradient->emission_intensity < 0.f)
+                throw std::invalid_argument("invalid streamed furnishing gradient");
+            const auto material = furnishing_gradient_materials_.size() + furnishing_gradient_materials.size();
+            if (surface_frame_slots + material >= properties_.limits.maxStorageBufferRange / sizeof(FurnishingGradientConstants))
+                throw std::length_error("too many furnishing gradient materials");
+            offsets.back().furnishing_gradient = FurnishingGradientBinding{
+                gradient->mix + first_texture, gradient->normal + first_texture, static_cast<uint32_t>(material)};
+            furnishing_gradient_materials.push_back({gradient->indirect_scale, gradient->row,
+                gradient->mix_blue_scale, gradient->emission_u_scale, gradient->emission_exponent,
+                gradient->diffuse_probe_gain, gradient->emission_intensity});
+            ++surface_map_count;
+        }
         offsets.back().seabed = mesh.seabed;
         if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
             !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
@@ -4104,6 +4200,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
         create_descriptor(bindings, surface_emission_layout_, surface_emission_pool_, surface_emission_set_);
     }
+    if (!furnishing_gradient_materials.empty() && !furnishing_gradient_layout_) {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, furnishing_gradient_layout_, furnishing_gradient_pool_, furnishing_gradient_set_);
+    }
     if (!resident_face_materials.empty() && !resident_face_layout_) {
         const std::array bindings{VkDescriptorSetLayoutBinding{
             0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
@@ -4133,6 +4234,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             ensure_pipeline(fish_mask_, MaterialPass::fish_mask, true);
             ensure_pipeline(water_fish_, MaterialPass::water_fish);
             if (ocean_.handle) ensure_pipeline(ocean_fish_, MaterialPass::ocean_fish);
+        } else if (mesh.furnishing_gradient) {
+            ensure_pipeline(skin ? skinned_furnishing_gradient_ : furnishing_gradient_, MaterialPass::furnishing_gradient, skin);
         } else if (mesh.furnishing_water) {
             if (!furnishing_layout_) create_furnishing_water_resources();
             ensure_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
@@ -4226,7 +4329,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
-        if (offset.park_surface || mesh.resident_face || mesh.furnishing_water || mesh.wisp ||
+        if (offset.park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water || mesh.wisp ||
             (mesh.surface_emission && mesh.surface_emission->edge) ||
             (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
                                  mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
@@ -4252,6 +4355,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         surface_emission_materials_.insert(surface_emission_materials_.end(),
                                            surface_emission_materials.begin(), surface_emission_materials.end());
     }
+    if (!furnishing_gradient_materials.empty()) upload_furnishing_gradients(furnishing_gradient_materials);
     if (!resident_face_materials.empty()) upload_resident_faces(resident_face_materials);
     if (!house_window_materials.empty()) {
         upload_house_windows(house_window_materials);
@@ -4344,6 +4448,9 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
         } else if (emission && emission->normal != UINT32_MAX) {
             emission->edge_textures = sets[index];
             slots = {emission->texture, emission->normal};
+        } else if (auto& gradient = mesh.furnishing_gradient) {
+            gradient->maps = sets[index];
+            slots = {gradient->mix, gradient->normal};
         } else if (const auto& water = mesh.furnishing_water) {
             mesh.furnishing_maps = sets[index];
             slots = {water->second_normal, water->fog_ramp.value_or(water->second_normal)};
@@ -4720,8 +4827,12 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         if (!animated_materials.empty()) upload_surface_emission(animated_materials);
         if (!animated_windows.empty()) upload_house_windows(animated_windows);
     }
-    if (surface_emission_mapping_ || resident_face_mapping_ || house_window_mapping_) {
+    if (surface_emission_mapping_ || resident_face_mapping_ || house_window_mapping_ || furnishing_gradient_mapping_) {
         const auto view = surface_view(camera);
+        if (furnishing_gradient_mapping_) {
+            const auto eye = view.value_or(std::array{0.f, 0.f, -1.f, 0.f});
+            std::memcpy(furnishing_gradient_mapping_, eye.data(), sizeof(eye));
+        }
         if (surface_emission_mapping_) {
             const auto eye = view.value_or(std::array{0.f, 0.f, -1.f, 0.f});
             std::memcpy(surface_emission_mapping_, eye.data(), sizeof(eye));

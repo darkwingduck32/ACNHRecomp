@@ -345,6 +345,9 @@ private:
         }
         digests.resize(available.size());
         std::erase_if(scene.meshes, [&](const Mesh& mesh) {
+            if (const auto& gradient = mesh.furnishing_gradient;
+                gradient && (remap.at(gradient->normal) == UINT32_MAX || remap.at(gradient->mix) == UINT32_MAX))
+                return true;
             const auto& water = mesh.furnishing_water;
             return water && (remap.at(*mesh.texture) == UINT32_MAX || remap.at(water->second_normal) == UINT32_MAX);
         });
@@ -359,6 +362,10 @@ private:
                 mesh.foliage->gray = remap.at(mesh.foliage->gray);
                 mesh.foliage->gradient = remap.at(mesh.foliage->gradient);
                 if (mesh.foliage->opacity) *mesh.foliage->opacity = remap.at(*mesh.foliage->opacity);
+            }
+            if (auto& gradient = mesh.furnishing_gradient) {
+                gradient->normal = remap.at(gradient->normal);
+                gradient->mix = remap.at(gradient->mix);
             }
             if (mesh.soft_depth && mesh.soft_depth->view_glass) {
                 auto& glass = mesh.soft_depth->view_glass;

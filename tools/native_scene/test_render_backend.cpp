@@ -1173,6 +1173,38 @@ void test_streamed_soft_depth() {
             "authored particle depth did not reach both the hardware test and soft intersection");
 }
 
+void test_furnishing_gradient() {
+    using namespace native_scene;
+    const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1));
+    auto graded = triangle;
+    graded.texture = 0;
+    graded.texcoords.assign(3, {.625f, .5f});
+    graded.surface_normals.assign(3, {0, 0, -1});
+    graded.surface_tangents.assign(3, {1, 0, 0, 1});
+    graded.furnishing_gradient = FurnishingGradientMaterial{.normal = 2, .mix = 1, .indirect_scale = {1.f, 0.f},
+                                                             .row = .5f};
+    const Texture grade{.width = 2, .height = 1, .rgba = {255, 0, 0, 255, 0, 255, 0, 255},
+                        .srgb = true, .clamp = true};
+    const Texture mix{4, 1, {0, 0, 0, 255, 0, 0, 0, 255, 240, 0, 0, 255, 240, 0, 0, 255}};
+    const Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    Scene source;
+    source.meshes = {graded};
+    source.textures = {grade, mix, normal};
+    const auto first = renderer.register_asset(source);
+    const auto background = place(0, blue, 0, .6f);
+    const auto shade = [&](const auto& camera, float depth) {
+        return pixel(renderer.render(camera, std::array{background, place(first, {255, 255, 255, 255}, 0, depth)}),
+                     64, 48);
+    };
+    auto angled = identity;
+    angled[2] = -.5f;
+    require(shade(identity, .2f) == green && shade(angled, .2f) == red,
+            "furnishing gradient lost the view-dependent indirect sample");
+    require(shade(angled, .8f) == blue, "opaque furnishing gradation ignored scene depth");
+}
+
 void test_furniture_view_glass() {
     const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
     const Texture white{1, 1, {255, 255, 255, 255}};
@@ -1495,6 +1527,7 @@ int main() {
         test_normal_mapped_surface_emission();
         test_resident_face_material();
         test_streamed_soft_depth();
+        test_furnishing_gradient();
         test_furniture_view_glass();
         test_mapped_particle_material();
         test_streamed_house_entrance();

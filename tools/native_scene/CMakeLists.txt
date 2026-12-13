@@ -177,6 +177,9 @@ compile_native_scene_shader(furnishing_impact.frag furnishing_ring_frag
 compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
     INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
 
+compile_native_scene_shader(furnishing_gradient.frag furnishing_gradient_frag
+    INCLUDES outdoor_lighting.glsl display_color.glsl)
+
 compile_native_scene_shader(view_glass.frag view_glass_frag
     INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
 

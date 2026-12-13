@@ -1570,6 +1570,7 @@ struct ModelSection {
     bool alpha_blend{};
     uint32_t ordinal{};
     bool anisotropic_cutout{};
+    bool embedded_albedo_alpha{};
 };
 
 struct AuthoredTextureSequence {
@@ -1595,6 +1596,11 @@ struct EnclosureGlass {
 struct ViewGlassSource {
     std::string_view normal;
     ViewGlassMaterial material;
+};
+
+struct FurnishingGradientSource {
+    std::string_view grade, normal, mix;
+    FurnishingGradientMaterial material;
 };
 
 struct SurfaceEmissionSource {
@@ -2791,6 +2797,57 @@ public:
         return ViewGlassSource{normal, {.exponent = exponent, .gain = gain, .alpha_scale = force * prepass}};
     }
 
+    std::optional<FurnishingGradientSource> furnishing_gradient(uint64_t model, const ModelSection& section) const {
+        const auto material = material_record(model, section.shape);
+        if (!material) return {};
+        return furnishing_gradient_material(*material, file_.u64(*material + 32));
+    }
+
+    std::optional<FurnishingGradientSource> furnishing_gradient_material(uint64_t material, uint64_t assignment) const {
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" || shader_alias(assignment, "_ex0") != "_grd0" ||
+            shader_alias(assignment, "_a0") != "_s0" || shader_alias(assignment, "_ind") != "_s0" ||
+            park_shader_fingerprint(assignment) != 0x1faff00703675d0full)
+            return {};
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) {
+                return render_string(material, entry.first) == entry.second;
+            })) return {};
+        const auto grade = sampler_texture(material, assignment, "_ex0");
+        const auto normal = sampler_texture(material, assignment, "_n0");
+        const auto mix = sampler_texture(material, assignment, "_s0");
+        if (grade.empty() || normal.empty() || mix.empty() ||
+            !linear_anisotropic_sampler(material, assignment, "_ex0", grade, SamplerAddress::clamp, true) ||
+            !linear_anisotropic_sampler(material, assignment, "_n0", normal, SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(material, assignment, "_s0", mix, SamplerAddress::repeat, true))
+            return {};
+        constexpr std::array identity{0.f, 1.f, 1.f, 0.f, 0.f, 0.f};
+        for (const auto name : {"tex_srt0", "tex_srt1"}) {
+            const auto uv = material_parameter(material, name, 30, sizeof(TextureSrt));
+            for (size_t i = 0; i < identity.size(); ++i)
+                if (file_.f32(uv + 4 * i) != identity[i]) return {};
+        }
+        const auto scalar = [&](std::string_view name) {
+            return file_.f32(material_parameter(material, name, 12, 4));
+        };
+        const auto indirect = material_parameter(material, "indirect_scale", 13, 8);
+        const FurnishingGradientMaterial params{.indirect_scale = {file_.f32(indirect), file_.f32(indirect + 4)},
+            .row = scalar("const_float0"), .mix_blue_scale = scalar("const_float2"),
+            .emission_u_scale = scalar("const_float3"), .emission_exponent = scalar("const_float4"),
+            .diffuse_probe_gain = scalar("const_float5"), .emission_intensity = scalar("material_emission_intensity")};
+        const std::array controls{params.indirect_scale[0], params.indirect_scale[1], params.row, params.mix_blue_scale,
+                                  params.emission_u_scale, params.emission_exponent, params.diffuse_probe_gain,
+                                  params.emission_intensity};
+        if (!std::ranges::all_of(controls, [](float value) { return std::isfinite(value); }) ||
+            params.emission_exponent < 0.f || scalar("material_force_alpha") != 1.f)
+            return {};
+        return FurnishingGradientSource{grade, normal, mix, params};
+    }
+
     std::string_view aquarium_back_mix(uint64_t model, const ModelSection& section) const {
         if (section.material != "mGlassBack" || section.alpha_blend || section.color != "mGlassBack_Alb") return {};
         const auto material = material_record(model, section.shape);
@@ -3456,14 +3513,21 @@ private:
         }
         std::optional<std::array<float, 3>> tint;
         if (color.empty()) {
+            if (use == SectionUse::furniture && mode == "opaque" && opacity.empty() &&
+                furnishing_gradient_material(material, assignment))
+                return ModelSection{.shape = shape, .name = shape_name(shape), .material = material_name,
+                                    .front_faces_only = true};
             if (!blend || opacity.empty()) return std::nullopt;
             tint = constant_tint(material, assignment);
             if (!tint) return std::nullopt;
         }
         std::optional<float> cutoff;
+        bool embedded_albedo_alpha = false;
         if (mode == "mask") {
             const auto value = render_value(material, "gsys_alpha_test_value", 1);
-            if (!value || (opacity.empty() && (embedded_alpha.empty() || color != embedded_alpha)) ||
+            embedded_albedo_alpha = opacity.empty() && use == SectionUse::furniture &&
+                furniture_albedo_cutout(material, assignment, color);
+            if (!value || (opacity.empty() && !embedded_albedo_alpha && (embedded_alpha.empty() || color != embedded_alpha)) ||
                 render_string(material, "gsys_alpha_test_func") != "gequal")
                 return std::nullopt;
             cutoff = file_.f32(*value);
@@ -3475,6 +3539,7 @@ private:
         }
         ModelSection result{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
                             cutoff, tint, front_only, blend};
+        result.embedded_albedo_alpha = embedded_albedo_alpha;
         const bool festive = model_name == "EvtobjChristmasDecorations" || model_name == "EvtobjChristmasGarland" ||
                              model_name.starts_with("FtrDoorOrnament");
         if (festive && mode == "mask" && !color.empty() && !opacity.empty())
@@ -3765,6 +3830,36 @@ private:
             render_string(material, "gsys_render_state_display_face") == "both" &&
             shader_entry(choices, keys, "material_alpha") == "0" &&
             shader_entry(choices, keys, "material_alpha_channel") == "3";
+    }
+
+    bool furniture_albedo_cutout(uint64_t material, uint64_t assignment, std::string_view color) const {
+        if (color.empty() || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            !uses_albedo_alpha(material, assignment) ||
+            !linear_anisotropic_sampler(material, assignment, "_a0", color, SamplerAddress::repeat, true))
+            return false;
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_alpha_test_enable", "true"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"},
+            {"gsys_depth_test_func", "lequal"},
+        };
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"albed_texcoord", "0"}, {"tex_coord0_uv", "0"}, {"tex_coord0_mtx", "0"},
+            {"tex_coord0_calc", "0"}, {"enable_tex_coord0_parallax", "0"}, {"gsys_alpha_test_enable", "0"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) { return render_string(material, entry.first) == entry.second; }) ||
+            !std::ranges::all_of(options, [&](const auto& entry) { return shader_option(assignment, entry.first) == entry.second; }))
+            return false;
+        try {
+            const auto srt = material_parameter(material, "tex_srt0", 30, sizeof(TextureSrt));
+            const TextureSrt transform{file_.u32(srt), file_.f32(srt + 4), file_.f32(srt + 8),
+                                       file_.f32(srt + 12), file_.f32(srt + 16), file_.f32(srt + 20)};
+            return axis_aligned_texture_transform(transform) == std::array{1.f, 1.f, 0.f, 0.f} &&
+                file_.f32(material_parameter(material, "material_force_alpha", 12, 4)) == 1.f &&
+                file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 15, 16)) == 1.f;
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
     }
 
     float resident_paint_cutoff(uint64_t material) const {
@@ -7380,7 +7475,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto resolve = [&](std::string_view name, bool mask) {
         return texture_archive(name).texture(name, mask);
     };
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool>,
+             uint32_t> materials;
     std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
     const auto attach_emission = [&](Mesh& mesh, const ModelSection& section, bool animated) {
@@ -7448,6 +7544,43 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             result.scene.meshes.push_back(std::move(mesh));
             continue;
         }
+        if (use == SectionUse::furniture && section->color.empty() && section->opacity.empty()) {
+            auto gradient = file.furnishing_gradient(record, *section);
+            if (!gradient) return {};
+            const auto* grade_source = texture_archive(gradient->grade).archive_->texture(gradient->grade);
+            const auto* normal_source = texture_archive(gradient->normal).archive_->texture(gradient->normal);
+            const auto* mix_source = texture_archive(gradient->mix).archive_->texture(gradient->mix);
+            if (!grade_source || !normal_source || !mix_source ||
+                grade_source->file.u32(grade_source->info + 0x1c) != 0x0b06 ||
+                grade_source->file.u32(grade_source->info + 0x58) != 0x01040302 ||
+                grade_source->file.u16(grade_source->info + 0x16) != 1 ||
+                grade_source->file.u16(grade_source->info + 0x18) != 1 ||
+                mix_source->file.u32(mix_source->info + 0x1c) != 0x1a01 ||
+                mix_source->file.u32(mix_source->info + 0x58) != 0x01040302 ||
+                mix_source->file.u16(mix_source->info + 0x18) != 1)
+                return {};
+            auto grade = decode_color(*grade_source, false);
+            auto normal = decode_surface_normal(*normal_source, true);
+            if (!normal) return {};
+            auto mix = decode_park_color_blocks(*mix_source);
+            if (!valid_texture_mips(*normal) || !valid_texture_mips(mix)) return {};
+            grade.srgb = grade.clamp = grade.anisotropic_4x = normal->anisotropic_4x = true;
+            for (size_t i = 3; i < grade.rgba.size(); i += 4) grade.rgba[i] = 255;
+
+            auto mesh = file.geometry(section->shape, true);
+            file.attach_surface_basis(mesh, section->shape);
+            file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+            const auto texture = static_cast<uint32_t>(result.scene.textures.size());
+            mesh.texture = texture;
+            gradient->material.normal = texture + 1;
+            gradient->material.mix = texture + 2;
+            mesh.furnishing_gradient = gradient->material;
+            result.scene.textures.push_back(std::move(grade));
+            result.scene.textures.push_back(std::move(*normal));
+            result.scene.textures.push_back(std::move(mix));
+            result.scene.meshes.push_back(std::move(mesh));
+            continue;
+        }
         if (aquarium && section->material == "mWater") {
             const auto water = file.aquarium_water(record, section->shape);
             if (!water) return {};
@@ -7484,7 +7617,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             continue;
         }
         const auto [material, added] = materials.try_emplace(
-            std::tuple{section->color, section->opacity, tint, section->anisotropic_cutout},
+            std::tuple{section->color, section->opacity, tint, section->anisotropic_cutout, section->embedded_albedo_alpha},
             static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
@@ -7496,6 +7629,14 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                 }
             }
             if (!color && !tint) return std::nullopt;
+            if (section->embedded_albedo_alpha) {
+                const auto* source = texture_archive(section->color).archive_->texture(section->color);
+                if (!source || source->file.u32(source->info + 0x1c) != 0x1a06 ||
+                    source->file.u32(source->info + 0x58) != 0x05040302 || source->file.u16(source->info + 0x18) != 1)
+                    return std::nullopt;
+                attach_authored_mips(*color, source);
+                color->anisotropic_4x = true;
+            }
             if (headwear && section->material == "mCapHairSkin") return std::nullopt;
             if (headwear && (section->material == "mCapHair" || section->material == "mCap1")) {
                 const auto hair = packed_linear_rgb(assembly.hair_color);

@@ -918,6 +918,62 @@ void check_insect_cages(const std::filesystem::path& romfs) {
     }
 }
 
+void check_furnishing_admission(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* model;
+        uint32_t bones;
+        std::string_view remake;
+        size_t indices;
+        uint32_t grade_width, grade_height, mix_width, normal_width;
+        float emission_scale, emission_exponent;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrIceCounter", 1, {}, 2952, 128, 9, 512, 768, .82f, 3.04f},
+        {"FtrPsychicset", 2, "FtrPsychicsetReBody0", 1212, 64, 64, 64, 48, .56f, 1.8f},
+    };
+    const auto is_glass = [](const Mesh& mesh) { return mesh.soft_depth && mesh.soft_depth->view_glass; };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.model);
+        const auto result = archive.furniture(fixture.model, fixture.bones, {fixture.remake}, {}, true);
+        const std::string name = fixture.model;
+        if (!result) throw std::runtime_error("Missing gradation furniture " + name);
+        const auto& scene = result->scene;
+        const auto mesh = std::ranges::find_if(scene.meshes, [](const Mesh& part) { return part.furnishing_gradient.has_value(); });
+        if (mesh == scene.meshes.end() || mesh->indices.size() != fixture.indices || mesh->alpha_blend ||
+            !mesh->texture || mesh->surface_normals.size() != mesh->positions.size() ||
+            mesh->surface_tangents.size() != mesh->positions.size() || std::ranges::count_if(scene.meshes, is_glass) != 1)
+            throw std::runtime_error("Missing authored opaque gradation or adjacent glass for " + name);
+        const auto& gradient = *mesh->furnishing_gradient;
+        const auto& grade = scene.textures.at(*mesh->texture);
+        const auto& mix = scene.textures.at(gradient.mix);
+        const auto& normal = scene.textures.at(gradient.normal);
+        if (!grade.srgb || !grade.clamp || grade.width != fixture.grade_width || grade.height != fixture.grade_height ||
+            !mix.bc1 || mix.srgb || mix.clamp || mix.width != fixture.mix_width || mix.lower_mips.empty() ||
+            !normal.bc5_signed || normal.clamp || normal.width != fixture.normal_width || normal.lower_mips.empty() ||
+            gradient.indirect_scale != std::array{-.7f, -.7f} || gradient.row != 0.f || gradient.mix_blue_scale != 1.2f ||
+            gradient.emission_u_scale != fixture.emission_scale || gradient.emission_exponent != fixture.emission_exponent ||
+            gradient.diffuse_probe_gain != .1f || gradient.emission_intensity != 1.8f)
+            throw std::runtime_error("Missing authored gradation textures or controls for " + name);
+    }
+
+    const GameAssetArchive gold_archive(romfs, "FtrSplatoonGoldikura");
+    const auto gold = gold_archive.furniture("FtrSplatoonGoldikura", 7, {}, {}, true);
+    if (!gold || std::ranges::count_if(gold->scene.meshes, is_glass) != 1)
+        throw std::runtime_error("Gold-ikura did not assemble its separate glass");
+    std::vector<const Mesh*> cutouts;
+    for (const auto& mesh : gold->scene.meshes)
+        if (mesh.alpha_cutoff == .5f && !mesh.alpha_blend && !mesh.front_faces_only && mesh.texture) cutouts.push_back(&mesh);
+    if (cutouts.size() != 2 || cutouts[0]->texture != cutouts[1]->texture)
+        throw std::runtime_error("Gold-ikura lost its shared, two-sided albedo cutout");
+    const auto& albedo = gold->scene.textures.at(*cutouts[0]->texture);
+    if (albedo.width != 384 || albedo.height != 384 || albedo.lower_mips.size() != 8 || !albedo.anisotropic_4x)
+        throw std::runtime_error("Gold-ikura lost its authored albedo mip chain");
+    // The original BC1 base level selects only solid alpha, even though the shapes use the mask program.
+    for (size_t alpha = 3; alpha < albedo.rgba.size(); alpha += 4)
+        if (albedo.rgba[alpha] != 255) throw std::runtime_error("Gold-ikura changed the original base opacity");
+}
+
 void check_furniture_view_glass(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Pane {
@@ -2596,6 +2652,7 @@ int main(int argc, char** argv) {
             check_aquarium(argv[1]);
             check_insect_cages(argv[1]);
             check_furniture_view_glass(argv[1]);
+            check_furnishing_admission(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

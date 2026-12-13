@@ -242,6 +242,13 @@ struct ViewGlassMaterial {
     float exponent, gain, alpha_scale;
 };
 
+struct FurnishingGradientMaterial {
+    uint32_t normal, mix;
+    std::array<float, 2> indirect_scale;
+    float row, mix_blue_scale;
+    float emission_u_scale, emission_exponent, diffuse_probe_gain, emission_intensity;
+};
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -304,6 +311,7 @@ struct Mesh {
     std::optional<ParkSurfaceMaterial> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;
     bool animated_texture_unbound{};
+    std::optional<FurnishingGradientMaterial> furnishing_gradient;
 };
 
 inline void discard_park_surface(Mesh& mesh) {

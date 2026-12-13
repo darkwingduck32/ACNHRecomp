@@ -148,6 +148,56 @@ void check_indoor_lighting_stream() {
         throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
 }
 
+void check_home_room_probe_stream() {
+    using namespace native_scene;
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 11, 2}, digest);
+    TypedSceneFrame frame{.id = 11, .width = 1280, .height = 720};
+    const IndoorLighting light{{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, -1, 0}, 3.f, .5f}};
+    frame.indoor_lighting = light;
+    frame.indoor_surface = IndoorSurfaceEnvironment{};
+    auto& scene = frame.home_room_probe.emplace();
+    scene.room_identity = 3;
+    scene.revision = 10;
+    scene.eye = {160.f, 30.f, 130.f};
+    scene.room_size = {6, 6};
+    scene.lighting = light;
+    scene.environment.probe_saturation = .6f;
+    scene.illuminance.diffuse = {{{0.f, -1.f, 0.f}, 1.125f, {1.f, .5f, .25f}}};
+    HomeRoomProbeAssetRef asset;
+    constexpr std::string_view model = "RoomMdlFloor6x6", finish = "RoomTexFloorCommon00";
+    std::ranges::copy(model, asset.model.begin());
+    std::ranges::copy(finish, asset.finish.begin());
+    scene.assets.push_back(asset);
+    const std::array<float, 12> world{1, 0, 0, 160, 0, 1, 0, 8, 0, 0, 1, 160};
+    const HomeRoomProbePlacement placement{0, world, {1, 0, 0, 1}, {1, 0, 0, 1}, {0, 0, .3f, 0}};
+    scene.placements.push_back(placement);
+    const HomeRoomProbeClip clip{{{1, 0, 0, 3}, {0, 1, 0, 8}, {0, 0, 1, 30}, {0, 0, -1, 1}}};
+    scene.faces.fill(clip);
+    scene.placements.front().asset = 1;
+    require_rejection([&] { writer.append(frame); });
+    scene.placements.front().asset = 0;
+    scene.revision = 12;
+    require_rejection([&] { writer.append(frame); });
+    scene.revision = 10;
+    writer.append(frame);
+    const auto illuminance = scene.illuminance;
+    ++frame.id;
+    frame.home_room_probe.reset();
+    writer.append(frame);
+    writer.finish();
+
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || !decoded.home_room_probe ||
+        decoded.home_room_probe->assets != std::vector{asset} || decoded.home_room_probe->placements != std::vector{placement} ||
+        decoded.home_room_probe->faces[5] != clip || decoded.home_room_probe->eye != std::array{160.f, 30.f, 130.f} ||
+        decoded.home_room_probe->room_identity != 3 || decoded.home_room_probe->revision != 10 ||
+        decoded.home_room_probe->environment.probe_saturation != .6f || decoded.home_room_probe->illuminance != illuminance ||
+        !reader.next(decoded) || decoded.home_room_probe || reader.next(decoded))
+        throw std::runtime_error("the home cube scene did not round-trip and clear");
+}
+
 void check_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1380, 2}, digest);
@@ -434,6 +484,7 @@ int main() {
     try {
         check_sky_source();
         check_stream();
+        check_home_room_probe_stream();
         check_particle_material_stream();
         check_indoor_lighting_stream();
     } catch (const std::exception& error) {

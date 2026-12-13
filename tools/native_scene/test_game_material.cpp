@@ -1183,6 +1183,69 @@ void check_directional_caster_assets(const std::filesystem::path& romfs) {
     }
 }
 
+void check_foliage_shadow_masks(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* archive;
+        const char* model;
+        const char* shape;
+        const char* gray;
+        const char* gradient;
+        const char* opacity;
+        std::array<size_t, 4> covered_texels;
+    };
+    constexpr Fixture fixtures[]{
+        {"PltTreeCedar", "PltTreeCedar4", "DDLeafS_L13_1__mPltTreeCedarLeaf",
+         "mPltTreeCedarLeaf_AlbGry", "mPltTreeCedarLeafColor_Grd", "mPltTreeCedarLeaf_OP", {49675, 12392, 3170, 787}},
+        {"PltTreePalm", "PltTreePalm4", "pCylinder12_1__mPltTreePalmLeaf",
+         "mPltTreePalmLeaf_AlbGry", "mPltTreePalmLeafColor_Grd", "mPltTreePalmLeaf_OP", {38678, 9662, 2414, 610}},
+        {"PltTreePalm", "PltTreePalm4", "pCylinder22__mPltTreePalmTrunk",
+         "mPltTreePalmTrunk_AlbGry", "mPltTreePalmTrunkColor_Grd", "mPltTreePalmTrunk_OP", {59918, 15026, 3745, 930}},
+        {"PltTreeBamboo", "PltTreeBamboo4", "Bamboo_LeafMa_10__mPltTreeBambooLeaf",
+         "mPltTreeBambooLeaf_AlbGry", "mPltTreeBambooLeafColor_Grd", "mPltTreeBambooLeaf_OP", {31383, 7862, 1975, 483}},
+    };
+    GameWorldAssets world(romfs);
+    for (const auto& fixture : fixtures) {
+        const WorldMeshRecipe recipe{
+            .archive = fixture.archive, .model = fixture.model, .shape = fixture.shape,
+            .material = {.color = WorldTextureSource{fixture.archive, fixture.gray},
+                         .opacity = WorldTextureSource{fixture.archive, fixture.opacity},
+                         .gradient = WorldTextureSource{fixture.archive, fixture.gradient}},
+            .cutoff = .5f,
+        };
+        const auto scene = world.decode(recipe);
+        const auto& mesh = scene.meshes.at(0);
+        if (!mesh.foliage || !mesh.foliage->authored_shadow_mips || !mesh.foliage->opacity ||
+            !valid_foliage_textures(*mesh.foliage, scene.textures))
+            throw std::runtime_error(std::string("Missing authored foliage depth opacity: ") + fixture.opacity);
+        const auto& texture = scene.textures.at(*mesh.foliage->opacity);
+        if (texture.lower_mips.size() != 8 ||
+            !scene.textures.at(mesh.foliage->gray).lower_mips.empty() ||
+            !scene.textures.at(mesh.foliage->gradient).lower_mips.empty())
+            throw std::runtime_error(std::string("Foliage sampling changed the original color paths: ") + fixture.opacity);
+        for (size_t level = 0; level < fixture.covered_texels.size(); ++level) {
+            const auto& pixels = level == 0 ? texture.rgba : texture.lower_mips[level - 1];
+            size_t covered = 0;
+            for (size_t pixel = 0; pixel < pixels.size(); pixel += 4)
+                covered += pixels[pixel] >= 128;
+            if (covered != fixture.covered_texels[level])
+                throw std::runtime_error(std::string("Foliage shadow mip lost original coverage: ") + fixture.opacity);
+        }
+    }
+    const auto& cedar = fixtures[0];
+    const auto unverified = world.decode({
+        .archive = cedar.archive, .model = cedar.model, .shape = cedar.shape,
+        .material = {.color = WorldTextureSource{cedar.archive, cedar.gray},
+                     .opacity = WorldTextureSource{cedar.archive, cedar.gray},
+                     .gradient = WorldTextureSource{cedar.archive, cedar.gradient}},
+        .cutoff = .5f,
+    });
+    const auto& foliage = *unverified.meshes.at(0).foliage;
+    const auto& opacity = unverified.textures.at(*foliage.opacity);
+    if (foliage.authored_shadow_mips || opacity.anisotropic_4x || !opacity.lower_mips.empty())
+        throw std::runtime_error("Unverified foliage opacity changed its legacy sampling");
+}
+
 void check_room_finish_sampling(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Finish {
@@ -3312,6 +3375,7 @@ int main(int argc, char** argv) {
             check_furniture_view_glass(argv[1]);
             check_furnishing_admission(argv[1]);
             check_directional_caster_assets(argv[1]);
+            check_foliage_shadow_masks(argv[1]);
             check_room_finish_sampling(argv[1]);
             check_room_probe_black_vr(argv[1]);
             check_home_room_probe_surfaces(argv[1]);

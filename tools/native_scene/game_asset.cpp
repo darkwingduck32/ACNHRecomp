@@ -6363,7 +6363,26 @@ std::vector<Texture> GameWorldAssets::textures(const WorldMaterial& material) {
     result.reserve(material.opacity ? 3 : 2);
     result.push_back(std::move(color));
     result.push_back(std::move(gradient));
-    if (material.opacity) result.push_back(source(*material.opacity));
+    if (material.opacity) {
+        const auto& reference = *material.opacity;
+        auto opacity = source(reference);
+        using Mask = std::pair<std::string_view, std::string_view>;
+        // These original _op0 masks use implicit mip sampling in the directional depth program.
+        constexpr Mask verified_masks[]{
+            {"PltTreeCedar", "mPltTreeCedarLeaf_OP"},
+            {"PltTreePalm", "mPltTreePalmLeaf_OP"},
+            {"PltTreePalm", "mPltTreePalmTrunk_OP"},
+            {"PltTreeBamboo", "mPltTreeBambooLeaf_OP"},
+        };
+        if (std::ranges::find(verified_masks, Mask{reference.archive, reference.name}) != std::end(verified_masks)) {
+            const auto* record = archive(reference.archive).archive_->texture(reference.name);
+            if (complete_park_room_texture(record, 0x1d01, 0x02020202)) {
+                attach_authored_mips(opacity, record);
+                opacity.anisotropic_4x = !opacity.lower_mips.empty();
+            }
+        }
+        result.push_back(std::move(opacity));
+    }
     return result;
 }
 
@@ -6377,8 +6396,10 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     Scene scene{};
     scene.textures = material->second;
     auto mesh = file.geometry(model, shape, !scene.textures.empty());
-    if (recipe.material.gradient) mesh.foliage = FoliageTextures{0, 1, recipe.material.opacity ? std::optional{2u} : std::nullopt};
-    else if (!scene.textures.empty()) mesh.texture = 0;
+    if (recipe.material.gradient) {
+        const auto opacity = recipe.material.opacity ? std::optional{2u} : std::nullopt;
+        mesh.foliage = FoliageTextures{0, 1, opacity, opacity && scene.textures[*opacity].anisotropic_4x};
+    } else if (!scene.textures.empty()) mesh.texture = 0;
     file.world_skin(mesh, model, shape, recipe.bindings);
     mesh.alpha_cutoff = recipe.cutoff;
     mesh.alpha_blend = recipe.blend;

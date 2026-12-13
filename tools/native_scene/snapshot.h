@@ -81,6 +81,7 @@ struct GrassTextures {
 struct FoliageTextures {
     uint32_t gray, gradient;
     std::optional<uint32_t> opacity;
+    bool authored_shadow_mips{};
     bool operator==(const FoliageTextures&) const = default;
 };
 
@@ -109,6 +110,15 @@ inline bool valid_foliage_textures(const FoliageTextures& ids, std::span<const T
     const auto plain = [&](uint32_t id) {
         return id < textures.size() && !textures[id].srgb && !textures[id].clamp && !textures[id].bc5_signed;
     };
+    if (ids.authored_shadow_mips) {
+        if (!ids.opacity || *ids.opacity == ids.gray || !plain(*ids.opacity)) return false;
+        const auto& opacity = textures[*ids.opacity];
+        if (opacity.repeat_v || opacity.clamp_v || texture_block_bytes(opacity) || !opacity.anisotropic_4x ||
+            opacity.lower_mips.empty() ||
+            opacity.lower_mips.size() + 1 != std::bit_width(std::max(opacity.width, opacity.height)) ||
+            !valid_texture_mips(opacity))
+            return false;
+    }
     return plain(ids.gray) && (!ids.opacity || plain(*ids.opacity)) && ids.gradient < textures.size() &&
            textures[ids.gradient].srgb && textures[ids.gradient].clamp && textures[ids.gradient].repeat_v &&
            !textures[ids.gradient].bc5_signed;

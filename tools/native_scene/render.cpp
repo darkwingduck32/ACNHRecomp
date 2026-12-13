@@ -3738,9 +3738,10 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
                 opacity = texture_sets_[texture];
             }
             const bool authored_opacity = mesh.directional_shadow_opacity != VK_NULL_HANDLE;
+            const bool foliage_opacity_mips = mesh.foliage && mesh.foliage->authored_shadow_mips;
             struct { float cutoff; uint32_t use_red, front_faces_only, use_opacity_mips; }
                 mask{*mesh.alpha_cutoff, mesh.foliage || authored_opacity ? 1u : 0u,
-                     mesh.front_faces_only ? 1u : 0u, authored_opacity ? 1u : 0u};
+                     mesh.front_faces_only ? 1u : 0u, authored_opacity || foliage_opacity_mips ? 1u : 0u};
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                     &opacity, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),

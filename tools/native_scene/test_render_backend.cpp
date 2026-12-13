@@ -1723,6 +1723,23 @@ void test_streamed_foliage() {
     require(changed.rgba != uploaded.rgba && changed.rgba == baked.render(top_down, instances, {}, {}, {}, {}, {}, light).rgba,
             "streamed foliage ignored the current atlas row");
 
+    auto distant_leaf = leaf;
+    distant_leaf.texcoords = {{0, 0}, {4096, 0}, {0, 4096}, {4096, 4096}};
+    Texture mip_opacity{8, 8, std::vector<uint8_t>(8 * 8 * 4, 255)};
+    for (const auto width : {4u, 2u, 1u})
+        mip_opacity.lower_mips.emplace_back(width * width * 4, 0);
+    mip_opacity.anisotropic_4x = true;
+    asset.textures[2] = std::move(mip_opacity);
+    asset.meshes = {distant_leaf};
+    instances[1].mesh = streamed.register_asset(asset);
+    const auto base_shadow = streamed.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    asset.meshes[0].foliage->authored_shadow_mips = true;
+    instances[1].mesh = streamed.register_asset(asset);
+    const auto mip_shadow = streamed.render(top_down, instances, {}, {}, {}, {}, {}, light);
+    require(mip_shadow.report.shadow_draws == 2 && pixel(mip_shadow, 77, 48)[0] > pixel(base_shadow, 77, 48)[0] &&
+            pixel(mip_shadow, 36, 48) == pixel(base_shadow, 36, 48),
+            "authored foliage opacity mips did not change only the shadow cutout");
+
     leaf.front_faces_only = true;
     leaf.alpha_cutoff.reset();
     leaf.foliage->opacity.reset();

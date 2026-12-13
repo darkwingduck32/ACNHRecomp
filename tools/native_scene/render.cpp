@@ -64,6 +64,14 @@
 #include "terrain_grass_detail_frag_spv.h"
 #include "terrain_grass_edge_frag_spv.h"
 #include "terrain_grass_edge_vert_spv.h"
+#include "material_shadow_grass_vert_spv.h"
+#include "material_shadow_grass_edge_vert_spv.h"
+#include "material_shadow_grass_frag_spv.h"
+#include "material_shadow_grass_detail_frag_spv.h"
+#include "material_shadow_grass_edge_frag_spv.h"
+#include "material_shadow_park_frag_spv.h"
+#include "material_shadow_park_wearable_frag_spv.h"
+#include "material_shadow_park_masked_wearable_frag_spv.h"
 #include "water_surface_frag_spv.h"
 #include "water_fish_frag_spv.h"
 #include "seabed_frag_spv.h"
@@ -114,6 +122,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat depth_format = VK_FORMAT_D32_SFLOAT;
+constexpr VkFormat material_shadow_depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
 constexpr VkImageUsageFlags color_usage(bool transfer_source) {
     return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (transfer_source ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
 }
@@ -630,6 +639,12 @@ struct ShadowUniform {
 };
 static_assert(sizeof(ShadowUniform) == 144);
 
+struct MaterialShadowUniform {
+    Matrix light_camera;
+    std::array<float, 4> parameters;
+};
+static_assert(sizeof(MaterialShadowUniform) == 80);
+
 std::optional<Matrix> inverse(const Matrix& matrix) {
     std::array<std::array<double, 8>, 4> rows{};
     for (size_t row = 0; row < rows.size(); ++row) {
@@ -979,6 +994,7 @@ private:
     void create_targets();
     void create_sampled_depth_target(Image& image, VkRenderPass& pass, VkFramebuffer& framebuffer, VkExtent2D size);
     void create_shadow_targets();
+    void write_material_shadow_descriptors(VkDescriptorSet set, uint32_t map_binding, uint32_t uniform_binding);
     void create_fish_targets();
     void create_soft_depth_resources();
     void create_furnishing_water_resources();
@@ -1038,6 +1054,7 @@ private:
     void draw_vr_moon(size_t phase, bool linear);
     void destroy_vr_moon();
     bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
+    VkFormat opaque_depth_format() const { return material_shadows_ ? material_shadow_depth_format : depth_format; }
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
@@ -1312,6 +1329,12 @@ private:
     std::vector<Instance> shadow_casters_;
     std::vector<std::array<Interval, 3>> shadow_caster_regions_;
     std::array<Interval, 3> shadow_light_region_{};
+    Buffer material_shadow_uniform_{};
+    void* material_shadow_mapping_{};
+    float shadow_depth_bias_{};
+    bool material_shadows_{};
+    bool material_shadow_ready_{};
+    bool shadow_image_initialized_{};
     std::vector<Instance> ordered_instances_;
     struct BlendedPlacement { const Instance* instance; double depth; };
     std::vector<BlendedPlacement> blended_placements_;
@@ -1555,6 +1578,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyFramebuffer(device_, shadow_framebuffer_, nullptr);
         vkDestroyRenderPass(device_, shadow_pass_, nullptr);
         destroy_image(shadow_depth_);
+        if (material_shadow_mapping_) vkUnmapMemory(device_, material_shadow_uniform_.memory);
+        destroy_buffer(material_shadow_uniform_);
         for (auto pool : asset_descriptor_pools_)
             vkDestroyDescriptorPool(device_, pool, nullptr);
         for (auto& entry : wearable_edge_uniforms_) destroy_buffer(entry.second);
@@ -2296,7 +2321,6 @@ void OffscreenRenderer::Impl::create_descriptor(std::span<const VkDescriptorSetL
     layout.pBindings = bindings.data();
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &layout_handle), "vkCreateDescriptorSetLayout");
 
-    // The frame and palette layouts use distinct descriptor types within each set.
     std::vector<VkDescriptorPoolSize> sizes;
     sizes.reserve(bindings.size());
     for (const auto& binding : bindings)
@@ -2346,9 +2370,13 @@ void OffscreenRenderer::Impl::create_targets() {
     const bool transfer_output = options_.read_pixels || borrowed_;
     create_image(color_, color_format, color_usage(true), VK_IMAGE_ASPECT_COLOR_BIT, extent_);
     const bool read_depth = reads_opaque_depth();
-    create_image(depth_, depth_format, depth_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                 (read_depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0),
-                 VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
+    const auto usage = depth_usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        (read_depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0);
+    material_shadows_ = options_.shadows && options_.material_shadows &&
+        supports_image(physical_, material_shadow_depth_format, usage, extent_) &&
+        supports_image(physical_, material_shadow_depth_format, texture_usage, extent_);
+    // A depth-only view also serves as the framebuffer's depth/stencil attachment.
+    create_image(depth_, opaque_depth_format(), usage, VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
     if (options_.read_pixels) {
         const auto rgba_bytes = static_cast<VkDeviceSize>(extent_.width) * extent_.height * 4;
         create_buffer(readback_, rgba_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -2368,11 +2396,11 @@ void OffscreenRenderer::Impl::create_targets() {
     color.finalLayout = transfer_output ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL :
                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& depth = attachments[1];
-    depth.format = depth_format;
+    depth.format = opaque_depth_format();
     depth.samples = VK_SAMPLE_COUNT_1_BIT;
     depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth.stencilLoadOp = material_shadows_ ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     depth.finalLayout = read_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -2433,6 +2461,7 @@ void OffscreenRenderer::Impl::create_targets() {
     check(vkCreateRenderPass(device_, &pass, nullptr, &furnishing_prepare_pass_), "vkCreateRenderPass (water prepare)");
     depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depth.loadOp = color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depth.initialLayout = depth.finalLayout;
     color.initialLayout = color.finalLayout;
     check(vkCreateRenderPass(device_, &pass, nullptr, &furnishing_resume_pass_), "vkCreateRenderPass (water resume)");
@@ -2451,7 +2480,7 @@ void OffscreenRenderer::Impl::create_targets() {
 
 void OffscreenRenderer::Impl::create_furnishing_water_resources() {
     create_image(furnishing_color_, color_format, texture_usage, VK_IMAGE_ASPECT_COLOR_BIT, extent_);
-    create_image(furnishing_depth_, depth_format, texture_usage, VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
+    create_image(furnishing_depth_, opaque_depth_format(), texture_usage, VK_IMAGE_ASPECT_DEPTH_BIT, extent_);
     furnishing_ring_extent_ = {(extent_.width + 1) / 2, (extent_.height + 1) / 2};
     constexpr auto ring_format = VK_FORMAT_R16_SFLOAT;
     create_image(furnishing_ring_height_, ring_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -2533,13 +2562,14 @@ void OffscreenRenderer::Impl::copy_furnishing_water_inputs() {
             .subresourceRange = {aspect, 0, 1, 0, 1}};
     };
     const auto color_aspect = VK_IMAGE_ASPECT_COLOR_BIT, depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    const VkImageAspectFlags depth_layout_aspects = depth_aspect | (material_shadows_ ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     const auto copy_src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy_dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const auto sample = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const std::array before{
         transition(color_, color_aspect, color_layout, copy_src, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
-        transition(depth_, depth_aspect, depth_layout, copy_src, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+        transition(depth_, depth_layout_aspects, depth_layout, copy_src, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
         transition(furnishing_color_, color_aspect, VK_IMAGE_LAYOUT_UNDEFINED, copy_dst, 0, VK_ACCESS_TRANSFER_WRITE_BIT),
-        transition(furnishing_depth_, depth_aspect, VK_IMAGE_LAYOUT_UNDEFINED, copy_dst, 0, VK_ACCESS_TRANSFER_WRITE_BIT),
+        transition(furnishing_depth_, depth_layout_aspects, VK_IMAGE_LAYOUT_UNDEFINED, copy_dst, 0, VK_ACCESS_TRANSFER_WRITE_BIT),
     };
     const auto attachment_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | depth_tests;
     vkCmdPipelineBarrier(commands_, attachment_stages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
@@ -2554,10 +2584,10 @@ void OffscreenRenderer::Impl::copy_furnishing_water_inputs() {
     const std::array after{
         transition(color_, color_aspect, copy_src, color_layout, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
-        transition(depth_, depth_aspect, copy_src, depth_layout, VK_ACCESS_TRANSFER_READ_BIT,
+        transition(depth_, depth_layout_aspects, copy_src, depth_layout, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
         transition(furnishing_color_, color_aspect, copy_dst, sample, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
-        transition(furnishing_depth_, depth_aspect, copy_dst, sample, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
+        transition(furnishing_depth_, depth_layout_aspects, copy_dst, sample, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
     };
     vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT, attachment_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(after.size()), after.data());
@@ -2640,6 +2670,22 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
         else writes[i].pBufferInfo = &uniform;
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (material_shadows_) {
+        create_buffer(material_shadow_uniform_, sizeof(MaterialShadowUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        check(vkMapMemory(device_, material_shadow_uniform_.memory, 0, VK_WHOLE_SIZE, 0, &material_shadow_mapping_),
+              "vkMapMemory (material shadows)");
+    }
+}
+
+void OffscreenRenderer::Impl::write_material_shadow_descriptors(VkDescriptorSet set, uint32_t map_binding,
+                                                               uint32_t uniform_binding) {
+    const VkDescriptorImageInfo image{shadow_sampler_, shadow_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+        .dstBinding = map_binding, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &image};
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    write_buffer_descriptor(set, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, material_shadow_uniform_,
+                            sizeof(MaterialShadowUniform), uniform_binding);
 }
 
 void OffscreenRenderer::Impl::create_fish_targets() {
@@ -2748,6 +2794,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool water_fish = material == MaterialPass::water_fish || material == MaterialPass::ocean_fish;
     const bool water = material == MaterialPass::water || water_fish || ocean;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
+    const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
     auto vertex_code = park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? Bytecode(water_surface_vert_spv) :
@@ -2799,6 +2846,13 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (shadow_apply) {
         vertex_code = Bytecode(shadow_apply_vert_spv);
         fragment_code = Bytecode(shadow_apply_frag_spv);
+    } else if (material_shadow_receiver && ground) {
+        vertex_code = grass_edge ? Bytecode(material_shadow_grass_edge_vert_spv) : Bytecode(material_shadow_grass_vert_spv);
+        fragment_code = grass_edge ? Bytecode(material_shadow_grass_edge_frag_spv) :
+            grass_detail ? Bytecode(material_shadow_grass_detail_frag_spv) : Bytecode(material_shadow_grass_frag_spv);
+    } else if (material_shadow_receiver) {
+        fragment_code = park_masked_wearable ? Bytecode(material_shadow_park_masked_wearable_frag_spv) :
+            park_wearable ? Bytecode(material_shadow_park_wearable_frag_spv) : Bytecode(material_shadow_park_frag_spv);
     }
     program.vertex = create_shader(vertex_code);
     if (!fragment_code.empty()) program.fragment = create_shader(fragment_code);
@@ -2914,6 +2968,14 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
     depth.depthCompareOp = (furnishing_gradient || masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
+    if (material_shadows_ && !depth_only && (shadow_apply || depth.depthWriteEnable)) {
+        // The nearest opaque surface owns this stencil bit, even when a fallback draw covers a native receiver.
+        const VkStencilOpState stencil{VK_STENCIL_OP_KEEP, shadow_apply ? VK_STENCIL_OP_KEEP : VK_STENCIL_OP_REPLACE,
+            VK_STENCIL_OP_KEEP, shadow_apply ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_ALWAYS, 1,
+            shadow_apply ? 0u : 1u, 0};
+        depth.stencilTestEnable = VK_TRUE;
+        depth.front = depth.back = stencil;
+    }
     VkPipelineColorBlendAttachmentState rgba{};
     rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
@@ -3038,6 +3100,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     pipeline.pMultisampleState = &samples;
     pipeline.pDepthStencilState = &depth;
     pipeline.pColorBlendState = &blend;
+    constexpr VkDynamicState receiver_stencil = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    const VkPipelineDynamicStateCreateInfo receiver_state{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        nullptr, 0, 1, &receiver_stencil};
+    if (material_shadow_receiver) pipeline.pDynamicState = &receiver_state;
     pipeline.layout = program.layout;
     pipeline.renderPass = caster ? shadow_pass_ : fish_mask ? fish_pass_ : furnishing_ring ? furnishing_ring_pass_ : render_pass_;
     pipeline.subpass = (reads_opaque_depth() && !furnishing_ring && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
@@ -3209,6 +3275,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         const Pipeline& program = *selected;
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
+            if (material_shadows_ && offsets.grass)
+                vkCmdSetStencilReference(commands_, VK_STENCIL_FACE_FRONT_AND_BACK, material_shadow_ready_);
             if (active == &emissive_)
                 vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
                                    sizeof(lighting), &lighting);
@@ -3428,6 +3496,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         vkCmdDrawIndexed(commands_, offsets.index_count, end - first, offsets.first_index, offsets.first_vertex,
                          first_instance + first);
         ++report.draws;
+        report.material_shadow_terrain_draws += material_shadow_ready_ && offsets.grass.has_value();
         report.mapped_particle_draws += mapped != nullptr;
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
@@ -3573,6 +3642,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     const float opacity = 0.6f * direct / (direct + ambient + 0.05f);
     const double texel = std::max(hi[0] - lo[0], hi[1] - lo[1]) / shadow_extent.width;
     const float bias = static_cast<float>(1.5 * texel / (hi[2] - lo[2]));
+    shadow_depth_bias_ = bias;
     const ShadowUniform uniform{*inverse_camera, projection, {1.0f / extent_.width, 1.0f / extent_.height, opacity, bias}};
     std::memcpy(shadow_mapping_, &uniform, sizeof(uniform));
 
@@ -3738,7 +3808,20 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         vkCmdResetQueryPool(commands_, timestamps_, 0, 3);
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 0);
     }
-    if (shadow) draw_shadows(*shadow, report);
+    // Material receivers have a statically bound depth descriptor, including on a first unlit frame.
+    if (shadow || (material_shadows_ && !shadow_image_initialized_)) {
+        draw_shadows(shadow.value_or(VertexConstants{}), report);
+        shadow_image_initialized_ = true;
+    }
+    if (material_shadows_) {
+        material_shadow_ready_ = shadow && probe.surface && valid_park_probe_surface(*probe.surface);
+        MaterialShadowUniform uniform{};
+        if (material_shadow_ready_) {
+            uniform.light_camera = shadow->camera;
+            uniform.parameters = {std::clamp(probe.surface->directional_shadow_weight, 0.f, 1.f), shadow_depth_bias_, 0, 0};
+        }
+        std::memcpy(material_shadow_mapping_, &uniform, sizeof(uniform));
+    }
     if (timestamps_)
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
     if (sky) record_sky_atlas(sky->parameters.scatter);
@@ -3973,11 +4056,17 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                     VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             };
-            create_descriptor(std::span(bindings).first(has_grass_normal_ ? 2 : 1), grass_layout_, grass_pool_, grass_set_);
+            create_descriptor(std::span(bindings).first(material_shadows_ ? 4 : has_grass_normal_ ? 2 : 1),
+                              grass_layout_, grass_pool_, grass_set_);
             create_buffer(grass_buffer_, sizeof(GrassUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
             check(vkMapMemory(device_, grass_buffer_.memory, 0, VK_WHOLE_SIZE, 0, &grass_mapping_), "vkMapMemory (grass parameters)");
             write_buffer_descriptor(grass_set_, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, grass_buffer_, sizeof(GrassUniform));
+            if (material_shadows_) write_material_shadow_descriptors(grass_set_, 2, 3);
             create_pipeline(grass_, MaterialPass::grass);
             if (has_grass_normal_) create_pipeline(grass_detail_, MaterialPass::grass_detail);
         }

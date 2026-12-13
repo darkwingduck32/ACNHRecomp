@@ -1,4 +1,5 @@
 #include "render.h"
+#include "sky_capture/park_probe_surface.h"
 #ifdef _WIN32
 #include "viewer_status_card.h"
 #endif
@@ -652,6 +653,9 @@ void test_ocean_refraction_uses_opaque_scene_depth() {
             pixel(through, 64, 48) != red, "ocean lost the submerged opaque object or its refraction tint");
     require(pixel(through, 28, 48) == pixel(bare, 28, 48),
             "ocean refraction affected uncovered water");
+    OffscreenRenderer material_shadows(128, 96, meshes, {}, {.shadows = true, .material_shadows = true});
+    require(material_shadows.render(top_down, instances).rgba == through.rgba,
+            "the material shadow depth/stencil copy changed ocean refraction");
     instances[1].model[7] = 4.f;
     require(pixel(renderer.render(top_down, instances), 64, 48) == red,
             "ocean refraction covered an opaque foreground object");
@@ -1176,6 +1180,56 @@ void test_resident_face_material() {
             pixel(posed_frame, 64, 48) == black, "resident face lost its Drum or skinned tangent basis");
 }
 
+void test_material_shadow_receivers() {
+    constexpr std::array<float, 16> camera{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -1, 0, .8f,
+        0, 0, 0, 1,
+    };
+    std::array<Mesh, 3> meshes{{
+        {{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}}, {0, 1, 2, 1, 3, 2}},
+        {{{-.4f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.4f, .5f, .25f}, {-.15f, .5f, .25f}}, {0, 1, 2, 1, 3, 2}},
+        {{{-.08f, .02f, .03f}, {.45f, .02f, .03f}, {-.08f, .02f, .24f}, {.45f, .02f, .24f}}, {0, 1, 2, 1, 3, 2}},
+    }};
+    meshes[0].grass = native_scene::GrassTextures{0, 1};
+    meshes[2].casts_directional_shadow = false;
+    const std::array textures{Texture{1, 1, {128, 0, 0, 128}}, Texture{1, 1, {160, 160, 160, 255}, true, true}};
+    const native_scene::GrassParameters grass{{0, 0, 0, .5f}, {0, 0, 0, .5f}, {1, 1, 0, 0}, {.2f, .2f, 0, .8f}, 0};
+    const native_scene::OutdoorLighting light{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, .75f, .45f};
+    const Rgba gray{160, 160, 160, 255};
+    const std::array instances{place(0, gray, 0, 0), place(1, red, 0, 0), place(2, gray, 0, 0)};
+    const std::array reversed{instances[2], instances[0], instances[1]};
+    native_scene::ParkProbeSurfaceState source{};
+    source.light_grid.cell_size = {1, 1, 1};
+    source.light_grid.cell_count = {1, 1, 1};
+    OffscreenRenderer unshadowed(128, 96, meshes, textures);
+    OffscreenRenderer legacy(128, 96, meshes, textures, {.shadows = true});
+    OffscreenRenderer direct(128, 96, meshes, textures, {.shadows = true, .material_shadows = true});
+    const auto render = [&](OffscreenRenderer& renderer, const auto& objects,
+                            const std::optional<native_scene::ParkProbeSurfaceState>& surface) {
+        return renderer.render(camera, objects, {}, {}, grass, {}, {}, light, 0, {}, {}, {}, {}, {}, {}, {}, surface);
+    };
+    require(direct.render(camera, instances, {}, {}, grass).rgba ==
+                legacy.render(camera, instances, {}, {}, grass).rgba,
+            "an initial frame without a shadow map changed grass lighting");
+    const auto flat = render(unshadowed, instances, {});
+    const auto post = render(legacy, instances, {});
+    require(render(direct, instances, {}).rgba == post.rgba, "missing authored weight did not retain the legacy shadow");
+    const auto zero = render(direct, instances, source);
+    require(zero.report.material_shadow_terrain_draws == 1 &&
+                pixel(zero, 77, 45) == pixel(flat, 77, 45) && pixel(post, 77, 45)[0] < pixel(flat, 77, 45)[0],
+            "a material receiver with authored zero weight was shaded by the fallback pass");
+    require(pixel(zero, 77, 53) == pixel(post, 77, 53) && pixel(post, 77, 53)[0] < pixel(flat, 77, 53)[0] &&
+                pixel(render(direct, reversed, source), 77, 53) == pixel(post, 77, 53),
+            "the nearest fallback receiver did not retain its legacy shadow in both draw orders");
+    source.directional_shadow_weight = 1;
+    const auto shaded = render(direct, instances, source);
+    require(pixel(shaded, 77, 45)[0] < pixel(zero, 77, 45)[0] && pixel(shaded, 77, 45)[0] > 0 &&
+                pixel(shaded, 30, 45) == pixel(zero, 30, 45) && pixel(shaded, 77, 53) == pixel(post, 77, 53),
+            "native terrain shadow did not isolate directional light at the caster silhouette");
+}
+
 void test_streamed_shadow_caster_material() {
     using namespace native_scene;
     constexpr std::array<float, 16> top_down{
@@ -1690,6 +1744,7 @@ int main() {
         test_furnishing_water_refraction();
         test_normal_mapped_surface_emission();
         test_resident_face_material();
+        test_material_shadow_receivers();
         test_streamed_shadow_caster_material();
         test_streamed_soft_depth();
         test_indoor_surfaces();

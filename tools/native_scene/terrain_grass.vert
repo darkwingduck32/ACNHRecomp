@@ -9,6 +9,9 @@ layout(location = 1) in vec4 model_row_0;
 layout(location = 2) in vec4 model_row_1;
 layout(location = 3) in vec4 model_row_2;
 layout(location = 0) out vec4 uv;
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+layout(location = 3) out vec3 grass_shadow_position;
+#endif
 #ifdef NATIVE_GRASS_EDGE
 layout(location = 1) out vec3 normal_after_drum;
 layout(location = 2) out vec3 to_eye;
@@ -30,6 +33,9 @@ void main() {
                             vec4(grass.uv1.x, 0.0, 0.0, grass.uv1.y),
                             vec4(grass.uv0.zw, grass.uv1.zw));
     vec4 bent = vec4(bend_world(waved, camera.drum), 1.0);
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+    grass_shadow_position = bent.xyz;
+#endif
 #ifdef NATIVE_GRASS_EDGE
     // Base_0's authored normal is +Y and the stock tangent is +X.
     vec3 n = vec3(model_row_0.y, model_row_1.y, model_row_2.y);

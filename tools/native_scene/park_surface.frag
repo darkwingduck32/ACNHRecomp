@@ -20,6 +20,17 @@ layout(set = 1, binding = 2, std140) uniform ParkWearableEdge {
 layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 #endif
 layout(set = 2, binding = 0) uniform sampler2D probe_atlas;
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+#include "directional_shadow.glsl"
+layout(set = 2, binding = 4) uniform sampler2DShadow light_depth;
+layout(set = 2, binding = 5, std140) uniform DirectionalShadowReceiver {
+    vec4 light_camera[4];
+    vec4 parameters; // Strength and receiver depth bias.
+} receiver_shadow;
+#define PARK_SHADOWED_DIRECT(radiance) ((radiance) * shadow_visibility)
+#else
+#define PARK_SHADOWED_DIRECT(radiance) radiance
+#endif
 
 struct ParkSurfaceGrazing {
     vec4 first_color_exponent;
@@ -120,8 +131,7 @@ void main() {
     float roughness = park_roughness(mix_sample.b, 0.9, feature, scene.feature_targets.z);
 #endif
 
-    // This opt-in draw has no projected World AO, stock shadow or clustered lights.
-    // Authored AO and the independent feature AO still apply.
+    // Authored AO and the independent feature AO still apply without projected World AO.
     const float spatial_occlusion = 0.0;
     const float shadow_strength = 0.0;
     float world_occlusion = park_world_occlusion(feature, 0.95, scene.feature_targets.w, spatial_occlusion);
@@ -129,6 +139,14 @@ void main() {
                                              scene.probe_controls.w, shadow_strength);
     ParkDirectional primary = park_directional(mapped_normal, light_normal, to_viewer, to_light,
                                                 scene.light_rgb.rgb, fresnel0, roughness, occlusion);
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+    float shadow_visibility = 1.0;
+    if (receiver_shadow.parameters.x > 0.0) {
+        float coverage = directional_shadow_occlusion(light_depth, world_position, receiver_shadow.light_camera,
+                                                      receiver_shadow.parameters.y);
+        shadow_visibility -= park_saturate(receiver_shadow.parameters.x) * coverage;
+    }
+#endif
 
     vec3 probe_diffuse = park_sample_diffuse_probe(probe_atlas, mapped_normal);
     vec3 hemisphere = mix(scene.hemisphere_bottom.rgb, scene.hemisphere_top.rgb, fma(light_normal.y, 0.5, 0.5));
@@ -143,12 +161,14 @@ void main() {
     float grazing = 1.0 - ndotv;
     float edge_mask = park_wearable_edge_mask(grazing, source.a, wearable.controls.x);
     vec3 diffuse_albedo = park_wearable_diffuse_albedo(albedo, mix_sample.b, edge_mask, wearable.controls.y);
-    vec3 diffuse = park_diffuse_radiance(primary.diffuse_weight, environment_diffuse, diffuse_albedo, metalness);
+    vec3 diffuse = park_diffuse_radiance(PARK_SHADOWED_DIRECT(primary.diffuse_weight), environment_diffuse,
+                                        diffuse_albedo, metalness);
 #else
     vec3 environment_diffuse = park_diffuse_environment(light_normal, probe_diffuse, probe_diffuse, hemisphere,
         fresnel0, primary.diffuse_weight, occlusion, scene.probe_controls.z, scene.probe_controls.x,
         scene.surface_controls.x, scene.probe_controls.y);
-    vec3 diffuse = park_diffuse_radiance(primary.diffuse_weight, environment_diffuse, albedo, metalness);
+    vec3 diffuse = park_diffuse_radiance(PARK_SHADOWED_DIRECT(primary.diffuse_weight), environment_diffuse,
+                                        albedo, metalness);
 #endif
 
     vec3 reflection = park_reflected_probe_direction(mapped_normal, to_viewer, unshifted_world_z, scene.drum_feature.xyz);
@@ -180,7 +200,7 @@ void main() {
     vec3 scattering = park_distance_scattering(scene.light_rgb.rgb, dot(-to_viewer, to_light), view_depth,
         scene.scatter_color, scene.scatter_range, vec2(-1.89999997616, 0.05038760975),
         vec2(0.5866109729, 0.1144779995));
-    vec3 radiance = (diffuse + primary.specular + environment_specular + scattering) * output_gain;
+    vec3 radiance = (diffuse + PARK_SHADOWED_DIRECT(primary.specular) + environment_specular + scattering) * output_gain;
     if (scene.tone.z != 0.0)
         radiance = apply_scene_tone(radiance, scene.tone.x, scene.tone.y);
 #ifdef NATIVE_SCENE_PARK_MASKED_WEARABLE

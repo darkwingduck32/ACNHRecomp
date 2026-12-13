@@ -1,16 +1,19 @@
 // Included from render.cpp after OffscreenRenderer::Impl is defined.
 
 void OffscreenRenderer::Impl::create_park_surface_scene() {
-    const VkDescriptorSetLayoutBinding bindings[]{
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+    const std::array bindings{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
     };
     const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        nullptr, 0, 2, bindings};
+        nullptr, 0, material_shadows_ ? 4u : 2u, bindings.data()};
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
           "create Park surface scene layout");
+    const uint32_t slots = material_shadows_ ? 4 : 2;
     const VkDescriptorPoolSize sizes[]{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, slots}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slots},
     };
     const VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, sizes};
     check(vkCreateDescriptorPool(device_, &pool, nullptr, &park_surface_pool_), "create Park surface atlas descriptors");
@@ -30,6 +33,7 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uniform},
         };
         vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+        if (material_shadows_) write_material_shadow_descriptors(park_surface_sets_[slot], 4, 5);
     }
 }
 
@@ -170,6 +174,8 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const auto environment = indoors ? indoor_surface_set_ : park_surface_sets_[*park_surface_slot_];
     const std::array sets{texture_sets_[surface.albedo], surface.maps, environment, palette_set_};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
+    if (material_shadows_ && !indoors)
+        vkCmdSetStencilReference(commands_, VK_STENCIL_FACE_FRONT_AND_BACK, material_shadow_ready_);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
                             skinned ? 4u : 3u, sets.data(), 0, nullptr);
     vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
@@ -182,6 +188,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     ++report.draws;
     if (indoors) ++report.indoor_surface_draws;
     else ++report.park_surface_draws;
+    report.material_shadow_park_draws += !indoors && material_shadow_ready_;
     if (masked) ++report.park_masked_wearable_draws;
     else if (wearable) ++report.park_wearable_draws[skinned];
     else if (surface.equipment) ++report.park_tool_draws;

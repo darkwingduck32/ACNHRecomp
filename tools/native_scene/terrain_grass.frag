@@ -3,6 +3,9 @@
 #include "terrain_material/grass_frame.glsl"
 #include "terrain_material/grass_lookup.glsl"
 #include "outdoor_lighting.glsl"
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+#include "directional_shadow.glsl"
+#endif
 
 layout(set = 0, binding = 0) uniform sampler2D mixture;
 layout(set = 1, binding = 0) uniform sampler2D gradation;
@@ -15,7 +18,31 @@ layout(set = 2, binding = 1) uniform sampler2D grass_edge;
 layout(location = 1) in vec3 normal_after_drum;
 layout(location = 2) in vec3 to_eye;
 #endif
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+layout(set = 2, binding = 2) uniform sampler2DShadow grass_shadow_depth;
+layout(set = 2, binding = 3, std140) uniform GrassShadow {
+    vec4 light_camera[4];
+    vec4 parameters; // Directional shadow weight, receiver depth bias, reserved, reserved.
+} grass_shadow;
+layout(location = 3) in vec3 grass_shadow_position;
+#endif
 layout(location = 0) out vec4 color;
+
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+vec3 light_grass_receiver(vec3 linear) {
+    float weight = grass_shadow.parameters.x;
+    if (material.lights.w == 0u || weight <= 0.0)
+        return light_ground(linear);
+    float occlusion = directional_shadow_occlusion(grass_shadow_depth, grass_shadow_position,
+                                                  grass_shadow.light_camera, grass_shadow.parameters.y);
+    float visibility = 1.0 - clamp(weight, 0.0, 1.0) * occlusion;
+    vec3 sun = unpack_light_color(material.lights.x);
+    vec3 sky = unpack_light_color(material.lights.y);
+    float lambert = max(unpack_light_vector(material.lights.w).y - 1.0, 0.0);
+    // Keep the existing +Y hemisphere and diffuse bounce. The map attenuates the direct Lambert term.
+    return linear * (sky + sun * (0.2 + lambert * visibility));
+}
+#endif
 
 void main() {
     vec2 inputs = grass_mix_inputs(mixture, uv);
@@ -42,5 +69,9 @@ void main() {
     }
     linear = clamp(linear + edge_color * (inputs.y * angle_weight), 0.0, 1.0);
 #endif
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+    color = vec4(linear_to_display(light_grass_receiver(linear)), 1.0);
+#else
     color = vec4(linear_to_display(light_ground(linear)), 1.0);
+#endif
 }

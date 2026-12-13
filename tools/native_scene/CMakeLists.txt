@@ -265,6 +265,8 @@ foreach(shader IN ITEMS shadow_apply.vert shadow_apply.frag shadow_mask.frag
         if(shader MATCHES "_mask")
             list(APPEND defines -DNATIVE_SCENE_MASK_ALPHA=1)
         endif()
+    elseif(shader STREQUAL "shadow_apply.frag")
+        set(deps "${CMAKE_CURRENT_SOURCE_DIR}/directional_shadow.glsl")
     endif()
     add_custom_command(OUTPUT "${header}"
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
@@ -298,6 +300,21 @@ add_custom_command(OUTPUT "${grass_detail}"
             ${lighting_deps}
     VERBATIM)
 list(APPEND shader_headers "${grass_detail}")
+
+set(material_shadow_grass_includes outdoor_lighting.glsl display_color.glsl directional_shadow.glsl
+    terrain_material/grass_frame.glsl terrain_material/grass_lookup.glsl)
+compile_native_scene_shader(terrain_grass.frag material_shadow_grass_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 INCLUDES ${material_shadow_grass_includes})
+compile_native_scene_shader(terrain_grass.frag material_shadow_grass_detail_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_GRASS_NORMAL=1 INCLUDES ${material_shadow_grass_includes})
+compile_native_scene_shader(terrain_grass.frag material_shadow_grass_edge_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_GRASS_NORMAL=1 NATIVE_GRASS_EDGE=1 INCLUDES ${material_shadow_grass_includes})
+compile_native_scene_shader(terrain_grass.vert material_shadow_grass_vert
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_STANDALONE_DRUM=1
+    INCLUDES drum.glsl terrain_material/grass_frame.glsl terrain_material/terrain_transform.glsl)
+compile_native_scene_shader(terrain_grass.vert material_shadow_grass_edge_vert
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_STANDALONE_DRUM=1 NATIVE_GRASS_NORMAL=1 NATIVE_GRASS_EDGE=1
+    INCLUDES drum.glsl terrain_material/grass_frame.glsl terrain_material/terrain_transform.glsl)
 
 foreach(stage IN ITEMS vert frag)
     set(grass_edge "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_edge_${stage}_spv.h")
@@ -370,6 +387,16 @@ compile_native_scene_shader(park_surface.frag park_surface_masked_wearable_frag
     DEFINES NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_WEARABLE=1
     INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
              park_wearable_edge.glsl)
+
+set(material_shadow_park_includes display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl
+    park_surface_brdf.glsl park_wearable_edge.glsl directional_shadow.glsl)
+compile_native_scene_shader(park_surface.frag material_shadow_park_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 INCLUDES ${material_shadow_park_includes})
+compile_native_scene_shader(park_surface.frag material_shadow_park_wearable_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 INCLUDES ${material_shadow_park_includes})
+compile_native_scene_shader(park_surface.frag material_shadow_park_masked_wearable_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_WEARABLE=1
+    INCLUDES ${material_shadow_park_includes})
 
 foreach(stage vert frag)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/room_probe_proxy.${stage}")

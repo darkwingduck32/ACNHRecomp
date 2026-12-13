@@ -46,6 +46,7 @@ struct RenderOptions {
     bool sky_tone{true};   // Resolve sky radiance when the frame supplies a supported tone.
     bool reflection_probe{};  // Generate the native daylight probe for verification.
     bool park_surfaces{};      // Use the live probe for eligible Park materials.
+    bool material_shadows{};  // Let supported terrain and Park materials shade their directional light.
 };
 
 struct RenderReport {
@@ -68,6 +69,8 @@ struct RenderReport {
     std::uint32_t culled_shadow_casters{};
     bool shadow_projection_refitted{};
     double shadow_prepare_ms{};
+    uint32_t material_shadow_terrain_draws{};
+    uint32_t material_shadow_park_draws{};
     bool sky_drawn{};
     bool clouds_drawn{};
     bool moon_drawn{};

@@ -34,7 +34,7 @@ constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
 constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] "
     "[--reflection-probe] [--park-surfaces] [--game-assets <romfs> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>] [--live-world-models <manifest>]] "
-    "[--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
+    "[--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows [--material-shadows]]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
 uint64_t performance_counter_ns() {
@@ -175,6 +175,7 @@ public:
     VulkanDeviceContext context{};
     std::uint64_t geometry_draws{};
     std::uint64_t shadow_draws{}, shadow_frames{};
+    std::uint64_t material_shadow_park_draws{}, material_shadow_terrain_draws{};
     std::uint64_t shadow_only_draws{}, shadow_triangles{};
     std::uint64_t shadow_projection_refits{};
     std::uint64_t culled_shadow_casters{};
@@ -596,6 +597,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
     geometry_draws += report.draws;
     shadow_draws += report.shadow_draws;
+    material_shadow_park_draws += report.material_shadow_park_draws;
+    material_shadow_terrain_draws += report.material_shadow_terrain_draws;
     shadow_only_draws += report.shadow_only_draws;
     shadow_triangles += report.shadow_triangles;
     shadow_frames += report.shadow_draws != 0 || report.culled_shadow_casters != 0;
@@ -644,6 +647,7 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<std::uint64_t> requested_count;
         bool frustum_cull = false;
         bool shadows = false;
+        bool material_shadows = false;
         bool sky_tone = true;
         bool reflection_probe = false;
         bool park_surfaces = false;
@@ -656,6 +660,8 @@ int wmain(int argc, wchar_t** argv) {
                 frustum_cull = true;
             else if (flag == L"--shadows" && !shadows)
                 shadows = true;
+            else if (flag == L"--material-shadows" && !material_shadows)
+                material_shadows = true;
             else if (flag == L"--park-surfaces" && !park_surfaces)
                 park_surfaces = true;
             else if (flag == L"--reflection-probe" && !reflection_probe)
@@ -700,6 +706,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         reflection_probe |= park_surfaces;
         if (((input_enabled || deadline_path || camera_path || game_assets) && !channel_name) ||
+            (material_shadows && !shadows) ||
             (park_surfaces && !game_assets) ||
             ((live_minimap || live_shoreline || terrain_manifest || world_manifest) && !game_assets) ||
             (reflection_probe && !channel_name && !stream_path) ||
@@ -792,7 +799,8 @@ int wmain(int argc, wchar_t** argv) {
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,
-                                    .reflection_probe = reflection_probe, .park_surfaces = park_surfaces});
+                                    .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
+                                    .material_shadows = material_shadows});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
         if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true, park_surfaces, shadows);
@@ -1048,6 +1056,9 @@ int wmain(int argc, wchar_t** argv) {
                       << presenter.culled_instances << '\n';
         if (shadows) {
             std::cout << "shadow_frames=" << presenter.shadow_frames << " shadow_draws=" << presenter.shadow_draws << '\n';
+            if (material_shadows)
+                std::cout << "material_shadow_park_draws=" << presenter.material_shadow_park_draws
+                          << " material_shadow_terrain_draws=" << presenter.material_shadow_terrain_draws << '\n';
             std::cout << "shadow_only_draws=" << presenter.shadow_only_draws << " shadow_triangles=" << presenter.shadow_triangles << '\n';
             std::cout << "shadow_projection_refits=" << presenter.shadow_projection_refits << '\n';
             std::cout << "culled_shadow_casters=" << presenter.culled_shadow_casters << '\n';

@@ -6,6 +6,7 @@
 #include "live_render.h"
 #include "live_window.h"
 #include "surface_emission_motion.h"
+#include "animated_texture_source.h"
 #include "texture_srt.h"
 #if __has_include("park_clouds.h")
 #include "park_clouds.h"
@@ -573,6 +574,15 @@ inline bool emission_color_option(U material, std::string_view expected) {
     return false;
 }
 
+inline std::optional<native_scene::AnimatedTextureBinding> find_animated_texture_binding(
+    const native_models::EvaluatedModel& evaluated, U wrapper) {
+    if (!native_scene::arcade_monitor_model(evaluated.name())) return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, 3);
+    return native_scene::read_arcade_monitor_binding(evaluated.name(), evaluated.resource, wrapper,
+        visibility && visibility->visible(native_scene::arcade_monitor_shape), native_capture::read_metadata,
+        native_furniture_source::active_texture, native_furniture_source::texture_fingerprint);
+}
+
 struct FurnitureEmissionSection {
     uint16_t shape, slot;
     EmissionAlpha alpha;
@@ -799,6 +809,9 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
+    if (const auto binding = find_animated_texture_binding(evaluated, wrapper))
+        if (const auto animated = native_furniture_source::animated_texture_reference(
+                evaluated.name(), evaluated.bone_count, *reference, *binding)) pose.mesh = *animated;
     if (shape_mask && native_scene::event_field_model(evaluated.name())) {
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {

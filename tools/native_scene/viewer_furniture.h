@@ -34,6 +34,7 @@ public:
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         collect_requests();
+        if (upload_animated_view(renderer, meshes)) return;
         Result result;
         {
             std::lock_guard lock(mutex_);
@@ -44,6 +45,14 @@ public:
             changed_.notify_one();
         }
         const auto kind = result.asset.kind;
+        if (kind == asset_channel::Kind::animated_texture) {
+            entries_[result.index].range.finished = true;
+            if (result.animated_texture) {
+                animated_uploads_.push_back(std::move(result));
+                upload_animated_view(renderer, meshes);
+            }
+            return;
+        }
         if (!result.warm) {
             entries_[result.index].range.finished = true;
             if (reuse_expression(result.index, result.asset)) return;
@@ -109,6 +118,12 @@ public:
             const auto id = instance.mesh & ~asset_channel::dynamic_bit;
             if (id >= entries_.size()) continue;
             const auto& entry = entries_[id];
+            if (entry.animated_base != missing_asset) {
+                const auto& base = entries_[entry.animated_base].range;
+                if (!base.finished) demand.add(entry.animated_base, near_view(frame, instance));
+                if (!entry.range.finished) demand.add(id, false);
+                continue;
+            }
             if (entry.range.count) continue;
             const auto role = entry.role;
             const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
@@ -133,6 +148,10 @@ public:
     }
 
     void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
+        if (frame.id < last_animated_frame_ || frame.id - last_animated_frame_ > 1)
+            previous_animated_views_.clear();
+        last_animated_frame_ = frame.id;
+        animated_views_.clear();
         ResidentParts requested = empty_resident;
         const auto references = std::ranges::count_if(frame.instances, [&](const auto& item) {
             if (!(item.mesh & asset_channel::dynamic_bit)) return false;
@@ -142,7 +161,10 @@ public:
                 requested[entries_[id].slot] = id;
             return true;
         });
-        if (!references) return;
+        if (!references) {
+            previous_animated_views_.clear();
+            return;
+        }
         const bool live_skin = requested[skin_slot] != missing_asset;
         const auto appearance = live_skin ? resident_appearance(requested) : requested;
         ResidentParts drawn = empty_resident;
@@ -176,6 +198,10 @@ public:
             }
             auto id = item.mesh & ~asset_channel::dynamic_bit;
             if (id >= entries_.size()) continue;
+            const auto animated_asset = id;
+            auto animated_view = entries_[id].animated_view;
+            const auto animated_shape = entries_[id].animated_shape;
+            if (entries_[id].animated_base != missing_asset) id = entries_[id].animated_base;
             if (live_skin && entries_[id].slot != no_resident_slot) {
                 id = appearance[entries_[id].slot];
                 if (id == missing_asset) continue;
@@ -216,6 +242,24 @@ public:
                 throw std::invalid_argument("rigid live furniture supplied a bone palette");
             }
             remaining -= range.count;
+            if (entries_[animated_asset].animated_base != missing_asset) {
+                if (animated_view == missing_asset) {
+                    const auto prior = std::ranges::find_if(previous_animated_views_, [&](const auto& view) {
+                        return view.base == id && std::ranges::equal(view.transform, item.model);
+                    });
+                    if (prior != previous_animated_views_.end()) animated_view = prior->view;
+                }
+                if (animated_view != missing_asset) {
+                    auto& placed = animated_views_.emplace_back();
+                    placed.base = id;
+                    placed.view = animated_view;
+                    std::ranges::copy(item.model, placed.transform.begin());
+                    if (animated_trace_)
+                        std::cout << "live animated texture selected source=" << frame.id << " asset=" << animated_asset
+                                  << " view=" << animated_view << " held="
+                                  << (entries_[animated_asset].animated_view != animated_view) << '\n';
+                }
+            }
             if (face_trace_ && entry.slot != no_resident_slot) drawn[entry.slot] = id;
             if (!entry.last_placement || frame.id > entry.last_placement + 30) {
                 std::cout << "live asset " << (entry.last_placement ? "reused" : "placed") << " id=" << id
@@ -225,6 +269,11 @@ public:
             for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
                 section.mesh = range.first + offset;
+                const auto& base = meshes[section.mesh];
+                if (animated_view != missing_asset && base.animated_texture_shape == animated_shape)
+                    section.mesh = animated_view;
+                else if (base.animated_texture_unbound)
+                    continue;
                 if (!valid_foliage_ordinate(foliage, meshes[section.mesh].foliage))
                     throw std::invalid_argument("invalid live asset palette ordinate");
                 if (range.aquarium) {
@@ -264,6 +313,7 @@ public:
         if (!frame.foliage_v.empty()) foliage_.swap(frame.foliage_v);
         surface_emission_motion_.swap(frame.surface_emission_motion);
         particle_material_motion_.swap(frame.particle_material_motion);
+        animated_views_.swap(previous_animated_views_);
     }
 
 private:
@@ -441,6 +491,16 @@ private:
             }
             entry.slot = resident_slot(asset);
             entry.role = view_role(asset, entry.slot);
+            if (asset.kind == asset_channel::Kind::animated_texture) {
+                const auto base = static_cast<uint32_t>(asset.fabric_digest - 1);
+                if (base >= index) continue;
+                const auto original = registry_.at(base);
+                if ((original.kind != asset_channel::Kind::furniture && original.kind != asset_channel::Kind::field) ||
+                    original.archive != asset.archive || original.model != asset.model ||
+                    original.bone_count != asset.bone_count) continue;
+                entry.animated_base = base;
+                entry.animated_shape = asset.animated_binding().shape;
+            }
             if (asset.kind == asset_channel::Kind::villager) {
                 const auto key = actor_section_key(asset);
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, index);
@@ -513,6 +573,7 @@ private:
         std::optional<Pose> pose;
         bool warm{};
         std::vector<StreamedTextureDigest> texture_digests;
+        std::optional<Texture> animated_texture;
     };
     struct Range {
         uint32_t first{}, count{};
@@ -527,7 +588,45 @@ private:
         ResidentSlot slot{no_resident_slot};
         uint32_t villager_neutral{missing_asset}, television_neutral{missing_asset};
         uint64_t last_placement{};
+        uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
     };
+
+    struct PlacedAnimatedView {
+        uint32_t base, view;
+        std::array<float, 12> transform;
+    };
+
+    bool upload_animated_view(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
+        const auto ready = std::ranges::find_if(animated_uploads_, [&](const auto& result) {
+            return entries_[entries_[result.index].animated_base].range.finished;
+        });
+        if (ready == animated_uploads_.end()) return false;
+        Result result = std::move(*ready);
+        animated_uploads_.erase(ready);
+        auto& entry = entries_[result.index];
+        const auto& base = entries_[entry.animated_base].range;
+        if (!base.count) return true;
+        const auto parts = std::span(meshes).subspan(base.first, base.count);
+        const auto found = std::ranges::find(parts, entry.animated_shape, &MeshUse::animated_texture_shape);
+        if (found == parts.end()) return true;
+        auto use = *found;
+        const auto original = base.first + static_cast<uint32_t>(found - parts.begin());
+        try {
+            const auto view = renderer.register_animated_texture_view(original, entry.animated_shape, *result.animated_texture);
+            if (view != meshes.size()) throw std::logic_error("animated texture view IDs are misaligned");
+            use.animated_texture_unbound = false;
+            meshes.push_back(use);
+            entry.animated_view = view;
+            std::cout << "live animated texture uploaded " << asset_channel::Asset::name(result.asset.model)
+                      << " shape=" << entry.animated_shape << " asset=" << result.index << " base=" << original
+                      << " view=" << view << '\n';
+        } catch (const std::length_error& error) {
+            std::cerr << "animated texture view unavailable " << error.what() << '\n';
+        } catch (const std::invalid_argument& error) {
+            std::cerr << "animated texture view unavailable " << error.what() << '\n';
+        }
+        return true;
+    }
 
     Scene fetch_wardrobe(Result& request) {
         using asset_channel::Asset;
@@ -999,9 +1098,14 @@ private:
                 }
             }
             try {
-                auto scene = fetch(result);
-                result.texture_digests = digest_streamed_textures(scene.textures);
-                result.scene.emplace(std::move(scene));
+                if (result.asset.kind == asset_channel::Kind::animated_texture) {
+                    const auto name = asset_channel::Asset::name(result.asset.model);
+                    result.animated_texture = open_archive(name).animated_texture(name, result.asset.animated_binding());
+                } else {
+                    auto scene = fetch(result);
+                    result.texture_digests = digest_streamed_textures(scene.textures);
+                    result.scene.emplace(std::move(scene));
+                }
             } catch (const std::exception& error) {
                 std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                           << " " << error.what() << std::endl;
@@ -1028,6 +1132,7 @@ private:
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_, actor_warm_queue_;
+    std::deque<Result> animated_uploads_;
     std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;
@@ -1035,12 +1140,15 @@ private:
     size_t actor_warm_scheduled_{};
     std::map<ActorExpressionKey, Range> prepared_actor_expressions_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
+    const bool animated_trace_ = std::getenv("NX_NATIVE_SCENE_ANIMATED_TEXTURE_TRACE") != nullptr;
     LiveAssetViewDemand view_demand_;
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
     std::map<ActorSectionKey, uint32_t> villager_sections_;
     std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint64_t, uint32_t>, uint32_t> televisions_;
     ResidentParts previous_resident_ = empty_resident;
+    uint64_t last_animated_frame_{};
+    std::vector<PlacedAnimatedView> previous_animated_views_, animated_views_;
     std::vector<NativeSceneLiveInstance> instances_;
     std::vector<uint32_t> palettes_;
     std::vector<float> foliage_;

@@ -242,6 +242,21 @@ inline std::optional<uint32_t> museum_exhibit_reference(std::string_view model, 
     return enroll(request);
 }
 
+inline std::optional<uint32_t> animated_texture_reference(std::string_view model, uint32_t bones, uint32_t original,
+                                                          native_scene::AnimatedTextureBinding binding) {
+    using native_scene::asset_channel::dynamic_bit;
+    if (!enabled() || !(original & dynamic_bit) || !native_scene::arcade_monitor_binding(model, binding)) return {};
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::animated_texture;
+    request.bone_count = bones;
+    request.item_id = binding.shape | (binding.sampler << 16);
+    request.body_digest = binding.fingerprint;
+    request.fabric_digest = uint64_t{original & ~dynamic_bit} + 1;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
                                                std::array<uint64_t, 2> remakes, bool field = false,
                                                uint32_t shape_mask = 0, uint32_t television_frames = 0,

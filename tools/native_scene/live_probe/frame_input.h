@@ -60,6 +60,8 @@ struct MeshUse {
     uint32_t surface_emission_shape = UINT32_MAX;
     float aquarium_back_reflectance{};
     bool particle_surface{};
+    uint32_t animated_texture_shape = UINT32_MAX;
+    bool animated_texture_unbound{};
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -68,7 +70,8 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
                           surface_emission_shape(mesh), mesh.aquarium_back_reflectance,
-                          mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()});
+                          mesh.soft_depth && mesh.soft_depth->particle_surface.has_value(),
+                          mesh.animated_texture_shape, mesh.animated_texture_unbound});
     return result;
 }
 

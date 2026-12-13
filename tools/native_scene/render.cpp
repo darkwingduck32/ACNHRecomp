@@ -470,6 +470,7 @@ struct MeshOffsets {
     VkDescriptorSet wisp_maps{};
     VkDescriptorSet particle_maps{};
     std::optional<ParkSurfaceBinding> park_surface;
+    uint32_t animated_texture_shape = UINT32_MAX;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -817,7 +818,8 @@ public:
                             std::span<const StreamedTextureDigest> digests = {});
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
-    uint32_t register_texture(const Texture& texture);
+    uint32_t register_texture(const Texture& texture, bool allow_block_texture = false);
+    uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
     bool supports_streamed_block_texture(const Texture& texture) const;
     VulkanSceneImage gpu_image() const;
@@ -3659,7 +3661,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     uint32_t surface_map_count = 0;
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
-        const bool textured = mesh.texture || mesh.foliage;
+        const bool textured = mesh.texture || mesh.foliage || mesh.animated_texture_unbound;
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
             (mesh.grass && !resident_materials) || !valid_water_mesh(mesh) ||
@@ -3667,6 +3669,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             (mesh.texture && (*mesh.texture >= texture_limit ||
                              (!resident_materials && asset.textures[*mesh.texture].bc5_signed != bool(mesh.furnishing_water)))) ||
+            (mesh.animated_texture_unbound && (mesh.animated_texture_shape == UINT32_MAX || mesh.texture ||
+                                               mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage)) ||
             (!textured && !mesh.water_mask && (mesh.joint_count || mesh.alpha_cutoff)) ||
             mesh.texcoords.size() != (textured ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
@@ -3953,6 +3957,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             offsets.back().wisp = wisp;
             ++surface_map_count;
         }
+        offsets.back().animated_texture_shape = mesh.animated_texture_shape;
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
@@ -4059,7 +4064,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             } else {
                 ensure_pipeline(foliage_, MaterialPass::foliage);
             }
-        } else if (!mesh.texture) {
+        } else if (!mesh.texture && mesh.animated_texture_shape == UINT32_MAX) {
             continue;
         } else if (mesh.emissive) {
             ensure_pipeline(emissive_, MaterialPass::emissive);
@@ -4128,7 +4133,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         const auto vertex = VkDeviceSize(offset.first_vertex);
         std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
                     mesh.positions.size() * sizeof(mesh.positions.front()));
-        if (mesh.texture || mesh.foliage)
+        if (mesh.texture || mesh.foliage || mesh.animated_texture_unbound)
             upload_texcoords(data + geometry.uv_offset + vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
@@ -4278,9 +4283,10 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
     }
 }
 
-uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
+uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool allow_block_texture) {
     if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
-        texture_block_bytes(texture) || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
+        (texture_block_bytes(texture) && (!allow_block_texture || !supports_streamed_block_texture(texture))) ||
+        (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
         (texture.clamp_v && (texture.clamp || !clamp_v_sampler_)) ||
         texture.rgba.size() != texture_payload_bytes(texture) || !valid_texture_mips(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
@@ -4295,6 +4301,29 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
     append_texture_descriptors(input);
     live_asset_bytes_ += bytes;
     return slot;
+}
+
+uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t original, uint32_t shape, const Texture& texture) {
+    if (original >= offsets_.size() || original >= bounds_.size() || shape == UINT32_MAX ||
+        !texture.srgb || !texture.clamp || texture.bc5_signed)
+        throw std::invalid_argument("invalid animated texture view");
+    auto view = offsets_[original];
+    if (view.animated_texture_shape != shape || view.alpha_cutoff || view.alpha_blend ||
+        view.park_surface || view.foliage || view.grass || view.water != WaterSurface::none ||
+        view.resident_face || view.soft_depth || view.furnishing_water)
+        throw std::invalid_argument("animated albedo is not supported by this shape's material");
+    const auto bounds = bounds_[original];
+    auto skin = options_.frustum_culling ? skin_bounds_.at(original) : std::vector<JointRestBounds>{};
+    const auto id = static_cast<uint32_t>(offsets_.size());
+    offsets_.reserve(offsets_.size() + 1);
+    bounds_.reserve(bounds_.size() + 1);
+    if (options_.frustum_culling) skin_bounds_.reserve(skin_bounds_.size() + 1);
+    view.texture = register_texture(texture, true);
+    view.animated_texture_shape = UINT32_MAX;
+    offsets_.push_back(view);
+    bounds_.push_back(bounds);
+    if (options_.frustum_culling) skin_bounds_.push_back(std::move(skin));
+    return id;
 }
 
 RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camera,
@@ -4777,6 +4806,10 @@ std::uint32_t OffscreenRenderer::register_terrain(std::span<Mesh> geometry,
 
 std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
     return impl_->register_texture(texture);
+}
+
+std::uint32_t OffscreenRenderer::register_animated_texture_view(uint32_t mesh, uint32_t shape, const Texture& texture) {
+    return impl_->register_animated_texture_view(mesh, shape, texture);
 }
 
 void OffscreenRenderer::register_park_clouds(const ParkCloudAsset& asset) {

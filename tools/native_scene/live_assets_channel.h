@@ -1,5 +1,7 @@
 #pragma once
 
+#include "animated_texture_binding.h"
+
 #include "windows_channel.h"
 #include "field_model_names.h"
 #include "museum_exhibits.h"
@@ -39,7 +41,7 @@ enum class Kind : uint32_t {
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
     television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
-    museum_exhibit = 30,
+    museum_exhibit = 30, animated_texture = 31,
 };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
@@ -212,6 +214,10 @@ struct Asset {
     uint32_t item_id{};
     uint64_t body_digest{}, fabric_digest{};
 
+    AnimatedTextureBinding animated_binding() const {
+        return {item_id & 0xffffu, item_id >> 16, body_digest};
+    }
+
     static std::string_view name(const std::array<char, 64>& field) {
         return {field.data(), static_cast<size_t>(std::ranges::find(field, '\0') - field.begin())};
     }
@@ -228,6 +234,9 @@ struct Asset {
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const auto museum = kind == Kind::field ? museum_rooms::archive(name(model)) : std::string_view{};
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+                                    (kind == Kind::animated_texture && name(archive) == name(model) &&
+                                     !body.front() && !fabric.front() && fabric_digest && fabric_digest <= dynamic_bit &&
+                                     arcade_monitor_binding(name(model), animated_binding())) ||
                                     (kind == Kind::television && name(archive) == name(model) &&
                                      television_program::model(name(model)) && bone_count && bone_count <= 256 &&
                                      item_id && item_id <= television_program::max_frames &&

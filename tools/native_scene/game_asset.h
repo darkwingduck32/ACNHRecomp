@@ -1,5 +1,6 @@
 #pragma once
 
+#include "animated_texture_binding.h"
 #include "snapshot.h"
 #include "room_probe.h"
 #include "sky_capture/park_cloud_asset.h"
@@ -179,6 +180,8 @@ public:
     Scene countdown_section(uint32_t shape, std::string_view locale) const;
     Scene environment_backdrop(const GameAssetArchive& images, uint32_t binding) const;
     uint64_t television_program_signature(uint32_t frames) const;
+    std::vector<AnimatedTextureBinding> animated_texture_bindings(std::string_view model, uint32_t shape) const;
+    std::optional<Texture> animated_texture(std::string_view model, const AnimatedTextureBinding& binding) const;
     std::optional<DecodedGameModel> television(const GameAssetArchive& program, uint32_t frames,
                                                 uint32_t bones, GameMaterialVariant body) const;
     DecodedGameModel island_flag(uint32_t bones, std::span<const uint8_t> pixels) const;

@@ -296,6 +296,8 @@ struct Mesh {
     bool seabed{};
     std::optional<WispMaterial> wisp;
     std::optional<ParkSurfaceMaterial> park_surface;
+    uint32_t animated_texture_shape = UINT32_MAX;
+    bool animated_texture_unbound{};
 };
 
 inline void discard_park_surface(Mesh& mesh) {

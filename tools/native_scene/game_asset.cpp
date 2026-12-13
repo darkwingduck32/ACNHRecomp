@@ -3290,8 +3290,7 @@ private:
         }
         if (field && (material_name == "mDummy" || material_name == "mCapVis"))
             return ModelSection{};
-        if (use == SectionUse::facility && (material_name == "mAirportMap" || material_name == "mOfficeMap" ||
-                                             material_name == "mTailorMap" || material_name == "mWallMap"))
+        if (use == SectionUse::facility && render_string(material, "gsys_cube_map_only") == "1")
             return ModelSection{};
         const auto assignment = file_.u64(material + 32);
         file_.bytes(assignment, 64);

@@ -471,6 +471,26 @@ void check_common_park_exteriors(const std::filesystem::path& romfs) {
     check(enabled->scene, fallback->scene, static_cast<size_t>(roof - enabled->scene.meshes.begin()), office);
 }
 
+void check_museum_room_color_pass(const std::filesystem::path& romfs) {
+    using native_scene::GameAssetArchive;
+    struct Fixture {
+        std::string_view archive, model;
+        uint32_t reflection_shape;
+    };
+    constexpr Fixture lobbies[]{
+        {"IdrMuseumEnt02", "IdrMuseumEnt02R0Structure00", 3},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03R0Structure00", 4},
+    };
+    for (const auto& [archive, model, reflection_shape] : lobbies) {
+        const GameAssetArchive source(romfs, archive);
+        const auto stair = source.field_model(model, 1, {}, {}, 1u);
+        if (!stair || stair->scene.meshes.size() != 1 || !stair->scene.meshes.front().front_faces_only)
+            throw std::runtime_error("The museum color pass lost the original one-sided stair");
+        if (source.field_model(model, 1, {}, {}, 1u << reflection_shape))
+            throw std::runtime_error("The museum color pass drew the reflection-only divider");
+    }
+}
+
 void check_common_park_furniture(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -2489,6 +2509,7 @@ int main(int argc, char** argv) {
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_common_park_exteriors(argv[1]);
+            check_museum_room_color_pass(argv[1]);
             check_common_park_furniture(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_probe_terrain(argv[1]);

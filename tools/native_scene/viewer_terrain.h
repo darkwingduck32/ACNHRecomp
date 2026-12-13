@@ -39,8 +39,10 @@ public:
             size_t texture_bytes = 0;
             while (!ready_.empty()) {
                 auto& next = ready_.front();
-                if (const auto& park = next.mesh.park_surface;
-                    park && !renderer.supports_streamed_signed_bc5(next.textures.at(park->normal))) {
+                if (const auto& park = next.mesh.park_surface; park &&
+                    (!renderer.supports_streamed_block_texture(next.textures.at(park->albedo)) ||
+                     !renderer.supports_streamed_block_texture(next.textures.at(park->normal)) ||
+                     !renderer.supports_streamed_block_texture(next.textures.at(park->mix)))) {
                     next.textures.resize(park->albedo);
                     next.digests.resize(park->albedo);
                     discard_park_surface(next.mesh);

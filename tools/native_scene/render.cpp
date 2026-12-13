@@ -104,10 +104,12 @@ constexpr VkPipelineStageFlags depth_tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TE
 constexpr VkImageUsageFlags texture_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkFormat texture_format(const Texture& texture) {
     if (texture.bc5_signed) return VK_FORMAT_BC5_SNORM_BLOCK;
+    if (texture.bc1) return texture.srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     return texture.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 }
 VkDeviceSize texture_offset(VkDeviceSize bytes, const Texture& texture) {
-    return texture.bc5_signed ? (bytes + 15) & ~VkDeviceSize{15} : bytes;
+    if (const VkDeviceSize block = texture_block_bytes(texture)) return (bytes + block - 1) & ~(block - 1);
+    return bytes;
 }
 constexpr VkMemoryPropertyFlags host_memory =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -804,7 +806,7 @@ public:
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
-    bool supports_streamed_signed_bc5(const Texture& texture) const;
+    bool supports_streamed_block_texture(const Texture& texture) const;
     VulkanSceneImage gpu_image() const;
     std::optional<GpuRenderTiming> completed_gpu_timing() const;
     RenderedFrame render(const std::array<float, 16>& camera, std::span<const Instance> instances,
@@ -1371,14 +1373,17 @@ bool OffscreenRenderer::Impl::supports_image(VkPhysicalDevice device, VkFormat f
 }
 
 bool OffscreenRenderer::Impl::supports_textures(VkPhysicalDevice device, std::span<const Texture> textures) const {
-    constexpr std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC5_SNORM_BLOCK};
+    constexpr std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC5_SNORM_BLOCK,
+                                 VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK};
     std::array<VkExtent2D, formats.size()> extents{};
+    bool uses_blocks = false;
     for (const auto& texture : textures) {
-        auto& extent = extents[texture.bc5_signed ? 2 : std::size_t(texture.srgb)];
+        uses_blocks |= texture_block_bytes(texture) != 0;
+        auto& extent = extents[std::ranges::find(formats, texture_format(texture)) - formats.begin()];
         extent.width = std::max(extent.width, texture.width);
         extent.height = std::max(extent.height, texture.height);
     }
-    if (extents[2].width) {
+    if (uses_blocks) {
         VkPhysicalDeviceFeatures features{};
         vkGetPhysicalDeviceFeatures(device, &features);
         if (!features.textureCompressionBC) return false;
@@ -1394,8 +1399,9 @@ bool OffscreenRenderer::Impl::supports_textures(VkPhysicalDevice device, std::sp
     return true;
 }
 
-bool OffscreenRenderer::Impl::supports_streamed_signed_bc5(const Texture& texture) const {
-    return bc_compression_ && texture.bc5_signed && !texture.srgb && texture.width && texture.height &&
+bool OffscreenRenderer::Impl::supports_streamed_block_texture(const Texture& texture) const {
+    return bc_compression_ && texture_block_bytes(texture) && valid_texture_encoding(texture) &&
+           texture.width && texture.height &&
            supports_textures(physical_, std::span(&texture, 1));
 }
 
@@ -1416,7 +1422,7 @@ void OffscreenRenderer::Impl::use_existing_device(std::span<const Texture> textu
     const auto& context = *borrowed_;
     if (!context.device || !context.physical || !context.queue)
         throw std::invalid_argument("incomplete caller Vulkan device context");
-    if (!context.bc_compression && std::ranges::any_of(textures, &Texture::bc5_signed))
+    if (!context.bc_compression && std::ranges::any_of(textures, texture_block_bytes))
         throw std::invalid_argument("caller Vulkan device must enable BC texture compression for this catalog");
     vkGetPhysicalDeviceProperties(context.physical, &properties_);
     if (!supports_scene(context.physical, properties_, textures))
@@ -3435,7 +3441,7 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
         const auto pixels = VkDeviceSize{texture.width} * texture.height;
         if (!texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
             pixels > (16ull << 20) || texture_payload_bytes(texture) != texture.rgba.size() ||
-            (texture.bc5_signed && texture.srgb) || !valid_texture_mips(texture))
+            !valid_texture_encoding(texture) || !valid_texture_mips(texture))
             throw std::invalid_argument("invalid native scene texture dimensions or encoded bytes");
         if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp))
             throw std::invalid_argument("invalid asymmetric native scene sampler");
@@ -3840,7 +3846,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp) ||
             !texture.width || !texture.height ||
             texture.width > 8192 || texture.height > 8192 ||
-            (texture.bc5_signed && !supports_streamed_signed_bc5(texture)) ||
+            (texture_block_bytes(texture) && !supports_streamed_block_texture(texture)) ||
             texture_payload_bytes(texture) != texture.rgba.size() || !valid_texture_mips(texture))
             throw std::invalid_argument("unsupported streamed asset texture");
         if (!digests.empty()) {
@@ -4142,7 +4148,7 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
 
 uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
     if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
-        texture.bc5_signed || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
+        texture_block_bytes(texture) || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
         (texture.clamp_v && (texture.clamp || !clamp_v_sampler_)) ||
         texture.rgba.size() != texture_payload_bytes(texture) || !valid_texture_mips(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
@@ -4624,8 +4630,8 @@ std::string_view OffscreenRenderer::device_name() const noexcept {
     return impl_->device_name();
 }
 
-bool OffscreenRenderer::supports_streamed_signed_bc5(const Texture& texture) const {
-    return impl_->supports_streamed_signed_bc5(texture);
+bool OffscreenRenderer::supports_streamed_block_texture(const Texture& texture) const {
+    return impl_->supports_streamed_block_texture(texture);
 }
 
 VulkanSceneImage OffscreenRenderer::gpu_image() const { return impl_->gpu_image(); }

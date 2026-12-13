@@ -87,6 +87,23 @@ void test_streamed_texture_sharing() {
     renderer.register_asset({.meshes = {repeat}, .textures = {srgb}}, std::span(&digest, 1));
     require(renderer.streamed_asset_usage().reused_textures == second_use.reused_textures,
             "streamed image reuse ignored its Vulkan format");
+
+    const std::vector<uint8_t> red_block{0, 0xf8, 0, 0, 0, 0, 0, 0};
+    const std::vector<uint8_t> blue_block{0x1f, 0, 0, 0, 0, 0, 0, 0};
+    const Texture compressed{.width = 4, .height = 4, .rgba = red_block, .srgb = true,
+        .lower_mips = {red_block, blue_block}, .bc1 = true};
+    if (!renderer.supports_streamed_block_texture(compressed)) return;
+    auto minified = repeat;
+    minified.texcoords = {{0, 0}, {1024, 0}, {0, 1024}};
+    const auto compressed_id = renderer.register_asset({.meshes = {repeat, minified}, .textures = {compressed}},
+                                                       std::span(&digest, 1));
+    require(renderer.streamed_asset_usage().reused_textures == second_use.reused_textures,
+            "streamed image reuse confused BC1 with uncompressed sRGB");
+    const std::array compressed_instances{place(compressed_id, white, -.5f, .2f),
+                                          place(compressed_id + 1, white, .5f, .2f)};
+    const auto compressed_frame = renderer.render(identity, compressed_instances);
+    require(pixel(compressed_frame, 32, 48) == red && pixel(compressed_frame, 96, 48) == blue,
+            "streamed BC1 sampling lost the base image or final authored mip");
 }
 
 void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,
@@ -909,7 +926,7 @@ void test_furnishing_water_refraction() {
     const Texture fallback{1, 1, {255, 255, 255, 255}};
     OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&fallback, 1), {.soft_depth = true});
     const Texture neutral{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
-    if (!renderer.supports_streamed_signed_bc5(neutral)) return;
+    if (!renderer.supports_streamed_block_texture(neutral)) return;
     auto water = triangle;
     water.indices = {0, 2, 1};
     water.texture = 0;
@@ -971,7 +988,7 @@ void test_normal_mapped_surface_emission() {
     // The first BC5 block leaves the vertex normal intact. The second points along -T.
     Texture normal{8, 4, std::vector<uint8_t>(32), false, true, false, true};
     normal.rgba[16] = normal.rgba[17] = 0x81;
-    if (!renderer.supports_streamed_signed_bc5(normal)) return;
+    if (!renderer.supports_streamed_block_texture(normal)) return;
 
     constexpr uint32_t shape = 7;
     auto face = triangle;
@@ -1045,7 +1062,7 @@ void test_resident_face_material() {
     // Equal albedo and Mix for both normals. BC5 encodes +N in the first block and -T in the second.
     Texture normal{8, 4, std::vector<uint8_t>(32), false, true, false, true};
     normal.rgba[16] = normal.rgba[17] = 0x81;
-    if (!renderer.supports_streamed_signed_bc5(normal)) return;
+    if (!renderer.supports_streamed_block_texture(normal)) return;
 
     auto eye = triangle;
     eye.indices = {0, 2, 1};

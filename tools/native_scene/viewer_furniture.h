@@ -51,7 +51,7 @@ public:
         if (!result.scene) return;
         uint32_t first = 0;
         try {
-            remove_unavailable_surface_normals(renderer, *result.scene, result.texture_digests);
+            remove_unsupported_block_textures(renderer, *result.scene, result.texture_digests);
             first = renderer.register_asset(*result.scene, result.texture_digests);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
@@ -246,18 +246,20 @@ public:
     }
 
 private:
-    static void remove_unavailable_surface_normals(const OffscreenRenderer& renderer, Scene& scene,
-                                                     std::vector<StreamedTextureDigest>& digests) {
+    static void remove_unsupported_block_textures(const OffscreenRenderer& renderer, Scene& scene,
+                                                   std::vector<StreamedTextureDigest>& digests) {
         const auto unavailable = [&](const Texture& texture) {
-            return texture.bc5_signed && !renderer.supports_streamed_signed_bc5(texture);
+            return texture_block_bytes(texture) && !renderer.supports_streamed_block_texture(texture);
         };
         if (std::ranges::none_of(scene.textures, unavailable)) return;
         std::vector<bool> remove(scene.textures.size());
         for (size_t i = 0; i < scene.textures.size(); ++i) remove[i] = unavailable(scene.textures[i]);
         // Park map slots belong to this material's optional three-image bundle.
         for (const auto& mesh : scene.meshes) {
-            if (const auto& park = mesh.park_surface; park && remove.at(park->normal)) {
+            if (const auto& park = mesh.park_surface;
+                park && (remove.at(park->albedo) || remove.at(park->normal) || remove.at(park->mix))) {
                 remove.at(park->albedo) = true;
+                remove.at(park->normal) = true;
                 remove.at(park->mix) = true;
             }
         }

@@ -5070,22 +5070,36 @@ Scene GameAssetArchive::environment_backdrop(const GameAssetArchive& images, uin
 
 namespace {
 
+Texture decode_park_color_blocks(const TextureRecord& source) {
+    constexpr uint32_t bc1_block_bytes = 8;
+    auto [width, height, blocks] = untile_base_level(source, 4, bc1_block_bytes);
+    const auto levels = source.file.u16(source.info + 0x16);
+    Texture result{.width = width, .height = height, .rgba = std::move(blocks),
+        .srgb = source.file.u32(source.info + 0x1c) == 0x1a06, .anisotropic_4x = true, .bc1 = true};
+    result.lower_mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level)
+        result.lower_mips.push_back(untile_level(source, 4, bc1_block_bytes, 0, level).bytes);
+    return result;
+}
+
 std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& file, uint64_t shape,
                                                            const ParkSurfaceSource& source,
                                                            const TextureRecord* normal_record,
-                                                           const TextureRecord* mix_record) {
+                                                           const TextureRecord* mix_record, bool pack_rgb_mix = false) {
     if (!normal_record || !mix_record || mix_record->file.u32(mix_record->info + 0x1c) != 0x1a01 ||
         mix_record->file.u16(mix_record->info + 0x18) != 1)
         return std::nullopt;
     auto normal = decode_surface_normal(*normal_record, true);
     if (!normal) return std::nullopt;
-    auto mix = decode_color(*mix_record, false);
-    attach_authored_mips(mix, mix_record);
-    if (!valid_texture_mips(*normal) ||
+    auto mix = pack_rgb_mix ? decode_park_color_blocks(*mix_record) : decode_color(*mix_record, false);
+    if (!pack_rgb_mix) {
+        attach_authored_mips(mix, mix_record);
+        if (!apply_park_texture_alpha(mix, mix_record->file.u32(mix_record->info + 0x58))) return std::nullopt;
+    }
+    if (!valid_texture_mips(*normal) || !valid_texture_mips(mix) ||
         mix.lower_mips.size() + 1 != mix_record->file.u16(mix_record->info + 0x16)) return std::nullopt;
     normal->anisotropic_4x = true;
     mix.anisotropic_4x = true;
-    if (!apply_park_texture_alpha(mix, mix_record->file.u32(mix_record->info + 0x58))) return std::nullopt;
     auto basis = file.geometry(shape, true);
     file.attach_surface_basis(basis, shape);
     return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source.roughness_channel,
@@ -5144,12 +5158,10 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         const auto* mix = original_texture(surface->maps.mix, 0x1a01, 0x01040302, 512, 10);
         if (!color || !normal || !mix) return;
 
-        // Start from the already decoded albedo and retain its fallback slot.
-        auto albedo = scene.textures[*mesh.texture];
-        attach_authored_mips(albedo, color);
-        if (albedo.lower_mips.size() + 1 != color->file.u16(color->info + 0x16) || !valid_texture_mips(albedo)) return;
-        albedo.srgb = albedo.anisotropic_4x = true;
-        auto inputs = decode_park_surface_inputs(file, shape, surface->maps, normal, mix);
+        // Park shades RGB for both maps. Keep the original blocks and the
+        // already decoded fallback in its original slot.
+        auto albedo = decode_park_color_blocks(*color);
+        auto inputs = decode_park_surface_inputs(file, shape, surface->maps, normal, mix, true);
         if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
             inputs->basis.texcoords != mesh.texcoords || !valid_texture_mips(inputs->mix))
             return;

@@ -7,6 +7,7 @@
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "television_program.h"
+#include "../../runtime/src/nvn/nvn_bc_decode.h"
 
 #include <algorithm>
 #include <bit>
@@ -324,6 +325,15 @@ void check_park_surface_inputs(const std::filesystem::path& romfs) {
         throw std::runtime_error("Park mode-zero input probe accepted the plaza's alternate diffuse mode");
 }
 
+bool matches_park_color(const native_scene::Texture& blocks, const native_scene::Texture& reference) {
+    if (!blocks.bc1 || blocks.width != reference.width || blocks.height != reference.height ||
+        !native_scene::valid_texture_encoding(blocks) ||
+        blocks.rgba.size() != native_scene::texture_payload_bytes(blocks)) return false;
+    std::vector<uint8_t> pixels(reference.rgba.size());
+    nx::nvn::bc_decode(0x42, blocks.rgba.data(), blocks.width, blocks.height, 1, pixels.data());
+    return pixels == reference.rgba;
+}
+
 void check_park_facade_admission(const std::filesystem::path& romfs) {
     using namespace native_scene;
     constexpr std::string_view office = "StrcOfficeA01", facade = "EntranceParts01_low__mWall";
@@ -337,11 +347,11 @@ void check_park_facade_admission(const std::filesystem::path& romfs) {
         const auto& albedo = scene.textures.at(material->albedo);
         const auto& normal = scene.textures.at(material->normal);
         const auto& mix = scene.textures.at(material->mix);
-        if (!albedo.srgb || !albedo.anisotropic_4x || albedo.rgba != fallback.rgba || albedo.width != 1024 ||
+        if (!albedo.srgb || !albedo.anisotropic_4x || !matches_park_color(albedo, fallback) || albedo.width != 1024 ||
             albedo.lower_mips.size() != 10 || !valid_texture_mips(albedo) ||
             !normal.bc5_signed || normal.srgb || !normal.anisotropic_4x || normal.width != 1024 ||
             normal.lower_mips.size() != 10 || !valid_texture_mips(normal) ||
-            mix.srgb || mix.bc5_signed || !mix.anisotropic_4x || mix.width != 512 ||
+            mix.srgb || !mix.bc1 || mix.bc5_signed || !mix.anisotropic_4x || mix.width != 512 ||
             mix.lower_mips.size() != 9 || !valid_texture_mips(mix))
             throw std::runtime_error("Resident Services facade lost its original Park texture chain");
     };
@@ -417,7 +427,7 @@ void check_common_park_exteriors(const std::filesystem::path& romfs) {
         const auto& mix = enabled.textures.at(material.mix);
         if (material.albedo == *mesh.texture || material.roughness_channel != 2 || material.dielectric_f0 != .04f ||
             material.ambient != 1.5f || !albedo.srgb || albedo.bc5_signed || !normal.bc5_signed || normal.srgb ||
-            mix.srgb || mix.bc5_signed || albedo.rgba != fallback.textures.at(*original.texture).rgba)
+            mix.srgb || !mix.bc1 || mix.bc5_signed || !matches_park_color(albedo, fallback.textures.at(*original.texture)))
             throw std::runtime_error("Park exterior lost its original map types");
         for (const auto* map : {&albedo, &normal, &mix}) {
             const auto levels = std::bit_width(std::max(map->width, map->height));
@@ -492,7 +502,8 @@ void check_park_plaza_admission(const std::filesystem::path& romfs) {
         const auto& color = enabled->scene.textures.at(material.albedo);
         const auto& normal = enabled->scene.textures.at(material.normal);
         const auto& mix = enabled->scene.textures.at(material.mix);
-        if (!color.srgb || !normal.bc5_signed || mix.srgb || mix.bc5_signed ||
+        if (!color.srgb || !matches_park_color(color, fallback->scene.textures.at(*original.texture)) ||
+            !normal.bc5_signed || mix.srgb || mix.bc5_signed || !mix.bc1 ||
             color.width != widths[i] || color.height != heights[i] ||
             normal.width != widths[i] || normal.height != heights[i] ||
             mix.width != widths[i] / 2 || mix.height != heights[i] / 2)

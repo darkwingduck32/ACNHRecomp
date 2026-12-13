@@ -28,17 +28,27 @@ struct Texture {
     std::vector<std::vector<uint8_t>> lower_mips;
     bool anisotropic_4x{};  // Authored 4x anisotropy.
     bool clamp_v{};  // Repeat U, clamp V and W.
+    bool bc1{};  // rgba holds the original unsigned color blocks.
     bool operator==(const Texture&) const = default;
 };
 
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
-inline uint64_t texture_payload_bytes(uint64_t width, uint64_t height, bool bc5_signed) {
-    return bc5_signed ? ((width + 3) / 4) * ((height + 3) / 4) * 16 : width * height * 4;
+inline uint32_t texture_block_bytes(const Texture& texture) {
+    return texture.bc5_signed ? 16 : texture.bc1 ? 8 : 0;
+}
+
+inline bool valid_texture_encoding(const Texture& texture) {
+    return !texture.bc5_signed || (!texture.srgb && !texture.bc1);
+}
+
+inline uint64_t texture_payload_bytes(const Texture& texture, uint64_t width, uint64_t height) {
+    const auto block = texture_block_bytes(texture);
+    return block ? ((width + 3) / 4) * ((height + 3) / 4) * block : width * height * 4;
 }
 
 inline uint64_t texture_payload_bytes(const Texture& texture) {
-    return texture_payload_bytes(texture.width, texture.height, texture.bc5_signed);
+    return texture_payload_bytes(texture, texture.width, texture.height);
 }
 
 inline bool valid_texture_mips(const Texture& texture) {
@@ -50,7 +60,7 @@ inline bool valid_texture_mips(const Texture& texture) {
         ++level;
         const auto width = std::max(1u, texture.width >> level);
         const auto height = std::max(1u, texture.height >> level);
-        if (pixels.size() != texture_payload_bytes(width, height, texture.bc5_signed)) return false;
+        if (pixels.size() != texture_payload_bytes(texture, width, height)) return false;
     }
     return true;
 }

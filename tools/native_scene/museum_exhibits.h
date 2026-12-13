@@ -43,8 +43,15 @@ inline constexpr Wing wing(std::string_view model) {
 
 inline constexpr bool belongs_in(std::string_view facility, std::string_view model) {
     const auto exhibit = wing(model);
-    return (exhibit == Wing::fish && facility.starts_with("IdrMuseumFish_")) ||
-           (exhibit == Wing::insects && facility.starts_with("IdrMuseumInsect_")) ||
+    if (exhibit == Wing::fish) {
+        // The authored FishInsect00 and FishInsect01 layouts also place freshwater exhibits in these rooms.
+        if (facility == "IdrMuseumInsect_0")
+            return model == "FishKoi" || model == "FishNishikigoi" || model == "FishMedaka" || model == "FishBeta";
+        if (facility == "IdrMuseumInsect_1")
+            return model == "FishNishikigoi" || model == "FishKaeru";
+        return facility.starts_with("IdrMuseumFish_");
+    }
+    return (exhibit == Wing::insects && facility.starts_with("IdrMuseumInsect_")) ||
            (exhibit == Wing::fossils && facility.starts_with("IdrMuseumFossil_")) ||
            (exhibit == Wing::art && facility == "IdrMuseumArt_0");
 }

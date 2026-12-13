@@ -1030,6 +1030,8 @@ private:
     void destroy_sky_tone();
     void destroy_sky_resources();
     void create_park_cloud_pipeline();
+    std::optional<size_t> ready_park_cloud_seed(const std::optional<ParkCloudState>& cloud) const;
+    void select_park_cloud_seed(size_t seed);
     void draw_park_clouds(ParkCloudModel model, bool linear);
     void destroy_park_clouds();
     void create_vr_moon_pipeline();
@@ -1230,7 +1232,7 @@ private:
     std::unique_ptr<ParkProbeTerrain> probe_terrain_;
     std::optional<ProbeTerrainAsset> probe_terrain_asset_;
     bool probe_face_has_terrain_{};
-    std::optional<ParkCloudModel> probe_face_cloud_model_;
+    std::optional<std::pair<ParkCloudModel, size_t>> probe_face_clouds_;
     std::optional<uint64_t> probe_last_frame_;
     uint32_t probe_next_face_{}, probe_next_atlas_{};
     std::array<bool, 2> probe_atlas_initialized_{};
@@ -1265,6 +1267,10 @@ private:
         std::array<Geometry, park_cloud_names.size()> geometry;
         std::array<Image, park_cloud_texture_names.size()> textures;
         std::array<uint64_t, park_cloud_texture_names.size()> fingerprints{};
+        std::array<ParkCloudWrapV, park_cloud_names.size()> clamp_v{};
+        std::vector<Image> weather_seeds;
+        std::vector<uint64_t> weather_seed_fingerprints;
+        size_t active_seed{};
         std::array<VkSampler, 2> samplers{};
         Buffer uniform;
         void* mapping{};
@@ -5267,6 +5273,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         if (!valid_park_sky_atmosphere(*park_sky))
             throw std::invalid_argument("invalid native ParkVR atmosphere");
         if (const auto clip_to_world = inverse(camera); clip_to_world && (*clip_to_world)[14] != 0.f) {
+            const auto cloud_seed = ready_park_cloud_seed(park_clouds);
+            if (cloud_seed) select_park_cloud_seed(*cloud_seed);
             if (!sky_graphics_.handle) create_sky_resources();
             sky = SkyAtmosphereDraw{*clip_to_world, *park_sky};
             std::memcpy(sky_mapping_, &*sky, sizeof(*sky));
@@ -5288,7 +5296,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                     moon_phase = static_cast<size_t>(phase - phases.begin());
                 }
             }
-            if (park_clouds && park_cloud_.pipeline.handle && park_cloud_.fingerprints == park_clouds->fingerprints) {
+            if (cloud_seed) {
                 const auto& view = *clip_to_world;
                 const ParkCloudState::Row eye{view[2] / view[14], view[6] / view[14], view[10] / view[14], 1.f};
                 if (finite(eye)) {

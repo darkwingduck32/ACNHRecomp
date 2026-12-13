@@ -2348,6 +2348,32 @@ void check_park_clouds(const std::filesystem::path& romfs) {
     if (asset.fingerprints != fingerprints || asset.textures[0].lower_mips.size() != 8 ||
         !std::ranges::all_of(asset.textures, [](const auto& t) { return !t.srgb && valid_texture_mips(t); }))
         throw std::runtime_error("CloudVR lost its authored texture sources or mip levels");
+    const std::vector<uint64_t> weather_fingerprints{0x271eee1ddefb59b8ull, 0x6f3b65b99e6fc662ull,
+        0xb0258d04623155eeull, 0xe08d013c734db0dbull, 0x98983dca44b5958bull};
+    if (asset.weather_seed_fingerprints != weather_fingerprints || asset.weather_seeds.size() != weather_fingerprints.size())
+        throw std::runtime_error("CloudVR lost its authored weather seed identities");
+    for (size_t i = 0; i < asset.weather_seeds.size(); ++i) {
+        const auto& texture = asset.weather_seeds[i];
+        const bool rgba = i == 3;
+        if (texture.srgb || !valid_texture_mips(texture) || texture.width != (rgba ? 384u : 256u) ||
+            texture.height != (rgba ? 128u : 256u) || texture.lower_mips.size() != (rgba ? 0u : 8u))
+            throw std::runtime_error("CloudVR lost its authored weather texture dimensions or mip chain");
+        bool swizzled = true;
+        for (size_t pixel = 0; pixel < texture.rgba.size(); pixel += 4)
+            swizzled &= texture.rgba[pixel] == texture.rgba[pixel + 1] && texture.rgba[pixel] == texture.rgba[pixel + 2];
+        if (swizzled == rgba)
+            throw std::runtime_error("CloudVR changed the authored weather channel mapping");
+    }
+    ParkCloudState cloud{.fingerprints = fingerprints};
+    const auto seed = [&] { return park_cloud_seed_index(cloud, asset.fingerprints, asset.weather_seed_fingerprints); };
+    if (seed() != 0u) throw std::runtime_error("CloudVR lost its original weather seed");
+    cloud.fingerprints[park_cloud_weather_slot] = weather_fingerprints[1];
+    if (seed() != 2u) throw std::runtime_error("CloudVR failed to select the Cirrostratus seed");
+    cloud.fingerprints[park_cloud_weather_slot] = 1;
+    if (seed()) throw std::runtime_error("CloudVR selected an unknown weather seed");
+    cloud.fingerprints[park_cloud_weather_slot] = weather_fingerprints[1];
+    cloud.fingerprints[0] = 1;
+    if (seed()) throw std::runtime_error("CloudVR selected a weather seed with an unrelated texture change");
     if (asset.clamp_v[0] != ParkCloudWrapV{false, false, true, false} ||
         asset.clamp_v[1] != ParkCloudWrapV{false, true, true, false})
         throw std::runtime_error("CloudVR lost its authored seasonal sampler wrapping");

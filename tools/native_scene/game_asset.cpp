@@ -5600,29 +5600,64 @@ ParkCloudAsset GameAssetArchive::park_clouds() const {
     }
     constexpr std::array formats{0x1d01u, 0x1e01u, 0x1e01u, 0x2001u};
     constexpr std::array swizzles{0x02020202u, 0x03020202u, 0x03020202u, 0x05040302u};
-    for (size_t slot = 0; slot < cloud.textures.size(); ++slot) {
-        const auto* source = archive_->texture(park_cloud_texture_names[slot]);
-        if (!source || source->file.u32(source->info + 0x1c) != formats[slot] ||
-            source->file.u32(source->info + 0x58) != swizzles[slot])
-            throw std::invalid_argument("missing authored CloudVR texture format");
-        cloud.fingerprints[slot] = texture_fingerprint(texture_payload(*source));
-        const auto decode = [&](uint32_t mip) {
-            auto image = decode_color(*source, false, mip);
-            if (slot < 3) {
+    const auto decode = [](const TextureRecord& source, uint32_t swizzle) {
+        const auto mip = [&](uint32_t level) -> Texture {
+            if (source.file.u32(source.info + 0x1c) == 0x0b01u) {
+                auto [width, height, rgba] = untile_level(source, 1, 4, 0, level);
+                return {width, height, std::move(rgba)};
+            }
+            auto image = decode_color(source, false, level);
+            if (swizzle != 0x05040302u) {
                 for (size_t pixel = 0; pixel < image.rgba.size(); pixel += 4) {
                     auto* rgba = image.rgba.data() + pixel;
-                    const auto alpha = slot == 0 ? rgba[0] : rgba[1];
+                    const auto alpha = swizzle == 0x02020202u ? rgba[0] : rgba[1];
                     rgba[1] = rgba[2] = rgba[0];
                     rgba[3] = alpha;
                 }
             }
             return image;
         };
-        auto& texture = cloud.textures[slot];
-        texture = decode(0);
-        const auto levels = source->file.u16(source->info + 0x16);
+        auto image = mip(0);
+        const auto levels = source.file.u16(source.info + 0x16);
         for (uint32_t level = 1; level < levels; ++level)
-            texture.lower_mips.push_back(decode(level).rgba);
+            image.lower_mips.push_back(mip(level).rgba);
+        return image;
+    };
+    for (size_t slot = 0; slot < cloud.textures.size(); ++slot) {
+        const auto* source = archive_->texture(park_cloud_texture_names[slot]);
+        if (!source || source->file.u32(source->info + 0x1c) != formats[slot] ||
+            source->file.u32(source->info + 0x58) != swizzles[slot])
+            throw std::invalid_argument("missing authored CloudVR texture format");
+        cloud.fingerprints[slot] = texture_fingerprint(texture_payload(*source));
+        cloud.textures[slot] = decode(*source, swizzles[slot]);
+    }
+
+    // CloudDrawer replaces FMAT texture m_Cumulonimbus_seed with one of these
+    // weather resources. The mesh, shader and material sampler remain shared.
+    constexpr std::array<std::string_view, 5> weather_names{
+        "VRCloudBillow", "VRCloudCirrostratus", "VRCloudCirrus", "VRCloudCumulonimbus", "VRCloudMackerelSky"};
+    for (const auto name : weather_names) {
+        if (!std::filesystem::is_regular_file(archive_->romfs / "Model" / (std::string(name) + ".Nin_NX_NVN.zs")))
+            continue;
+        try {
+            const GameAssetArchive weather(archive_->romfs, name);
+            const auto* seed = weather.archive_->texture(name);
+            const bool cumulus = name == "VRCloudCumulonimbus";
+            const auto swizzle = cumulus ? 0x05040302u : 0x03020202u;
+            if (!seed || seed->file.u32(seed->info + 0x1c) != (cumulus ? 0x0b01u : 0x1e01u) ||
+                seed->file.u32(seed->info + 0x58) != swizzle ||
+                seed->file.u32(seed->info + 0x24) != (cumulus ? 384u : 256u) ||
+                seed->file.u32(seed->info + 0x28) != (cumulus ? 128u : 256u) ||
+                seed->file.u16(seed->info + 0x16) != (cumulus ? 1u : 9u)) continue;
+            const auto fingerprint = texture_fingerprint(texture_payload(*seed));
+            if (!fingerprint || fingerprint == cloud.fingerprints[park_cloud_weather_slot] ||
+                std::ranges::find(cloud.weather_seed_fingerprints, fingerprint) != cloud.weather_seed_fingerprints.end())
+                continue;
+            cloud.weather_seeds.push_back(decode(*seed, swizzle));
+            cloud.weather_seed_fingerprints.push_back(fingerprint);
+        } catch (const std::invalid_argument&) {
+            // A missing or unsupported replacement does not affect the original cloud material.
+        }
     }
     return cloud;
 }

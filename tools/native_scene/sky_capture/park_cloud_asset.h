@@ -25,6 +25,8 @@ struct ParkCloudAsset {
     std::array<ParkCloudWrapV, park_cloud_names.size()> clamp_v{};
     std::array<Texture, park_cloud_texture_names.size()> textures;
     std::array<uint64_t, park_cloud_texture_names.size()> fingerprints;
+    std::vector<Texture> weather_seeds;
+    std::vector<uint64_t> weather_seed_fingerprints;
 };
 
 }  // namespace native_scene

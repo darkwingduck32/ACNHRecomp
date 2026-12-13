@@ -30,9 +30,9 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     }
     const auto terrain = probe_terrain_asset_ ? make_park_probe_terrain_draw(layer, inputs, *probe_terrain_asset_)
                                              : std::nullopt;
-    const auto cloud_model = clouds && park_cloud_.pipeline.handle && park_cloud_.fingerprints == clouds->fingerprints
-        ? std::optional{clouds->model} : std::nullopt;
-    if (probe_next_face_ && (probe_face_has_terrain_ != terrain.has_value() || probe_face_cloud_model_ != cloud_model)) {
+    const auto cloud_seed = ready_park_cloud_seed(clouds);
+    const auto cloud = cloud_seed ? std::optional{std::pair{clouds->model, *cloud_seed}} : std::nullopt;
+    if (probe_next_face_ && (probe_face_has_terrain_ != terrain.has_value() || probe_face_clouds_ != cloud)) {
         probe_next_face_ = 0;
         return;
     }
@@ -50,7 +50,7 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
                 commands_, *probe_terrain_asset_, prior_atlases, park_probe_terrain_vert_spv,
                 park_probe_terrain_frag_spv, sampler_anisotropy_);
         }
-        if (cloud_model && !probe_cloud_) {
+        if (cloud && !probe_cloud_) {
             ParkProbeCloud::Sources sources;
             for (size_t i = 0; i < sources.size(); ++i) {
                 const auto& mesh = park_cloud_.geometry[i];
@@ -62,16 +62,16 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
         const auto previous_slot = 1 - probe_next_atlas_;
         const auto previous_atlas = probe_atlas_initialized_[previous_slot] ? std::optional{previous_slot} : std::nullopt;
         if (terrain) probe_terrain_->record_updates(commands_, layer, *terrain);
-        if (cloud_model) probe_cloud_->prepare_face(commands_, layer, *face, *clouds);
+        if (cloud) probe_cloud_->prepare_face(commands_, layer, *face, *clouds);
         probe_cube_->record_face(commands_, layer, face->draw, [&](VkCommandBuffer command) {
             if (terrain) probe_terrain_->record_draw(command, layer, previous_atlas);
-            if (cloud_model) probe_cloud_->draw_face(command, layer, *cloud_model);
+            if (cloud) probe_cloud_->draw_face(command, layer, cloud->first);
         });
         probe_face_has_terrain_ = terrain.has_value();
-        probe_face_cloud_model_ = cloud_model;
+        probe_face_clouds_ = cloud;
         report.reflection_cube_face = probe_next_face_++;
         report.reflection_terrain_drawn = terrain.has_value();
-        report.reflection_clouds_drawn = cloud_model.has_value();
+        report.reflection_clouds_drawn = cloud.has_value();
         return;
     }
 

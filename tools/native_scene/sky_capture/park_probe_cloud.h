@@ -57,6 +57,8 @@ public:
     ~ParkProbeCloud();
     ParkProbeCloud(const ParkProbeCloud&) = delete;
     ParkProbeCloud& operator=(const ParkProbeCloud&) = delete;
+    // Copy the changed weather sampler once prior draws have retired.
+    void update_seed(const std::array<VkDescriptorSet, park_cloud_names.size()>& sets) const;
 
     // Record the upload before starting the cube's render pass. The caller
     // checks the evaluated cloud fingerprints against the borrowed assets.

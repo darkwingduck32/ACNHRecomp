@@ -48,6 +48,18 @@ inline std::optional<native_scene::ParkGroundLight> read_park_ground_light(uint6
     return state;
 }
 
+// The case-D packer copies these evaluated fields to Common[87].xz and Common[66].yz.
+template<class Reader>
+inline std::optional<native_scene::ParkShadowZone> read_park_shadow_zone(uint64_t scene, const Reader& read) {
+    native_scene::ParkShadowZone zone{};
+    if (!scene || !read(&zone.center_xz[0], scene + 0x754, sizeof(float)) ||
+        !read(&zone.center_xz[1], scene + 0x75c, sizeof(float)) ||
+        !read(&zone.radius, scene + 0x640, sizeof(float)) || !read(&zone.fade, scene + 0x644, sizeof(float)) ||
+        !native_scene::valid_park_shadow_zone(zone))
+        return std::nullopt;
+    return zone;
+}
+
 // The same Common packer supplies the facade inputs at rows 10, 17, 65, 72, 75, 76 and 77.
 template<class Reader>
 inline std::optional<native_scene::ParkFacadeControls> read_park_facade_controls(uint64_t scene, const Reader& read) {

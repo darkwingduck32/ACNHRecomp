@@ -339,6 +339,78 @@ void check_park_ground_light(TypedSceneFrame frame) {
     require_rejection([&] { encode(frame); });
 }
 
+void check_park_shadow_zone(TypedSceneFrame frame) {
+    constexpr uint64_t scene = 0x1000;
+    constexpr auto flags_offset = 88 + sizeof(uint64_t);
+    const ParkShadowZone zone{{713.765f, -21.858f}, 60.f, 50.f};
+    const auto read = [&](void* output, uint64_t address, size_t size) {
+        if (size != sizeof(float)) return false;
+        constexpr std::array offsets{0x754u, 0x75cu, 0x640u, 0x644u};
+        const std::array values{zone.center_xz[0], zone.center_xz[1], zone.radius, zone.fade};
+        for (size_t lane = 0; lane < offsets.size(); ++lane) {
+            if (address == scene + offsets[lane]) {
+                std::memcpy(output, &values[lane], size);
+                return true;
+            }
+        }
+        return false;
+    };
+    if (native_sky_source::read_park_shadow_zone(scene, read) != zone ||
+        native_sky_source::read_park_shadow_zone(scene + 4, read))
+        throw std::runtime_error("Park shadow zone lost its authored scene offsets");
+
+    const auto encode = [&](const TypedSceneFrame& input) {
+        std::ostringstream data(std::ios::binary);
+        FrameStreamWriter writer(data, {input.width, input.height, input.id, 1}, digest);
+        writer.append(input);
+        writer.finish();
+        return data.str();
+    };
+    const auto legacy = encode(frame);
+    frame.park_shadow_zone = zone;
+    auto expanded = encode(frame);
+    const std::string_view payload(reinterpret_cast<const char*>(&zone), sizeof(zone));
+    const auto payload_offset = expanded.find(payload);
+    uint32_t flags{};
+    std::memcpy(&flags, expanded.data() + flags_offset, sizeof(flags));
+    if (expanded.size() != legacy.size() + sizeof(zone) || payload_offset == std::string::npos ||
+        !(flags & frame_stream::has_park_shadow_zone))
+        throw std::runtime_error("Park shadow zone did not use its 16-byte wire extension");
+    auto stripped = expanded;
+    stripped.erase(payload_offset, sizeof(zone));
+    const auto legacy_flags = flags & ~frame_stream::has_park_shadow_zone;
+    std::memcpy(stripped.data() + flags_offset, &legacy_flags, sizeof(legacy_flags));
+    if (stripped != legacy) throw std::runtime_error("Park shadow zone changed the legacy frame layout");
+
+    std::istringstream source(expanded);
+    FrameStreamReader reader(source, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || decoded.park_shadow_zone != zone || reader.next(decoded))
+        throw std::runtime_error("Park shadow zone did not round-trip on its source frame");
+    std::istringstream old_source(legacy);
+    FrameStreamReader old_reader(old_source, digest);
+    if (!old_reader.next(decoded) || decoded.park_shadow_zone || old_reader.next(decoded))
+        throw std::runtime_error("Legacy frame retained the previous Park shadow zone");
+
+    auto malformed = expanded;
+    const auto orphan_flags = flags & ~frame_stream::has_lighting;
+    std::memcpy(malformed.data() + flags_offset, &orphan_flags, sizeof(orphan_flags));
+    const auto reject_stream = [&](const std::string& bytes) {
+        std::istringstream input(bytes);
+        FrameStreamReader invalid(input, digest);
+        invalid.next(decoded);
+    };
+    require_rejection([&] { reject_stream(malformed); });
+    constexpr auto invalid_fade = std::numeric_limits<float>::infinity();
+    std::memcpy(expanded.data() + payload_offset + offsetof(ParkShadowZone, fade), &invalid_fade, sizeof(invalid_fade));
+    require_rejection([&] { reject_stream(expanded); });
+    frame.park_shadow_zone->fade = -1.f;
+    require_rejection([&] { encode(frame); });
+    frame.park_shadow_zone = zone;
+    frame.park_probe_surface.reset();
+    require_rejection([&] { encode(frame); });
+}
+
 void check_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1380, 2}, digest);
@@ -433,6 +505,7 @@ void check_stream() {
     require_rejection([&] { writer.append(frame); });
     frame.park_facade_controls = facade;
     check_park_ground_light(frame);
+    check_park_shadow_zone(frame);
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);

@@ -248,6 +248,14 @@ inline bool park_ground_light_requested() {
     return value;
 }
 
+inline bool park_shadow_zone_requested() {
+    static const bool value = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_PARK_SHADOW_ZONE");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return value;
+}
+
 struct Channel {
     HMODULE library{};
     NativeSceneLive* session{};
@@ -328,6 +336,7 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::ParkProbeSurfaceState>& park_probe_surface = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkFacadeControls>& park_facade_controls = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkGroundLight>& park_ground_light = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::ParkShadowZone>& park_shadow_zone = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::IndoorLighting>& indoor_lighting = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::IndoorSurfaceEnvironment>& indoor_surface = std::nullopt,
                     [[maybe_unused]] std::optional<native_scene::RoomProbeFrame> room_probe = std::nullopt,
@@ -343,7 +352,7 @@ struct Channel {
                                                          scene_tone, moon, park_probe_sky, park_probe_surface,
                                                          park_facade_controls, std::move(particle_motion), indoor_lighting,
                                                          indoor_surface, std::move(room_probe), room_shade, room_shadow_camera,
-                                                         std::move(home_room_probe), park_ground_light}, digest);
+                                                         std::move(home_room_probe), park_ground_light, park_shadow_zone}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1192,7 +1201,7 @@ struct FramePublication {
         const auto status = channel().publish(frame_id, width, height, camera, instances, {}, palette_offsets, bones,
                                               {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
                                               std::move(emission_motion), std::move(particle_motion),
-                                              {}, {}, {}, {}, {}, {}, {}, {}, {}, indoor_lighting, indoor_surface,
+                                              {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, indoor_lighting, indoor_surface,
                                               std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe));
         published = status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
@@ -1503,6 +1512,7 @@ struct FramePublication {
         std::optional<native_scene::ParkProbeSurfaceState> park_probe_surface;
         std::optional<native_scene::ParkFacadeControls> park_facade_controls;
         std::optional<native_scene::ParkGroundLight> park_ground_light;
+        std::optional<native_scene::ParkShadowZone> park_shadow_zone;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
@@ -1518,6 +1528,8 @@ struct FramePublication {
                         park_facade_controls = native_sky_source::read_park_facade_controls(scene, read_metadata);
                         if (park_probe_surface && lighting && park_ground_light_requested())
                             park_ground_light = native_sky_source::read_park_ground_light(scene, read_metadata);
+                        if (park_probe_surface && lighting && park_shadow_zone_requested())
+                            park_shadow_zone = native_sky_source::read_park_shadow_zone(scene, read_metadata);
                     }
                 }
             } else if (const auto input = native_sky_source::read(scene, read_metadata)) {
@@ -1540,7 +1552,7 @@ struct FramePublication {
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
                                               std::move(emission_motion), std::move(particle_motion),
                                               entrance, park_sky, park_clouds, scene_tone, moon,
-                                              park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light);
+                                              park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

@@ -35,6 +35,20 @@ struct ParkProbeSurfaceState {
 };
 static_assert(sizeof(ParkProbeSurfaceState) == 136);
 
+// Authored outdoor directional shadow region in world XZ.
+struct ParkShadowZone {
+    std::array<float, 2> center_xz;
+    float radius, fade;
+
+    bool operator==(const ParkShadowZone&) const = default;
+};
+static_assert(sizeof(ParkShadowZone) == 16);
+
+inline bool valid_park_shadow_zone(const ParkShadowZone& zone) {
+    return std::isfinite(zone.center_xz[0]) && std::isfinite(zone.center_xz[1]) &&
+           std::isfinite(zone.radius) && zone.radius >= 0.f && std::isfinite(zone.fade) && zone.fade >= 0.f;
+}
+
 struct ParkGroundLight {
     std::array<float, 3> color;
 

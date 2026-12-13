@@ -739,9 +739,11 @@ private:
         const auto& albedo = decoded->model.scene.textures.front();
         if (albedo.bc7) trace << " mip_levels=" << albedo.lower_mips.size() + 1 << " format=BC7";
         trace << " in C++\n";
-        if (kind == ActorAssetKind::outfit && decoded->model.scene.meshes.front().park_surface)
-            trace << "live villager Park outfit " << name << " shape=" << asset.item_id
+        if (decoded->model.scene.meshes.front().park_surface) {
+            const auto family = kind == ActorAssetKind::attachment ? "NPC Park attachment" : "villager Park outfit";
+            trace << "live " << family << ' ' << name << " shape=" << asset.item_id
                   << " archive=" << decoded->texture_archive << '\n';
+        }
         request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->model.scene);

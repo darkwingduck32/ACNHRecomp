@@ -2085,6 +2085,87 @@ void check_park_villager_outfits(const std::filesystem::path& romfs) {
         throw std::runtime_error("Park villager outfit used the wrong evaluated shape or texture pairing");
 }
 
+void check_park_actor_attachments(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    using Profile = ParkEquipmentProfile;
+    struct Fixture {
+        const char* archive;
+        uint32_t bones, shape;
+        int attachment;
+        std::optional<Profile> profile;
+        uint64_t binding{};
+        std::string_view variant{};
+    };
+    constexpr Fixture fixtures[]{
+        {"ToolCanTea", 2, 0, 1, Profile::opaque_tool},
+        {"ToolBagFruit", 2, 0, 1, Profile::opaque_tool},
+        {"ToolBagHigh", 4, 0, -1, Profile::opaque_wearable},
+        {"ToolDumbbellLight", 2, 0, 1, Profile::opaque_wearable},
+        {"ToolBroomBamboo", 5, 0, -1, Profile::opaque_tool},
+        {"AccessoryGlassKpp", 1, 0, 0, Profile::opaque_tool},
+        {"ToolWateringFirst", 2, 0, 1, Profile::opaque_tool, 0xb563f1440d0d4e75ull, "ToolWateringFirstReBody0"},
+        {"ToolWateringFirst", 2, 0, 1, Profile::opaque_tool, 0x52a6f298e5178b5full, "ToolWateringFirstReBody1"},
+        {"ToolGuiterTkk", 1, 0, 0, std::nullopt},
+        {"ToolGuiterTkk", 1, 1, 0, std::nullopt},
+    };
+    std::optional<Texture> first_remake;
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.archive);
+        ActorAssetRequest request{.kind = ActorAssetKind::attachment, .bones = fixture.bones,
+                                  .shape = fixture.shape, .color_binding = fixture.binding};
+        const auto original = archive.actor_section(request);
+        request.park_surfaces = true;
+        const auto mapped = archive.actor_section(request);
+        const std::string_view variant = fixture.variant.empty() ? fixture.archive : fixture.variant;
+        if (!original || !mapped || mapped->texture_archive != variant || original->texture_archive != variant ||
+            original->model.attachment != fixture.attachment || mapped->model.attachment != fixture.attachment ||
+            original->model.scene.meshes.size() != 1 || mapped->model.scene.meshes.size() != 1 ||
+            !std::ranges::equal(original->model.bindings, mapped->model.bindings, [](const auto& a, const auto& b) {
+                return a.bone == b.bone && a.inverse == b.inverse;
+            }))
+            throw std::runtime_error(std::string("Park actor attachment changed the assembly for ") + fixture.archive);
+
+        const auto& base = original->model.scene.meshes.front();
+        const auto& mesh = mapped->model.scene.meshes.front();
+        const auto& textures = mapped->model.scene.textures;
+        if (!base.texture || !mesh.texture || base.park_surface || mesh.positions != base.positions ||
+            mesh.indices != base.indices || mesh.texcoords != base.texcoords || mesh.skin != base.skin ||
+            mesh.joint_count != base.joint_count || mesh.alpha_cutoff != base.alpha_cutoff ||
+            mesh.alpha_blend != base.alpha_blend || mesh.front_faces_only != base.front_faces_only ||
+            textures.at(*mesh.texture) != original->model.scene.textures.at(*base.texture))
+            throw std::runtime_error(std::string("Park actor attachment changed the fallback draw for ") + fixture.archive);
+
+        if (!fixture.profile) {
+            if (mesh.park_surface || textures != original->model.scene.textures)
+                throw std::runtime_error("Park actor attachment admitted an unsupported guitar material");
+            continue;
+        }
+        if (!mesh.park_surface || !mesh.park_surface->equipment || mesh.park_surface->opacity ||
+            mesh.park_surface->equipment->profile != *fixture.profile ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+            throw std::runtime_error(std::string("Park actor attachment profile rejected ") + fixture.archive);
+
+        const auto& surface = *mesh.park_surface;
+        const auto& albedo = textures.at(surface.albedo);
+        const auto& normal = textures.at(surface.normal);
+        const auto& mix = textures.at(surface.mix);
+        const bool wearable = *fixture.profile == Profile::opaque_wearable;
+        if (surface.roughness_channel != (wearable ? 3u : 2u) || surface.dielectric_f0 != (wearable ? .01f : .04f) ||
+            !albedo.srgb || !normal.bc5_signed || mix.srgb ||
+            (wearable ? (!albedo.bc7 || !mix.bc7) : (!albedo.bc1 || !mix.bc1)))
+            throw std::runtime_error(std::string("Park actor attachment lost its authored maps for ") + fixture.archive);
+        for (const auto* map : {&albedo, &normal, &mix})
+            if (!map->clamp || !map->anisotropic_4x || !valid_texture_mips(*map) ||
+                map->lower_mips.size() + 1 != std::bit_width(std::max(map->width, map->height)))
+                throw std::runtime_error("Park actor attachment lost its authored sampler or mip chain");
+        if (fixture.binding) {
+            if (first_remake && *first_remake == albedo)
+                throw std::runtime_error("Park actor attachment lost the selected original recolor");
+            first_remake = albedo;
+        }
+    }
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -3240,6 +3321,7 @@ int main(int argc, char** argv) {
             check_bells_art(argv[1]);
             check_actor_cap_visibility(argv[1]);
             check_park_villager_outfits(argv[1]);
+            check_park_actor_attachments(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_joy_materials(argv[1]);
             check_soft_depth_materials(argv[1]);

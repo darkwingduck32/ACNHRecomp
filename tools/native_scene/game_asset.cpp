@@ -7562,8 +7562,10 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     if (part->blend == BlendFaces::back || part->blend == BlendFaces::both)
         reverse_blend_faces(mesh.indices, part->blend == BlendFaces::both);
     result.model.scene.textures.push_back(std::move(*color));
-    if (request.park_surfaces && outfit && !special && mesh.alpha_cutoff && !mesh.skin.empty()) {
-        // Use the evaluated actor section and the archive that matched both live texture bindings.
+    const bool park_outfit = outfit && !special && mesh.alpha_cutoff && !mesh.skin.empty();
+    const bool park_attachment = attachment && part->mode == "opaque" && part->opacity.empty();
+    if (request.park_surfaces && (park_outfit || park_attachment)) {
+        // Keep the actor's evaluated placement and the archive selected by its live texture bindings.
         const ModelSection section{.shape = part->shape, .material = part->material, .color = albedo,
                                    .opacity = part->opacity, .alpha_cutoff = part->cutoff};
         if (file.single_mesh(section))

@@ -174,6 +174,7 @@ public:
     VulkanDeviceContext context{};
     std::uint64_t geometry_draws{};
     std::uint64_t shadow_draws{}, shadow_frames{};
+    std::uint64_t shadow_only_draws{}, shadow_triangles{};
     std::uint64_t shadow_projection_refits{};
     std::uint64_t culled_shadow_casters{};
     std::uint64_t culled_instances{};
@@ -578,6 +579,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
     geometry_draws += report.draws;
     shadow_draws += report.shadow_draws;
+    shadow_only_draws += report.shadow_only_draws;
+    shadow_triangles += report.shadow_triangles;
     shadow_frames += report.shadow_draws != 0 || report.culled_shadow_casters != 0;
     shadow_projection_refits += report.shadow_projection_refitted;
     culled_shadow_casters += report.culled_shadow_casters;
@@ -775,7 +778,7 @@ int wmain(int argc, wchar_t** argv) {
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
-        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true, park_surfaces);
+        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true, park_surfaces, shadows);
         if (terrain_manifest) terrain.emplace(*game_assets, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
@@ -1021,6 +1024,7 @@ int wmain(int argc, wchar_t** argv) {
                       << presenter.culled_instances << '\n';
         if (shadows) {
             std::cout << "shadow_frames=" << presenter.shadow_frames << " shadow_draws=" << presenter.shadow_draws << '\n';
+            std::cout << "shadow_only_draws=" << presenter.shadow_only_draws << " shadow_triangles=" << presenter.shadow_triangles << '\n';
             std::cout << "shadow_projection_refits=" << presenter.shadow_projection_refits << '\n';
             std::cout << "culled_shadow_casters=" << presenter.culled_shadow_casters << '\n';
         }

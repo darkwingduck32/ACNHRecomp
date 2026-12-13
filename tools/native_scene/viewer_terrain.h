@@ -7,6 +7,7 @@
 
 #include <condition_variable>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <deque>
 #include <sstream>
@@ -25,9 +26,9 @@ namespace native_scene {
 class LiveTerrain {
 public:
     LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes,
-                bool world = false, bool park_surfaces = false)
-        : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size(), UINT32_MAX),
-          requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces),
+                bool world = false, bool park_surfaces = false, bool directional_shadows = false)
+        : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
+          requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces), directional_shadows_(directional_shadows),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
@@ -66,7 +67,10 @@ public:
                 world.textures.insert(world.textures.end(), std::make_move_iterator(next.textures.begin()),
                                       std::make_move_iterator(next.textures.end()));
                 texture_digests.insert(texture_digests.end(), next.digests.begin(), next.digests.end());
+                ready.shadow_fallbacks.push_back(next.mesh.directional_shadow_fallback && !next.mesh.alpha_blend);
                 ready.meshes.push_back(std::move(next.mesh));
+                if (!next.shadow_companions.meshes.empty())
+                    ready.shadow_companions.emplace_back(next.id, std::move(next.shadow_companions));
                 texture_bytes += bytes;
                 ready_.pop_front();
             }
@@ -85,8 +89,14 @@ public:
                 const auto slot = ready.ids[i];
                 const auto material = meshes[slot];
                 meshes.push_back(material);
-                resident_[slot] = first + static_cast<uint32_t>(i);
+                auto& section = resident_[slot];
+                section.mesh = first + static_cast<uint32_t>(i);
+                section.shadow_fallback = ready.shadow_fallbacks[i];
             }
+            for (const auto slot : ready.ids)
+                register_shadow_alias(renderer, meshes, resident_[slot]);
+            for (const auto& [anchor, companions] : ready.shadow_companions)
+                register_shadow_companions(renderer, meshes, anchor, companions);
             std::cout << "live " << label() << " registered sections=" << ready.ids.size() << std::endl;
         } catch (const std::length_error& error) {
             std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
@@ -95,6 +105,7 @@ public:
 
     void resolve(TypedSceneFrame& frame) {
         std::vector<uint32_t> new_ids;
+        auto shadow_placements = shadow_companions_for(frame.instances);
         size_t write = 0, loaded = 0, foliage = 0;
         size_t emission_write = 0, particle_write = 0;
         InstanceMotionCursor<SurfaceEmissionMotion> emission_motion(frame.surface_emission_motion);
@@ -103,7 +114,8 @@ public:
             auto instance = frame.instances[read];
             if (instance.mesh < selected_.size() && selected_[instance.mesh]) {
                 const uint32_t original = instance.mesh;
-                instance.mesh = resident_[original];
+                const auto& section = resident_[original];
+                instance.mesh = section.mesh;
                 if (instance.mesh == UINT32_MAX) {
                     if (!requested_[original]) {
                         requested_[original] = true;
@@ -111,6 +123,9 @@ public:
                     }
                     continue;
                 }
+                if (section.shadow_alias != UINT32_MAX &&
+                    shadow_placements.contains(shadow_placement(section.shadow_anchor, instance)))
+                    instance.mesh = section.shadow_alias;
                 ++loaded;
                 if (!frame.foliage_v.empty() && frame.foliage_v[read] != no_foliage) ++foliage;
             }
@@ -128,6 +143,24 @@ public:
             frame.instances.resize(write);
             if (!frame.palette_offsets.empty()) frame.palette_offsets.resize(write);
             if (!frame.foliage_v.empty()) frame.foliage_v.resize(write);
+        }
+        for (const auto& [placement, root] : shadow_placements) {
+            const auto& section = resident_[placement.first];
+            auto instance = root;
+            for (uint32_t offset = 0; offset < section.shadow_count; ++offset) {
+                instance.mesh = section.shadow_first + offset;
+                frame.instances.push_back(instance);
+            }
+        }
+        if (!shadow_placements.empty()) {
+            if (!frame.palette_offsets.empty()) frame.palette_offsets.resize(frame.instances.size(), UINT32_MAX);
+            if (!frame.foliage_v.empty()) frame.foliage_v.resize(frame.instances.size(), no_foliage);
+            if (!reported_shadow_companions_) {
+                reported_shadow_companions_ = true;
+                std::cout << "live directional shadow companions placed frame=" << frame.id
+                          << " roots=" << shadow_placements.size() << " instances=" << frame.instances.size() - write
+                          << std::endl;
+            }
         }
         if (!new_ids.empty()) {
             std::lock_guard lock(mutex_);
@@ -148,6 +181,8 @@ private:
     struct Batch {
         std::vector<uint32_t> ids;
         std::vector<Mesh> meshes;
+        std::vector<bool> shadow_fallbacks;
+        std::vector<std::pair<uint32_t, Scene>> shadow_companions;
     };
 
     struct Decoded {
@@ -155,6 +190,7 @@ private:
         Mesh mesh;
         std::vector<Texture> textures;
         std::vector<StreamedTextureDigest> digests;
+        Scene shadow_companions{};
     };
 
     struct TerrainSource {
@@ -162,6 +198,87 @@ private:
         bool uv{};
     };
     using Source = std::variant<TerrainSource, WorldMeshRecipe>;
+
+    struct ResidentSection {
+        uint32_t mesh{UINT32_MAX};
+        uint32_t shadow_anchor{UINT32_MAX}, shadow_alias{UINT32_MAX};
+        uint32_t shadow_first{}, shadow_count{};
+        bool shadow_fallback{};
+    };
+
+    using ShadowPlacement = std::pair<uint32_t, std::array<uint32_t, 12>>;
+
+    static ShadowPlacement shadow_placement(uint32_t anchor, const NativeSceneLiveInstance& instance) {
+        return {anchor, std::bit_cast<std::array<uint32_t, 12>>(instance.model)};
+    }
+
+    std::map<ShadowPlacement, NativeSceneLiveInstance> shadow_companions_for(
+        std::span<const NativeSceneLiveInstance> instances) const {
+        std::map<ShadowPlacement, NativeSceneLiveInstance> placements;
+        if (!has_shadow_companions_ || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return placements;
+        auto remaining = NATIVE_SCENE_LIVE_MAX_INSTANCES - instances.size();
+        for (const auto& instance : instances) {
+            if (instance.mesh >= resident_.size()) continue;
+            const auto count = resident_[instance.mesh].shadow_count;
+            if (!count || count > remaining) continue;
+            if (placements.try_emplace(shadow_placement(instance.mesh, instance), instance).second)
+                remaining -= count;
+        }
+        return placements;
+    }
+
+    void register_shadow_alias(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, ResidentSection& section) {
+        if (!section.shadow_fallback || section.mesh == UINT32_MAX || section.shadow_anchor == UINT32_MAX ||
+            section.shadow_alias != UINT32_MAX || !resident_[section.shadow_anchor].shadow_count) return;
+        try {
+            const auto alias = renderer.register_shadow_suppressed_view(section.mesh);
+            if (alias != meshes.size()) throw std::logic_error("shadow alias mesh IDs are misaligned");
+            const auto use = meshes[section.mesh];
+            meshes.push_back(use);
+            section.shadow_alias = alias;
+        } catch (const std::length_error& error) {
+            // Keep this model's existing casters if we cannot replace its entire fallback set.
+            resident_[section.shadow_anchor].shadow_count = 0;
+            std::cerr << "live directional shadow alias unavailable " << error.what() << std::endl;
+        } catch (const std::invalid_argument& error) {
+            resident_[section.shadow_anchor].shadow_count = 0;
+            std::cerr << "live directional shadow alias unavailable " << error.what() << std::endl;
+        }
+    }
+
+    void register_shadow_companions(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes,
+                                    uint32_t anchor, const Scene& companions) {
+        if (!std::ranges::all_of(companions.meshes, [](const Mesh& mesh) {
+                return mesh.directional_shadow_only && mesh.casts_directional_shadow && !mesh.joint_count &&
+                       !mesh.foliage && !mesh.alpha_blend;
+            })) return;
+        const auto& recipe = std::get<WorldMeshRecipe>(*selected_[anchor]);
+        auto& root = resident_[anchor];
+        try {
+            const auto uses = mesh_uses(companions.meshes);
+            root.shadow_first = renderer.register_asset(companions);
+            if (root.shadow_first != meshes.size()) throw std::logic_error("shadow companion mesh IDs are misaligned");
+            meshes.insert(meshes.end(), uses.begin(), uses.end());
+            root.shadow_count = static_cast<uint32_t>(uses.size());
+            for (size_t i = 0; i < selected_.size(); ++i) {
+                if (!selected_[i]) continue;
+                const auto& section = std::get<WorldMeshRecipe>(*selected_[i]);
+                if (!section.foreground || !section.bindings.empty() || section.archive != recipe.archive ||
+                    section.model != recipe.model) continue;
+                resident_[i].shadow_anchor = anchor;
+                register_shadow_alias(renderer, meshes, resident_[i]);
+            }
+            if (root.shadow_count) {
+                has_shadow_companions_ = true;
+                std::cout << "live directional shadow companions registered " << recipe.model
+                          << " sections=" << root.shadow_count << std::endl;
+            }
+        } catch (const std::length_error& error) {
+            std::cerr << "live directional shadow companions unavailable " << error.what() << std::endl;
+        } catch (const std::invalid_argument& error) {
+            std::cerr << "live directional shadow companions unavailable " << error.what() << std::endl;
+        }
+    }
 
     std::string_view label() const { return world_ ? "world models" : "terrain"; }
 
@@ -222,13 +339,23 @@ private:
                         const auto& source = *selected_[id];
                         try {
                             if (world_) {
-                                auto decoded = world_assets.decode(std::get<WorldMeshRecipe>(source));
+                                const auto& recipe = std::get<WorldMeshRecipe>(source);
+                                auto decoded = world_assets.decode(recipe);
                                 auto digests = digest_streamed_textures(decoded.textures);
+                                Scene shadow_companions{};
+                                if (directional_shadows_) {
+                                    try {
+                                        shadow_companions = world_assets.decode_shadow_companions(recipe);
+                                    } catch (const std::invalid_argument& error) {
+                                        std::osyncstream(std::cerr) << "live directional shadow companions unavailable "
+                                                                   << recipe.model << ' ' << error.what() << '\n';
+                                    }
+                                }
                                 results[index].push_back({id, std::move(decoded.meshes.front()), std::move(decoded.textures),
-                                                         std::move(digests)});
+                                                         std::move(digests), std::move(shadow_companions)});
                             } else {
                                 const auto& entry = std::get<TerrainSource>(source);
-                                results[index].push_back({id, terrain->mesh(entry.model, entry.shape, entry.uv), {}});
+                                results[index].push_back({id, terrain->mesh(entry.model, entry.shape, entry.uv), {}, {}, {}});
                             }
                         } catch (const std::exception& error) {
                             const auto model = std::visit([](const auto& entry) -> std::string_view { return entry.model; }, source);
@@ -286,10 +413,10 @@ private:
 
     std::filesystem::path romfs_;
     std::vector<std::optional<Source>> selected_;
-    std::vector<uint32_t> resident_;
+    std::vector<ResidentSection> resident_;
     std::vector<bool> requested_;
-    const bool world_, park_surfaces_;
-    bool reported_{}, reported_foliage_{};
+    const bool world_, park_surfaces_, directional_shadows_;
+    bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::vector<uint32_t> pending_;

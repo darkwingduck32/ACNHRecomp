@@ -979,6 +979,8 @@ void check_furnishing_admission(const std::filesystem::path& romfs) {
 
 void check_directional_caster_assets(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
+    using native_scene::GameWorldAssets;
+    using native_scene::WorldMeshRecipe;
     const GameAssetArchive road(romfs, "FldUnitRoadBrick");
     const GameAssetArchive cliff(romfs, "FldUnitCliff");
     const GameAssetArchive oak(romfs, "PltTreeOak");
@@ -987,6 +989,40 @@ void check_directional_caster_assets(const std::filesystem::path& romfs) {
         cliff.mesh("Cliff0A_0", "PGrassBA__mProcGrass", false).casts_directional_shadow ||
         !oak.mesh("PltTreeOak4", "TrunkBottom__mPltTreeOakTrunk", false).casts_directional_shadow)
         throw std::runtime_error("Directional caster selection lost terrain flags or the tree proxy fallback");
+
+    struct Tree {
+        const char* archive;
+        const char* model;
+        const char* trunk;
+        size_t shadow_sections;
+    };
+    constexpr Tree trees[]{
+        {"PltTreeOak", "PltTreeOak3", "TrunkBottom__mPltTreeOakTrunk", 3},
+        {"PltTreeOak", "PltTreeOak4", "TrunkBottom__mPltTreeOakTrunk", 2},
+        {"PltTreeOakSakura", "PltTreeOak3Sakura", "TrunkBottom__mTreeOakSakuraTrunk", 2},
+        {"PltTreeOakSakura", "PltTreeOak4Sakura", "TrunkBottom__mTreeOakTrunkSakura", 2},
+        {"PltTreeOakSnow", "PltTreeOak3Snow", "TrunkBottom__mPltTreeOakWinterTrunk", 2},
+        {"PltTreeOakSnow", "PltTreeOak4Snow", "TrunkBottom__mPltTreeOakWinterTrunk", 2},
+        {"PltTreeOak", "PltTreeOak4Stump", "TrunkBottom__mPltTreeOakTrunk", 0},
+    };
+    GameWorldAssets world(romfs);
+    for (const auto& tree : trees) {
+        const WorldMeshRecipe recipe{.archive = tree.archive, .model = tree.model, .shape = tree.trunk, .foreground = true};
+        const auto proxies = world.decode_shadow_companions(recipe);
+        if (proxies.meshes.size() != tree.shadow_sections || !proxies.textures.empty() ||
+            !std::ranges::all_of(proxies.meshes, [](const native_scene::Mesh& mesh) {
+                return mesh.casts_directional_shadow && mesh.directional_shadow_only && !mesh.directional_shadow_fallback &&
+                       mesh.rigid_wave && !mesh.joint_count && !mesh.texture && !mesh.alpha_cutoff;
+            })) throw std::runtime_error(std::string("Incorrect original tree shadow companions for ") + tree.model);
+    }
+    const auto mature = world.decode_shadow_companions(
+        {.archive = "PltTreeOak", .model = "PltTreeOak4", .shape = "TrunkBottom__mPltTreeOakTrunk", .foreground = true});
+    const std::array shapes{"L02_011_1__mShadowShake", "LB014_1__mShadow"};
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        const auto raw = oak.mesh("PltTreeOak4", shapes[i], false);
+        if (mature.meshes[i].positions != raw.positions || mature.meshes[i].indices != raw.indices)
+            throw std::runtime_error("Native oak companion changed the original shadow geometry");
+    }
 }
 
 void check_furniture_view_glass(const std::filesystem::path& romfs) {

@@ -37,6 +37,7 @@ public:
     explicit GameWorldAssets(const std::filesystem::path& romfs, bool park_surfaces = false)
         : romfs_(romfs), park_surfaces_(park_surfaces) {}
     Scene decode(const WorldMeshRecipe& recipe);
+    Scene decode_shadow_companions(const WorldMeshRecipe& recipe);
 
 private:
     const GameAssetArchive& archive(const std::string& name);

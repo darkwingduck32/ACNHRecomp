@@ -1687,6 +1687,8 @@ struct EmissiveSection {
     std::string_view atlas, mask;
 };
 
+enum class DirectionalShadowUse { none, caster, display_fallback };
+
 class ModelFile {
 public:
     explicit ModelFile(Bytes data) : file_(data) {
@@ -1891,8 +1893,11 @@ public:
         result.positions = attributes<3>(vertex_record, "_p0");
         result.indices = triangles(mesh_record, result.positions.size());
         if (texcoords) result.texcoords = attributes<2>(vertex_record, uv_attribute);
-        if (const auto material = material_record(model, shape))
-            result.casts_directional_shadow = casts_directional_shadow(model, *material);
+        if (const auto material = material_record(model, shape)) {
+            const auto use = directional_shadow_use(model, *material);
+            result.casts_directional_shadow = use != DirectionalShadowUse::none;
+            result.directional_shadow_fallback = use == DirectionalShadowUse::display_fallback;
+        }
         return result;
     }
 
@@ -2336,6 +2341,56 @@ public:
         return file_.u16(shape + 84) == 0 && file_.u8(shape + 90) == 0;
     }
 
+    std::vector<Mesh> oak_shadow_companions(uint64_t model, uint64_t anchor) const {
+        constexpr std::string_view trunks[]{
+            "mPltTreeOakTrunk", "mTreeOakSakuraTrunk", "mTreeOakTrunkSakura", "mPltTreeOakWinterTrunk",
+        };
+        const auto trunk = material_record(model, anchor);
+        if (!trunk || !skeleton(model, 1) || !root_surface(anchor) ||
+            std::ranges::find(trunks, file_.name(file_.u64(*trunk + 8))) == std::end(trunks)) return {};
+
+        const auto surfaces = single_mesh_surfaces(model);
+        if (surfaces.size() != file_.u16(model + 106)) return {};
+        constexpr std::pair<std::string_view, std::string_view> raster[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "both"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"},
+            {"gsys_alpha_test_enable", "false"}, {"gsys_dynamic_depth_shadow", "0"},
+            {"gsys_static_depth_shadow", "0"}, {"gsys_dynamic_depth_shadow_only", "1"},
+            {"gsys_static_depth_shadow_only", "0"},
+        };
+        std::vector<Mesh> result;
+        bool rigid_proxy = false;
+        bool shake_proxy = false;
+        for (const auto& surface : surfaces) {
+            if (!shadow_only_material(surface.material)) continue;
+            const bool shake = surface.material_name == "mShadowShake";
+            const auto assignment = file_.u64(surface.material + 32);
+            if ((!shake && (surface.material_name != "mShadow" || rigid_proxy)) ||
+                !root_surface(surface.shape) || !drum_without_wave(model, surface.shape) ||
+                shader_option(assignment, "enable_tree_wave") != (shake ? "1" : "0") ||
+                shader_option(assignment, "enable_soft_mesh") != "0" ||
+                file_.u8(surface.material + 156) || !surface_textures(surface).empty() ||
+                !std::ranges::all_of(raster, [&](const auto& entry) {
+                    return render_string(surface.material, entry.first) == entry.second;
+                })) return {};
+            if (shake && vertex_stream(file_.u64(surface.shape + 16), "_c0").format != VertexFormat::half4)
+                return {};
+
+            // Use the authored bind shape until evaluated tree wind is available.
+            auto mesh = geometry(model, surface.shape, false);
+            mesh.rigid_wave = true;
+            mesh.casts_directional_shadow = true;
+            mesh.directional_shadow_only = true;
+            mesh.directional_shadow_fallback = false;
+            result.push_back(std::move(mesh));
+            rigid_proxy |= !shake;
+            shake_proxy |= shake;
+        }
+        if (!rigid_proxy || !shake_proxy) return {};
+        return result;
+    }
+
     Scene fence_snow(uint64_t model) const {
         constexpr std::array<std::string_view, 1> materials{"mWinterSnow"};
         const auto surfaces = material_surfaces(model, materials);
@@ -2604,6 +2659,7 @@ public:
         // Live instances already carry each attachment's world transform.
         Mesh selected;
         selected.casts_directional_shadow = shape.casts_directional_shadow;
+        selected.directional_shadow_fallback = shape.directional_shadow_fallback;
         std::vector<uint32_t> remap(shape.positions.size(), UINT32_MAX);
         std::array<bool, 3> seen{};
         for (size_t i = 0; i < shape.indices.size(); i += 3) {
@@ -3435,12 +3491,17 @@ public:
     }
 
 private:
-    bool casts_directional_shadow(uint64_t model, uint64_t material) const {
+    bool shadow_only_material(uint64_t material) const {
+        return render_string(material, "gsys_dynamic_depth_shadow_only") == "1" ||
+               render_string(material, "gsys_static_depth_shadow_only") == "1";
+    }
+
+    DirectionalShadowUse directional_shadow_use(uint64_t model, uint64_t material) const {
         try {
             // A single native map contains both authored caster modes. Missing
             // render info leaves a mesh eligible as in earlier imports.
             if (render_string(material, "gsys_dynamic_depth_shadow") != "0" ||
-                render_string(material, "gsys_static_depth_shadow") != "0") return true;
+                render_string(material, "gsys_static_depth_shadow") != "0") return DirectionalShadowUse::caster;
 
             // Continue using display geometry for models that supply a separate
             // shadow shape until the native scene can submit that shape.
@@ -3449,12 +3510,11 @@ private:
             file_.bytes(shapes, uint64_t{count} * 96);
             for (uint64_t i = 0; i < count; ++i) {
                 const auto sibling = material_record(model, shapes + i * 96);
-                if (sibling && (render_string(*sibling, "gsys_dynamic_depth_shadow_only") == "1" ||
-                                render_string(*sibling, "gsys_static_depth_shadow_only") == "1")) return true;
+                if (sibling && shadow_only_material(*sibling)) return DirectionalShadowUse::display_fallback;
             }
-            return false;
+            return DirectionalShadowUse::none;
         } catch (const std::invalid_argument&) {
-            return true;
+            return DirectionalShadowUse::caster;
         }
     }
 
@@ -5789,6 +5849,24 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
         asset.attach_park_surface(scene, mesh, recipe.model, recipe.shape, recipe.material.color->name);
     scene.meshes.push_back(std::move(mesh));
     return scene;
+}
+
+Scene GameWorldAssets::decode_shadow_companions(const WorldMeshRecipe& recipe) {
+    if (!recipe.foreground || !recipe.bindings.empty() || !recipe.shape.starts_with("TrunkBottom__") ||
+        !recipe.model.starts_with("PltTreeOak") || recipe.model.ends_with("Node") ||
+        (recipe.archive != "PltTreeOak" && recipe.archive != "PltTreeOakSakura" && recipe.archive != "PltTreeOakSnow"))
+        return {};
+
+    try {
+        const auto& asset = archive(recipe.archive);
+        const ModelFile file(model_member(asset.archive_->members));
+        const auto model = file.model_record(recipe.model);
+        return Scene{.meshes = file.oak_shadow_companions(model, file.shape_record(model, recipe.shape))};
+    } catch (const std::invalid_argument&) {
+        return {};
+    } catch (const std::runtime_error&) {
+        return {};
+    }
 }
 
 namespace {

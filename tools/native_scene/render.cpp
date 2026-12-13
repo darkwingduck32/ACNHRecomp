@@ -503,11 +503,20 @@ struct MeshOffsets {
     uint32_t animated_texture_shape = UINT32_MAX;
     std::optional<FurnishingGradientBinding> furnishing_gradient;
     bool casts_directional_shadow{true};
+    bool directional_shadow_only{};
+    bool directional_shadow_fallback{};
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
     return mesh.casts_directional_shadow && mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water &&
            !mesh.alpha_blend && !mesh.room_environment;
+}
+
+bool valid_directional_shadow_mesh(const Mesh& mesh) {
+    return !mesh.directional_shadow_only ||
+        (mesh.casts_directional_shadow && !mesh.directional_shadow_fallback && mesh.water == WaterSurface::none &&
+         !mesh.water_mask && !mesh.furnishing_water && !mesh.alpha_blend && !mesh.room_environment &&
+         !mesh.surface_emission && !mesh.house_window && !mesh.soft_depth);
 }
 
 using TexturedVertex = std::array<float, 3>;
@@ -863,6 +872,7 @@ public:
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture, bool allow_block_texture = false);
+    uint32_t register_shadow_suppressed_view(uint32_t mesh);
     uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
                                             const Texture& texture);
     std::string_view device_name() const noexcept { return properties_.deviceName; }
@@ -1782,6 +1792,9 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
                             mesh.front_faces_only, {}, mesh.rigid_wave});
         offsets_.back().seabed = mesh.seabed;
         offsets_.back().casts_directional_shadow = mesh.casts_directional_shadow;
+        offsets_.back().directional_shadow_only = mesh.directional_shadow_only;
+        offsets_.back().directional_shadow_fallback = mesh.directional_shadow_fallback;
+        if (!valid_directional_shadow_mesh(mesh)) throw std::invalid_argument("invalid directional shadow geometry");
         vertex_count += mesh.positions.size();
         index_count += mesh.indices.size();
         if (needs_bounds) {
@@ -2928,7 +2941,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             }
             particle_slot = static_cast<uint32_t>(slot - particle_material_instances_.begin());
         }
-        if (offsets.water_mask) {
+        if (offsets.water_mask || offsets.directional_shadow_only) {
             first = end;
             continue;
         }
@@ -3471,6 +3484,8 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
         }
         vkCmdDrawIndexed(commands_, mesh.index_count, end - first, mesh.first_index, mesh.first_vertex, first);
         ++report.shadow_draws;
+        report.shadow_only_draws += mesh.directional_shadow_only;
+        report.shadow_triangles += static_cast<uint64_t>(mesh.index_count / 3) * (end - first);
         first = end;
     }
     vkCmdEndRenderPass(commands_);
@@ -4042,6 +4057,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
         offsets.back().casts_directional_shadow = mesh.casts_directional_shadow;
+        offsets.back().directional_shadow_only = mesh.directional_shadow_only;
+        offsets.back().directional_shadow_fallback = mesh.directional_shadow_fallback;
+        if (!valid_directional_shadow_mesh(mesh)) throw std::invalid_argument("invalid streamed directional shadow geometry");
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
         if (const auto& soft_depth = mesh.soft_depth; soft_depth && soft_depth->view_glass) {
@@ -4246,6 +4264,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     }
     for (const auto& mesh : offsets) {
         if (options_.shadows) ensure_shadow_caster(mesh);
+        if (mesh.directional_shadow_only) continue;
         const bool skin = mesh.joint_count != 0;
         if (mesh.water_mask) {
             if (!fish_layout_) create_fish_targets();
@@ -4510,6 +4529,25 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool 
     return slot;
 }
 
+uint32_t OffscreenRenderer::Impl::register_shadow_suppressed_view(uint32_t original) {
+    auto view = offsets_.at(original);
+    if (!view.directional_shadow_fallback || !casts_shadow(view))
+        throw std::invalid_argument("mesh does not use a provisional directional caster");
+    if (offsets_.size() == UINT32_MAX) throw std::length_error("too many native scene meshes");
+    const auto bounds = bounds_.at(original);
+    auto skin = options_.frustum_culling ? skin_bounds_.at(original) : std::vector<JointRestBounds>{};
+    const auto id = static_cast<uint32_t>(offsets_.size());
+    offsets_.reserve(offsets_.size() + 1);
+    bounds_.reserve(bounds_.size() + 1);
+    if (options_.frustum_culling) skin_bounds_.reserve(skin_bounds_.size() + 1);
+    view.casts_directional_shadow = false;
+    view.directional_shadow_fallback = false;
+    offsets_.push_back(std::move(view));
+    bounds_.push_back(bounds);
+    if (options_.frustum_culling) skin_bounds_.push_back(std::move(skin));
+    return id;
+}
+
 uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t original, uint32_t shape,
                                                                 AnimatedTextureTarget target, const Texture& texture) {
     const bool emission = target == AnimatedTextureTarget::emission;
@@ -4699,7 +4737,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                                palette.subspan(instance.palette_offset, mesh.joint_count), instance);
                 if (deformed && world.bounded)
                     world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation_bounds);
-                cached.visible = intersects_frustum(world, planes);
+                cached.visible = !mesh.directional_shadow_only && intersects_frustum(world, planes);
                 if (cached.visible) {
                     visible_.push_back(instance);
                     if (receivers.bounded && receives_shadow(mesh)) include_receiver(world);
@@ -4719,7 +4757,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                                          deformation_bounds);
             }
             if (moved || deformation_changed || camera_changed)
-                cached.visible = intersects_frustum(deformed ? cached.world : cached.affine, planes);
+                cached.visible = !mesh.directional_shadow_only &&
+                                 intersects_frustum(deformed ? cached.world : cached.affine, planes);
             // A stationary camera can reuse the visibility decision while the instance color changes.
             if (cached.visible) {
                 if (particle) {
@@ -5018,6 +5057,10 @@ OffscreenRenderer::~OffscreenRenderer() = default;
 
 std::uint32_t OffscreenRenderer::register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests) {
     return impl_->register_asset(asset, false, digests);
+}
+
+std::uint32_t OffscreenRenderer::register_shadow_suppressed_view(std::uint32_t mesh) {
+    return impl_->register_shadow_suppressed_view(mesh);
 }
 
 StreamedAssetCacheUsage OffscreenRenderer::streamed_asset_usage() const noexcept {

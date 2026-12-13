@@ -313,6 +313,8 @@ struct Mesh {
     bool animated_texture_unbound{};
     std::optional<FurnishingGradientMaterial> furnishing_gradient;
     bool casts_directional_shadow{true};
+    bool directional_shadow_only{};
+    bool directional_shadow_fallback{};
 };
 
 inline void discard_park_surface(Mesh& mesh) {

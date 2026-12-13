@@ -674,6 +674,7 @@ void test_directional_shadows() {
             {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0, .5f},
     }};
     meshes[2] = meshes[1];
+    meshes[1].directional_shadow_fallback = true;
     meshes[2].casts_directional_shadow = false;
     const std::array textures{Texture{2, 1, {255, 255, 255, 0, 255, 255, 255, 255}}};
     const std::array instances{place(0, {180, 180, 180, 255}, 0, 0), place(1, red, 0, 0)};
@@ -758,6 +759,29 @@ void test_directional_shadows() {
     const auto terrain = shadowed.render(top_down, receiver_only, {}, {}, {}, {}, {}, light);
     require(terrain.report.shadow_draws == 1 && terrain.rgba == flat.rgba,
             "resident terrain material changed the streamed geometry's caster eligibility");
+
+    auto proxy_mesh = meshes[2];
+    proxy_mesh.directional_shadow_only = true;
+    proxy_mesh.casts_directional_shadow = true;
+    const native_scene::Scene proxies{.meshes = {proxy_mesh}, .textures = {textures.front()}};
+    for (auto* renderer : {&shadowed, &cropped}) {
+        auto display = instances;
+        display[1].mesh = renderer->register_shadow_suppressed_view(1);
+        const auto display_only = renderer->render(top_down, display, {}, {}, {}, {}, {}, light);
+        require(display_only.report.shadow_draws == 1 && display_only.rgba == flat.rgba,
+                "suppressing a provisional caster changed its visible draw");
+
+        const auto proxy = renderer->register_asset(proxies);
+        const std::array combined{display[0], display[1], place(proxy, red, 0, .45f)};
+        const auto lit = renderer->render(top_down, combined, {}, {}, {}, {}, {}, light);
+        require(lit.report.draws == display_only.report.draws && lit.report.shadow_draws == 2 &&
+                lit.report.shadow_only_draws == 1 && lit.report.shadow_triangles == 4 &&
+                pixel(lit, 77, 70)[0] < pixel(display_only, 77, 70)[0] &&
+                pixel(lit, 46, 70) == pixel(display_only, 46, 70),
+                "a shadow-only companion lost its shadow or entered the visible pass");
+        require(renderer->render(top_down, combined).rgba == renderer->render(top_down, display).rgba,
+                "shadow-only geometry showed through when there was no directional light");
+    }
 }
 
 #ifdef _WIN32

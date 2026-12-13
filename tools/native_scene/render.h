@@ -55,6 +55,8 @@ struct RenderReport {
     std::optional<double> gpu_render_ms;
     std::uint32_t sprite_draws{};
     std::uint32_t shadow_draws{};
+    std::uint32_t shadow_only_draws{};
+    std::uint64_t shadow_triangles{};
     std::uint32_t culled_shadow_casters{};
     bool shadow_projection_refitted{};
     double shadow_prepare_ms{};
@@ -114,6 +116,8 @@ public:
     // Optional digests cover each texture's base and mip payloads in order.
     // Call on the render thread after the bootstrap's texture layout exists.
     std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    // Keep the visible mesh and its material while replacing a provisional caster.
+    std::uint32_t register_shadow_suppressed_view(std::uint32_t mesh);
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
     // Add a texture view of an existing original shape without uploading its geometry again.

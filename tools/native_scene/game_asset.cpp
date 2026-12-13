@@ -2281,7 +2281,11 @@ public:
             !std::ranges::equal(surface_textures(*pane), std::array{mix}) ||
             sampler_texture(material, assignment, "_e0") != mix || !sampler ||
             file_.u8(sampler) != static_cast<uint8_t>(SamplerAddress::repeat) ||
-            file_.u8(sampler + 1) != static_cast<uint8_t>(SamplerAddress::clamp))
+            file_.u8(sampler + 1) != static_cast<uint8_t>(SamplerAddress::clamp) ||
+            file_.u8(sampler + 2) != static_cast<uint8_t>(SamplerAddress::clamp) ||
+            file_.u8(sampler + 5) != 4 || file_.u16(sampler + 6) != 0x6a ||
+            file_.f32(sampler + 8) != 0.f || file_.f32(sampler + 12) < 13.f ||
+            file_.f32(sampler + 16) != 0.f)
             return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> state[]{
             {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
@@ -4438,13 +4442,20 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
     }
     if (door && attachment == 1) {
         if (auto pane = file.house_window(record, bones)) {
-            auto mask = texture("mWindowGlass_Mix");
-            constexpr std::string_view shared = "HouseDoorShareTexture";
-            if (!mask && std::filesystem::is_regular_file(archive_->romfs / "Model/HouseDoorShareTexture.Nin_NX_NVN.zs"))
-                mask = GameAssetArchive(archive_->romfs, shared).texture("mWindowGlass_Mix");
-            if (mask) {
+            constexpr std::string_view mix = "mWindowGlass_Mix";
+            std::optional<GameAssetArchive> shared;
+            const auto* source = archive_->texture(mix);
+            if (!source && std::filesystem::is_regular_file(archive_->romfs / "Model/HouseDoorShareTexture.Nin_NX_NVN.zs")) {
+                shared.emplace(archive_->romfs, "HouseDoorShareTexture");
+                source = shared->archive_->texture(mix);
+            }
+            if (source) {
+                auto mask = decode_color(*source, false);
+                attach_authored_mips(mask, source);
+                mask.clamp_v = true;
+                mask.anisotropic_4x = true;
                 pane->texture = static_cast<uint32_t>(scene.textures.size());
-                scene.textures.push_back(std::move(*mask));
+                scene.textures.push_back(std::move(mask));
                 scene.meshes.push_back(std::move(*pane));
             }
         }

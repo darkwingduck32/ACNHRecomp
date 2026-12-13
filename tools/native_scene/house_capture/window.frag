@@ -26,9 +26,6 @@ void main() {
     // Park_UBER TexCoord2 offsets U and V along the camera ray before Maya SRT.
     vec2 shift = vec2(-view.x, view.y) * (0.5 * pane.controls.y);
     vec2 emiss_uv = (uv + shift) * pane.emission_uv.xy + pane.emission_uv.zw;
-    // The authored sampler repeats U and clamps V. Clamp V at the texel centers.
-    float half_texel = 0.5 / float(textureSize(mix_map, 0).y);
-    emiss_uv.y = clamp(emiss_uv.y, half_texel, 1.0 - half_texel);
     float weight = texture(mix_map, emiss_uv).g;
     vec3 day = mix(pane.emission_colors[0].rgb, pane.emission_colors[1].rgb, weight);
     vec3 night = mix(pane.emission_colors[2].rgb, pane.emission_colors[3].rgb, weight);

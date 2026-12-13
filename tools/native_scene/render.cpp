@@ -1028,6 +1028,8 @@ private:
     VkSampler repeat_anisotropic_sampler_{};
     VkSampler clamp_sampler_{};
     VkSampler clamp_u_sampler_{};
+    VkSampler clamp_v_sampler_{};
+    VkSampler clamp_v_anisotropic_sampler_{};
     std::vector<Image> texture_images_;
     std::vector<VkDescriptorSet> texture_sets_;
     std::vector<bool> edge_atlases_;
@@ -1228,6 +1230,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroySampler(device_, repeat_anisotropic_sampler_, nullptr);
         vkDestroySampler(device_, clamp_sampler_, nullptr);
         vkDestroySampler(device_, clamp_u_sampler_, nullptr);
+        vkDestroySampler(device_, clamp_v_sampler_, nullptr);
+        vkDestroySampler(device_, clamp_v_anisotropic_sampler_, nullptr);
         for (const Image& image : texture_images_)
             if (image.handle) destroy_image(image);
         destroy_buffer(texture_upload_);
@@ -1827,6 +1831,15 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
+    sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device_, &sampler, nullptr, &clamp_v_sampler_), "vkCreateSampler (clamp V)");
+    if (sampler_anisotropy_) {
+        sampler.anisotropyEnable = VK_TRUE;
+        sampler.maxAnisotropy = std::min(4.0f, properties_.limits.maxSamplerAnisotropy);
+        check(vkCreateSampler(device_, &sampler, nullptr, &clamp_v_anisotropic_sampler_),
+              "vkCreateSampler (anisotropic clamp V)");
+    }
 
     const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                                1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1858,6 +1871,8 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
 }
 
 VkSampler OffscreenRenderer::Impl::sampler_for(const Texture& texture) const {
+    if (texture.clamp_v)
+        return texture.anisotropic_4x && clamp_v_anisotropic_sampler_ ? clamp_v_anisotropic_sampler_ : clamp_v_sampler_;
     if (!texture.clamp && !texture.repeat_v && texture.anisotropic_4x && repeat_anisotropic_sampler_)
         return repeat_anisotropic_sampler_;
     return texture.repeat_v ? clamp_u_sampler_ : texture.clamp ? clamp_sampler_ : texture_sampler_;
@@ -3321,8 +3336,8 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
             pixels > (16ull << 20) || texture_payload_bytes(texture) != texture.rgba.size() ||
             (texture.bc5_signed && texture.srgb) || !valid_texture_mips(texture))
             throw std::invalid_argument("invalid native scene texture dimensions or encoded bytes");
-        if (texture.repeat_v && !texture.clamp)
-            throw std::invalid_argument("asymmetric native scene sampler requires U clamp");
+        if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp))
+            throw std::invalid_argument("invalid asymmetric native scene sampler");
         texture_bytes = texture_offset(texture_bytes, texture) + texture_storage_bytes(texture);
     }
     if (texture_bytes > (512ull << 20))
@@ -3686,7 +3701,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     image_sources.reserve(digests.size());
     for (size_t i = 0; i < asset.textures.size(); ++i) {
         const auto& texture = asset.textures[i];
-        if ((texture.repeat_v && !texture.clamp) || !texture.width || !texture.height ||
+        if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp) ||
+            !texture.width || !texture.height ||
             texture.width > 8192 || texture.height > 8192 ||
             (texture.bc5_signed && !supports_streamed_signed_bc5(texture)) ||
             texture_payload_bytes(texture) != texture.rgba.size() || !valid_texture_mips(texture))
@@ -3985,6 +4001,7 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
 uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
     if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
         texture.bc5_signed || (texture.clamp && !clamp_sampler_) || (texture.repeat_v && !clamp_u_sampler_) ||
+        (texture.clamp_v && (texture.clamp || !clamp_v_sampler_)) ||
         texture.rgba.size() != texture_payload_bytes(texture) || !valid_texture_mips(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
     const auto bytes = texture_storage_bytes(texture);

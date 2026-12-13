@@ -1137,6 +1137,10 @@ void check_house_window(const std::filesystem::path& romfs) {
         glass.joint_count || glass.house_window->emission_uv != std::array{1.f, 1.f, 0.f, -.2f} ||
         glass.house_window->controls[1] != 1.f || hinge.textures.at(*glass.texture).srgb)
         throw std::runtime_error("The door window lost its authored opaque pane, Mix map or parallax");
+    const auto& mix = hinge.textures.at(*glass.texture);
+    if (mix.width != 256 || mix.height != 256 || mix.lower_mips.size() != 8 ||
+        !native_scene::valid_texture_mips(mix) || mix.clamp || mix.repeat_v || !mix.clamp_v || !mix.anisotropic_4x)
+        throw std::runtime_error("The door window lost its authored Mix mip levels or repeat U/clamp V sampler");
     constexpr std::string_view vertical = "HouseDoorVerticalWindowAR", standard = "HouseDoorStandardHS";
     const auto tall = native_scene::GameAssetArchive(romfs, vertical).house_exterior(vertical, 3, 1);
     const auto solid = native_scene::GameAssetArchive(romfs, standard).house_exterior(standard, 3, 1);

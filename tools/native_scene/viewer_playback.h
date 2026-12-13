@@ -4,7 +4,9 @@
 #include "live_probe/frame_input.h"
 #include "world_deformation.h"
 
+#include <array>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -23,6 +25,55 @@ inline bool near_view(const TypedSceneFrame& frame, const NativeSceneLiveInstanc
     return w > 0 && std::abs(project(0)) <= 1.25 * w && std::abs(project(1)) <= 1.25 * w &&
            project(2) >= -.25 * w && project(2) <= 1.25 * w;
 }
+
+struct LiveRoomIdentity {
+    std::array<char, 64> model{};
+    bool operator==(const LiveRoomIdentity&) const = default;
+};
+
+struct LiveSceneView {
+    bool indoors{};
+    std::optional<LiveRoomIdentity> room;
+};
+
+struct LiveFirstViewDecision {
+    bool hold{}, started_wait{}, finished_wait{}, superseded{};
+};
+
+class LiveFirstViewGate {
+public:
+    void note_loading(uint64_t source) {
+        if (source <= latest_loading_ || source <= last_revealed_source_) return;
+        latest_loading_ = source;
+        preparing_ = true;
+    }
+
+    bool needs_readiness(const LiveSceneView& scene) const {
+        return preparing_ || (revealed_ && (revealed_->indoors != scene.indoors ||
+                                            (scene.room && revealed_->room != scene.room)));
+    }
+
+    LiveFirstViewDecision evaluate(uint64_t source, const LiveSceneView& scene, size_t required_assets) {
+        preparing_ = needs_readiness(scene);
+        const bool superseded = source < latest_loading_;
+        if (preparing_ && (superseded || required_assets)) {
+            const bool started = !waiting_;
+            waiting_ = true;
+            return {.hold = true, .started_wait = started, .superseded = superseded};
+        }
+        const bool finished = waiting_;
+        preparing_ = waiting_ = false;
+        last_revealed_source_ = source;
+        // An indoor view can omit the root during camera cuts. Keep its last concrete identity.
+        if (!revealed_ || revealed_->indoors != scene.indoors || scene.room) revealed_ = scene;
+        return {.finished_wait = finished};
+    }
+
+private:
+    std::optional<LiveSceneView> revealed_;
+    uint64_t latest_loading_{}, last_revealed_source_{};
+    bool preparing_{true}, waiting_{};
+};
 
 enum class LiveAssetReadiness : uint8_t { unavailable, pending, ready };
 

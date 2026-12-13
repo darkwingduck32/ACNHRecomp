@@ -37,6 +37,8 @@ public:
         std::vector<StreamedTextureDigest> texture_digests;
         {
             std::lock_guard lock(mutex_);
+            for (const auto id : failed_) resident_[id].finished = true;
+            failed_.clear();
             size_t texture_bytes = 0;
             while (!ready_.empty()) {
                 auto& next = ready_.front();
@@ -101,6 +103,21 @@ public:
         } catch (const std::length_error& error) {
             std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
         }
+        for (const auto id : ready.ids) resident_[id].finished = true;
+    }
+
+    size_t prepare_view(const TypedSceneFrame& frame) {
+        std::set<uint32_t> waiting;
+        std::vector<uint32_t> new_ids;
+        for (const auto& instance : frame.instances) {
+            const auto id = instance.mesh;
+            if (id >= selected_.size() || !selected_[id] || resident_[id].finished || waiting.contains(id) ||
+                !near_view(frame, instance)) continue;
+            waiting.insert(id);
+            request(id, new_ids);
+        }
+        enqueue(new_ids, true);
+        return waiting.size();
     }
 
     void resolve(TypedSceneFrame& frame) {
@@ -117,10 +134,7 @@ public:
                 const auto& section = resident_[original];
                 instance.mesh = section.mesh;
                 if (instance.mesh == UINT32_MAX) {
-                    if (!requested_[original]) {
-                        requested_[original] = true;
-                        new_ids.push_back(original);
-                    }
+                    request(original, new_ids);
                     continue;
                 }
                 if (section.shadow_alias != UINT32_MAX &&
@@ -162,11 +176,7 @@ public:
                           << std::endl;
             }
         }
-        if (!new_ids.empty()) {
-            std::lock_guard lock(mutex_);
-            pending_.insert(pending_.end(), new_ids.begin(), new_ids.end());
-            changed_.notify_one();
-        }
+        enqueue(new_ids, false);
         if (loaded && !reported_) {
             reported_ = true;
             std::cout << "live " << label() << " placed frame=" << frame.id << " instances=" << loaded << std::endl;
@@ -178,6 +188,20 @@ public:
     }
 
 private:
+    void request(uint32_t id, std::vector<uint32_t>& new_ids) {
+        if (requested_[id]) return;
+        requested_[id] = true;
+        new_ids.push_back(id);
+    }
+
+    void enqueue(const std::vector<uint32_t>& ids, bool first_view) {
+        if (ids.empty()) return;
+        std::lock_guard lock(mutex_);
+        const auto position = first_view ? pending_.begin() : pending_.end();
+        pending_.insert(position, ids.begin(), ids.end());
+        changed_.notify_one();
+    }
+
     struct Batch {
         std::vector<uint32_t> ids;
         std::vector<Mesh> meshes;
@@ -203,7 +227,7 @@ private:
         uint32_t mesh{UINT32_MAX};
         uint32_t shadow_anchor{UINT32_MAX}, shadow_alias{UINT32_MAX};
         uint32_t shadow_first{}, shadow_count{};
-        bool shadow_fallback{};
+        bool shadow_fallback{}, finished{};
     };
 
     using ShadowPlacement = std::pair<uint32_t, std::array<uint32_t, 12>>;
@@ -401,13 +425,18 @@ private:
                 if (!changed_.wait(lock, stop, [&] { return !pending_.empty(); })) return;
                 pending_.swap(ids);
             }
+            std::vector<Decoded> ready;
             try {
-                auto ready = fetch(ids, stop);
-                std::lock_guard lock(mutex_);
-                ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
+                ready = fetch(ids, stop);
             } catch (const std::exception& error) {
                 std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
             }
+            std::set<uint32_t> decoded;
+            for (const auto& result : ready) decoded.insert(result.id);
+            std::lock_guard lock(mutex_);
+            for (const auto id : ids)
+                if (!decoded.contains(id)) failed_.push_back(id);
+            ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
         }
     }
 
@@ -419,7 +448,7 @@ private:
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::vector<uint32_t> pending_;
+    std::vector<uint32_t> pending_, failed_;
     std::deque<Decoded> ready_;
     std::jthread worker_;
 };

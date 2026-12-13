@@ -839,14 +839,13 @@ int wmain(int argc, wchar_t** argv) {
         TypedSceneFrame live_frame{};
         RenderFrameInput live_input{};
         bool live_frame_pending = false;
+        bool live_frame_held = false;
         bool live_title = false, title_over_scene = false;
         uint64_t title_source_frame = 0;
         uint64_t scene_received = 0;
         bool channel_closed = false;
         std::optional<scene_status::Phase> visible_status;
-        std::optional<bool> indoors;
-        bool preparing_view = true, held_first_view = false;
-        uint64_t last_loading{};
+        LiveFirstViewGate first_view;
         const auto show_status = [&](scene_status::Phase phase, uint64_t frame) {
             const auto card = std::ranges::find(status_cards, phase);
             if (card == status_cards.end() || visible_status == phase ||
@@ -884,7 +883,7 @@ int wmain(int argc, wchar_t** argv) {
                     visible_status.reset();
                 }
                 if (follow && !live_frame_pending) {
-                    if (channel_closed) break;
+                    if (channel_closed && !live_frame_held) break;
                     if (probe_terrain.valid() && probe_terrain.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
                         try {
                             renderer.register_park_probe_terrain(probe_terrain.get());
@@ -920,17 +919,16 @@ int wmain(int argc, wchar_t** argv) {
                     if (terrain) terrain->poll(renderer, live_meshes);
                     if (world_models) world_models->poll(renderer, live_meshes);
                     const auto progress = status->sample();
-                    if (progress.phase == scene_status::Phase::loading && progress.frame > last_loading) {
-                        last_loading = progress.frame;
-                        preparing_view = true;
-                    }
-                    const auto next = follow->next(live_frame);
+                    if (progress.phase == scene_status::Phase::loading)
+                        first_view.note_loading(progress.frame);
+                    const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
-                    if (!next.frame) {
+                    const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
+                    if (!next.frame && interactive && progress.frame > live_frame.id) live_frame_held = false;
+                    if (!next.frame && !live_frame_held) {
                         if (channel_closed) break;
                         const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
-                        const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
                         wait_for_channel(*follow);
                         continue;
@@ -963,25 +961,30 @@ int wmain(int argc, wchar_t** argv) {
                         home_probe_assets->poll(renderer);
                     }
                     if (furniture && !live_title) {
-                        const bool scene_indoors = furniture->indoors(live_frame);
-                        preparing_view |= indoors.has_value() && *indoors != scene_indoors;
+                        const auto scene_view = furniture->scene_view(live_frame);
                         const auto waiting = furniture->prioritize_view(live_frame);
-                        if (preparing_view) {
-                            if (waiting) {
-                                if (!held_first_view)
-                                    std::cout << "live first view waiting frame=" << live_frame.id
-                                              << " assets=" << waiting << " indoors=" << scene_indoors << std::endl;
-                                held_first_view = true;
-                                show_status(scene_status::Phase::loading, live_frame.id);
-                                continue;
-                            }
-                            if (held_first_view)
-                                std::cout << "live first view ready frame=" << live_frame.id
-                                          << " indoors=" << scene_indoors << std::endl;
-                            preparing_view = held_first_view = false;
+                        size_t manifest_waiting = 0;
+                        if (first_view.needs_readiness(scene_view)) {
+                            if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
+                            if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
                         }
-                        indoors = scene_indoors;
+                        const auto decision = first_view.evaluate(live_frame.id, scene_view, waiting + manifest_waiting);
+                        if (decision.started_wait)
+                            std::cout << "live first view waiting frame=" << live_frame.id
+                                      << " assets=" << waiting + manifest_waiting << " indoors=" << scene_view.indoors
+                                      << " manifest=" << manifest_waiting << std::endl;
+                        if (decision.hold) {
+                            if (channel_closed && decision.superseded) break;
+                            live_frame_held = true;
+                            show_status(scene_status::Phase::loading, live_frame.id);
+                            if (!next.frame) wait_for_channel(*follow);
+                            continue;
+                        }
+                        if (decision.finished_wait)
+                            std::cout << "live first view ready frame=" << live_frame.id
+                                      << " indoors=" << scene_view.indoors << std::endl;
                     }
+                    live_frame_held = false;
                     if (deadline_path) scene_received = performance_counter_ns();
                     if (terrain) terrain->resolve(live_frame);
                     if (world_models) world_models->resolve(live_frame);

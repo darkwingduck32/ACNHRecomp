@@ -166,6 +166,48 @@ void check_first_view_geometry() {
     require(near_view(frame, instance), "an indoor origin in front of the camera was skipped");
 }
 
+void check_first_view_room_transitions() {
+    const auto view = [](char model) {
+        LiveRoomIdentity room;
+        room.model.front() = model;
+        return LiveSceneView{true, room};
+    };
+    const auto lobby = view('L'), gallery = view('G');
+    const auto home = view('H'), different_floor_size = view('R');
+    const LiveSceneView outdoor{}, incomplete_room{.indoors = true};
+    LiveFirstViewGate gate;
+    require(gate.needs_readiness(lobby), "startup did not prepare the initial room");
+    const auto initial = gate.evaluate(100, lobby, 2);
+    require(initial.hold && initial.started_wait, "startup revealed the room before its first-view assets");
+    require(gate.evaluate(101, lobby, 0).finished_wait, "startup did not release the loaded room");
+    require(!gate.needs_readiness(incomplete_room) && !gate.evaluate(102, incomplete_room, 3).hold &&
+            !gate.needs_readiness(lobby), "an unchanged room lost its identity on a missing root frame");
+
+    // A short doorway can publish the next room before the viewer samples an intermediate loading status.
+    require(gate.needs_readiness(gallery), "an indoor-to-indoor doorway did not prepare the new shell");
+    const auto first = gate.evaluate(103, gallery, 2);
+    const auto still_pending = gate.evaluate(104, gallery, 1);
+    require(first.hold && first.started_wait && still_pending.hold && !still_pending.started_wait,
+            "a busy doorway did not hold continuously until both assets became ready");
+    const auto released = gate.evaluate(105, gallery, 0);
+    require(!released.hold && released.finished_wait && !gate.needs_readiness(gallery),
+            "the gallery did not reveal after its first-view assets loaded");
+    require(!gate.evaluate(106, gallery, 1).hold, "a background gallery asset prolonged the first view");
+
+    require(gate.needs_readiness(outdoor) && gate.evaluate(107, outdoor, 1).hold &&
+            !gate.evaluate(108, outdoor, 0).hold, "leaving the gallery did not gate the exterior first view");
+    require(!gate.evaluate(109, home, 0).hold && !gate.evaluate(110, home, 1).hold &&
+            gate.needs_readiness(different_floor_size),
+            "a floor model change must arm the gate while in-place asset changes stay live");
+    gate.note_loading(112);
+    const auto stale = gate.evaluate(111, home, 0);
+    require(gate.needs_readiness(home) && stale.hold && stale.superseded,
+            "an older room packet cleared a newer loading transition");
+    require(!gate.evaluate(113, home, 0).hold, "a repeated room key failed to reveal after loading");
+    gate.note_loading(112);
+    require(!gate.needs_readiness(home), "an already seen loading status re-armed the gate");
+}
+
 void check_actor_expression_demand() {
     struct Request { uint32_t index; };
     std::deque<Request> scene{{270}};
@@ -231,6 +273,7 @@ int main() {
         check_surface_emission_remapping();
         check_live_asset_view_demand();
         check_first_view_geometry();
+        check_first_view_room_transitions();
         check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {

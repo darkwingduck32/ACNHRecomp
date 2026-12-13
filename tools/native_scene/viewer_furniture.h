@@ -102,13 +102,20 @@ public:
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
 
-    bool indoors(const TypedSceneFrame& frame) {
+    LiveSceneView scene_view(const TypedSceneFrame& frame) {
         collect_requests();
-        return std::ranges::any_of(frame.instances, [&](const auto& instance) {
-            if (!(instance.mesh & asset_channel::dynamic_bit)) return false;
+        LiveSceneView result;
+        for (const auto& instance : frame.instances) {
+            if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
             const auto id = instance.mesh & ~asset_channel::dynamic_bit;
-            return id < entries_.size() && entries_[id].role == ViewRole::room_shell;
-        });
+            if (id >= entries_.size() || entries_[id].role != ViewRole::room_shell) continue;
+            result.indoors = true;
+            const auto& room = entries_[id].scene_room;
+            if (!room) continue;
+            if (result.room && result.room != room) return {.indoors = true};
+            result.room = room;
+        }
+        return result;
     }
 
     size_t prioritize_view(const TypedSceneFrame& frame) {
@@ -458,6 +465,14 @@ private:
         return ViewRole::background;
     }
 
+    static std::optional<LiveRoomIdentity> scene_room(const asset_channel::Asset& asset) {
+        const auto model = asset_channel::Asset::name(asset.model);
+        const bool facility_root = asset.kind == asset_channel::Kind::field && asset_channel::facility_shell(model) == model;
+        const bool floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
+        if (facility_root || floor) return LiveRoomIdentity{asset.model};
+        return {};
+    }
+
     using FaceKey = std::tuple<std::array<char, 64>, uint32_t, uint64_t, uint64_t, uint64_t>;
     using ActorSectionKey = std::tuple<std::array<char, 64>, std::array<char, 64>, uint32_t, uint32_t>;
     using ActorExpressionKey = std::tuple<ActorSectionKey, uint64_t, uint64_t>;
@@ -506,6 +521,7 @@ private:
             }
             entry.slot = resident_slot(asset);
             entry.role = view_role(asset, entry.slot);
+            if (entry.role == ViewRole::room_shell) entry.scene_room = scene_room(asset);
             if (asset.kind == asset_channel::Kind::animated_texture) {
                 const auto base = static_cast<uint32_t>(asset.fabric_digest - 1);
                 if (base >= index) continue;
@@ -600,6 +616,7 @@ private:
     struct Entry {
         Range range;
         ViewRole role{ViewRole::background};
+        std::optional<LiveRoomIdentity> scene_room;
         ResidentSlot slot{no_resident_slot};
         uint32_t villager_neutral{missing_asset}, television_neutral{missing_asset};
         uint64_t last_placement{};

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "park_probe_illuminance.h"
+
 #include <vulkan/vulkan.h>
 
 #include <array>
@@ -12,12 +14,6 @@ inline constexpr uint32_t park_probe_atlas_width = 512;
 inline constexpr uint32_t park_probe_atlas_height = 256;
 inline constexpr uint32_t park_probe_atlas_levels = 6;
 inline constexpr VkFormat park_probe_radiance_format = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-struct ParkProbeLobe {
-    std::array<float, 3> light_travel;
-    float roughness;
-    std::array<float, 3> color;
-};
 
 // Build the spherical reflection lookup from one complete cube. The cube view
 // and sampler outlive this object. Submit draws and dispatches in queue order,

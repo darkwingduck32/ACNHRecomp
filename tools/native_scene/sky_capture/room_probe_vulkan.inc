@@ -93,6 +93,7 @@ void OffscreenRenderer::Impl::record_room_probe(const std::optional<RoomProbeFra
     });
     const auto work = room_probe_cycle_.next(frame, available, source_frame);
     if (work) {
+        const auto& building = room_probe_cycle_.building();
         if (!room_probe_cube_) {
             auto cube = std::make_unique<ParkProbeCube>(physical_, device_);
             room_probe_atlas_ = std::make_unique<ParkProbeAtlas>(
@@ -101,18 +102,19 @@ void OffscreenRenderer::Impl::record_room_probe(const std::optional<RoomProbeFra
         }
         if (work->filtering()) {
             room_probe_atlas_->record(commands_, work->slot, room_probe_cycle_.initialized(work->slot),
-                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                      building.illuminance.base, building.illuminance.diffuse);
             report.room_probe_atlas_updated = true;
         } else {
             if (!room_probe_pipeline_.handle) create_room_probe_pipeline();
-            const auto camera = make_park_probe_projection(work->face, frame->eye, 1.f, 10000.f);
+            const auto camera = make_park_probe_projection(work->face, building.eye, 1.f, 10000.f);
             if (!camera) throw std::invalid_argument("invalid native room probe face projection");
             room_probe_cube_->record_face(commands_, work->face, [&](VkCommandBuffer command) {
                 constexpr VkDeviceSize start = 0;
                 vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, room_probe_pipeline_.handle);
-                for (size_t i = 0; i < frame->placements.size(); ++i) {
+                for (size_t i = 0; i < building.placements.size(); ++i) {
                     const auto& proxy = room_probe_proxies_[i];
-                    const RoomProbeDraw draw{*camera, frame->placements[i].transform, proxy.color};
+                    const RoomProbeDraw draw{*camera, building.placements[i].transform, proxy.color};
                     vkCmdBindVertexBuffers(command, 0, 1, &proxy.geometry.handle, &start);
                     vkCmdBindIndexBuffer(command, proxy.geometry.handle, proxy.index_offset, VK_INDEX_TYPE_UINT32);
                     vkCmdPushConstants(command, room_probe_pipeline_.layout, room_probe_stages, 0, sizeof(draw), &draw);

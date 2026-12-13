@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sky_capture/park_probe_illuminance.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -44,6 +46,7 @@ struct RoomProbeFrame {
     uint64_t room_identity{};
     std::array<float, 3> eye{};
     std::vector<RoomProbePlacement> placements;
+    ParkProbeIlluminance illuminance{};
 
     bool operator==(const RoomProbeFrame&) const = default;
 };
@@ -60,7 +63,7 @@ inline bool finite_room_probe_values(const auto& values) {
 
 inline bool valid_room_probe_frame(const RoomProbeFrame& frame) {
     if (!frame.room_identity || !finite_room_probe_values(frame.eye) ||
-        frame.placements.size() != max_room_probe_placements) return false;
+        frame.placements.size() != max_room_probe_placements || !valid_park_probe_illuminance(frame.illuminance)) return false;
     for (size_t index = 0; index < frame.placements.size(); ++index) {
         const auto& placement = frame.placements[index];
         if (placement.id != room_probe_proxies[index].id || !finite_room_probe_values(placement.transform)) return false;

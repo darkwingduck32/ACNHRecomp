@@ -15,20 +15,17 @@ constexpr VkDeviceSize scratch_size = VkDeviceSize(park_probe_atlas_width) * par
 
 struct AtlasDraw {
     std::array<uint32_t, 4> output_state;
-    std::array<std::array<float, 4>, 3> direction_roughness, light_color;
+    std::array<std::array<float, 4>, max_park_probe_lobes> direction_roughness, light_color;
 };
 static_assert(sizeof(AtlasDraw) == 112);
 
 AtlasDraw draw_parameters(uint32_t level, std::span<const ParkProbeLobe> lobes) {
     AtlasDraw result{};
-    if (lobes.size() > result.light_color.size()) throw std::invalid_argument("too many Park probe light lobes");
+    if (!valid_park_probe_lobes(lobes)) throw std::invalid_argument("invalid Park probe light lobes");
     result.output_state = {park_probe_atlas_width >> level, park_probe_atlas_height >> level,
                            static_cast<uint32_t>(lobes.size()), 0};
     for (size_t i = 0; i < lobes.size(); ++i) {
         const auto& [light_travel, roughness, color] = lobes[i];
-        const auto finite = [](float value) { return std::isfinite(value); };
-        if (!std::ranges::all_of(light_travel, finite) || !std::ranges::all_of(color, finite) ||
-            !(roughness > 0.f && roughness <= 1.f)) throw std::invalid_argument("invalid Park probe light lobe");
         const auto [x, y, z] = light_travel;
         std::copy(color.begin(), color.end(), result.light_color[i].begin());
         result.direction_roughness[i] = {x, y, z, roughness};

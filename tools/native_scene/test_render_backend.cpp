@@ -1301,13 +1301,25 @@ void test_indoor_surfaces() {
     renderer.register_room_probe_proxy(RoomProbeProxyId::fish2_env_only, proxy);
     renderer.register_room_probe_proxy(RoomProbeProxyId::fish2_wall, proxy);
     const auto world = place(0, white, 0.f, 0.f).model;
-    const RoomProbeFrame probe{1, {}, {{RoomProbeProxyId::fish2_env_only, world}, {RoomProbeProxyId::fish2_wall, world}}};
-    for (uint64_t frame = 1; frame <= 6; ++frame)
+    RoomProbeFrame probe{1, {}, {{RoomProbeProxyId::fish2_env_only, world}, {RoomProbeProxyId::fish2_wall, world}},
+        {.diffuse = {{{0.f, 0.f, -1.f}, 1.125f, {4.f, 0.f, 0.f}}}}};
+    require(shade(room, probe, 1).report.indoor_surface_draws == 1, "an incomplete room probe shaded a wall");
+    probe.illuminance.diffuse.front().color = {0.f, 4.f, 0.f};
+    for (uint64_t frame = 2; frame <= 6; ++frame)
         require(shade(room, probe, frame).report.indoor_surface_draws == 1, "an incomplete room probe shaded a wall");
     const auto indirect = shade(room, probe, 7);
+    const auto shaded_wall = pixel(indirect, 94, 48);
     require(indirect.report.room_probe_atlas_ready && indirect.report.indoor_surface_draws == 2 &&
-                pixel(indirect, 94, 48)[0] > pixel(baseline, 94, 48)[0] + 35,
-            "a complete native room probe did not light the wall");
+                shaded_wall[0] > pixel(baseline, 94, 48)[0] + 35 && shaded_wall[0] > shaded_wall[1] + 10,
+            "the completed room probe did not use the captured diffuse light bank");
+    shade(room, probe, 8);
+    auto previous_light = probe;
+    previous_light.illuminance.diffuse.front().color = {4.f, 0.f, 0.f};
+    shade(room, previous_light, 9);
+    RenderedFrame refreshed;
+    for (uint64_t frame = 10; frame <= 14; ++frame) refreshed = shade(room, probe, frame);
+    const auto refreshed_wall = pixel(refreshed, 94, 48);
+    require(refreshed_wall[1] > refreshed_wall[0] + 10, "a new room probe generation did not refresh its light bank");
     const auto reset = renderer.render(identity, instances);
     require(lit.report.indoor_surface_draws == 1 && lit.report.park_surface_draws == 0 &&
                 pixel(lit, 34, 48)[0] > pixel(ambient, 34, 48)[0] + 35 &&

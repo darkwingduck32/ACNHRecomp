@@ -93,11 +93,16 @@ void check_indoor_lighting_stream() {
                                            {262, 264, 150, 100}};
     const std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     const RoomProbeFrame probe{1, {140, 30, 140},
-        {{RoomProbeProxyId::fish2_env_only, identity}, {RoomProbeProxyId::fish2_wall, identity}}};
+        {{RoomProbeProxyId::fish2_env_only, identity}, {RoomProbeProxyId::fish2_wall, identity}},
+        {.base = {{{0.f, -1.f, 0.f}, .75f, {.1f, .2f, .3f}}},
+         .diffuse = {{{0.f, -1.f, 0.f}, 1.125f, {1.f, .5f, .25f}}}}};
     frame.room_probe = probe;
     require_rejection([&] { writer.append(frame); });
     frame.indoor_surface = surface;
     frame.room_probe->placements[0].id = RoomProbeProxyId::fish2_wall;
+    require_rejection([&] { writer.append(frame); });
+    frame.room_probe = probe;
+    frame.room_probe->illuminance.diffuse.front().roughness = std::numeric_limits<float>::infinity();
     require_rejection([&] { writer.append(frame); });
     frame.room_probe = probe;
     auto shade_rows = room_shade_identity;

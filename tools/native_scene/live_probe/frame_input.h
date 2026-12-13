@@ -7,6 +7,7 @@
 #include "../outdoor_lighting.h"
 #include "../room_probe.h"
 #include "../room_shade_projection.h"
+#include "../room_shadow_camera.h"
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
 #include "../sky_capture/park_clouds.h"
@@ -46,6 +47,7 @@ struct RenderFrameInput {
     std::optional<IndoorSurfaceEnvironment> indoor_surface{};
     std::optional<RoomProbeFrame> room_probe{};
     std::optional<RoomShadeProjection> room_shade{};
+    std::optional<RoomShadowCamera> room_shadow_camera{};
 };
 
 template<size_t N>

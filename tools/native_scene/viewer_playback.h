@@ -146,6 +146,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.indoor_surface = frame.indoor_surface;
     input.room_probe = frame.room_probe;
     input.room_shade = frame.room_shade;
+    input.room_shadow_camera = frame.room_shadow_camera;
     input.surface_emission_motion = frame.surface_emission_motion;
     input.particle_material_motion = frame.particle_material_motion;
     input.entrance = frame.entrance;

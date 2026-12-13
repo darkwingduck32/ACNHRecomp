@@ -107,12 +107,25 @@ void check_indoor_lighting_stream() {
     frame.room_shade->rows[0][3] = std::numeric_limits<float>::infinity();
     require_rejection([&] { writer.append(frame); });
     frame.room_shade = shade;
+    const RoomShadowCamera shadow{1,
+        {1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0},
+        {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0},
+        {0, -1, 0}, 0};
+    frame.room_shadow_camera = shadow;
+    frame.room_shadow_camera->source_frame = 2;
+    require_rejection([&] { writer.append(frame); });
+    frame.room_shadow_camera = shadow;
+    frame.indoor_lighting->lights.direction = {0, 0, -1};
+    require_rejection([&] { writer.append(frame); });
+    frame.indoor_lighting = indoor;
     writer.append(frame);
     ++frame.id;
     frame.indoor_lighting.reset();
     frame.indoor_surface.reset();
     frame.room_probe.reset();
     frame.room_shade.reset();
+    require_rejection([&] { writer.append(frame); });
+    frame.room_shadow_camera.reset();
     frame.lighting = outdoor;
     writer.append(frame);
     writer.finish();
@@ -123,8 +136,10 @@ void check_indoor_lighting_stream() {
         std::memcmp(&*decoded.indoor_lighting, &indoor, sizeof(indoor)) != 0 ||
         !decoded.indoor_surface || std::memcmp(&*decoded.indoor_surface, &surface, sizeof(surface)) != 0 ||
         decoded.room_probe != probe || !decoded.room_shade || decoded.room_shade->rows != shade.rows ||
-        decoded.room_shade->strength != shade.strength || !reader.next(decoded) || decoded.indoor_lighting ||
-        decoded.indoor_surface || decoded.room_probe || decoded.room_shade || !decoded.lighting || reader.next(decoded))
+        decoded.room_shade->strength != shade.strength || !decoded.room_shadow_camera ||
+        std::memcmp(&*decoded.room_shadow_camera, &shadow, sizeof(shadow)) != 0 ||
+        !reader.next(decoded) || decoded.indoor_lighting || decoded.indoor_surface || decoded.room_probe ||
+        decoded.room_shade || decoded.room_shadow_camera || !decoded.lighting || reader.next(decoded))
         throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
 }
 

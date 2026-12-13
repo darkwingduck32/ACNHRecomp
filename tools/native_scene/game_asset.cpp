@@ -7543,6 +7543,8 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
 
     DecodedActorSection result{{}, std::string(part->material), std::string(albedo), source.archive_->name};
     auto mesh = file.geometry(model, part->shape, true);
+    if (request.kind == ActorAssetKind::body && !special)
+        mesh.rigid_wave = file.drum_without_wave(model, part->shape);
     if (const auto rigid = file.rigid_attachment(part->shape)) {
         result.model.attachment = *rigid;
     } else {

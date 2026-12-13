@@ -195,8 +195,14 @@ compile_native_scene_shader(room_environment.frag room_environment_frag INCLUDES
 compile_native_scene_shader(sky_scatter.comp sky_display_atlas
     DEFINES NATIVE_SCENE_SKY_DISPLAY_ATLAS=1 INCLUDES sky_scatter.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
+compile_native_scene_shader(sky_capture/sky_tone.vert sky_tone_vert)
+compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.frag sky_atmosphere_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl)
+compile_native_scene_shader(sky_capture/park_cloud.vert park_cloud_vert
+    INCLUDES sky_capture/park_cloud_uniform.glsl)
+compile_native_scene_shader(sky_capture/park_cloud.frag park_cloud_frag
+    INCLUDES display_color.glsl sky_capture/park_sky.glsl sky_capture/park_cloud.glsl sky_capture/park_cloud_uniform.glsl)
 
 
 set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")

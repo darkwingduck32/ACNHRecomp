@@ -167,6 +167,8 @@ def generate(exefs, analysis, generated, output, *, worker_timeline=False, live_
         shutil.copyfile(HERE.parent / 'live_probe/live_render.h', output / 'live_render.h')
         shutil.copyfile(HERE.parent / 'outdoor_lighting.h', output / 'outdoor_lighting.h')
         for name, target in (('sky_parameters.h', 'sky_parameters.h'),
+                             ('park_clouds.h', 'sky_capture/park_clouds.h'),
+                             ('native_scene_tone_source.h', 'sky_capture/native_scene_tone_source.h'),
                              ('surface_emission_motion.h', 'surface_emission_motion.h'),
                              ('native_house_entrance.h', 'house_capture/native_house_entrance.h'),
                              ('native_sky_source.h', 'sky_capture/native_sky_source.h')):

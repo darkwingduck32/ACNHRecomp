@@ -75,6 +75,12 @@ void check_stream() {
     park_sky.light_direction = {0, -1, 0, 0};
     park_sky.exposure = {0, 1, .5f, 0};
     frame.park_sky = park_sky;
+    ParkCloudState park_clouds{.model = ParkCloudModel::summer, .fingerprints = {11, 22, 33, 44}};
+    park_clouds.uv[3][0] = -3.1419f;
+    park_clouds.edge_controls = {.75f, .3f, 240.f, .15f};
+    frame.park_clouds = park_clouds;
+    const SceneTone tone{.75f, .625f};
+    frame.scene_tone = tone;
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);
@@ -108,6 +114,12 @@ void check_stream() {
     frame.park_sky->exposure[2] = 0;
     require_rejection([&] { writer.append(frame); });
     frame.park_sky.reset();
+    require_rejection([&] { writer.append(frame); });
+    frame.park_clouds.reset();
+    frame.scene_tone.reset();
+    frame.scene_tone = tone;
+    require_rejection([&] { writer.append(frame); });
+    frame.scene_tone.reset();
     writer.append(frame);
     writer.finish();
 
@@ -127,11 +139,12 @@ void check_stream() {
         decoded.entrance->fog_controls != std::array{.04f, .5f} ||
         decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
+        decoded.park_clouds != park_clouds || decoded.scene_tone != tone ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
-        decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky ||
-        !decoded.surface_emission_motion.empty() ||
+        decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds ||
+        decoded.scene_tone || !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))

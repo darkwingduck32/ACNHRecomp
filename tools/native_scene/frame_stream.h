@@ -3,6 +3,8 @@
 #include "house_capture/entrance_environment.h"
 #include "live_render.h"
 #include "outdoor_lighting.h"
+#include "scene_tone.h"
+#include "sky_capture/park_clouds.h"
 #include "sky_capture/park_sky_atmosphere.h"
 #include "sky_parameters.h"
 #include "surface_emission_motion.h"
@@ -40,6 +42,8 @@ struct TypedSceneFrame {
     std::vector<SurfaceEmissionMotion> surface_emission_motion;
     std::optional<HouseEntranceEnvironment> entrance;
     std::optional<ParkSkyAtmosphere> park_sky;
+    std::optional<ParkCloudState> park_clouds;
+    std::optional<SceneTone> scene_tone{};
 };
 
 struct FrameStreamInfo {
@@ -55,12 +59,13 @@ static_assert(sizeof(NativeSceneLiveInstance) == 68 && sizeof(NativeSceneLiveDru
               sizeof(NativeSceneLiveBone) == 48 && sizeof(NativeSceneLiveGrass) == 68 &&
               sizeof(NativeSceneLiveSprite) == 52 && sizeof(NativeSceneLiveGrassEdge) == 20 &&
               sizeof(OutdoorLighting) == 68 && sizeof(SkyScatterParameters) == 32 && sizeof(SurfaceEmissionMotion) == 28);
-static_assert(sizeof(HouseEntranceEnvironment) == 128 && sizeof(ParkSkyAtmosphere) == 144);
+static_assert(sizeof(HouseEntranceEnvironment) == 128 && sizeof(ParkSkyAtmosphere) == 144 && sizeof(SceneTone) == 8);
 
 inline constexpr std::array<char, 4> magic{'N', 'X', 'F', '1'};
 inline constexpr uint32_t has_drum = 1, has_grass = 2, has_palette_offsets = 4, has_foliage = 8, has_grass_edge = 16;
 inline constexpr uint32_t has_lighting = 32, has_sky = 64, has_surface_emission_motion = 128;
-inline constexpr uint32_t has_house_entrance = 256, has_park_sky = 512;
+inline constexpr uint32_t has_house_entrance = 256, has_park_sky = 512, has_park_clouds = 1024;
+inline constexpr uint32_t has_scene_tone = 2048;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -147,7 +152,9 @@ public:
             (frame.lighting && !valid_outdoor_lighting(*frame.lighting)) ||
             (frame.sky && !valid_sky_scatter(*frame.sky)) ||
             (frame.entrance && !valid_house_entrance_environment(*frame.entrance)) ||
-            (frame.park_sky && !valid_park_sky_atmosphere(*frame.park_sky)))
+            (frame.park_sky && !valid_park_sky_atmosphere(*frame.park_sky)) ||
+            (frame.park_clouds && (!frame.park_sky || !valid_park_clouds(*frame.park_clouds))) ||
+            (frame.scene_tone && (!frame.park_sky || !valid_scene_tone(*frame.scene_tone))))
             throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
         const uint32_t flags = (frame.deformation ? has_drum : 0) | (frame.grass ? has_grass : 0) |
                                (frame.palette_offsets.empty() ? 0 : has_palette_offsets) |
@@ -155,7 +162,9 @@ public:
                                (frame.lighting ? has_lighting : 0) | (frame.sky ? has_sky : 0) |
                                (frame.surface_emission_motion.empty() ? 0 : has_surface_emission_motion) |
                                (frame.entrance ? has_house_entrance : 0) |
-                               (frame.park_sky ? has_park_sky : 0);
+                               (frame.park_sky ? has_park_sky : 0) |
+                               (frame.park_clouds ? has_park_clouds : 0) |
+                               (frame.scene_tone ? has_scene_tone : 0);
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
@@ -169,6 +178,8 @@ public:
         if (frame.sky) put(sink_, *frame.sky);
         if (frame.entrance) put(sink_, *frame.entrance);
         if (frame.park_sky) put(sink_, *frame.park_sky);
+        if (frame.park_clouds) put(sink_, *frame.park_clouds);
+        if (frame.scene_tone) put(sink_, *frame.scene_tone);
         if (!frame.surface_emission_motion.empty()) {
             put(sink_, static_cast<uint32_t>(frame.surface_emission_motion.size()));
             put_many(sink_, std::span(frame.surface_emission_motion));
@@ -222,7 +233,8 @@ public:
         const auto overlays = take<uint32_t>(source_);
         if (frame.id != info_.first + position_ ||
             (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky |
-                       has_surface_emission_motion | has_house_entrance | has_park_sky)) ||
+                       has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
+                       has_scene_tone)) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -244,6 +256,12 @@ public:
         frame.park_sky = flags & has_park_sky ? std::optional{take<ParkSkyAtmosphere>(source_)} : std::nullopt;
         if (frame.park_sky && !valid_park_sky_atmosphere(*frame.park_sky))
             throw std::invalid_argument("invalid ParkVR atmosphere in typed frame");
+        frame.park_clouds = flags & has_park_clouds ? std::optional{take<ParkCloudState>(source_)} : std::nullopt;
+        if (frame.park_clouds && (!frame.park_sky || !valid_park_clouds(*frame.park_clouds)))
+            throw std::invalid_argument("invalid outdoor clouds in typed frame");
+        frame.scene_tone = flags & has_scene_tone ? std::optional{take<SceneTone>(source_)} : std::nullopt;
+        if (frame.scene_tone && (!frame.park_sky || !valid_scene_tone(*frame.scene_tone)))
+            throw std::invalid_argument("invalid outdoor tone controls in typed frame");
         frame.surface_emission_motion.clear();
         if (flags & has_surface_emission_motion) {
             const auto count = take<uint32_t>(source_);

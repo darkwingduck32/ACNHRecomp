@@ -44,6 +44,8 @@ def generate_live(exefs, analysis, overlay, catalog):
     shutil.copyfile(Path(__file__).parents[1] / 'texture_srt.h', overlay / 'texture_srt.h')
     motion = Path(__file__).parents[1] / 'surface_emission_motion.h'
     (overlay / motion.name).write_text(f'#include "{motion.as_posix()}"\n', encoding='ascii')
+    clouds = Path(__file__).parents[1] / 'sky_capture/park_clouds.h'
+    (overlay / clouds.name).write_text(f'#include "{clouds.as_posix()}"\n', encoding='ascii')
     shutil.copyfile(catalog, overlay / 'live_room_catalog.h')
 
 

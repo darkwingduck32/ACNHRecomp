@@ -4,7 +4,9 @@
 
 #include "snapshot.h"
 #include "outdoor_lighting.h"
+#include "scene_tone.h"
 #include "sky_capture/park_sky_atmosphere.h"
+#include "sky_capture/park_cloud_asset.h"
 #include "surface_emission_motion.h"
 
 #include <array>
@@ -26,6 +28,7 @@ struct RenderOptions {
     bool queue_ordered{};  // Borrowed device only. Return after enqueueing the image on the caller's queue.
     bool shadows{};
     bool soft_depth{};     // Read the opaque depth attachment while drawing blended materials.
+    bool sky_tone{true};   // Resolve sky radiance when the frame supplies a supported tone.
 };
 
 struct RenderReport {
@@ -47,6 +50,8 @@ struct RenderReport {
     bool shadow_projection_refitted{};
     double shadow_prepare_ms{};
     bool sky_drawn{};
+    bool clouds_drawn{};
+    bool sky_tone_applied{};
 };
 
 struct RenderedFrame {
@@ -92,6 +97,7 @@ public:
     std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
+    void register_park_clouds(const ParkCloudAsset& asset);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
@@ -105,7 +111,9 @@ public:
                          const std::optional<OutdoorLighting>& lighting = std::nullopt, uint64_t source_frame = 0,
                          std::span<const SurfaceEmissionMotion> surface_emission_motion = {},
                          std::optional<HouseEntranceEnvironment> entrance = std::nullopt,
-                         std::optional<ParkSkyAtmosphere> park_sky = std::nullopt);
+                         std::optional<ParkSkyAtmosphere> park_sky = std::nullopt,
+                         const std::optional<ParkCloudState>& park_clouds = std::nullopt,
+                         std::optional<SceneTone> scene_tone = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

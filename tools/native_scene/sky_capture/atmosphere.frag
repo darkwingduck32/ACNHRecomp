@@ -18,6 +18,7 @@ layout(set = 0, binding = 2, std140) uniform AtmosphereDraw {
 } sky;
 layout(location = 0) in vec2 clip_xy;
 layout(location = 0) out vec4 color;
+layout(constant_id = 0) const bool linear_sky = false;
 
 void main() {
     vec4 clip_near = vec4(clip_xy, 0.0, 1.0);
@@ -41,5 +42,6 @@ void main() {
     vec3 scatter = park_sky_scattered(texture(atmosphere_atlas, uv).rgb, view_ray, sky.sun.xyz,
                                       sky.tint.rgb, sky.atmosphere.yz);
     vec3 direct = park_sky_direct(view_ray, sky.light_direction.xyz, sky.light.rgb, sky.lobes, sky.exposure.xyz);
-    color = vec4(linear_to_display(scatter * (1.0 - sky.transition.x) + direct), 1.0);
+    vec3 radiance = scatter * (1.0 - sky.transition.x) + direct;
+    color = vec4(linear_sky ? radiance : linear_to_display(radiance), 1.0);
 }

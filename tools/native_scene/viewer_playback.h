@@ -81,6 +81,8 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.surface_emission_motion = frame.surface_emission_motion;
     input.entrance = frame.entrance;
     input.park_sky = frame.park_sky;
+    input.park_clouds = frame.park_clouds;
+    input.scene_tone = frame.scene_tone;
     input.id = frame.id;
 }
 

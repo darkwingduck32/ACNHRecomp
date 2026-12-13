@@ -68,6 +68,10 @@
 #include "sky_display_atlas_spv.h"
 #include "sky_atmosphere_vert_spv.h"
 #include "sky_atmosphere_frag_spv.h"
+#include "park_cloud_vert_spv.h"
+#include "park_cloud_frag_spv.h"
+#include "sky_tone_frag_spv.h"
+#include "sky_tone_vert_spv.h"
 
 namespace native_scene {
 namespace {
@@ -124,6 +128,17 @@ struct SkyAtmosphereDraw {
     ParkSkyAtmosphere parameters;
 };
 static_assert(sizeof(SkyAtmosphereDraw) == 208);
+
+struct ParkCloudDraw {
+    std::array<float, 16> camera;
+    std::array<ParkCloudState::Row, 3> model;
+    ParkCloudState::Row eye;
+    std::array<ParkCloudState::Row, 6> uv;
+    std::array<ParkCloudState::Row, 7> material;
+    ParkCloudState::Row sun_shift, edge_tint, edge_direction, edge_controls;
+    ParkCloudState::Row light, light_direction, scatter_color, scatter_exposure;
+};
+static_assert(sizeof(ParkCloudDraw) == 29 * 16);
 
 struct Bounds {
     std::array<float, 3> lo, hi;
@@ -782,7 +797,9 @@ public:
                          const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
                          std::span<const SurfaceEmissionMotion> surface_emission_motion,
                          std::optional<HouseEntranceEnvironment> entrance,
-                         std::optional<ParkSkyAtmosphere> park_sky);
+                         std::optional<ParkSkyAtmosphere> park_sky,
+                         const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone);
+    void register_park_clouds(const ParkCloudAsset& asset);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -807,6 +824,8 @@ private:
     void upload_house_windows(std::span<const HouseWindowMaterial> materials);
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes,
                          std::span<const uint32_t> image_sources = {});
+    void upload_texture_images(std::span<const Texture> textures, std::span<Image> images, VkDeviceSize bytes,
+                               std::span<const uint32_t> image_sources = {});
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
     void append_texture_descriptors(std::span<const Texture> textures);
@@ -828,8 +847,14 @@ private:
     void create_sky_resources();
     void create_sky_display_pipeline();
     void record_sky_atlas(const SkyScatterParameters& parameters);
-    void draw_sky();
+    void draw_sky(bool linear);
+    void create_sky_tone();
+    void resolve_sky(SceneTone tone);
+    void destroy_sky_tone();
     void destroy_sky_resources();
+    void create_park_cloud_pipeline();
+    void draw_park_clouds(ParkCloudModel model, bool linear);
+    void destroy_park_clouds();
     bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
@@ -842,7 +867,8 @@ private:
                   const LightConstants& lighting, float water_phase, uint32_t opaque_count, uint32_t ring_count,
                   uint32_t refraction_count,
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
-                  const std::optional<SkyAtmosphereDraw>& sky,
+                  const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
+                  const std::optional<SceneTone>& scene_tone,
                   RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -943,7 +969,35 @@ private:
     VkDescriptorSet sky_descriptor_{};
     VkPipeline sky_compute_{};
     Pipeline sky_graphics_;
+    VkPipeline sky_linear_{};
+    struct SkyToneGpu {
+        Image color;
+        VkRenderPass pass{};
+        VkFramebuffer framebuffer{};
+        VkSampler sampler{};
+        VkDescriptorSetLayout descriptors{};
+        VkDescriptorPool pool{};
+        VkDescriptorSet set{};
+        Pipeline resolve;
+    } sky_tone_;
     std::optional<SkyScatterParameters> sky_atlas_parameters_;
+    struct ParkCloudResources {
+        struct Geometry {
+            Buffer vertices, indices;
+            uint32_t index_count{};
+        };
+        std::array<Geometry, park_cloud_names.size()> geometry;
+        std::array<Image, park_cloud_texture_names.size()> textures;
+        std::array<uint64_t, park_cloud_texture_names.size()> fingerprints{};
+        std::array<VkSampler, 2> samplers{};
+        Buffer uniform;
+        void* mapping{};
+        VkDescriptorSetLayout descriptor_layout{};
+        VkDescriptorPool descriptor_pool{};
+        VkDescriptorSet descriptor{};
+        Pipeline pipeline;
+        VkPipeline linear{};
+    } park_cloud_;
     Pipeline shadow_flat_;
     Pipeline shadow_masked_;
     Pipeline shadow_skinned_;
@@ -1061,7 +1115,15 @@ private:
     bool timed_shadows_{};
 };
 
+namespace {
+constexpr VkSpecializationMapEntry linear_sky_entry{0, 0, sizeof(VkBool32)};
+constexpr VkBool32 linear_sky_enabled = VK_TRUE;
+constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(linear_sky_enabled), &linear_sky_enabled};
+}
+
 #include "sky_capture/atmosphere_vulkan.inc"
+#include "sky_capture/park_cloud_vulkan.inc"
+#include "sky_capture/sky_tone_vulkan.inc"
 
 OffscreenRenderer::Impl::~Impl() {
     if (device_) {
@@ -1072,6 +1134,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyCommandPool(device_, command_pool_, nullptr);
         vkDestroyFence(device_, finished_, nullptr);
         vkDestroyQueryPool(device_, timestamps_, nullptr);
+        destroy_park_clouds();
+        destroy_sky_tone();
         destroy_sky_resources();
         destroy_pipeline(grass_);
         destroy_pipeline(grass_detail_);
@@ -1652,15 +1716,20 @@ void OffscreenRenderer::Impl::upload_house_windows(std::span<const HouseWindowMa
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total,
                                               std::span<const uint32_t> image_sources) {
-    size_t copy_count = 0;
     const auto first_texture = texture_images_.size();
     texture_images_.resize(first_texture + textures.size());
+    upload_texture_images(textures, std::span(texture_images_).subspan(first_texture), total, image_sources);
+}
+
+void OffscreenRenderer::Impl::upload_texture_images(std::span<const Texture> textures, std::span<Image> images,
+                                                    VkDeviceSize total, std::span<const uint32_t> image_sources) {
+    size_t copy_count = 0;
     std::vector<VkImageMemoryBarrier> barriers;
     barriers.reserve(textures.size());
     for (std::size_t i = 0; i < textures.size(); ++i) {
         const auto& texture = textures[i];
-        auto& image = texture_images_[first_texture + i];
-        if (!image_sources.empty() && image_sources[i] != first_texture + i) {
+        auto& image = images[i];
+        if (!image_sources.empty() && &texture_images_[image_sources[i]] != &image) {
             // Each slot still gets its own sampler and descriptor. Only the image is shared.
             image.view = texture_images_[image_sources[i]].view;
             continue;
@@ -1689,7 +1758,7 @@ void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures,
     auto* bytes = static_cast<std::byte*>(mapped);
     VkDeviceSize offset = 0;
     for (size_t i = 0; i < textures.size(); ++i) {
-        if (!texture_images_[first_texture + i].handle) continue;
+        if (!images[i].handle) continue;
         const auto& texture = textures[i];
         offset = texture_offset(offset, texture);
         uint32_t level = 0;
@@ -3074,7 +3143,9 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        float water_phase, uint32_t opaque_count, uint32_t ring_count, uint32_t refraction_count,
                                        const std::optional<VertexConstants>& shadow,
                                        std::span<const SurfaceEmissionDraw> surface_emission,
-                                       const std::optional<SkyAtmosphereDraw>& sky, RenderReport& report) {
+                                       const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
+                                       const std::optional<SceneTone>& scene_tone,
+                                       RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo recording{};
@@ -3101,11 +3172,30 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     pass.renderArea = {{0, 0}, extent_};
     pass.clearValueCount = static_cast<std::uint32_t>(clear.size());
     pass.pClearValues = clear.data();
-    vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    if (sky) {
-        draw_sky();
-        report.sky_drawn = true;
+    const bool linear_sky = sky && scene_tone && sky_tone_.pass;
+    const auto draw_background = [&] {
+        if (sky) {
+            draw_sky(linear_sky);
+            report.sky_drawn = true;
+        }
+        if (clouds) {
+            draw_park_clouds(*clouds, linear_sky);
+            report.clouds_drawn = true;
+        }
+    };
+    if (linear_sky) {
+        const VkRenderPassBeginInfo background{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = sky_tone_.pass, .framebuffer = sky_tone_.framebuffer, .renderArea = {{0, 0}, extent_},
+            .clearValueCount = 1, .pClearValues = clear.data()};
+        vkCmdBeginRenderPass(commands_, &background, VK_SUBPASS_CONTENTS_INLINE);
+        draw_background();
+        vkCmdEndRenderPass(commands_);
     }
+    vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (linear_sky) {
+        resolve_sky(*scene_tone);
+        report.sky_tone_applied = true;
+    } else draw_background();
     if (!instances.empty()) {
         // World pipelines share the fragment push-constant range.
         vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting),
@@ -3241,6 +3331,7 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
     create_device(textures);
     upload_geometry(meshes, geometry_bytes);
     create_targets();
+    if (options_.sky_tone) create_sky_tone();
     if (options_.shadows) create_shadow_targets();
     create_commands();
     create_pipeline(flat_, MaterialPass::flat);
@@ -3919,7 +4010,11 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
                                               std::span<const SurfaceEmissionMotion> surface_emission_motion,
                                               std::optional<HouseEntranceEnvironment> entrance,
-                                              std::optional<ParkSkyAtmosphere> park_sky) {
+                                              std::optional<ParkSkyAtmosphere> park_sky,
+                                              const std::optional<ParkCloudState>& park_clouds,
+                                              std::optional<SceneTone> scene_tone) {
+    if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
+        throw std::invalid_argument("invalid native outdoor scene tone");
     const auto light = light_constants(lighting);
     if (submission_unfinished_) {
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
@@ -4242,6 +4337,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const float water_phase = float(source_frame % 3600) * (2.0f * std::numbers::pi_v<float> / 3600.0f);
     timed_shadows_ = shadow.has_value();
     std::optional<SkyAtmosphereDraw> sky;
+    std::optional<ParkCloudModel> clouds;
+    if (park_clouds && (!park_sky || !valid_park_clouds(*park_clouds)))
+        throw std::invalid_argument("invalid native ParkVR clouds");
     if (park_sky) {
         if (!valid_park_sky_atmosphere(*park_sky))
             throw std::invalid_argument("invalid native ParkVR atmosphere");
@@ -4249,10 +4347,23 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (!sky_graphics_.handle) create_sky_resources();
             sky = SkyAtmosphereDraw{*clip_to_world, *park_sky};
             std::memcpy(sky_mapping_, &*sky, sizeof(*sky));
+            if (park_clouds && park_cloud_.pipeline.handle && park_cloud_.fingerprints == park_clouds->fingerprints) {
+                const auto& view = *clip_to_world;
+                const ParkCloudState::Row eye{view[2] / view[14], view[6] / view[14], view[10] / view[14], 1.f};
+                if (finite(eye)) {
+                    const auto& state = *park_clouds;
+                    const ParkCloudDraw draw{camera, park_cloud_camera_model(state.transform, eye), eye, state.uv, state.material,
+                        park_sky->scatter.sun_direction, state.edge_tint, state.edge_direction, state.edge_controls,
+                        park_sky->light, park_sky->light_direction, park_sky->lobes, park_sky->exposure};
+                    std::memcpy(park_cloud_.mapping, &draw, sizeof draw);
+                    clouds = state.model;
+                }
+            }
         }
     }
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
-                                            opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, frame.report);
+                                            opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
+                                            scene_tone, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -4312,6 +4423,10 @@ std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
     return impl_->register_texture(texture);
 }
 
+void OffscreenRenderer::register_park_clouds(const ParkCloudAsset& asset) {
+    impl_->register_park_clouds(asset);
+}
+
 std::string_view OffscreenRenderer::device_name() const noexcept {
     return impl_->device_name();
 }
@@ -4335,9 +4450,11 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<OutdoorLighting>& lighting, uint64_t source_frame,
                                         std::span<const SurfaceEmissionMotion> surface_emission_motion,
                                         std::optional<HouseEntranceEnvironment> entrance,
-                                        std::optional<ParkSkyAtmosphere> park_sky) {
+                                        std::optional<ParkSkyAtmosphere> park_sky,
+                                        const std::optional<ParkCloudState>& park_clouds,
+                                        std::optional<SceneTone> scene_tone) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion, entrance, park_sky);
+                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone);
 }
 
 }  // namespace native_scene

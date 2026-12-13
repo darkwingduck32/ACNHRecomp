@@ -1170,6 +1170,23 @@ void check_fence_snow(const std::filesystem::path& romfs) {
     }
 }
 
+void check_park_clouds(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const auto asset = GameAssetArchive(romfs, "CloudVR").park_clouds();
+    constexpr std::array<uint64_t, 4> fingerprints{
+        0xeee18969e178d663ull, 0x8430c01b34dc7325ull, 0xcbadbb382cc8ac72ull, 0x72ebcf2f7d3873efull};
+    if (asset.fingerprints != fingerprints || asset.textures[0].lower_mips.size() != 8 ||
+        !std::ranges::all_of(asset.textures, [](const auto& t) { return !t.srgb && valid_texture_mips(t); }))
+        throw std::runtime_error("CloudVR lost its authored texture sources or mip levels");
+    for (const auto& geometry : asset.geometry)
+        if (geometry.indices.size() != 2088 || geometry.vertices.size() != 410)
+            throw std::runtime_error("CloudVR lost its authored meshes");
+    const auto& winter = asset.geometry[0].vertices[0];
+    const auto& summer = asset.geometry[1].vertices[0];
+    if (winter.position != summer.position || winter.uv0 != summer.uv0 || winter.uv1 == summer.uv1)
+        throw std::runtime_error("CloudVR lost its seasonal second UV stream");
+}
+
 void check_door_ornaments(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
     constexpr std::string_view festive = "FtrDoorOrnamentXmasWreath";
@@ -1816,6 +1833,7 @@ int main(int argc, char** argv) {
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
+            check_park_clouds(argv[1]);
             check_door_ornaments(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

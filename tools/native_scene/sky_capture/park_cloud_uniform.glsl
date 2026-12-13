@@ -1,0 +1,21 @@
+layout(set = 0, binding = 0, std140) uniform ParkCloudDraw {
+    vec4 camera[4];
+    vec4 model[3];
+    vec4 eye;
+    vec4 uv[6];
+    vec4 indirect_alpha;
+    vec4 common_tint;
+    vec4 cumulus_mix;
+    vec4 cloud_dark;
+    vec4 cloud_light;
+    vec4 coverage_thresholds;
+    vec4 common_coverage;
+    vec4 sun_shift;
+    vec4 edge_tint;
+    vec4 edge_direction;
+    vec4 edge_controls;
+    vec4 light;
+    vec4 light_direction;
+    vec4 scatter_color;
+    vec4 scatter_exposure;
+} cloud;

@@ -1647,6 +1647,25 @@ public:
         return mesh;
     }
 
+    ParkCloudGeometry park_cloud_geometry(std::string_view model_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, "cloud_vr__ParkVR_m");
+        auto base = geometry(shape, true);
+        const auto vertex = file_.u64(shape + 16);
+        const auto uv1 = attributes<2>(vertex, "_u1");
+        const auto color = vertex_stream(vertex, "_c0");
+        if (color.format != VertexFormat::unorm8x4 || base.positions.size() != color.count ||
+            base.positions.size() != uv1.size())
+            throw std::invalid_argument("unsupported CloudVR vertex streams");
+        const auto coverage = attributes<1>(color);
+        ParkCloudGeometry result;
+        result.vertices.reserve(base.positions.size());
+        for (size_t i = 0; i < base.positions.size(); ++i)
+            result.vertices.push_back({base.positions[i], base.texcoords[i], uv1[i], coverage[i][0]});
+        result.indices = std::move(base.indices);
+        return result;
+    }
+
     Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices) const {
         const auto model = file_.u64(0x28) + 120ull * ordinal;
         if (model != model_record(name) || file_.u16(model + 106) != 1)
@@ -4310,6 +4329,42 @@ size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); 
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
+}
+
+ParkCloudAsset GameAssetArchive::park_clouds() const {
+    if (archive_->name != "CloudVR")
+        throw std::invalid_argument("CloudVR requires its authored archive");
+    const ModelFile file(model_member(archive_->members));
+    ParkCloudAsset cloud{};
+    for (size_t i = 0; i < cloud.geometry.size(); ++i)
+        cloud.geometry[i] = file.park_cloud_geometry(park_cloud_names[i]);
+    constexpr std::array formats{0x1d01u, 0x1e01u, 0x1e01u, 0x2001u};
+    constexpr std::array swizzles{0x02020202u, 0x03020202u, 0x03020202u, 0x05040302u};
+    for (size_t slot = 0; slot < cloud.textures.size(); ++slot) {
+        const auto* source = archive_->texture(park_cloud_texture_names[slot]);
+        if (!source || source->file.u32(source->info + 0x1c) != formats[slot] ||
+            source->file.u32(source->info + 0x58) != swizzles[slot])
+            throw std::invalid_argument("missing authored CloudVR texture format");
+        cloud.fingerprints[slot] = texture_fingerprint(texture_payload(*source));
+        const auto decode = [&](uint32_t mip) {
+            auto image = decode_color(*source, false, mip);
+            if (slot < 3) {
+                for (size_t pixel = 0; pixel < image.rgba.size(); pixel += 4) {
+                    auto* rgba = image.rgba.data() + pixel;
+                    const auto alpha = slot == 0 ? rgba[0] : rgba[1];
+                    rgba[1] = rgba[2] = rgba[0];
+                    rgba[3] = alpha;
+                }
+            }
+            return image;
+        };
+        auto& texture = cloud.textures[slot];
+        texture = decode(0);
+        const auto levels = source->file.u16(source->info + 0x16);
+        for (uint32_t level = 1; level < levels; ++level)
+            texture.lower_mips.push_back(decode(level).rgba);
+    }
+    return cloud;
 }
 
 Scene GameAssetArchive::fence_snow(std::string_view model) const {

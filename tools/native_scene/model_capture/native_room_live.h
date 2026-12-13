@@ -6,6 +6,11 @@
 #include "live_window.h"
 #include "surface_emission_motion.h"
 #include "texture_srt.h"
+#if __has_include("park_clouds.h")
+#include "park_clouds.h"
+#else
+#include "../sky_capture/park_clouds.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -265,6 +270,105 @@ inline std::optional<MaterialParameters> material_parameters(U material) {
         !read(parameters.count, parameters.resource + 158) || parameters.count > 256 ||
         !read(parameters.values, material + 0x48) || !parameters.values) return {};
     return parameters;
+}
+
+struct ParkCloudObservation {
+    U id = UINT64_MAX, wrapper{};
+    std::optional<native_scene::ParkCloudState> cloud;
+    bool conflict{};
+};
+inline std::array<ParkCloudObservation, frames.size()> park_cloud_observations;
+
+inline void observe_park_clouds(const native_models::EvaluatedModel& model, U wrapper, U id,
+                                native_scene::ParkCloudModel kind) {
+    using namespace native_scene;
+    U materials{}, label{};
+    uint16_t shape_count{}, material_count{};
+    if (model.bone_count != 1 || !read(shape_count, model.resource + 106) || shape_count != 1 ||
+        !read(material_count, model.resource + 108) || material_count != 1 ||
+        !read(materials, wrapper + 0x120) || !materials) return;
+    const auto visibility = native_models::read_visibility(wrapper, model.resource, shape_count);
+    if (visibility && !visibility->visible(0)) return;
+    const auto params = material_parameters(materials);
+    if (!params || params->count != 46 || !read(label, params->resource + 8) ||
+        !material_name(label, "ParkVR_m")) return;
+    uint8_t textures{};
+    if (!read(textures, params->resource + 157) || textures != park_cloud_source_slots.size()) return;
+    const auto parameter = [&](auto& value, uint32_t index, std::string_view name, uint8_t type, uint16_t offset) {
+        return read_material_parameter(value, params->records + 32 * index, params->values, name, type, offset);
+    };
+    ParkCloudState cloud{.model = kind};
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    if (!read_asset_world(model, transform, unused, false)) return;
+    for (size_t row = 0; row < cloud.transform.size(); ++row)
+        std::copy_n(transform.begin() + row * 4, 4, cloud.transform[row].begin());
+    std::array<float, 2> indirect{};
+    if (!parameter(indirect, 31, "indirect_scale", 13, 124) ||
+        !parameter(cloud.material[0][2], 8, "material_force_alpha", 12, 32) ||
+        !parameter(cloud.material[0][3], 9, "gsys_alpha_test_ref_value", 12, 36)) return;
+    std::ranges::copy(indirect, cloud.material[0].begin());
+    constexpr std::array colors{"const_color1", "const_color2", "const_color3", "const_color4"};
+    for (uint16_t i = 0; i < colors.size(); ++i)
+        if (!parameter(cloud.material[i + 1], 32 + i, colors[i], 15, 132 + 16 * i)) return;
+    constexpr std::array scalars{"const_float0", "const_float1", "const_float2", "const_float3",
+                                 "const_float4", "const_float5", "const_float6", "const_float7"};
+    for (uint16_t i = 0; i < scalars.size(); ++i)
+        if (!parameter(cloud.material[5 + i / 4][i % 4], 15 + i, scalars[i], 12, 60 + 4 * i)) return;
+    constexpr std::array transforms{"tex_srt0", "tex_srt1", "tex_srt2"};
+    constexpr std::array<uint16_t, 3> records{43, 45, 44};
+    constexpr std::array<uint16_t, 3> offsets{308, 356, 332};
+    for (size_t i = 0; i < transforms.size(); ++i) {
+        TextureSrt srt{};
+        if (!parameter(srt, records[i], transforms[i], 30, offsets[i])) return;
+        const auto packed = axis_aligned_texture_transform(srt);
+        if (!packed) return;
+        cloud.uv[2 * i] = {(*packed)[0], 0.f, 0.f, (*packed)[1]};
+        cloud.uv[2 * i + 1] = {(*packed)[2], (*packed)[3], 0.f, 0.f};
+    }
+
+    // Hash only when the active texture identity changes. The viewer resolves
+    // the hashes against the archived data before drawing this variant.
+    struct TextureCache {
+        U material{};
+        std::array<U, 4> source{};
+        std::array<uint64_t, 4> fingerprints{};
+    };
+    static thread_local TextureCache cache;
+    std::array<U, 4> source{};
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = native_furniture_source::active_texture(materials, park_cloud_source_slots[i]);
+        if (!source[i]) return;
+    }
+    if (cache.material != materials || cache.source != source) {
+        TextureCache updated{.material = materials, .source = source};
+        for (size_t i = 0; i < source.size(); ++i) {
+            updated.fingerprints[i] = native_furniture_source::texture_fingerprint(source[i]);
+            if (!updated.fingerprints[i]) return;
+        }
+        cache = updated;
+    }
+    cloud.fingerprints = cache.fingerprints;
+    std::lock_guard guard(lock);
+    auto& frame = park_cloud_observations[id % park_cloud_observations.size()];
+    if (frame.id != UINT64_MAX && frame.id > id) return;
+    if (frame.id == id && frame.wrapper != wrapper) frame.conflict = true;
+    if (frame.id != id || !frame.conflict) frame = {id, wrapper, cloud, false};
+}
+
+inline std::optional<native_scene::ParkCloudState> park_clouds(U id, U scene) {
+    if (!scene) return {};
+    std::optional<native_scene::ParkCloudState> cloud;
+    {
+        std::lock_guard guard(lock);
+        const auto& observed = park_cloud_observations[id % park_cloud_observations.size()];
+        if (observed.id != id || observed.conflict) return {};
+        cloud = observed.cloud;
+    }
+    if (!cloud || !native_capture::read_metadata(cloud->edge_tint.data(), scene + 0x694, 3 * sizeof(float)) ||
+        !native_capture::read_metadata(cloud->edge_direction.data(), scene + 0x6bc, 3 * sizeof(float)) ||
+        !read(cloud->edge_controls, scene + 0x6d8) || !native_scene::valid_park_clouds(*cloud)) return {};
+    return cloud;
 }
 
 inline std::optional<float> feather_palette_row(U wrapper) {
@@ -1046,6 +1150,12 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto evaluated = native_models::read(wrapper);
     if (!evaluated) return;
 #ifdef NX_LIVE_FURNITURE
+    if (evaluated->name() == native_scene::park_cloud_names[0] || evaluated->name() == native_scene::park_cloud_names[1]) {
+        const auto kind = evaluated->name() == native_scene::park_cloud_names[0]
+            ? native_scene::ParkCloudModel::standard : native_scene::ParkCloudModel::summer;
+        observe_park_clouds(*evaluated, wrapper, id, kind);
+        return;
+    }
     if (evaluated->name() == "SysTVProgramReflector") {
         observe_television_program(*evaluated, wrapper, component, assembly, base, id);
         return;

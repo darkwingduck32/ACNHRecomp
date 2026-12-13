@@ -272,6 +272,48 @@ void test_park_sky_atmosphere() {
     require(render(later).rgba != sky.rgba, "the sky ignored an updated sun direction");
     require(renderer.render(camera, instances).rgba == clean.rgba,
             "unpublished sky state leaked into a later frame");
+
+    native_scene::ParkCloudAsset cloud_asset{};
+    native_scene::ParkCloudGeometry quad;
+    quad.vertices = {
+        {{-8, -8, -10}, {0, 0}, {0, 0}, 1}, {{8, -8, -10}, {1, 0}, {0, 0}, 1},
+        {{8, 8, -10}, {1, 1}, {0, 0}, 1}, {{-8, 8, -10}, {0, 1}, {0, 0}, 1},
+    };
+    quad.indices = {0, 1, 2, 0, 2, 3, 2, 1, 0, 3, 2, 0};
+    cloud_asset.geometry.fill(quad);
+    cloud_asset.textures.fill({1, 1, {0, 0, 0, 0}});
+    cloud_asset.textures[3] = {2, 1, {255, 0, 0, 0, 255, 0, 0, 255}};
+    cloud_asset.fingerprints = {11, 22, 33, 44};
+    renderer.register_park_clouds(cloud_asset);
+    native_scene::ParkCloudState clouds{.fingerprints = cloud_asset.fingerprints};
+    clouds.transform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    clouds.uv[0] = {1, 0, 0, 1};
+    clouds.material[3] = {.9f, .3f, .12f, 1};
+    clouds.material[5] = {1, 0, 0, 0};
+    clouds.edge_controls[2] = 1;
+    const auto show_clouds = [&](std::optional<native_scene::SceneTone> tone = std::nullopt) {
+        return renderer.render(camera, instances, {}, {}, {}, {}, {}, {}, 0, {}, {}, daytime, clouds, tone);
+    };
+    const auto covered = show_clouds();
+    require(covered.report.clouds_drawn && covered.rgba != sky.rgba && pixel(covered, 32, 32) == red,
+            "the cloud pass did not preserve opaque foreground");
+    const auto resolved = show_clouds(native_scene::SceneTone{});
+    if (resolved.report.sky_tone_applied) {
+        require(resolved.rgba != covered.rgba && pixel(resolved, 32, 32) == red,
+                "sky tone did not preserve the opaque foreground");
+        require(show_clouds(native_scene::SceneTone{-.5f, .8f}).rgba != resolved.rgba,
+                "sky tone ignored updated exposure and saturation");
+    } else {
+        require(resolved.rgba == covered.rgba, "unsupported sky tone changed the display fallback");
+    }
+    require(show_clouds().rgba == covered.rgba, "a missing tone inherited the previous frame's controls");
+    clouds.transform[0][3] = 1000.f;
+    require(show_clouds().rgba == covered.rgba, "the wider sky camera did not recenter the CloudVR model");
+    clouds.uv[1][0] = .5f;
+    require(show_clouds().rgba != covered.rgba, "the cloud ignored its animated UV origin");
+    ++clouds.fingerprints[3];
+    require(!show_clouds().report.clouds_drawn && show_clouds().rgba == sky.rgba,
+            "the cloud ignored an unavailable source texture");
 }
 
 void test_frustum_culling() {

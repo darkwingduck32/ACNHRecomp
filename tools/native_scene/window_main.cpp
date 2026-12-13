@@ -19,6 +19,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -195,6 +196,7 @@ private:
     VkFilter filter{VK_FILTER_NEAREST};
     bool submitted{};
     bool track_present{};
+    bool reported_sky_tone{};
     struct Image {
         VkImage handle{};
         VkSemaphore presentable{};
@@ -506,7 +508,13 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (stages) stages->image_acquired = performance_counter_ns();
     const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
-                                        input.surface_emission_motion, input.entrance, input.park_sky).report;
+                                        input.surface_emission_motion, input.entrance, input.park_sky,
+                                        input.park_clouds, input.scene_tone).report;
+    if (report.sky_tone_applied && !reported_sky_tone) {
+        std::cout << "live sky tone frame=" << input.id << " exposure=" << input.scene_tone->log_exposure
+                  << " saturation=" << input.scene_tone->saturation << " clouds=" << report.clouds_drawn << '\n';
+        reported_sky_tone = true;
+    }
     if (stages) stages->render_submitted = performance_counter_ns();
     record(renderer.gpu_image(), index);
     auto& target = images[index];
@@ -599,6 +607,7 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<std::uint64_t> requested_count;
         bool frustum_cull = false;
         bool shadows = false;
+        bool sky_tone = true;
         bool input_enabled = false;
         bool live_minimap = false;
         bool live_shoreline = false;
@@ -608,6 +617,10 @@ int wmain(int argc, wchar_t** argv) {
                 frustum_cull = true;
             else if (flag == L"--shadows" && !shadows)
                 shadows = true;
+            else if (flag == L"--display-sky" && sky_tone)
+                sky_tone = false;
+            else if (flag == L"--sky-tone")
+                sky_tone = true;
             else if (flag == L"--input" && !input_enabled)
                 input_enabled = true;
             else if (flag == L"--game-assets" && !game_assets && index + 1 < argc)
@@ -732,7 +745,7 @@ int wmain(int argc, wchar_t** argv) {
         presenter.initialize(window.handle, {scene.width, scene.height}, std::ranges::any_of(scene.textures, &Texture::bc5_signed));
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
-                                    .shadows = shadows, .soft_depth = game_assets.has_value()});
+                                    .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
         if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true);
@@ -741,6 +754,11 @@ int wmain(int argc, wchar_t** argv) {
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
         if (game_assets) furniture.emplace(*channel_name, *game_assets);
+        std::future<ParkCloudAsset> clouds;
+        if (game_assets)
+            clouds = std::async(std::launch::async, [romfs = *game_assets] {
+                return GameAssetArchive(romfs, "CloudVR").park_clouds();
+            });
         std::cout << "device=" << renderer.device_name() << std::endl;
         std::uint64_t frames = 0;
         std::uint64_t recovered_scene_frames = 0;
@@ -793,6 +811,18 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
+                    if (clouds.valid() && clouds.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
+                        std::optional<ParkCloudAsset> result;
+                        try {
+                            result = clouds.get();
+                        } catch (const std::exception& error) {
+                            std::cerr << "live CloudVR unavailable " << error.what() << '\n';
+                        }
+                        if (result) {
+                            renderer.register_park_clouds(*result);
+                            std::cout << "live CloudVR assets uploaded\n";
+                        }
+                    }
                     for (auto& atlas : hud_atlases)
                         if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->poll(renderer, live_meshes);

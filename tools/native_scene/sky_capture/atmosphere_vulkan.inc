@@ -69,7 +69,7 @@ void OffscreenRenderer::Impl::create_sky_resources() {
 void OffscreenRenderer::Impl::create_sky_display_pipeline() {
     sky_graphics_.vertex = create_shader(sky_atmosphere_vert_spv);
     sky_graphics_.fragment = create_shader(sky_atmosphere_frag_spv);
-    const std::array stages{
+    std::array stages{
         VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                         .stage = VK_SHADER_STAGE_VERTEX_BIT,
                                         .module = sky_graphics_.vertex, .pName = "main"},
@@ -108,7 +108,7 @@ void OffscreenRenderer::Impl::create_sky_display_pipeline() {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &attachment,
     };
-    const VkGraphicsPipelineCreateInfo pipeline{
+    VkGraphicsPipelineCreateInfo pipeline{
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = static_cast<uint32_t>(stages.size()), .pStages = stages.data(),
         .pVertexInputState = &vertex, .pInputAssemblyState = &assembly, .pViewportState = &viewport_state,
@@ -118,6 +118,13 @@ void OffscreenRenderer::Impl::create_sky_display_pipeline() {
     };
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &sky_graphics_.handle),
           "vkCreateGraphicsPipelines (sky)");
+    if (sky_tone_.pass) {
+        stages[1].pSpecializationInfo = &linear_sky_stage;
+        pipeline.pDepthStencilState = nullptr;
+        pipeline.renderPass = sky_tone_.pass;
+        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &sky_linear_),
+              "vkCreateGraphicsPipelines (sky radiance)");
+    }
 }
 
 void OffscreenRenderer::Impl::record_sky_atlas(const SkyScatterParameters& parameters) {
@@ -148,8 +155,8 @@ void OffscreenRenderer::Impl::record_sky_atlas(const SkyScatterParameters& param
                          0, 0, nullptr, 0, nullptr, 1, &transition);
 }
 
-void OffscreenRenderer::Impl::draw_sky() {
-    vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_graphics_.handle);
+void OffscreenRenderer::Impl::draw_sky(bool linear) {
+    vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, linear ? sky_linear_ : sky_graphics_.handle);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_graphics_.layout, 0, 1,
                             &sky_descriptor_, 0, nullptr);
     vkCmdDraw(commands_, 3, 1, 0, 0);
@@ -159,6 +166,7 @@ void OffscreenRenderer::Impl::destroy_sky_resources() {
     if (sky_mapping_) vkUnmapMemory(device_, sky_uniform_.memory);
     destroy_buffer(sky_uniform_);
     vkDestroyPipeline(device_, sky_compute_, nullptr);
+    vkDestroyPipeline(device_, sky_linear_, nullptr);
     destroy_pipeline(sky_graphics_);
     vkDestroyDescriptorPool(device_, sky_descriptor_pool_, nullptr);
     vkDestroyDescriptorSetLayout(device_, sky_descriptor_layout_, nullptr);

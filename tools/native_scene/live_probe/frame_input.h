@@ -3,7 +3,9 @@
 #include "live_render.h"
 #include "../house_capture/entrance_environment.h"
 #include "../outdoor_lighting.h"
+#include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
+#include "../sky_capture/park_clouds.h"
 #include "../snapshot.h"
 #include "../surface_emission_motion.h"
 
@@ -25,6 +27,8 @@ struct RenderFrameInput {
     std::vector<SurfaceEmissionMotion> surface_emission_motion;
     std::optional<HouseEntranceEnvironment> entrance;
     std::optional<ParkSkyAtmosphere> park_sky;
+    std::optional<ParkCloudState> park_clouds;
+    std::optional<SceneTone> scene_tone{};
 };
 
 template<size_t N>

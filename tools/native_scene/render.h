@@ -7,6 +7,8 @@
 #include "scene_tone.h"
 #include "sky_capture/park_sky_atmosphere.h"
 #include "sky_capture/park_probe_sky.h"
+#include "sky_capture/park_probe_surface.h"
+#include "sky_capture/probe_terrain_asset.h"
 #include "sky_capture/park_cloud_asset.h"
 #include "sky_capture/vr_moon_asset.h"
 #include "surface_emission_motion.h"
@@ -57,6 +59,8 @@ struct RenderReport {
     bool moon_drawn{};
     bool sky_tone_applied{};
     std::optional<uint32_t> reflection_cube_face;
+    bool reflection_terrain_drawn{};
+    bool reflection_clouds_drawn{};
     bool reflection_atlas_updated{};
 };
 
@@ -105,6 +109,7 @@ public:
     std::uint32_t register_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
+    void register_park_probe_terrain(ProbeTerrainAsset asset);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
@@ -122,7 +127,8 @@ public:
                          const std::optional<ParkCloudState>& park_clouds = std::nullopt,
                          std::optional<SceneTone> scene_tone = std::nullopt,
                          const std::optional<VrMoonState>& moon = std::nullopt,
-                         const std::optional<ParkProbeSkyState>& probe = std::nullopt);
+                         const std::optional<ParkProbeSkyState>& probe = std::nullopt,
+                         const std::optional<ParkProbeSurfaceState>& probe_surface = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

@@ -317,8 +317,17 @@ foreach(probe_shader IN ITEMS park_probe_project park_probe_filter park_probe_at
     list(APPEND shader_headers "${header}")
 endforeach()
 
+foreach(stage IN ITEMS vert frag)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/park_probe_terrain.${stage}")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/park_probe_terrain_${stage}_spv.h")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn "park_probe_terrain_${stage}_spv" -o "${header}" "${source}"
+        DEPENDS "${source}" VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
-    sky_capture/park_probe_cube.cpp ${shader_headers})
+    sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})
 target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)
 target_include_directories(native_scene_vulkan
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"

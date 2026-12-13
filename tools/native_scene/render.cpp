@@ -1,6 +1,8 @@
 #include "render_vulkan.h"
 #include "sky_capture/park_probe_atlas.h"
 #include "sky_capture/park_probe_cube.h"
+#include "sky_capture/park_probe_cloud.h"
+#include "sky_capture/park_probe_terrain_state.h"
 
 #include <algorithm>
 #include <array>
@@ -71,6 +73,8 @@
 #include "sky_atmosphere_vert_spv.h"
 #include "sky_atmosphere_frag_spv.h"
 #include "park_probe_atmosphere_frag_spv.h"
+#include "park_probe_terrain_vert_spv.h"
+#include "park_probe_terrain_frag_spv.h"
 #include "park_cloud_vert_spv.h"
 #include "park_cloud_frag_spv.h"
 #include "vr_moon_vert_spv.h"
@@ -813,9 +817,11 @@ public:
                          std::optional<HouseEntranceEnvironment> entrance,
                          std::optional<ParkSkyAtmosphere> park_sky,
                          const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone,
-                         const std::optional<VrMoonState>& moon, const std::optional<ParkProbeSkyState>& probe);
+                         const std::optional<VrMoonState>& moon, const std::optional<ParkProbeSkyState>& probe,
+                         const std::optional<ParkProbeSurfaceState>& probe_surface);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
+    void register_park_probe_terrain(ProbeTerrainAsset asset);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -863,7 +869,7 @@ private:
     void create_sky_resources();
     void create_sky_display_pipeline();
     void record_sky_atlas(const SkyScatterParameters& parameters);
-    void record_park_probe(const std::optional<SkyAtmosphereDraw>& sky, const std::optional<ParkProbeSkyState>& probe,
+    void record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& clouds,
                            uint64_t source_frame, RenderReport& report);
     void draw_sky(bool linear);
     void create_sky_tone();
@@ -890,7 +896,8 @@ private:
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
                   const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
                   const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
-                  const std::optional<ParkProbeSkyState>& probe, uint64_t source_frame, RenderReport& report);
+                  const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
+                  uint64_t source_frame, RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                         std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report);
@@ -1004,6 +1011,11 @@ private:
     std::optional<SkyScatterParameters> sky_atlas_parameters_;
     std::unique_ptr<ParkProbeCube> probe_cube_;
     std::unique_ptr<ParkProbeAtlas> probe_atlas_;
+    std::unique_ptr<ParkProbeCloud> probe_cloud_;
+    std::unique_ptr<ParkProbeTerrain> probe_terrain_;
+    std::optional<ProbeTerrainAsset> probe_terrain_asset_;
+    bool probe_face_has_terrain_{};
+    std::optional<ParkCloudModel> probe_face_cloud_model_;
     std::optional<uint64_t> probe_last_frame_;
     uint32_t probe_next_face_{}, probe_next_atlas_{};
     std::array<bool, 2> probe_atlas_initialized_{};
@@ -1176,6 +1188,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyCommandPool(device_, command_pool_, nullptr);
         vkDestroyFence(device_, finished_, nullptr);
         vkDestroyQueryPool(device_, timestamps_, nullptr);
+        probe_cloud_.reset();
+        probe_terrain_.reset();
         destroy_park_clouds();
         destroy_vr_moon();
         destroy_sky_tone();
@@ -3203,8 +3217,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const SurfaceEmissionDraw> surface_emission,
                                        const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
                                        const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
-                                       const std::optional<ParkProbeSkyState>& probe, uint64_t source_frame,
-                                       RenderReport& report) {
+                                       const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
+                                       uint64_t source_frame, RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo recording{};
@@ -3219,7 +3233,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (timestamps_)
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
     if (sky) record_sky_atlas(sky->parameters.scatter);
-    record_park_probe(sky, probe, source_frame, report);
+    record_park_probe(sky.has_value(), probe, probe_clouds, source_frame, report);
     fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};
@@ -4081,7 +4095,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<ParkCloudState>& park_clouds,
                                               std::optional<SceneTone> scene_tone,
                                               const std::optional<VrMoonState>& moon,
-                                              const std::optional<ParkProbeSkyState>& probe) {
+                                              const std::optional<ParkProbeSkyState>& probe,
+                                              const std::optional<ParkProbeSurfaceState>& probe_surface) {
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
     const auto light = light_constants(lighting);
@@ -4451,9 +4466,10 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             }
         }
     }
+    const ParkProbeTerrainInputs probe_inputs{park_sky, probe, probe_surface, lighting, grass, drum, entrance};
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
-                                            scene_tone, moon_phase, probe, source_frame, frame.report);
+                                            scene_tone, moon_phase, probe_inputs, park_clouds, source_frame, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -4517,6 +4533,10 @@ void OffscreenRenderer::register_park_clouds(const ParkCloudAsset& asset) {
     impl_->register_park_clouds(asset);
 }
 
+void OffscreenRenderer::register_park_probe_terrain(ProbeTerrainAsset asset) {
+    impl_->register_park_probe_terrain(std::move(asset));
+}
+
 void OffscreenRenderer::register_vr_moon(const VrMoonAsset& asset) {
     impl_->register_vr_moon(asset);
 }
@@ -4548,9 +4568,10 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<ParkCloudState>& park_clouds,
                                         std::optional<SceneTone> scene_tone,
                                         const std::optional<VrMoonState>& moon,
-                                        const std::optional<ParkProbeSkyState>& probe) {
+                                        const std::optional<ParkProbeSkyState>& probe,
+                                        const std::optional<ParkProbeSurfaceState>& probe_surface) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe);
+                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface);
 }
 
 }  // namespace native_scene

@@ -36,6 +36,7 @@ EXPORTS
     vkCmdPushConstants
     vkCmdResetQueryPool
     vkCmdUpdateBuffer
+    vkCmdFillBuffer
     vkCmdWriteTimestamp
     vkCreateBuffer
     vkCreateCommandPool

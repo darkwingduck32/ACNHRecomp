@@ -509,9 +509,13 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
-                                        input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky).report;
-    if (report.reflection_cube_face)
+                                        input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
+                                        input.park_probe_surface).report;
+    if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
+        std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
+                  << " clouds=" << report.reflection_clouds_drawn << '\n';
+    }
     if (report.reflection_atlas_updated)
         std::cout << "live reflection atlas source=" << input.id << '\n';
     if (report.sky_tone_applied && !reported_sky_tone) {
@@ -763,6 +767,11 @@ int wmain(int argc, wchar_t** argv) {
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
         if (game_assets) furniture.emplace(*channel_name, *game_assets);
+        std::future<ProbeTerrainAsset> probe_terrain;
+        if (reflection_probe && game_assets)
+            probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {
+                return GameAssetArchive(romfs, "FldEnvMap").probe_terrain(GameAssetArchive(romfs, "FldUnit"));
+            });
         std::future<ParkCloudAsset> clouds;
         if (game_assets)
             clouds = std::async(std::launch::async, [romfs = *game_assets] {
@@ -825,6 +834,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed) break;
+                    if (probe_terrain.valid() && probe_terrain.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
+                        try {
+                            renderer.register_park_probe_terrain(probe_terrain.get());
+                            std::cout << "live reflection terrain decoded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "live reflection terrain unavailable " << error.what() << '\n';
+                        }
+                    }
                     if (clouds.valid() && clouds.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
                         std::optional<ParkCloudAsset> result;
                         try {

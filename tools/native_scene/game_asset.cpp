@@ -477,12 +477,20 @@ std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
     return result;
 }
 
-std::optional<Texture> decode_surface_normal(const TextureRecord& source) {
+std::optional<Texture> decode_surface_normal(const TextureRecord& source, bool authored_mips = false) {
     if (source.file.u32(source.info + 0x1c) != 0x1e02 || source.file.u32(source.info + 0x58) != 0x01000302 ||
         source.file.u16(source.info + 0x18) != 1)
         return std::nullopt;
     auto [width, height, blocks] = untile_base_level(source, 4, 16);
-    return Texture{.width = width, .height = height, .rgba = std::move(blocks), .bc5_signed = true};
+    Texture normal{.width = width, .height = height, .rgba = std::move(blocks), .bc5_signed = true};
+    if (authored_mips) {
+        const auto levels = source.file.u16(source.info + 0x16);
+        if (levels > std::bit_width(std::max(width, height))) return std::nullopt;
+        normal.lower_mips.reserve(levels - 1);
+        for (uint32_t level = 1; level < levels; ++level)
+            normal.lower_mips.push_back(untile_level(source, 4, 16, 0, level).bytes);
+    }
+    return normal;
 }
 
 Texture apply_road_gradient(Texture mix, const Texture& gradient) {
@@ -1543,6 +1551,12 @@ struct EnclosureGlass {
 struct SurfaceEmissionSource {
     std::string_view name, normal;
     SurfaceEmission material;
+};
+
+struct ParkSurfaceSource {
+    std::string_view normal, mix;
+    uint32_t roughness_channel;
+    bool flip_backface_normal;
 };
 
 struct HairSection {
@@ -2736,6 +2750,37 @@ public:
         source.material.intensity *= weight;
         source.material.edge = SurfaceEmissionEdge{0, sharpness, edge_intensity};
         return source;
+    }
+
+    std::optional<ParkSurfaceSource> park_surface_source(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber") return std::nullopt;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"albed_texcoord", "0"},
+            {"material_select_normal", "1"}, {"enable_normal_map", "1"}, {"normal_texcoord", "0"},
+            {"enable_normal_map2", "0"}, {"enable_normal_scale", "0"}, {"enable_normal_scale_mask", "0"},
+            {"enable_materialblend_normal", "0"}, {"material_select_roughness", "2"},
+            {"material_select_occlusion", "2"}, {"material_select_occlusion_channel", "1"},
+            {"spec_texcoord", "0"}, {"tex_coord0_uv", "0"}, {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+            {"enable_ambient_occlusion", "1"}, {"enable_ibl", "1"}, {"enable_ibl_diffuse", "1"},
+            {"enable_ibl_specular", "1"},
+        };
+        for (const auto& [name, value] : options)
+            if (shader_option(assignment, name) != value) return std::nullopt;
+        const auto roughness = shader_option(assignment, "material_select_roughness_channel");
+        const auto two_sided = shader_option(assignment, "enable_normal_both");
+        if ((roughness != "2" && roughness != "3") || (two_sided != "0" && two_sided != "1"))
+            return std::nullopt;
+        const auto normal = sampler_texture(*material, assignment, "_n0", SamplerAddress::repeat);
+        const auto mix = sampler_texture(*material, assignment, "_s0", SamplerAddress::repeat);
+        if (normal.empty() || mix.empty() || sampler_texture(*material, assignment, "_a0").empty() ||
+            !repeat_anisotropic_sampler(*material, assignment, "_n0", normal) ||
+            !repeat_anisotropic_sampler(*material, assignment, "_s0", mix))
+            return std::nullopt;
+        return ParkSurfaceSource{normal, mix, roughness == "2" ? 2u : 3u, two_sided == "1"};
     }
 
     void attach_surface_basis(Mesh& mesh, uint64_t shape) const {
@@ -4678,6 +4723,46 @@ Scene GameAssetArchive::environment_backdrop(const GameAssetArchive& images, uin
         }
     }
     return textured_surface(file.environment_backdrop(archive_->name), std::move(atlas));
+}
+
+std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::string_view model_name,
+                                                                    std::string_view shape_name) const {
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(model_name);
+    const auto shape = file.shape_record(model, shape_name);
+    const auto source = file.park_surface_source(model, shape);
+    if (!source) return std::nullopt;
+    const auto* normal_record = archive_->texture(source->normal);
+    const auto* mix_record = archive_->texture(source->mix);
+    if (!normal_record || !mix_record || mix_record->file.u32(mix_record->info + 0x1c) != 0x1a01 ||
+        mix_record->file.u16(mix_record->info + 0x18) != 1)
+        return std::nullopt;
+    constexpr uint32_t rgba_channels = 0x05040302;
+    constexpr uint32_t rgb_one_channels = 0x01040302;
+    constexpr uint32_t rgb_blue_channels = 0x04040302;
+    const auto mix_swizzle = mix_record->file.u32(mix_record->info + 0x58);
+    if (mix_swizzle != rgba_channels && mix_swizzle != rgb_one_channels && mix_swizzle != rgb_blue_channels)
+        return std::nullopt;
+    auto normal = decode_surface_normal(*normal_record, true);
+    if (!normal) return std::nullopt;
+    auto mix = decode_color(*mix_record, false);
+    attach_authored_mips(mix, mix_record);
+    if (!valid_texture_mips(*normal) ||
+        mix.lower_mips.size() + 1 != mix_record->file.u16(mix_record->info + 0x16)) return std::nullopt;
+    normal->anisotropic_4x = true;
+    mix.anisotropic_4x = true;
+    if (mix_swizzle != rgba_channels) {
+        const auto apply_alpha_mapping = [blue_alpha = mix_swizzle == rgb_blue_channels](std::span<uint8_t> rgba) {
+            for (size_t i = 3; i < rgba.size(); i += 4)
+                rgba[i] = blue_alpha ? rgba[i - 1] : uint8_t{255};
+        };
+        apply_alpha_mapping(mix.rgba);
+        for (auto& mip : mix.lower_mips) apply_alpha_mapping(mip);
+    }
+    auto basis = file.geometry(shape, true);
+    file.attach_surface_basis(basis, shape);
+    return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source->roughness_channel,
+                             source->flip_backface_normal};
 }
 
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {

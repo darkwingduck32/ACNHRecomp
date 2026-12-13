@@ -29,6 +29,13 @@ struct DecodedGameModel {
     int32_t attachment{};
 };
 
+struct ParkSurfaceInputs {
+    Mesh basis;
+    Texture normal, mix;
+    uint32_t roughness_channel;
+    bool flip_backface_normal;
+};
+
 class GameItemResources {
 public:
     explicit GameItemResources(const std::filesystem::path& romfs);
@@ -143,6 +150,7 @@ public:
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     ParkCloudAsset park_clouds() const;
+    std::optional<ParkSurfaceInputs> park_surface_inputs(std::string_view model, std::string_view shape) const;
     Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
     Scene house_snow(std::string_view model) const;
     Scene winter_plant(std::string_view model) const;

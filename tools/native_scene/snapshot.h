@@ -32,21 +32,24 @@ struct Texture {
 
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
+inline uint64_t texture_payload_bytes(uint64_t width, uint64_t height, bool bc5_signed) {
+    return bc5_signed ? ((width + 3) / 4) * ((height + 3) / 4) * 16 : width * height * 4;
+}
+
 inline uint64_t texture_payload_bytes(const Texture& texture) {
-    const uint64_t width = texture.width, height = texture.height;
-    return texture.bc5_signed ? ((width + 3) / 4) * ((height + 3) / 4) * 16 : width * height * 4;
+    return texture_payload_bytes(texture.width, texture.height, texture.bc5_signed);
 }
 
 inline bool valid_texture_mips(const Texture& texture) {
     if (texture.lower_mips.empty()) return true;
-    if (texture.bc5_signed || texture.lower_mips.size() >= std::bit_width(std::max(texture.width, texture.height)))
+    if (texture.lower_mips.size() >= std::bit_width(std::max(texture.width, texture.height)))
         return false;
     uint32_t level = 0;
     for (const auto& pixels : texture.lower_mips) {
         ++level;
         const auto width = std::max(1u, texture.width >> level);
         const auto height = std::max(1u, texture.height >> level);
-        if (pixels.size() != uint64_t{width} * height * 4) return false;
+        if (pixels.size() != texture_payload_bytes(width, height, texture.bc5_signed)) return false;
     }
     return true;
 }

@@ -163,6 +163,98 @@ void check_signed_resident_faces(const std::filesystem::path& romfs) {
         throw std::runtime_error("Signed resident normal-only expression pair lost its distinct data");
 }
 
+void check_park_surface_inputs(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        std::string_view archive, model, shape;
+        uint32_t normal_width, mix_width, roughness_channel;
+        bool flip_backface_normal, mix_alpha_is_blue;
+        std::span<const uint64_t> mip_hashes;
+    };
+    // FNV-1a of row-major signed BC5 blocks from the original tiled BNTX levels.
+    constexpr uint64_t facade[]{
+        0xb60cb7ee57f9b1a5ull, 0x87d80f143fefbe04ull, 0xd2837a266ce688a7ull, 0xd1357d76d9856da3ull,
+        0xa3a1748231e92e86ull, 0x1b40084b5115c7b9ull, 0xed774f96bb5eb7c4ull, 0x55acb364aa08e64cull,
+        0x8370d3288562d6d4ull, 0x8571d3ebf5895d03ull, 0x5b07441e7da0c85full,
+    };
+    constexpr uint64_t leaf[]{
+        0xd287d9109d790652ull, 0x85dea7a6ec5cb2a4ull, 0x015975d9f7fe2ac6ull, 0xd5b1eee41f954abfull,
+        0x0b86146578b0f7a7ull, 0xb978ae138440c977ull, 0x26ce1c5bdf26183full, 0x88201fb960ff6465ull,
+    };
+    constexpr uint64_t garland[]{
+        0xdc1b512f8992b47bull, 0xde66a9846370c608ull, 0x847d2f87a337baf5ull, 0x596a7c5e68564277ull,
+        0x0648498a1842e3aeull, 0x122885983d40afd8ull, 0xabd0309a6bbb08c7ull, 0x7cd3dad58013c0ecull,
+        0x790550fc486ff647ull,
+    };
+    constexpr uint64_t office_door[]{
+        0x8b2a58c960df0421ull, 0x693e72fa483e7a2cull, 0x7192f60a3d86e94bull, 0xdfae76a247beaa68ull,
+        0xd0351ae63d7d20d9ull, 0x6812979b48b920e4ull, 0x842226db450b841dull, 0x7bcf23a82d97aee5ull,
+        0x3544d8492f0b2793ull, 0x50baa4e01a859e5dull,
+    };
+    constexpr uint64_t blue_alpha_leaf[]{
+        0x843e918eb561e744ull, 0xf0377809ed41fc83ull, 0x3a4a09ea1f51385bull, 0x18316d85bdaf8049ull,
+        0x51a89d1a01a480d0ull, 0x3c9c5021d0440585ull, 0xb96ccf7daf5509bfull, 0x88201fb960ff6465ull,
+    };
+    const Fixture fixtures[]{
+        {"StrcOfficeA01", "StrcOfficeA01", "EntranceParts01_low__mWall", 1024, 512, 2, false, false, facade},
+        {"StrcOfficeA01", "StrcOfficeA01Door0", "DoorL__mDoor", 512, 256, 2, false, false, office_door},
+        {"EvtobjChristmasDecorations", "EvtobjChristmasDecorations", "Ball10_1__mLeaf", 128, 64, 3, true, false, leaf},
+        {"EvtobjChristmasDecorations", "EvtobjChristmasDecorations", "Leaf3_1__mLeaf", 128, 64, 3, true, false, leaf},
+        {"EvtobjChristmasGarland", "EvtobjChristmasGarland", "nukiL__mEvtobjChristmasGarland", 256, 256, 2, true, false, garland},
+        {"FtrDoorOrnamentXmasWreath", "FtrDoorOrnamentXmasWreath", "BlueBall_low11__mLeaf", 128, 128, 3, true, true,
+         blue_alpha_leaf},
+    };
+    const auto fingerprint = [](std::span<const uint8_t> bytes) {
+        uint64_t value = 14695981039346656037ull;
+        for (auto byte : bytes) value = (value ^ byte) * 1099511628211ull;
+        return value;
+    };
+    for (const auto& entry : fixtures) {
+        const GameAssetArchive archive(romfs, entry.archive);
+        const auto input = archive.park_surface_inputs(entry.model, entry.shape);
+        if (!input) throw std::runtime_error("Missing Park_UBER inputs for " + std::string(entry.shape));
+        if (input->roughness_channel != entry.roughness_channel ||
+            input->flip_backface_normal != entry.flip_backface_normal || input->basis.positions.empty() ||
+            input->basis.indices.empty() || input->basis.positions.size() != input->basis.texcoords.size() ||
+            input->basis.positions.size() != input->basis.surface_normals.size() ||
+            input->basis.positions.size() != input->basis.surface_tangents.size() ||
+            !input->normal.bc5_signed || input->mix.bc5_signed || input->normal.srgb || input->mix.srgb ||
+            !input->normal.anisotropic_4x || !input->mix.anisotropic_4x ||
+            input->normal.width != entry.normal_width || input->mix.width != entry.mix_width ||
+            input->normal.lower_mips.size() != std::bit_width(entry.normal_width) - 1 ||
+            input->mix.lower_mips.size() != std::bit_width(entry.mix_width) - 1 ||
+            !valid_texture_mips(input->normal) || !valid_texture_mips(input->mix))
+            throw std::runtime_error("Invalid Park_UBER inputs for " + std::string(entry.shape));
+        const auto mip_hashes = entry.mip_hashes;
+        const auto& normal = input->normal;
+        if (mip_hashes.size() != normal.lower_mips.size() + 1 ||
+            fingerprint(normal.rgba) != mip_hashes.front() ||
+            !std::ranges::equal(normal.lower_mips, mip_hashes.subspan(1), {}, fingerprint))
+            throw std::runtime_error("Park_UBER signed BC5 levels differ from authored blocks for " + std::string(entry.shape));
+        auto invalid = normal;
+        invalid.lower_mips.back().pop_back();
+        if (valid_texture_mips(invalid))
+            throw std::runtime_error("Truncated signed BC5 mip passed validation");
+        bool has_nonwhite_blue = false;
+        const auto matches_alpha = [&](std::span<const uint8_t> pixels) {
+            for (size_t i = 3; i < pixels.size(); i += 4) {
+                has_nonwhite_blue |= pixels[i - 1] != 255;
+                if (pixels[i] != (entry.mix_alpha_is_blue ? pixels[i - 1] : uint8_t{255})) return false;
+            }
+            return true;
+        };
+        if (!matches_alpha(input->mix.rgba) || !std::ranges::all_of(input->mix.lower_mips, matches_alpha) ||
+            (entry.mix_alpha_is_blue && !has_nonwhite_blue))
+            throw std::runtime_error("Park_UBER Mix lost its authored alpha mapping");
+    }
+    const GameAssetArchive office(romfs, "StrcOfficeA01");
+    if (office.park_surface_inputs("StrcOfficeA01", "FlagMain__mMyDesign"))
+        throw std::runtime_error("Park_UBER surface maps were selected for a different shader contract");
+    const GameAssetArchive plaza(romfs, "PlazaA01");
+    if (plaza.park_surface_inputs("PlazaA01", "pPlane425__mPavement"))
+        throw std::runtime_error("Park_UBER surface maps were selected for the plaza material's alternate diffuse mode");
+}
+
 void check_surface_emission(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, image;
@@ -1820,6 +1912,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2) {
         try {
+            check_park_surface_inputs(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);
             check_reaction_list_atlas(argv[1]);

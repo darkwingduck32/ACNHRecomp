@@ -380,6 +380,11 @@ compile_native_scene_shader(sky_capture/room_probe_finish.frag room_probe_finish
     DEFINES NATIVE_HOME_CUBE_FLOOR=1
     INCLUDES sky_capture/room_probe_finish_material.glsl park_surface_probe.glsl park_surface_brdf.glsl)
 
+compile_native_scene_shader(sky_capture/home_room_probe_shell.vert home_room_probe_shell_vert
+    INCLUDES sky_capture/room_probe_finish_material.glsl)
+compile_native_scene_shader(sky_capture/home_room_probe_shell.frag home_room_probe_shell_frag
+    INCLUDES sky_capture/room_probe_finish_material.glsl park_surface_probe.glsl park_surface_brdf.glsl)
+
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
     sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})
 target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)

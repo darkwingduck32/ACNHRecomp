@@ -25,6 +25,8 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <variant>
 #include <vector>
 
 #include "park_surface_vert_spv.h"
@@ -36,6 +38,8 @@
 #include "room_probe_finish_vert_spv.h"
 #include "room_probe_finish_wall_frag_spv.h"
 #include "room_probe_finish_floor_frag_spv.h"
+#include "home_room_probe_shell_vert_spv.h"
+#include "home_room_probe_shell_frag_spv.h"
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
@@ -915,7 +919,9 @@ public:
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
+    uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -971,16 +977,26 @@ private:
     void record_sky_atlas(const SkyScatterParameters& parameters);
     void record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& clouds,
                            uint64_t source_frame, RenderReport& report);
+    struct RoomProxyGeometry;
+    void upload_room_probe_proxy(RoomProxyGeometry& proxy, const RoomProbeProxySource& source);
+    void create_room_probe_proxy_pipeline(Pipeline& program, VkRenderPass pass, VkBool32 write_depth);
     void create_room_probe_pipeline();
     void record_room_probe(const std::optional<RoomProbeFrame>& frame, uint64_t source_frame, RenderReport& report);
     std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                                            const std::array<float, 12>& model) const;
+    std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_shell(const HomeRoomProbeShellKey& key,
+                                                                         const std::array<float, 12>& model) const;
     bool prepare_home_room_probe_face(VkRenderPass pass, std::span<const HomeRoomProbeRange> ranges,
         const VkDescriptorImageInfo& prior, const IndoorLighting& lighting,
         const IndoorSurfaceEnvironment& environment, const std::array<float, 3>& eye);
-    void record_home_room_probe_face(VkCommandBuffer command, std::span<const HomeRoomProbeRange> ranges,
-                                     const HomeRoomProbeClip& clip_from_world);
+    void record_home_room_probe_draw(VkCommandBuffer command, const HomeRoomProbeRange& range,
+                                     const HomeRoomProbeClip& clip_from_world, size_t draw_index, VkPipeline& bound);
     void create_home_room_probe_pipelines(VkRenderPass pass);
+    std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_black(
+        const HomeRoomProbeAssetRef& asset, const std::array<float, 12>& world_from_model) const;
+    bool prepare_home_room_probe_black(VkRenderPass pass);
+    void record_home_room_probe_black(VkCommandBuffer command, const HomeRoomProbeIndexRange& range,
+                                      const HomeRoomProbeClip& clip_from_world);
     void destroy_home_room_probe() noexcept;
     void record_home_room_probe(const HomeRoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
     void create_park_surface_scene();
@@ -1150,15 +1166,22 @@ private:
     std::unique_ptr<ParkProbeCube> home_room_probe_cube_;
     std::unique_ptr<ParkProbeAtlas> home_room_probe_atlas_;
     std::vector<HomeRoomProbeRange> home_room_probe_ranges_;
+    std::vector<std::variant<size_t, HomeRoomProbeIndexRange>> home_room_probe_draws_;
     std::unique_ptr<ParkProbeCube> room_probe_cube_;
     std::unique_ptr<ParkProbeAtlas> room_probe_atlas_;
     Pipeline room_probe_pipeline_;
+    RoomProxyGeometry home_room_probe_black_{};
+    Pipeline home_room_probe_black_pipeline_;
+    VkRenderPass home_room_probe_black_pass_{};
     struct HomeRoomProbeGpuAsset {
         Buffer geometry;
         VkDeviceSize index_offset{};
         uint32_t index_count{};
         bool floor{};
         std::array<HomeRoomProbeRow, 5> material{};
+        std::optional<HomeRoomProbeShellProfile> shell;
+        HomeRoomProbeRow shell_controls{};
+        std::vector<GameSkinBinding> skin_bindings;
         std::array<VkDescriptorImageInfo, 5> maps{};
         std::vector<std::pair<VkDescriptorImageInfo, VkDescriptorSet>> descriptors;
     };
@@ -1169,18 +1192,21 @@ private:
     struct HomeRoomProbeGpu {
         VkDescriptorSetLayout descriptor_layout{};
         VkPipelineLayout layout{};
-        std::array<VkPipeline, 2> pipelines{};
+        std::array<VkPipeline, 4> pipelines{};
         std::vector<VkDescriptorPool> pools;
         uint32_t pool_used{};
         Buffer materials, lighting;
-        VkDeviceSize material_stride{};
+        VkDeviceSize material_alignment{};
         std::vector<std::byte> material_rows;
         Image seed_image;
         VkDescriptorImageInfo seed{};
         std::map<HomeRoomProbeSurfaceKey, uint32_t> handles;
-        std::map<std::pair<std::string, std::array<uint16_t, 2>>, HomeRoomProbeGpuFinish> finishes;
+        std::map<std::tuple<std::string, std::array<uint16_t, 2>, HomeRoomProbeFloorAo>, HomeRoomProbeGpuFinish> finishes;
+        std::map<HomeRoomProbeShellKey, uint32_t> shell_handles;
+        std::map<HomeRoomProbeShellKey, HomeRoomProbeGpuFinish> shell_finishes;
         std::vector<HomeRoomProbeGpuAsset> assets;
         std::vector<VkDescriptorSet> face_descriptors;
+        std::vector<uint32_t> face_offsets;
     } home_room_probe_;
     std::unique_ptr<ParkProbeCloud> probe_cloud_;
     std::unique_ptr<ParkProbeTerrain> probe_terrain_;
@@ -1374,7 +1400,9 @@ constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(lin
 #include "sky_capture/atmosphere_vulkan.inc"
 #include "sky_capture/park_probe_vulkan.inc"
 #include "sky_capture/room_probe_vulkan.inc"
+#include "sky_capture/home_room_probe_black_vulkan.inc"
 #include "sky_capture/home_room_probe_finish_vulkan.inc"
+#include "sky_capture/home_room_probe_shell_vulkan.inc"
 #include "sky_capture/home_room_probe_vulkan.inc"
 #include "park_surface_vulkan.inc"
 #include "sky_capture/park_cloud_vulkan.inc"
@@ -1408,6 +1436,8 @@ OffscreenRenderer::Impl::~Impl() {
         probe_atlas_.reset();
         probe_cube_.reset();
         destroy_home_room_probe();
+        destroy_pipeline(home_room_probe_black_pipeline_);
+        destroy_buffer(home_room_probe_black_.geometry);
         destroy_pipeline(room_probe_pipeline_);
         home_room_probe_atlas_.reset();
         home_room_probe_cube_.reset();
@@ -5241,6 +5271,15 @@ void OffscreenRenderer::register_park_probe_terrain(ProbeTerrainAsset asset) {
 uint32_t OffscreenRenderer::register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                               const HomeRoomProbeSurface& source) {
     return impl_->register_home_room_probe_surface(key, source);
+}
+
+void OffscreenRenderer::register_home_room_probe_black(const RoomProbeProxySource& source) {
+    impl_->register_home_room_probe_black(source);
+}
+
+uint32_t OffscreenRenderer::register_home_room_probe_shell(const HomeRoomProbeShellKey& key,
+                                                            const HomeRoomProbeShellSource& source) {
+    return impl_->register_home_room_probe_shell(key, source);
 }
 
 void OffscreenRenderer::register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source) {

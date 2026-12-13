@@ -33,6 +33,8 @@ struct VulkanDeviceContext;
 struct VulkanSceneImage;
 struct HomeRoomProbeSurfaceKey;
 struct HomeRoomProbeSurface;
+struct HomeRoomProbeShellKey;
+struct HomeRoomProbeShellSource;
 
 struct RenderOptions {
     bool frustum_culling{};
@@ -77,6 +79,7 @@ struct RenderReport {
     uint32_t indoor_surface_draws{};
     std::optional<uint32_t> home_room_probe_face;
     bool home_room_probe_atlas_updated{};
+    uint32_t home_room_probe_writer_draws{};
     bool home_room_probe_atlas_sampled{};
     uint32_t mapped_particle_draws{};
     std::optional<uint32_t> room_probe_face;
@@ -136,7 +139,9 @@ public:
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
+    uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.

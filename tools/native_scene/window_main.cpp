@@ -522,7 +522,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " clouds=" << report.reflection_clouds_drawn << '\n';
     }
     if (report.home_room_probe_atlas_updated)
-        std::cout << "live home room probe atlas source=" << input.id << '\n';
+        std::cout << "live home room probe atlas source=" << input.id
+                  << " writers=" << report.home_room_probe_writer_draws << '\n';
     if (report.home_room_probe_atlas_sampled && report.indoor_surface_draws)
         std::cout << "live home room probe received source=" << input.id
                   << " draws=" << report.indoor_surface_draws << '\n';

@@ -14,8 +14,10 @@ void OffscreenRenderer::Impl::register_room_probe_proxy(RoomProbeProxyId id, con
     const auto* spec = room_probe_proxy_spec(id);
     if (!spec || !valid_room_probe_source(source)) throw std::invalid_argument("invalid native room probe proxy");
     auto& proxy = room_probe_proxies_[spec - room_probe_proxies.data()];
-    if (proxy.geometry.handle) return;
+    if (!proxy.geometry.handle) upload_room_probe_proxy(proxy, source);
+}
 
+void OffscreenRenderer::Impl::upload_room_probe_proxy(RoomProxyGeometry& proxy, const RoomProbeProxySource& source) {
     const auto vertex_bytes = std::span(source.positions).size_bytes();
     const auto index_bytes = std::span(source.indices).size_bytes();
     Buffer buffer;
@@ -34,8 +36,8 @@ void OffscreenRenderer::Impl::register_room_probe_proxy(RoomProbeProxyId id, con
     proxy = {buffer, vertex_bytes, static_cast<uint32_t>(source.indices.size()), source.color};
 }
 
-void OffscreenRenderer::Impl::create_room_probe_pipeline() {
-    auto& program = room_probe_pipeline_;
+void OffscreenRenderer::Impl::create_room_probe_proxy_pipeline(Pipeline& program, VkRenderPass pass,
+                                                              VkBool32 write_depth) {
     try {
         program.vertex = create_shader(room_probe_proxy_vert_spv);
         program.fragment = create_shader(room_probe_proxy_frag_spv);
@@ -67,7 +69,7 @@ void OffscreenRenderer::Impl::create_room_probe_pipeline() {
         const VkPipelineMultisampleStateCreateInfo samples{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
         const VkPipelineDepthStencilStateCreateInfo depth{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-            .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE, .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
+            .depthTestEnable = VK_TRUE, .depthWriteEnable = write_depth, .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL};
         const VkPipelineColorBlendAttachmentState writing{.colorWriteMask =
             VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT};
         const VkPipelineColorBlendStateCreateInfo blend{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -76,7 +78,7 @@ void OffscreenRenderer::Impl::create_room_probe_pipeline() {
             .stageCount = static_cast<uint32_t>(stages.size()), .pStages = stages.data(), .pVertexInputState = &vertices,
             .pInputAssemblyState = &input, .pViewportState = &view, .pRasterizationState = &raster,
             .pMultisampleState = &samples, .pDepthStencilState = &depth, .pColorBlendState = &blend,
-            .layout = program.layout, .renderPass = room_probe_cube_->render_pass()};
+            .layout = program.layout, .renderPass = pass};
         check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &graphics, nullptr, &program.handle),
               "vkCreateGraphicsPipelines (room probe)");
     } catch (...) {
@@ -84,6 +86,10 @@ void OffscreenRenderer::Impl::create_room_probe_pipeline() {
         program = {};
         throw;
     }
+}
+
+void OffscreenRenderer::Impl::create_room_probe_pipeline() {
+    create_room_probe_proxy_pipeline(room_probe_pipeline_, room_probe_cube_->render_pass(), VK_TRUE);
 }
 
 void OffscreenRenderer::Impl::record_room_probe(const std::optional<RoomProbeFrame>& frame, uint64_t source_frame,

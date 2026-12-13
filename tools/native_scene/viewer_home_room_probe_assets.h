@@ -14,6 +14,7 @@
 #include <set>
 #include <syncstream>
 #include <thread>
+#include <variant>
 
 namespace native_scene {
 
@@ -26,11 +27,12 @@ public:
         const auto stamp = scene ? std::pair{scene->room_identity, scene->revision} : std::pair<uint64_t, uint64_t>{};
         if (stamp == stamp_) return;
         stamp_ = stamp;
-        std::set<HomeRoomProbeSurfaceKey> wanted;
+        std::set<Job> wanted;
         if (scene) {
             for (const auto& asset : scene->assets)
-                wanted.insert({std::string(home_room_probe_name(asset.model)), std::string(home_room_probe_name(asset.finish)),
-                               asset.shape, scene->room_size});
+                wanted.insert({home_room_probe_asset_kind(asset),
+                    {{std::string(home_room_probe_name(asset.model)), std::string(home_room_probe_name(asset.finish)),
+                      asset.shape, scene->room_size}, std::string(home_room_probe_name(asset.auxiliary_finish))}});
         }
         {
             std::lock_guard lock(mutex_);
@@ -41,7 +43,7 @@ public:
                 return true;
             };
             std::erase_if(pending_, stale);
-            std::erase_if(ready_, [&](const auto& result) { return stale(result.key); });
+            std::erase_if(ready_, [&](const auto& result) { return stale(result.job); });
             for (const auto& key : active_)
                 if (requested_.insert(key).second) pending_.push_back(key);
         }
@@ -59,17 +61,26 @@ public:
         }
         changed_.notify_one();
         try {
-            renderer.register_home_room_probe_surface(result->key, result->surface);
+            if (auto* finish = std::get_if<HomeRoomProbeSurface>(&result->source))
+                renderer.register_home_room_probe_surface(result->job.key.section, *finish);
+            else if (auto* shell = std::get_if<HomeRoomProbeShellSource>(&result->source))
+                renderer.register_home_room_probe_shell(result->job.key, *shell);
+            else
+                renderer.register_home_room_probe_black(std::get<RoomProbeProxySource>(result->source));
         } catch (const std::exception& error) {
-            log_unavailable(result->key, error.what());
+            log_unavailable(result->job.key.section, error.what());
         }
     }
 
 private:
-    struct Result {
-        HomeRoomProbeSurfaceKey key;
-        HomeRoomProbeSurface surface;
+    struct Job {
+        HomeRoomProbeAssetKind kind;
+        HomeRoomProbeShellKey key;
+        auto operator<=>(const Job&) const = default;
     };
+
+    using Source = std::variant<HomeRoomProbeSurface, HomeRoomProbeShellSource, RoomProbeProxySource>;
+    struct Result { Job job; Source source; };
 
     static void log_unavailable(const HomeRoomProbeSurfaceKey& key, std::string_view reason) {
         std::osyncstream(std::cerr) << "live home room probe unavailable " << key.model << ' ' << key.finish
@@ -97,30 +108,51 @@ private:
         return opened;
     }
 
+    std::optional<Source> decode_one(const Job& job) {
+        const auto& key = job.key.section;
+        const auto model = archive(key.model);
+        if (job.kind == HomeRoomProbeAssetKind::black) {
+            if (auto source = model.room_probe_black_vr()) return std::move(*source);
+            return {};
+        }
+        if (job.kind == HomeRoomProbeAssetKind::finish) {
+            const auto finish = archive(key.finish);
+            const auto shared = archive("RoomTexShareTexture");
+            if (auto source = model.home_room_probe_surface(key, finish, shared)) return std::move(*source);
+            return {};
+        }
+        if (job.kind == HomeRoomProbeAssetKind::shell) {
+            const auto finish = key.finish.empty() ? std::nullopt : std::optional{archive(key.finish)};
+            const auto ceiling = job.key.ceiling_finish.empty() ? std::nullopt : std::optional{archive(job.key.ceiling_finish)};
+            const auto shared = ceiling || key.model == "RoomMdlEntranceBothCover" || key.model == "RoomMdlEntranceNml2m" ?
+                std::optional{archive("RoomTexShareTexture")} : std::nullopt;
+            if (auto source = model.home_room_probe_shell(job.key, shared ? &*shared : nullptr, finish ? &*finish : nullptr,
+                                                         ceiling ? &*ceiling : nullptr)) return std::move(*source);
+        }
+        return {};
+    }
+
     void decode(std::stop_token stop) {
         while (!stop.stop_requested()) {
-            HomeRoomProbeSurfaceKey key;
+            Job job{};
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] { return !pending_.empty() && ready_.size() < 4; })) return;
-                key = std::move(pending_.front());
+                job = std::move(pending_.front());
                 pending_.pop_front();
             }
 
-            std::optional<HomeRoomProbeSurface> surface;
+            std::optional<Source> source;
             try {
-                const auto model = archive(key.model);
-                const auto finish = archive(key.finish);
-                const auto shared = archive("RoomTexShareTexture");
-                surface = model.home_room_probe_surface(key, finish, shared);
-                if (!surface) log_unavailable(key, "unsupported authored surface");
+                source = decode_one(job);
+                if (!source) log_unavailable(job.key.section, "unsupported authored surface");
             } catch (const std::exception& error) {
-                log_unavailable(key, error.what());
+                log_unavailable(job.key.section, error.what());
             }
 
             std::lock_guard lock(mutex_);
-            if (!active_.contains(key)) requested_.erase(key);
-            else if (surface) ready_.push_back({std::move(key), std::move(*surface)});
+            if (!active_.contains(job)) requested_.erase(job);
+            else if (source) ready_.push_back({std::move(job), std::move(*source)});
         }
     }
 
@@ -131,8 +163,8 @@ private:
     std::pair<uint64_t, uint64_t> stamp_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::set<HomeRoomProbeSurfaceKey> active_, requested_;
-    std::deque<HomeRoomProbeSurfaceKey> pending_;
+    std::set<Job> active_, requested_;
+    std::deque<Job> pending_;
     std::deque<Result> ready_;
     std::jthread worker_;
 };

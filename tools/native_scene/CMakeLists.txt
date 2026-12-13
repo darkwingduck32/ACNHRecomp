@@ -208,6 +208,8 @@ compile_native_scene_shader(sky_scatter.comp sky_display_atlas
 compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
 compile_native_scene_shader(sky_capture/sky_tone.vert sky_tone_vert)
 compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl scene_tone.glsl)
+compile_native_scene_shader(park_indoor_surface.frag park_indoor_surface_frag
+                            INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl scene_tone.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.frag sky_atmosphere_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl)
 compile_native_scene_shader(sky_capture/park_cloud.vert park_cloud_vert

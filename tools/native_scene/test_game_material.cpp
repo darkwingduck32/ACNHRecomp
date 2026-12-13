@@ -1042,21 +1042,50 @@ void check_room_finish_sampling(const std::filesystem::path& romfs) {
     };
     for (const auto& fixture : fixtures) {
         const GameAssetArchive shell(romfs, fixture.model);
-        const auto model = shell.room_surface(fixture.model, 1, fixture.section, fixture.archive);
-        if (!model || model->scene.meshes.size() != 1 || model->scene.textures.size() != 1 ||
+        const auto model = shell.room_surface(fixture.model, 1, fixture.section, fixture.archive, true);
+        if (!model || model->scene.meshes.size() != 1 || model->scene.textures.size() != 4 ||
             model->scene.meshes.front().texture != 0)
             throw std::runtime_error("Missing authored room finish " + std::string(fixture.archive));
-        const auto& color = model->scene.textures.front();
+        const auto& mesh = model->scene.meshes.front();
+        const auto& textures = model->scene.textures;
+        const auto& color = textures.front();
         if (color.srgb ||
             color.width != fixture.width || color.height != fixture.height ||
             color.lower_mips.size() != fixture.mip_count || !valid_texture_mips(color) ||
             !color.anisotropic_4x || color.clamp_v != fixture.clamp_v || color.clamp || color.repeat_v)
             throw std::runtime_error("Room finish lost authored sampling for " + std::string(fixture.archive));
+        const auto fallback_only = shell.room_surface(fixture.model, 1, fixture.section, fixture.archive);
+        if (!fallback_only || fallback_only->scene.meshes.size() != 1 || fallback_only->scene.textures.size() != 1 ||
+            fallback_only->scene.meshes.front().park_surface ||
+            fallback_only->scene.textures.front().rgba != color.rgba ||
+            fallback_only->scene.textures.front().lower_mips != color.lower_mips)
+            throw std::runtime_error("Disabled room lighting changed the display finish");
         std::array<uint8_t, 4> final_texel{};
         nx::nvn::bc_decode(0x42, fixture.final_block.data(), 1, 1, 1, final_texel.data());
         if (!std::ranges::equal(color.lower_mips.back(), final_texel))
             throw std::runtime_error("Room finish changed the original smallest mip for " + std::string(fixture.archive));
+
+        if (!mesh.park_surface || mesh.park_surface->indoor_roughness_scale != .5f ||
+            mesh.park_surface->dielectric_f0 != .04f || mesh.park_surface->ambient != 1.5f ||
+            mesh.park_surface->roughness_channel != 2 || mesh.park_surface->albedo != 1 ||
+            mesh.park_surface->normal != 2 || mesh.park_surface->mix != 3 ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+            throw std::runtime_error("Room finish lost its authored Park inputs for " + std::string(fixture.model));
+        if (!textures[1].srgb || !matches_park_color(textures[1], color) || !textures[2].bc5_signed ||
+            textures[2].srgb || !textures[3].bc1 || textures[3].srgb)
+            throw std::runtime_error("Room finish lost its original map encodings for " + std::string(fixture.archive));
+        for (const auto& map : std::span(textures).subspan(1)) {
+            if (map.width != fixture.width || map.height != fixture.height || map.lower_mips.size() != fixture.mip_count ||
+                !valid_texture_mips(map) || !map.anisotropic_4x || map.clamp_v != fixture.clamp_v || map.clamp || map.repeat_v)
+                throw std::runtime_error("Room material maps lost their original sampling for " + std::string(fixture.model));
+        }
     }
+
+    constexpr std::string_view curtain = "RoomMdlCurtainNml";
+    const auto fallback = GameAssetArchive(romfs, curtain).room_surface(curtain, 10, 0, "RoomTexCurtainNmlCheck02", true);
+    if (!fallback || fallback->scene.meshes.size() != 1 || fallback->scene.textures.size() != 1 ||
+        fallback->scene.meshes.front().texture != 0 || fallback->scene.meshes.front().park_surface)
+        throw std::runtime_error("Room material admission changed the curtain fallback");
 }
 
 void check_furniture_view_glass(const std::filesystem::path& romfs) {

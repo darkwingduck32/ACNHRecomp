@@ -1254,6 +1254,69 @@ void test_streamed_soft_depth() {
             "authored particle depth did not reach both the hardware test and soft intersection");
 }
 
+void test_indoor_surfaces() {
+    using namespace native_scene;
+    const Mesh triangle{{{-.35f, -.55f, 0}, {.35f, -.55f, 0}, {0, .55f, 0}}, {0, 2, 1}};
+    const Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    const Texture fallback{1, 1, {20, 60, 30, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&fallback, 1), {.park_surfaces = true});
+    if (!renderer.supports_streamed_block_texture(normal)) return;
+
+    auto floor = triangle;
+    floor.texture = 0;
+    floor.texcoords.assign(3, {.5f, .5f});
+    floor.surface_normals.assign(3, {0, 0, -1});
+    floor.surface_tangents.assign(3, {1, 0, 0, 1});
+    floor.park_surface = ParkSurfaceMaterial{.albedo = 1, .normal = 2, .mix = 3,
+        .roughness_channel = 2, .dielectric_f0 = .04f, .indoor_roughness_scale = .9f};
+    auto wall = floor;
+    wall.park_surface->indoor_probe_required = true;
+    const Texture albedo{.width = 1, .height = 1, .rgba = {128, 128, 128, 255}, .srgb = true};
+    const Texture mix{1, 1, {0, 255, 128, 255}};
+    const auto first = renderer.register_asset({.meshes = {floor, wall}, .textures = {fallback, albedo, normal, mix}});
+    const Rgba white{255, 255, 255, 255};
+    const std::array instances{place(first, white, -.48f, .3f), place(first + 1, white, .48f, .3f)};
+
+    IndoorLighting room{{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, 0, 1}, 3.f, .5f}};
+    IndoorSurfaceEnvironment environment{};
+    environment.probe_eye_gain[3] = 1.f;
+    environment.probe_saturation = 1.f;
+    const auto shade = [&](const IndoorLighting& light, const std::optional<RoomProbeFrame>& probe = std::nullopt,
+                           uint64_t source = 0) {
+        return renderer.render(identity, instances, {}, {}, {}, {}, {}, {}, source, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                               probe, light, environment);
+    };
+    const auto baseline = renderer.render(identity, instances);
+    const auto lit = shade(room);
+    room.lights.direction[2] = -1.f;
+    const auto ambient = shade(room);
+
+    const RoomProbeProxySource proxy{
+        {{-8, -8, -8}, {8, -8, -8}, {8, 8, -8}, {-8, 8, -8},
+         {-8, -8, 8}, {8, -8, 8}, {8, 8, 8}, {-8, 8, 8}},
+        {0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1,
+         3, 2, 6, 3, 6, 7, 0, 3, 7, 0, 7, 4, 1, 5, 6, 1, 6, 2},
+        {.5f, .5f, .5f, 1.f},
+    };
+    renderer.register_room_probe_proxy(RoomProbeProxyId::fish2_env_only, proxy);
+    renderer.register_room_probe_proxy(RoomProbeProxyId::fish2_wall, proxy);
+    const auto world = place(0, white, 0.f, 0.f).model;
+    const RoomProbeFrame probe{1, {}, {{RoomProbeProxyId::fish2_env_only, world}, {RoomProbeProxyId::fish2_wall, world}}};
+    for (uint64_t frame = 1; frame <= 6; ++frame)
+        require(shade(room, probe, frame).report.indoor_surface_draws == 1, "an incomplete room probe shaded a wall");
+    const auto indirect = shade(room, probe, 7);
+    require(indirect.report.room_probe_atlas_ready && indirect.report.indoor_surface_draws == 2 &&
+                pixel(indirect, 94, 48)[0] > pixel(baseline, 94, 48)[0] + 35,
+            "a complete native room probe did not light the wall");
+    const auto reset = renderer.render(identity, instances);
+    require(lit.report.indoor_surface_draws == 1 && lit.report.park_surface_draws == 0 &&
+                pixel(lit, 34, 48)[0] > pixel(ambient, 34, 48)[0] + 35 &&
+                pixel(lit, 94, 48) == pixel(baseline, 94, 48),
+            "the indoor light must shade the floor while the wall waits for its room probe");
+    require(!reset.report.indoor_surface_draws && reset.rgba == baseline.rgba,
+            "an outdoor or unlit frame reused the last indoor material inputs");
+}
+
 void test_furnishing_gradient() {
     using namespace native_scene;
     const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
@@ -1609,6 +1672,7 @@ int main() {
         test_resident_face_material();
         test_streamed_shadow_caster_material();
         test_streamed_soft_depth();
+        test_indoor_surfaces();
         test_furnishing_gradient();
         test_furniture_view_glass();
         test_mapped_particle_material();

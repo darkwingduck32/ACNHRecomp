@@ -15,6 +15,8 @@
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
 #include "room_probe.h"
+#include "indoor_lighting.h"
+#include "indoor_surface_environment.h"
 
 #include <array>
 #include <cstdint>
@@ -69,6 +71,7 @@ struct RenderReport {
     bool reflection_clouds_drawn{};
     bool reflection_atlas_updated{};
     uint32_t park_surface_draws{};
+    uint32_t indoor_surface_draws{};
     uint32_t mapped_particle_draws{};
     std::optional<uint32_t> room_probe_face;
     bool room_probe_atlas_updated{};
@@ -148,7 +151,9 @@ public:
                          const std::optional<ParkProbeSurfaceState>& probe_surface = std::nullopt,
                          const std::optional<ParkFacadeControls>& park_facade = std::nullopt,
                          std::span<const ParticleMaterialMotion> particle_material_motion = {},
-                         const std::optional<RoomProbeFrame>& room_probe = std::nullopt);
+                         const std::optional<RoomProbeFrame>& room_probe = std::nullopt,
+                         const std::optional<IndoorLighting>& indoor_lighting = std::nullopt,
+                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

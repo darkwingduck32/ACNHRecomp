@@ -187,7 +187,7 @@ public:
     DecodedGameModel island_flag(uint32_t bones, std::span<const uint8_t> pixels) const;
     Scene design_easel(uint32_t shapes, std::span<const uint8_t> pixels) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
-                                                std::string_view finish) const;
+                                                std::string_view finish, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                               GameMaterialVariant fabric, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,

@@ -512,12 +512,15 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.surface_emission_motion, input.entrance, input.park_sky,
                                         input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
                                         input.park_probe_surface, input.park_facade_controls, input.particle_material_motion,
-                                        input.room_probe).report;
+                                        input.room_probe,
+                                        input.indoor_lighting, input.indoor_surface).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
                   << " clouds=" << report.reflection_clouds_drawn << '\n';
     }
+    if (report.indoor_surface_draws)
+        std::cout << "live indoor Park surface draws=" << report.indoor_surface_draws << " source=" << input.id << '\n';
     if (report.park_surface_draws)
         std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
     if (stages && report.mapped_particle_draws)

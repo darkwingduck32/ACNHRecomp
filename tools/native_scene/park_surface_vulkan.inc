@@ -100,13 +100,57 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     park_surface_slot_ = park_surface_atlas_;
 }
 
+void OffscreenRenderer::Impl::create_indoor_surface_scene() {
+    const std::array bindings{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+    };
+    create_descriptor(bindings, indoor_surface_layout_, indoor_surface_pool_, indoor_surface_set_);
+    create_buffer(indoor_surface_uniform_, sizeof(IndoorSurfaceScene),
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    write_buffer_descriptor(indoor_surface_set_, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, indoor_surface_uniform_,
+                            sizeof(IndoorSurfaceScene));
+}
+
+void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
+                                                       const std::optional<VkDescriptorImageInfo>& probe) {
+    indoor_surface_ready_ = scene.has_value();
+    indoor_surface_probe_ready_ = scene && probe.has_value();
+    if (!scene) return;
+    // The slot is sampled only with a current room atlas. Keep it bound for the floor's probe-free path.
+    const auto image = probe.value_or(VkDescriptorImageInfo{texture_sampler_, texture_images_.front().view,
+                                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    if (indoor_surface_probe_view_ != image.imageView) {
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = indoor_surface_set_, .dstBinding = 1, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        indoor_surface_probe_view_ = image.imageView;
+    }
+    scene->probe_controls[0] = indoor_surface_probe_ready_ ? 1.f : 0.f;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_UNIFORM_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        indoor_surface_uniform_.handle, 0, sizeof(IndoorSurfaceScene)};
+    vkCmdPipelineBarrier(commands_, fragment, transfer, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    vkCmdUpdateBuffer(commands_, indoor_surface_uniform_.handle, 0, sizeof(IndoorSurfaceScene), &*scene);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(commands_, transfer, fragment, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+}
+
 void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
                                                uint32_t count, uint32_t first, RenderReport& report) {
     const auto& surface = *mesh.park_surface;
-    const auto& program = mesh.joint_count ? skinned_park_surface_ : park_surface_;
-    const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile, surface.probe_roughness_floor};
+    const bool indoors = surface.indoor_roughness_scale.has_value();
+    const auto& program = indoors ? (mesh.joint_count ? skinned_indoor_surface_ : indoor_surface_) :
+                                    (mesh.joint_count ? skinned_park_surface_ : park_surface_);
+    const ParkSurfacePush material{surface.dielectric_f0, surface.indoor_roughness_scale.value_or(1.f),
+                                   surface.grazing_profile, surface.probe_roughness_floor};
     static_assert(park_surface_material_offset == light_offset);
-    const std::array sets{texture_sets_[surface.albedo], surface.maps, park_surface_sets_[*park_surface_slot_], palette_set_};
+    const auto environment = indoors ? indoor_surface_set_ : park_surface_sets_[*park_surface_slot_];
+    const std::array sets{texture_sets_[surface.albedo], surface.maps, environment, palette_set_};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
                             mesh.joint_count ? 4u : 3u, sets.data(), 0, nullptr);
@@ -115,6 +159,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                        sizeof(material), &material);
     vkCmdDrawIndexed(commands_, mesh.index_count, count, mesh.first_index, mesh.first_vertex, first);
     ++report.draws;
-    ++report.park_surface_draws;
+    if (indoors) ++report.indoor_surface_draws;
+    else ++report.park_surface_draws;
     report.triangles += uint64_t{mesh.index_count / 3} * count;
 }

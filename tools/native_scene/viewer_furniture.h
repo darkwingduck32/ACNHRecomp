@@ -1032,7 +1032,7 @@ private:
             const auto body = Asset::name(asset.body);
             const auto fabric = Asset::name(asset.fabric);
             const auto archive = open_archive(Asset::name(asset.archive));
-            auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body) :
+            auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body, park_surfaces_) :
                 archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest},
                                   park_surfaces_);
             if (!decoded) throw std::runtime_error("unsupported authored room or furniture sections");

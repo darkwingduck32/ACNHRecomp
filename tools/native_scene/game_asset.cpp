@@ -1486,7 +1486,7 @@ Texture fireplace_atlas(const TextureRecord& silhouette, const TextureRecord& no
 // BFRES stores GPU attributes directly and uses big-endian attribute format
 // identifiers even on Switch little-endian resources.
 enum class VertexFormat : uint16_t {
-    float3 = 0x0518, half4 = 0x0515, half2 = 0x0512, float2 = 0x0517,
+    float4 = 0x0519, float3 = 0x0518, float2 = 0x0517, half4 = 0x0515, half2 = 0x0512,
     unorm8x2 = 0x0109, snorm8x2 = 0x0209, unorm16x2 = 0x0112, snorm16x2 = 0x0212,
     uint8 = 0x0302, uint8x2 = 0x0309, uint8x4 = 0x030b, unorm8x4 = 0x010b,
     snorm10x3 = 0x020e, snorm8x4 = 0x020b,
@@ -1494,6 +1494,7 @@ enum class VertexFormat : uint16_t {
 
 uint32_t vertex_width(VertexFormat format) {
     switch (format) {
+        case VertexFormat::float4: return 16;
         case VertexFormat::float3: return 12;
         case VertexFormat::half4:
         case VertexFormat::float2: return 8;
@@ -1523,6 +1524,7 @@ float half(uint16_t bits) {
 
 float component(const BinaryView& file, VertexFormat format, uint64_t offset, uint32_t channel) {
     switch (format) {
+        case VertexFormat::float4:
         case VertexFormat::float3:
         case VertexFormat::float2: return file.f32(offset + 4 * channel);
         case VertexFormat::half4:
@@ -3201,6 +3203,57 @@ public:
         return ParkOpaqueSurface{*surface, result};
     }
 
+    std::optional<ParkSurfaceMaterial> park_room_surface(uint64_t model, const ModelSection& section) const {
+        const bool floor = section.color == "mDummyFloor_Alb";
+        if ((!floor && section.color != "mDummyWall_Alb") || section.alpha_cutoff || section.alpha_blend ||
+            section.tint || !section.opacity.empty() || file_.u8(section.shape + 90) || file_.u8(section.shape + 91) != 1)
+            return std::nullopt;
+        const auto material = material_record(model, section.shape);
+        if (!material) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        // Park v05072 (floor) and v05064 (wall) share the normal and mix-map layout.
+        const auto fingerprint = floor ? 0xde4c7406e6e81a51ull : 0xfb97778e040e3763ull;
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" || park_shader_fingerprint(assignment) != fingerprint)
+            return std::nullopt;
+
+        constexpr std::pair<std::string_view, std::string_view> render_states[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"},
+            {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(render_states, [&](const auto& entry) {
+                return render_string(*material, entry.first) == entry.second;
+            })) return std::nullopt;
+
+        const auto address_v = floor ? SamplerAddress::repeat : SamplerAddress::clamp;
+        const std::string_view dummy = floor ? "mDummyFloor" : "mDummyWall";
+        constexpr std::pair<std::string_view, std::string_view> bindings[]{
+            {"_a0", "_Alb"}, {"_n0", "_Nrm"}, {"_s0", "_Mix"},
+        };
+        for (const auto& [role, suffix] : bindings)
+            if (!linear_anisotropic_sampler(*material, assignment, role, std::string(dummy).append(suffix),
+                                            SamplerAddress::repeat, true, address_v))
+                return std::nullopt;
+
+        const auto transform = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(transform), file_.f32(transform + 4), file_.f32(transform + 8),
+                             file_.f32(transform + 12), file_.f32(transform + 16), file_.f32(transform + 20)};
+        if (axis_aligned_texture_transform(srt) != std::array{1.f, 1.f, 0.f, 0.f}) return std::nullopt;
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        const auto f0 = scalar("material_fresnel_offset"), roughness = scalar("material_roughness");
+        const auto ambient = scalar("material_tc_ambient");
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
+        if (!unit(f0) || !unit(roughness) || !(ambient > 0.f && ambient <= 16.f) ||
+            scalar("material_game_fill_ratio") != 0.f || scalar("model_env_instance_intensity") != 1.f ||
+            scalar("material_force_alpha") != 1.f || file_.f32(output_alpha) != 1.f)
+            return std::nullopt;
+        return ParkSurfaceMaterial{.roughness_channel = 2, .dielectric_f0 = f0, .ambient = ambient,
+                                   .indoor_roughness_scale = roughness, .indoor_probe_required = !floor};
+    }
+
     ProbeTerrainAsset probe_terrain_geometry() const {
         const auto model = model_record("FldEnvMap");
         if (file_.u16(model + 106) != 2) throw std::invalid_argument("unexpected FldEnvMap sections");
@@ -3301,10 +3354,12 @@ public:
         return proxy;
     }
 
-    void attach_surface_basis(Mesh& mesh, uint64_t shape) const {
+    void attach_surface_basis(Mesh& mesh, uint64_t shape, bool allow_float_basis = false) const {
         const auto vertex = file_.u64(shape + 16);
         const auto normals = vertex_stream(vertex, "_n0"), tangents = vertex_stream(vertex, "_t0");
-        if (normals.format != VertexFormat::snorm10x3 || tangents.format != VertexFormat::snorm8x4 ||
+        const bool packed = normals.format == VertexFormat::snorm10x3 && tangents.format == VertexFormat::snorm8x4;
+        const bool floating = allow_float_basis && normals.format == VertexFormat::float3 && tangents.format == VertexFormat::float4;
+        if ((!packed && !floating) ||
             normals.count != mesh.positions.size() || tangents.count != mesh.positions.size())
             throw std::invalid_argument("unsupported BFRES surface basis");
         auto surface_normals = attributes<3>(normals);
@@ -5695,6 +5750,38 @@ std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& fil
                              source.flip_backface_normal};
 }
 
+void attach_park_room_maps(Scene& scene, Mesh& mesh, const ModelFile& file, const ModelSection& section,
+                           ParkSurfaceMaterial material, const TextureRecord* color, const TextureRecord* normal,
+                           const TextureRecord* mix) {
+    const auto complete_texture = [](const TextureRecord* source, uint32_t format, uint32_t components) {
+        if (!source || source->file.u32(source->info + 0x1c) != format ||
+            source->file.u32(source->info + 0x58) != components || source->file.u16(source->info + 0x18) != 1)
+            return false;
+        const auto width = source->file.u32(source->info + 0x24), height = source->file.u32(source->info + 0x28);
+        return width && height && source->file.u16(source->info + 0x16) == std::bit_width(std::max(width, height));
+    };
+    // The original mix view repeats blue in alpha. The room programs read RGB.
+    if (!complete_texture(color, 0x1a06, 0x05040302) || !complete_texture(normal, 0x1e02, 0x01000302) ||
+        !complete_texture(mix, 0x1a01, 0x04040302))
+        return;
+    auto normals = decode_surface_normal(*normal, true);
+    if (!normals) return;
+    std::array maps{decode_park_color_blocks(*color), std::move(*normals), decode_park_color_blocks(*mix)};
+    if (!std::ranges::all_of(maps, valid_texture_mips)) return;
+    const bool wall = section.color == "mDummyWall_Alb";
+    for (auto& map : maps) {
+        map.anisotropic_4x = true;
+        map.clamp_v = wall;
+    }
+    file.attach_surface_basis(mesh, section.shape, true);
+    scene.textures.reserve(scene.textures.size() + maps.size());
+    material.albedo = static_cast<uint32_t>(scene.textures.size());
+    material.normal = material.albedo + 1;
+    material.mix = material.albedo + 2;
+    for (auto& map : maps) scene.textures.push_back(std::move(map));
+    mesh.park_surface = material;
+}
+
 }  // namespace
 
 std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::string_view model_name,
@@ -7037,7 +7124,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,
-                                                             std::string_view finish) const {
+                                                             std::string_view finish, bool park_surfaces) const {
     if (!model.starts_with("RoomMdl") || (!finish.empty() && !finish.starts_with("RoomTex")))
         return std::nullopt;
     const ModelFile file(model_member(archive_->members));
@@ -7053,6 +7140,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         return shared->texture(name, mask);
     };
     auto color = section->color.empty() ? std::nullopt : texture(section->color);
+    std::optional<GameAssetArchive> finish_archive;
     if (color && !finish.empty()) return std::nullopt;
     if (!color && !finish.empty()) {
         constexpr std::pair<std::string_view, std::string_view> finishes[]{
@@ -7064,8 +7152,8 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         if (!std::ranges::any_of(finishes, [&](const auto& entry) {
             return entry.first == section->color && finish.starts_with(entry.second);
         })) return std::nullopt;
-        const GameAssetArchive source(archive_->romfs, finish);
-        if (const auto* albedo = source.archive_->texture(std::string(finish) + "_Alb")) {
+        finish_archive.emplace(archive_->romfs, finish);
+        if (const auto* albedo = finish_archive->archive_->texture(std::string(finish) + "_Alb")) {
             color = decode_color(*albedo, false);
             if (const auto address_v = file.room_finish_address_v(record, *section)) {
                 attach_authored_mips(*color, albedo);
@@ -7091,8 +7179,21 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     mesh.front_faces_only = section->front_faces_only;
     mesh.alpha_blend = section->alpha_blend;
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
-    result.scene.meshes.push_back(std::move(mesh));
     result.scene.textures.push_back(std::move(*color));
+    if (park_surfaces && finish_archive) {
+        try {
+            if (const auto material = file.park_room_surface(record, *section)) {
+                const auto source = [&](std::string_view suffix) {
+                    return finish_archive->archive_->texture(std::string(finish).append(suffix));
+                };
+                attach_park_room_maps(result.scene, mesh, file, *section, *material, source("_Alb"), source("_Nrm"),
+                                      source("_Mix"));
+            }
+        } catch (const std::invalid_argument&) {
+            // A finish without the supported Park inputs still has its ordinary color draw.
+        }
+    }
+    result.scene.meshes.push_back(std::move(mesh));
     return result;
 }
 

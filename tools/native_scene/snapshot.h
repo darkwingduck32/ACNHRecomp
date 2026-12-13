@@ -185,6 +185,8 @@ struct ParkSurfaceMaterial {
     float dielectric_f0, ambient;
     std::optional<ParkGrazingDiffuse> grazing_diffuse;
     std::optional<float> probe_roughness_floor;
+    std::optional<float> indoor_roughness_scale;
+    bool indoor_probe_required{};
 };
 
 struct ResidentFaceMaterial {

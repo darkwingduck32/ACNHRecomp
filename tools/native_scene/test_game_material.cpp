@@ -1196,15 +1196,16 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
     const auto ornament = ornament_archive.furniture(baubles, 1, {"FtrDoorOrnamentWreathOrnamentReBody0"}, {});
     if (!wreath || wreath->scene.meshes.size() != 2 || !ornament || ornament->scene.meshes.size() != 1)
         throw std::runtime_error("Missing original door ornament sections");
-    const auto matches = [](const auto& mesh, const auto& original, std::optional<float> cutoff) {
+    const auto matches = [](const auto& mesh, const auto& original, float cutoff, bool front_only) {
         return mesh.positions == original.positions && mesh.indices == original.indices &&
                mesh.texcoords == original.texcoords && mesh.rigid_wave && mesh.texture &&
-               !mesh.alpha_blend && mesh.alpha_cutoff == cutoff;
+               !mesh.alpha_blend && mesh.alpha_cutoff == cutoff && mesh.front_faces_only == front_only &&
+               native_scene::valid_vertex_coverage(mesh);
     };
-    if (!matches(wreath->scene.meshes[0], wreath_archive.mesh(festive, "A_low__mBody", true), std::nullopt) ||
-        !matches(wreath->scene.meshes[1], wreath_archive.mesh(festive, "BlueBall_low11__mLeaf", true), 0.5f) ||
-        !matches(ornament->scene.meshes.front(), ornament_archive.mesh(baubles, "Bone__mReBody", true), std::nullopt))
-        throw std::runtime_error("Door ornaments lost their authored geometry, UVs, wave or cutout setting");
+    if (!matches(wreath->scene.meshes[0], wreath_archive.mesh(festive, "A_low__mBody", true), 0.f, true) ||
+        !matches(wreath->scene.meshes[1], wreath_archive.mesh(festive, "BlueBall_low11__mLeaf", true), 0.5f, false) ||
+        !matches(ornament->scene.meshes.front(), ornament_archive.mesh(baubles, "Bone__mReBody", true), 0.f, true))
+        throw std::runtime_error("Door ornaments lost their authored geometry, UVs, wave or face and cutout states");
     constexpr uint64_t wreath_opacity[]{
         0x6b5989e3c5bb4bd6ull, 0xf619eaae345298feull, 0x55243469a0c1dfe9ull, 0x64364976bb4bcfb0ull,
         0xdf7e3c6a26e79475ull, 0xf0f942bb8d1fb1b9ull, 0x656e44c4975fe318ull, 0xaf63da4c8601e926ull,

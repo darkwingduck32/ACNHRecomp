@@ -2957,8 +2957,12 @@ private:
                                       material_name == "mEvtobjChristmasKazari";
         const bool snowball = use == SectionUse::field && snowball_field_model(model_name);
         const bool enclosure = use == SectionUse::aquarium || use == SectionUse::insect_cage;
+        const bool door_decoration = use == SectionUse::furniture && model_name.starts_with("FtrDoorOrnament") &&
+            file_.name(file_.u64(assignment)) == "Park_UBER" &&
+            render_string(material, "gsys_depth_test_func") == "lequal" &&
+            render_string(material, "gsys_depth_test_write") == "true";
         const bool front_only = authored_front && (mode == "mask" ||
-            (mode == "opaque" && (bulletin_bird || enclosure || christmas_ribbon || snowball ||
+            (mode == "opaque" && (bulletin_bird || enclosure || christmas_ribbon || snowball || door_decoration ||
              (file_.name(file_.u64(assignment)) == "Park_UBER" && shader_alias(assignment, "_a0") == "_albgry0"))));
         const auto texture_count = file_.u8(material + 157);
         const auto textures = file_.u64(material + 48);

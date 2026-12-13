@@ -322,7 +322,7 @@ foreach(stage IN ITEMS vert frag)
     set(header "${CMAKE_CURRENT_BINARY_DIR}/park_probe_terrain_${stage}_spv.h")
     add_custom_command(OUTPUT "${header}"
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn "park_probe_terrain_${stage}_spv" -o "${header}" "${source}"
-        DEPENDS "${source}" VERBATIM)
+        DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/park_atmosphere.glsl" VERBATIM)
     list(APPEND shader_headers "${header}")
 endforeach()
 
@@ -341,7 +341,7 @@ foreach(variant IN ITEMS vert skinned_vert frag)
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
                 --vn "park_surface_${variant}_spv" -o "${header}" "${source}"
         DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_probe.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/scene_tone.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scene_tone.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_atmosphere.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"

@@ -72,6 +72,10 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
         .edge_view_axis = direction(facade->edge_view_axis),
         .edge_curve = facade->edge_curve,
         .tone = tone ? std::array{tone->log_exposure, tone->saturation, 1.f, 0.f} : std::array<float, 4>{},
+        .scatter_color = sky->parameters.lobes,
+        .scatter_range = inputs.entrance ? std::array{inputs.entrance->scatter_range[0],
+            inputs.entrance->scatter_range[1], sky->parameters.exposure[0], sky->parameters.exposure[1]} :
+            std::array<float, 4>{},
     };
     if (!park_surface_scene_layout_) create_park_surface_scene();
     ensure_pipeline(park_surface_, MaterialPass::park_surface);

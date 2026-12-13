@@ -6,7 +6,7 @@
 
 namespace native_scene {
 
-// std140 scene data for the rigid, opaque Park_UBER facade fragment.
+// std140 scene data for the opaque Park_UBER surface fragment.
 struct alignas(16) ParkSurfaceScene {
     std::array<float, 4> camera_position{};
     std::array<float, 4> light_travel{};       // Env[23].xyz
@@ -22,6 +22,8 @@ struct alignas(16) ParkSurfaceScene {
     std::array<float, 4> edge_view_axis{};     // Common[75].xyz
     std::array<float, 4> edge_curve{};         // Common[76]
     std::array<float, 4> tone{};               // Log exposure, saturation, enabled, unused
+    std::array<float, 4> scatter_color{};      // RGB tint and Rayleigh weight
+    std::array<float, 4> scatter_range{};      // Range, start distance, Mie weight, strength
 };
 
 // The fragment range follows the vertex constants in the same pipeline layout.
@@ -32,9 +34,10 @@ struct alignas(16) ParkSurfacePush {
     std::array<float, 2> reserved{};
 };
 
-static_assert(sizeof(ParkSurfaceScene) == 224 && alignof(ParkSurfaceScene) == 16);
+static_assert(sizeof(ParkSurfaceScene) == 256 && alignof(ParkSurfaceScene) == 16);
 static_assert(offsetof(ParkSurfaceScene, edge_curve) == 192);
 static_assert(offsetof(ParkSurfaceScene, tone) == 208);
+static_assert(offsetof(ParkSurfaceScene, scatter_range) == 240);
 static_assert(offsetof(ParkSurfacePush, feature) == 4);
 static_assert(park_surface_material_offset + sizeof(ParkSurfacePush) == 128);
 

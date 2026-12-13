@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../park_atmosphere.glsl"
 
 layout(constant_id = 0) const uint terrain_kind = 0;
 
@@ -122,14 +124,9 @@ float ggx(float facing, float lit, float half_facing, float roughness) {
 }
 
 vec3 atmospheric_tail(vec3 light_rgb, float view_light, float view_depth) {
-    float phase = 0.75 * fma(view_light, view_light, 1.0);
-    float forward_phase = (square(view_light) * terrain.literals[4].y + 0.05038761) /
-                          pow(abs(fma(view_light, terrain.literals[4].x, 1.90249991)), 1.5);
-    float falloff = terrain.common_rows[20].y;
-    float fog = falloff > 0.0 ? clamp(-view_depth - terrain.common_rows[20].z, 0.0, falloff) / falloff : 0.0;
-    vec3 color = terrain.common_rows[21].rgb * light_rgb * terrain.common_rows[23].y *
-                 (terrain.common_rows[21].w * phase + terrain.common_rows[22].x * forward_phase) * fog;
-    return color * saturate(luminance(color) * falloff);
+    vec4 range = vec4(terrain.common_rows[20].yz, terrain.common_rows[22].x, terrain.common_rows[23].y);
+    return park_distance_scattering(light_rgb, view_light, -view_depth, terrain.common_rows[21], range,
+                                    terrain.literals[4].xy, terrain.literals[2].zw);
 }
 
 float view_lobe(vec3 normal, vec3 eye_to_world, float grazing) {

@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "display_color.glsl"
 #include "scene_tone.glsl"
+#include "park_atmosphere.glsl"
 #include "park_surface_probe.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedo_texture;
@@ -23,6 +24,8 @@ layout(set = 2, binding = 1, std140) uniform ParkSurfaceScene {
     vec4 edge_view_axis;
     vec4 edge_curve;
     vec4 tone;
+    vec4 scatter_color;
+    vec4 scatter_range;
 } scene;
 layout(push_constant) uniform ParkSurfacePush {
     layout(offset = 112) float dielectric_f0;
@@ -79,7 +82,12 @@ void main() {
         dot(light_normal, to_light), metalness, shadow_strength, scene.surface_controls.x,
         scene.probe_controls.z, scene.probe_controls.x, occlusion, edge);
 
-    vec3 radiance = diffuse + primary.specular + environment_specular;
+    // The outdoor perspective projection uses clip W = -view Z.
+    float view_depth = 1.0 / gl_FragCoord.w;
+    vec3 scattering = park_distance_scattering(scene.light_rgb.rgb, dot(-to_viewer, to_light), view_depth,
+        scene.scatter_color, scene.scatter_range, vec2(-1.89999997616, 0.05038760975),
+        vec2(0.5866109729, 0.1144779995));
+    vec3 radiance = diffuse + primary.specular + environment_specular + scattering;
     if (scene.tone.z != 0.0)
         radiance = apply_scene_tone(radiance, scene.tone.x, scene.tone.y);
     color = vec4(linear_to_display(radiance), 1.0);

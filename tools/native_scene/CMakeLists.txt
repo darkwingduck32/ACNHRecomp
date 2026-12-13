@@ -196,7 +196,7 @@ compile_native_scene_shader(sky_scatter.comp sky_display_atlas
     DEFINES NATIVE_SCENE_SKY_DISPLAY_ATLAS=1 INCLUDES sky_scatter.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
 compile_native_scene_shader(sky_capture/sky_tone.vert sky_tone_vert)
-compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl)
+compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl scene_tone.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.frag sky_atmosphere_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl)
 compile_native_scene_shader(sky_capture/park_cloud.vert park_cloud_vert
@@ -341,6 +341,7 @@ foreach(variant IN ITEMS vert skinned_vert frag)
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
                 --vn "park_surface_${variant}_spv" -o "${header}" "${source}"
         DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_probe.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scene_tone.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"

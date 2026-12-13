@@ -35,7 +35,8 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
 
 void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosphereDraw>& sky,
                                                  const ParkProbeTerrainInputs& inputs,
-                                                 const std::optional<ParkFacadeControls>& facade) {
+                                                 const std::optional<ParkFacadeControls>& facade,
+                                                 const std::optional<SceneTone>& tone) {
     park_surface_slot_.reset();
     if (!options_.park_surfaces || !has_park_surfaces_ || !park_surface_atlas_ || !sky || !facade ||
         !inputs.surface || !inputs.probe || !inputs.lighting)
@@ -70,6 +71,7 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
         .edge_color = facade->edge_color,
         .edge_view_axis = direction(facade->edge_view_axis),
         .edge_curve = facade->edge_curve,
+        .tone = tone ? std::array{tone->log_exposure, tone->saturation, 1.f, 0.f} : std::array<float, 4>{},
     };
     if (!park_surface_scene_layout_) create_park_surface_scene();
     ensure_pipeline(park_surface_, MaterialPass::park_surface);

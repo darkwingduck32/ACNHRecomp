@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "display_color.glsl"
+#include "scene_tone.glsl"
 #include "park_surface_probe.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedo_texture;
@@ -21,6 +22,7 @@ layout(set = 2, binding = 1, std140) uniform ParkSurfaceScene {
     vec4 edge_color;
     vec4 edge_view_axis;
     vec4 edge_curve;
+    vec4 tone;
 } scene;
 layout(push_constant) uniform ParkSurfacePush {
     layout(offset = 112) float dielectric_f0;
@@ -77,7 +79,8 @@ void main() {
         dot(light_normal, to_light), metalness, shadow_strength, scene.surface_controls.x,
         scene.probe_controls.z, scene.probe_controls.x, occlusion, edge);
 
-    // The viewer's UNORM target expects display-encoded RGB. This diagnostic
-    // exercises surface lighting; stock atmosphere and material overrides are absent.
-    color = vec4(linear_to_display(diffuse + primary.specular + environment_specular), 1.0);
+    vec3 radiance = diffuse + primary.specular + environment_specular;
+    if (scene.tone.z != 0.0)
+        radiance = apply_scene_tone(radiance, scene.tone.x, scene.tone.y);
+    color = vec4(linear_to_display(radiance), 1.0);
 }

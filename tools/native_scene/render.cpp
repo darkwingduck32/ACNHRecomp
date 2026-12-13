@@ -885,7 +885,8 @@ private:
                            uint64_t source_frame, RenderReport& report);
     void create_park_surface_scene();
     void record_park_surface(const std::optional<SkyAtmosphereDraw>& sky, const ParkProbeTerrainInputs& probe,
-                             const std::optional<ParkFacadeControls>& facade);
+                             const std::optional<ParkFacadeControls>& facade,
+                             const std::optional<SceneTone>& tone);
     void draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
                            uint32_t count, uint32_t first, RenderReport& report);
     void draw_sky(bool linear);
@@ -3279,7 +3280,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
     if (sky) record_sky_atlas(sky->parameters.scatter);
     record_park_probe(sky.has_value(), probe, probe_clouds, source_frame, report);
-    record_park_surface(sky, probe, park_facade);
+    record_park_surface(sky, probe, park_facade, scene_tone);
     fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};

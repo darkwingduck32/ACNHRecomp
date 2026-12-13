@@ -1123,6 +1123,42 @@ void test_resident_face_material() {
             pixel(posed_frame, 64, 48) == black, "resident face lost its Drum or skinned tangent basis");
 }
 
+void test_streamed_shadow_caster_material() {
+    using namespace native_scene;
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
+    };
+    const Mesh ground{{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}},
+                      {0, 1, 2, 1, 3, 2}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&ground, 1), std::span(&white, 1), {.shadows = true});
+    const Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    if (!renderer.supports_streamed_block_texture(normal)) return;
+
+    Mesh face{{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
+              {0, 2, 1, 1, 2, 3}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0};
+    face.joint_count = 1;
+    face.skin.assign(4, SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    face.surface_normals.assign(4, {0, 1, 0});
+    face.surface_tangents.assign(4, {1, 0, 0, 1});
+    face.resident_face = ResidentFaceMaterial{1, 2, 3, {.4f, .3f, .2f}};
+    const Scene asset{.meshes = {face}, .textures = {white, Texture{1, 1, {255, 255, 255, 255}, true}, white, normal}};
+    const auto caster = renderer.register_asset(asset);
+    auto instances = std::array{place(0, {180, 180, 180, 255}, 0, 0), place(caster, red, 0, 0)};
+    instances[1].palette_offset = 0;
+    const OutdoorLighting light{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, 3, 1};
+
+    const auto bare = renderer.render(top_down, std::span(instances).first(1), {}, {}, {}, {}, {}, light);
+    const std::array<BoneMatrix, 1> rest{place(0, red, 0, 0).model};
+    const std::array<BoneMatrix, 1> pose{place(0, red, 0, .65f).model};
+    const auto initial = renderer.render(top_down, instances, {}, rest, {}, {}, {}, light);
+    const auto moved = renderer.render(top_down, instances, {}, pose, {}, {}, {}, light);
+    require(initial.report.shadow_draws == 2 && moved.report.shadow_draws == 2 &&
+            pixel(initial, 77, 48)[0] < pixel(bare, 77, 48)[0] && pixel(moved, 77, 48) == pixel(bare, 77, 48) &&
+            pixel(initial, 77, 80) == pixel(bare, 77, 80) && pixel(moved, 77, 80)[0] < pixel(bare, 77, 80)[0],
+            "a streamed mapped material did not cast a shadow at its evaluated bone pose");
+}
+
 void test_streamed_soft_depth() {
     const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
     const Texture white{1, 1, {255, 255, 255, 255}};
@@ -1526,6 +1562,7 @@ int main() {
         test_furnishing_water_refraction();
         test_normal_mapped_surface_emission();
         test_resident_face_material();
+        test_streamed_shadow_caster_material();
         test_streamed_soft_depth();
         test_furnishing_gradient();
         test_furniture_view_glass();

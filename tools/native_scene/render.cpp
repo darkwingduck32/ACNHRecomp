@@ -504,6 +504,11 @@ struct MeshOffsets {
     std::optional<FurnishingGradientBinding> furnishing_gradient;
 };
 
+bool casts_shadow(const MeshOffsets& mesh) {
+    return mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water &&
+           !mesh.alpha_blend && !mesh.room_environment;
+}
+
 using TexturedVertex = std::array<float, 3>;
 
 struct SurfaceBasis {
@@ -926,6 +931,8 @@ private:
     void create_furnishing_water_resources();
     void copy_furnishing_water_inputs();
     void create_shadow_pipelines();
+    void ensure_shadow_caster(const MeshOffsets& mesh);
+    Pipeline& shadow_caster_pipeline(const MeshOffsets& mesh);
     void create_sky_resources();
     void create_sky_display_pipeline();
     void record_sky_atlas(const SkyScatterParameters& parameters);
@@ -3244,12 +3251,20 @@ void OffscreenRenderer::Impl::draw_sprites(std::span<const Sprite> sprites, Rend
 }
 
 void OffscreenRenderer::Impl::create_shadow_pipelines() {
-    create_pipeline(shadow_flat_, MaterialPass::flat, false, true);
-    if (masked_.handle || has_masked_foliage_)
-        create_pipeline(shadow_masked_, MaterialPass::masked, false, true);
-    if (skinned_textured_.handle) create_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
-    if (skinned_masked_.handle) create_pipeline(shadow_skinned_masked_, MaterialPass::masked, true, true);
+    for (const auto& mesh : offsets_) ensure_shadow_caster(mesh);
     create_pipeline(shadow_apply_, MaterialPass::shadow_apply);
+}
+
+Pipeline& OffscreenRenderer::Impl::shadow_caster_pipeline(const MeshOffsets& mesh) {
+    if (mesh.joint_count) return mesh.alpha_cutoff ? shadow_skinned_masked_ : shadow_skinned_;
+    return mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_;
+}
+
+void OffscreenRenderer::Impl::ensure_shadow_caster(const MeshOffsets& mesh) {
+    if (!casts_shadow(mesh)) return;
+    const bool skinned = mesh.joint_count != 0;
+    const auto pass = mesh.alpha_cutoff ? MaterialPass::masked : skinned ? MaterialPass::textured : MaterialPass::flat;
+    ensure_pipeline(shadow_caster_pipeline(mesh), pass, skinned, true);
 }
 
 std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const VertexConstants& constants,
@@ -3289,7 +3304,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     for (size_t index = 0; index < instances.size(); ++index) {
         const Instance& instance = instances[index];
         const MeshOffsets& mesh = offsets_[instance.mesh];
-        if (mesh.water != WaterSurface::none || mesh.water_mask || mesh.furnishing_water || mesh.alpha_blend || mesh.room_environment) continue;
+        if (!casts_shadow(mesh)) continue;
         WorldBounds world;
         if (reuse_rigid_bounds && !mesh.joint_count) {
             world = world_bounds_[index].world;
@@ -3429,8 +3444,7 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
             geometry_batch = mesh.geometry_batch;
             bind_geometry(geometry_batch, shadow_instances_.handle);
         }
-        const Pipeline& program = mesh.joint_count ? (mesh.alpha_cutoff ? shadow_skinned_masked_ : shadow_skinned_)
-                                                   : (mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_);
+        const Pipeline& program = shadow_caster_pipeline(mesh);
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
             if (mesh.joint_count)
@@ -4228,6 +4242,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
               "vkCreateDescriptorSetLayout (mapped surface textures)");
     }
     for (const auto& mesh : offsets) {
+        if (options_.shadows) ensure_shadow_caster(mesh);
         const bool skin = mesh.joint_count != 0;
         if (mesh.water_mask) {
             if (!fish_layout_) create_fish_targets();
@@ -4249,7 +4264,6 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         } else if (mesh.foliage) {
             if (mesh.alpha_cutoff) {
                 ensure_pipeline(masked_foliage_, MaterialPass::masked_foliage);
-                if (options_.shadows) ensure_pipeline(shadow_masked_, MaterialPass::masked, false, true);
             } else {
                 ensure_pipeline(foliage_, MaterialPass::foliage);
             }
@@ -4290,14 +4304,12 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 ensure_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
             else
                 ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
-            if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
         } else if (mesh.surface_emission) {
             if (mesh.surface_emission->normal != UINT32_MAX)
                 ensure_pipeline(skin ? skinned_surface_emission_edge_ : surface_emission_edge_,
                                 MaterialPass::surface_emission_edge, skin);
             else
                 ensure_pipeline(skin ? skinned_surface_emission_ : surface_emission_, MaterialPass::surface_emission, skin);
-            if (options_.shadows && skin) ensure_pipeline(shadow_skinned_, MaterialPass::textured, true, true);
         } else if (mesh.alpha_blend) {
             ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
         } else {
@@ -4306,10 +4318,6 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             const auto material = mesh.seabed ? MaterialPass::seabed :
                                   mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured;
             ensure_pipeline(color, material, skin);
-            if (options_.shadows && (mesh.alpha_cutoff || skin)) {
-                auto& caster = mesh.alpha_cutoff ? (skin ? shadow_skinned_masked_ : shadow_masked_) : shadow_skinned_;
-                ensure_pipeline(caster, mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured, skin, true);
-            }
         }
     }
     auto& geometry = geometry_batches_.emplace_back(

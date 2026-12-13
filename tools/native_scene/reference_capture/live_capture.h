@@ -1419,7 +1419,12 @@ struct FramePublication {
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);
+        std::optional<std::array<float, 4>> particle_drum;
+        if (deformation) {
+            particle_drum.emplace();
+            std::ranges::copy(deformation->drum, particle_drum->begin());
+        }
+        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, particle_drum);
         if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
 #endif
         if (!foliage_v.empty()) foliage_v.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);

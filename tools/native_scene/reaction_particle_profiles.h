@@ -105,6 +105,7 @@ struct AuthoredBillboard {
     std::optional<LoveLayer> love{};
     std::optional<SleepBubble> sleep_bubble{};
     bool cheering_lines{};
+    bool excited_sparkle{};
 
     constexpr uint32_t material_count() const {
         if (oops && *oops != OopsLayer::triangle) return 1;
@@ -360,6 +361,13 @@ inline constexpr std::array effects{
     Effect{"Mnp_Question", 0x3db, 12, 1, {{
         {.material = 0, .primitive = no_binding, .primary = 0xd7516ed1, .secondary = no_binding,
          .authored_billboard = AuthoredBillboard{0x152, 12, 3, 4, 576, 768, 1, 3}},
+    }}},
+    Effect{"Mnp_ExciterdL", 0x3c2, 1, 1, {{
+        {.material = 0, .primitive = no_binding, .primary = 0xa56cf0dd, .secondary = no_binding,
+         .authored_billboard = AuthoredBillboard{
+             .program = 0x1eb, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+             .scale_keys = 4, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = 2,
+             .sampling = 0x0101, .damped_motion = true, .depth_offset = 4.f, .excited_sparkle = true}},
     }}},
     Effect{"Mnp_Cheering", 0x3b6, 9, 4,
            {cheering_line(false), cheering_line(false), cheering_line(true), cheering_line(true)}},

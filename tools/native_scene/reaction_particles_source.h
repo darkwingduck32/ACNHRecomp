@@ -56,6 +56,7 @@ struct ParticlePlacement {
     std::optional<Vector> billboard_rotation;
     float view_offset{};
     float distance_limit{};
+    float minimum_size_distance{};
     Address emitter_source{};
 };
 
@@ -349,6 +350,13 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
             nx::ld<float>(resource + 0x3dc) != 0.f ||
             !read_billboard_color(resource + 0x3d0, result.color_curve, 1)) return std::nullopt;
     }
+    if (profile.excited_sparkle) {
+        // VfxGeneralShader v01431 reads the first material lanes. The CPU
+        // evaluated birth streams supply the independent per-particle values.
+        result.scale_curve.count = 1;
+        result.alpha_curve.count = 1;
+        result.color_curve.count = 1;
+    }
     if (profile.thought_cloud) {
         result.thought_base = result.color_curve.keys.front()[0];
         const auto base = result.thought_base;
@@ -454,7 +462,7 @@ inline std::optional<BillboardFrame> read_billboard_frame(Address emitter, Addre
                 row[column] /= lengths[column];
     }
     std::optional<std::array<Attribute, 3>> local_basis;
-    if (profile.chill || profile.oops || profile.love || profile.sleep_bubble) {
+    if (profile.chill || profile.oops || profile.love || profile.sleep_bubble || profile.excited_sparkle) {
         // These programs apply the current local emitter rows to their live birth positions.
         auto& rows = local_basis.emplace();
         if (!read(rows.data(), buffer + 0x40, sizeof(rows))) return std::nullopt;
@@ -540,6 +548,9 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool billboard_roll = binding.authored_billboard && binding.authored_billboard->birth_roll;
     const bool velocity_aligned = binding.authored_billboard && binding.authored_billboard->velocity_aligned_palette;
     const bool cheering_lines = binding.authored_billboard && binding.authored_billboard->cheering_lines;
+    const bool excited_sparkle = binding.authored_billboard && binding.authored_billboard->excited_sparkle;
+    const float minimum_size_distance = excited_sparkle ? nx::ld<float>(resource + 0x744) : 0.f;
+    if (excited_sparkle && minimum_size_distance != 50.f) return 0;
     const auto rotation_stream = position_stream + 0x28;
     const auto* angular = playback && playback->angular_motion ? &*playback->angular_motion : nullptr;
     const bool random_tile = playback && (playback->random_tile || playback->pattern == BillboardPattern::birth);
@@ -646,6 +657,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
         if (playback) {
+            item.minimum_size_distance = minimum_size_distance;
             item.origin_x = binding.authored_billboard->origin_x;
             item.origin_y = binding.authored_billboard->origin_y;
             // Oops stars apply their depth bias during soft intersection, with the screen center fixed.
@@ -1202,7 +1214,8 @@ inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation) {
 }
 
 template <class Instance>
-inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit) {
+inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit,
+                   std::optional<std::array<float, 4>> drum = {}) {
     if (!native_furniture_source::enabled()) return;
     std::lock_guard guard(capture_lock);
     if (frame != observed_frame || !observed_count || instances.size() >= limit) return;
@@ -1248,6 +1261,23 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row + 3] += dot(normal, view) * particle.view_offset;
             }
         } else if (particle.billboard) {
+            float perspective_scale = 1.f;
+            if (particle.minimum_size_distance > 0.f) {
+                if (!eye) eye = perspective_eye(camera);
+                if (eye) {
+                    Vector center{particle.model[3], particle.model[7], particle.model[11]};
+                    if (drum && (*drum)[0] != 0.f && (*drum)[2] != 0.f) {
+                        const auto [angle, offset, intensity, radius_base] = *drum;
+                        const float radians = (center[2] + offset) * angle * (radians_per_degree / 160.f);
+                        const float radius = radius_base / angle;
+                        const float height = center[1] + radius;
+                        center[1] += intensity * (height * std::cos(radians) - radius - center[1]);
+                        center[2] += intensity * (height * std::sin(radians) - center[2]);
+                    }
+                    const float distance = std::hypot((*eye)[0] - center[0], (*eye)[1] - center[1], (*eye)[2] - center[2]);
+                    perspective_scale = std::max(distance / particle.minimum_size_distance, 1.f);
+                }
+            }
             const auto direction = unit_axis(particle.billboard_direction);
             const auto perpendicular = unit_axis(cross(direction, facing));
             const auto& billboard_up = perpendicular != Vector{} ? direction : up;
@@ -1257,8 +1287,10 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             const float uv_cosine = particle.uv_roll ? std::cos(particle.uv_roll) : 1.f;
             const float uv_sine = particle.uv_roll ? std::sin(particle.uv_roll) : 0.f;
             for (size_t row = 0; row < 3; ++row) {
-                const float x = (billboard_right[row] * cosine + billboard_up[row] * sine) * particle.billboard_scale[0];
-                const float y = (billboard_up[row] * cosine - billboard_right[row] * sine) * particle.billboard_scale[1];
+                const float x = (billboard_right[row] * cosine + billboard_up[row] * sine) *
+                                particle.billboard_scale[0] * perspective_scale;
+                const float y = (billboard_up[row] * cosine - billboard_right[row] * sine) *
+                                particle.billboard_scale[1] * perspective_scale;
                 instance.model[4 * row] = x * uv_cosine + y * uv_sine;
                 instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];

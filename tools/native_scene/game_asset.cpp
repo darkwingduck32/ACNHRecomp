@@ -3951,6 +3951,15 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("billboard UV sway would clip visible texels");
         auto mesh = particle_quad();
         mesh.soft_depth = file.billboard_soft_depth(emitter, profile.tumbling_paper);
+        if (profile.excited_sparkle) {
+            if (mesh.soft_depth->alpha_reference != 0.f || mesh.soft_depth->fade_range != 1.f ||
+                file.reaction_values<1>(emitter, 0x744).front() != 50.f ||
+                file.reaction_values<1>(emitter, 0xdc).front() != profile.depth_offset)
+                throw std::invalid_argument("unexpected Excited sparkle depth and distance controls");
+            // The reflected fragment samples only twink02. Preserve ordinary
+            // depth testing without the soft intersection opacity multiplier.
+            mesh.soft_depth->fade_range = 0.f;
+        }
         if (profile.tumbling_paper || spark) {
             // The rotating billboard may face away during its authored tumble.
             const auto back = mesh.indices;

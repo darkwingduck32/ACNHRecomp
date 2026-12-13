@@ -1355,6 +1355,20 @@ void check_furnishing_water(const std::filesystem::path& romfs) {
     }
 }
 
+void check_excited_sparkle(const std::filesystem::path& romfs) {
+    constexpr std::string_view name = "Mnp_ExciterdL";
+    native_scene::GameReactionArchive archive(romfs);
+    const auto scene = archive.decode(name, 0, 0);
+    if (scene.meshes.size() != 1 || scene.textures.size() != 1)
+        throw std::runtime_error("Excited sparkle did not resolve its authored emitter");
+    const auto& mesh = scene.meshes.front();
+    const auto& texture = scene.textures.at(mesh.texture.value());
+    if (!mesh.soft_depth || !mesh.soft_depth->optical_density || mesh.soft_depth->fade_range != 0.f ||
+        mesh.soft_depth->alpha_reference != 0.f || texture.width != 128 || texture.height != 128 ||
+        texture.srgb || !texture.clamp || mesh.indices.size() != 6)
+        throw std::runtime_error("Excited sparkle lost its twink02 texture or hard-depth optical output");
+}
+
 void check_cheering(const std::filesystem::path& romfs) {
     native_scene::GameReactionArchive archive(romfs);
     for (const auto effect : {"Mnp_Cheering", "Mnp_Cheering_side"}) {
@@ -1955,6 +1969,7 @@ int main(int argc, char** argv) {
             check_actor_mix_alpha(argv[1]);
             check_soft_depth_materials(argv[1]);
             check_cheering(argv[1]);
+            check_excited_sparkle(argv[1]);
             check_furnishing_water(argv[1]);
             check_house_entrance(argv[1]);
             check_stucco_house_wall(argv[1]);

@@ -3556,7 +3556,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.soft_depth && (resident_materials || !texture || !mesh.alpha_blend || mesh.alpha_cutoff ||
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
-                               (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment) ||
+                               (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment &&
+                                 !mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||

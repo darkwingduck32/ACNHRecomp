@@ -234,8 +234,9 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
     if (!enabled() || !(field ? field_model(model) || facility_model(model) : model.starts_with("Ftr")) ||
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
-    auto match = opened.find(model);
-    if (field && (match == opened.end() || !match->second.base))
+    const auto museum = field ? native_scene::museum_rooms::archive(model) : std::string_view{};
+    auto match = opened.find(museum.empty() ? model : museum);
+    if (field && museum.empty() && (match == opened.end() || !match->second.base))
         for (size_t length = model.size(); length > 3; --length) {
             const auto parent = opened.find(model.substr(0, length));
             if (parent != opened.end() && parent->second.base) {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "museum_rooms.h"
+
 #include <string_view>
 
 namespace native_scene {
@@ -77,7 +79,7 @@ inline constexpr bool construction_model(std::string_view name) {
 }
 
 inline constexpr bool field_section_mask_model(std::string_view name) {
-    return field_model_visibility(name) || construction_model(name);
+    return field_model_visibility(name) || construction_model(name) || !museum_rooms::archive(name).empty();
 }
 
 inline constexpr bool countdown_locale(std::string_view name) {

@@ -1,0 +1,87 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <string_view>
+
+namespace native_scene::museum_rooms {
+
+inline constexpr auto shells = std::to_array<std::string_view>({
+    "IdrMuseumArt_0",
+    "IdrMuseumCafe00",
+    "IdrMuseumEnt00",
+    "IdrMuseumEnt01",
+    "IdrMuseumEnt02",
+    "IdrMuseumEnt03",
+    "IdrMuseumFish_0",
+    "IdrMuseumFish_1",
+    "IdrMuseumFish_2",
+    "IdrMuseumFossil_0",
+    "IdrMuseumFossil_1",
+    "IdrMuseumFossil_2",
+    "IdrMuseumInsect_0",
+    "IdrMuseumInsect_1",
+    "IdrMuseumInsect_2",
+});
+
+struct Structure {
+    std::string_view model;
+    std::string_view archive;
+};
+
+// Structure names and archive names are independently authored in BFRES.
+inline constexpr auto structures = std::to_array<Structure>({
+    {"IdrMuseumArt0Culling00", "IdrMuseumArt_0"},
+    {"IdrMuseumArt0Structure00", "IdrMuseumArt_0"},
+    {"IdrMuseumArt0Structure01", "IdrMuseumArt_0"},
+    {"IdrMuseumCafe00_0Structure00", "IdrMuseumCafe00"},
+    {"IdrMuseumEnt01R0Structure00", "IdrMuseumEnt01"},
+    {"IdrMuseumEnt02R0Structure00", "IdrMuseumEnt02"},
+    {"IdrMuseumEnt03R0Structure00", "IdrMuseumEnt03"},
+    {"IdrMuseumFish0Roof00", "IdrMuseumFish_0"},
+    {"IdrMuseumFish0Structure00", "IdrMuseumFish_0"},
+    {"IdrMuseumFish0Structure01", "IdrMuseumFish_0"},
+    {"IdrMuseumFish1Culling00", "IdrMuseumFish_1"},
+    {"IdrMuseumFish1Structure00", "IdrMuseumFish_1"},
+    {"IdrMuseumFish1Structure01", "IdrMuseumFish_1"},
+    {"IdrMuseumFish1Structure02", "IdrMuseumFish_1"},
+    {"IdrMuseumFish2Culling00", "IdrMuseumFish_2"},
+    {"IdrMuseumFish2Structure00", "IdrMuseumFish_2"},
+    {"IdrMuseumFish2Structure01", "IdrMuseumFish_2"},
+    {"IdrMuseumFish2Structure02", "IdrMuseumFish_2"},
+    {"IdrMuseumFish2Structure03", "IdrMuseumFish_2"},
+    {"IdrMuseumFossil0Structure00", "IdrMuseumFossil_0"},
+    {"IdrMuseumFossil1Structure00", "IdrMuseumFossil_1"},
+    {"IdrMuseumFossil2Structure00", "IdrMuseumFossil_2"},
+    {"IdrMuseumFossil2Structure01", "IdrMuseumFossil_2"},
+    {"IdrMuseumInsect0DV00", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0DV01", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0DV02", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0Structure00", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0Structure01", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0Structure02", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect0Structure03", "IdrMuseumInsect_0"},
+    {"IdrMuseumInsect1Culling00", "IdrMuseumInsect_1"},
+    {"IdrMuseumInsect1DV00", "IdrMuseumInsect_1"},
+    {"IdrMuseumInsect2Culling00", "IdrMuseumInsect_2"},
+    {"IdrMuseumInsect2DV00", "IdrMuseumInsect_2"},
+    {"IdrMuseumInsect2Structure00", "IdrMuseumInsect_2"},
+    {"IdrMuseumInsect2Structure01", "IdrMuseumInsect_2"},
+    {"IdrMuseumInsect2Structure02", "IdrMuseumInsect_2"},
+    {"IdrMuseumInsect2Structure03", "IdrMuseumInsect_2"},
+});
+
+inline constexpr std::string_view shell(std::string_view model) {
+    if (!model.starts_with("IdrMuseum")) return {};
+    const auto found = std::ranges::find(shells, model);
+    return found == shells.end() ? std::string_view{} : *found;
+}
+
+inline constexpr std::string_view archive(std::string_view model) {
+    if (!model.starts_with("IdrMuseum")) return {};
+    if (const auto found = shell(model); !found.empty()) return found;
+    const auto structure = std::ranges::find(structures, model, &Structure::model);
+    return structure == structures.end() ? std::string_view{} : structure->archive;
+}
+
+}  // namespace native_scene::museum_rooms

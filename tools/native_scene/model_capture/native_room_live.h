@@ -760,7 +760,8 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
     uint32_t shape_mask = 0;
-    if (field && native_scene::field_model_visibility(evaluated.name())) {
+    if (field && (native_scene::field_model_visibility(evaluated.name()) ||
+                  !native_scene::museum_rooms::archive(evaluated.name()).empty())) {
         uint16_t shapes{};
         if (!read(shapes, evaluated.resource + 106) || !shapes || shapes > 32) return {};
         const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
@@ -1313,7 +1314,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         std::ranges::find(facility_catalogs, evaluated->name(), &FacilityCatalog::shell) != std::end(facility_catalogs);
     const bool stream_facilities = enabled() && native_furniture_source::stream_facilities();
     const auto shell = stream_facilities ? native_scene::asset_channel::facility_shell(evaluated->name()) : std::string_view{};
-    const bool fixture = stream_facilities && evaluated->name().starts_with("IdrObj");
+    const bool fixture = stream_facilities && (evaluated->name().starts_with("IdrObj") ||
+        (!native_scene::museum_rooms::archive(evaluated->name()).empty() && shell.empty()));
     const U scene_heap = scene_owner && (attachment || facility_actor || facility_shell || !shell.empty() || fixture)
         ? scene_owner(wrapper, component, assembly, base) : 0;
     const auto streamed_shell = scene_heap ? shell : std::string_view{};

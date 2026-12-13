@@ -93,6 +93,7 @@ inline std::string_view localized_sign_albedo(std::string_view material) {
 }
 
 inline std::string_view facility_shell(std::string_view name) {
+    if (const auto museum = museum_rooms::shell(name); !museum.empty()) return museum;
     constexpr std::array<std::string_view, 6> shells{
         "IdrAirPort00", "IdrMarket01", "IdrMarket02", "IdrOffice01", "IdrOfficeDemo01", "IdrTailor00"
     };
@@ -223,12 +224,14 @@ struct Asset {
     bool valid() const {
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
+        const auto museum = kind == Kind::field ? museum_rooms::archive(name(model)) : std::string_view{};
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
                                     (kind == Kind::television && name(archive) == name(model) &&
                                      television_program::model(name(model)) && bone_count && bone_count <= 256 &&
                                      item_id && item_id <= television_program::max_frames &&
                                      !fabric.front() && fabric_digest) ||
-                                    (kind == Kind::field && (!item_id || field_section_mask_model(name(model)))) ||
+                                    (kind == Kind::field && (!item_id || field_section_mask_model(name(model))) &&
+                                     (museum.empty() || name(archive) == museum)) ||
                                     (kind == Kind::room_environment && bone_count == 1 &&
                                      name(archive) == name(model) && room_environment::model(name(model)) &&
                                      !body.front() && !fabric.front() && !body_digest && !fabric_digest &&

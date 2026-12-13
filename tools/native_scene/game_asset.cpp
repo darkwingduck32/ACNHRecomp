@@ -6731,8 +6731,10 @@ std::optional<DecodedGameModel> GameAssetArchive::television(const GameAssetArch
 std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
                                                             uint32_t shape_mask, bool park_surfaces) const {
+    const auto museum = museum_rooms::archive(model);
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
-        (shape_mask && !field_section_mask_model(model))) return std::nullopt;
+        (shape_mask && !field_section_mask_model(model)) || (!museum.empty() && archive_->name != museum))
+        return std::nullopt;
     if (model == field_wisp_model) {
         if (archive_->name != model || bones != 2 || shape_mask > 3 || !body.archive.empty() || body.fingerprint ||
             !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;

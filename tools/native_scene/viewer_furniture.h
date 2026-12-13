@@ -5,6 +5,7 @@
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
+#include "viewer_texture_digests.h"
 
 #include <charconv>
 #include <cmath>
@@ -54,8 +55,8 @@ public:
         if (!result.scene) return;
         uint32_t first = 0;
         try {
-            remove_unavailable_surface_normals(renderer, *result.scene);
-            first = renderer.register_asset(*result.scene);
+            remove_unavailable_surface_normals(renderer, *result.scene, result.texture_digests);
+            first = renderer.register_asset(*result.scene, result.texture_digests);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                       << " " << error.what() << std::endl;
@@ -237,7 +238,8 @@ public:
     }
 
 private:
-    static void remove_unavailable_surface_normals(const OffscreenRenderer& renderer, Scene& scene) {
+    static void remove_unavailable_surface_normals(const OffscreenRenderer& renderer, Scene& scene,
+                                                     std::vector<StreamedTextureDigest>& digests) {
         const auto unavailable = [&](const Texture& texture) {
             return texture.bc5_signed && !renderer.supports_streamed_signed_bc5(texture);
         };
@@ -248,8 +250,10 @@ private:
         for (size_t i = 0; i < scene.textures.size(); ++i) {
             if (unavailable(scene.textures[i])) continue;
             remap[i] = static_cast<uint32_t>(available.size());
+            digests[available.size()] = digests[i];
             available.push_back(std::move(scene.textures[i]));
         }
+        digests.resize(available.size());
         std::erase_if(scene.meshes, [&](const Mesh& mesh) {
             const auto& water = mesh.furnishing_water;
             return water && (remap.at(*mesh.texture) == UINT32_MAX || remap.at(water->second_normal) == UINT32_MAX);
@@ -430,6 +434,7 @@ private:
         std::optional<Scene> scene;
         std::optional<Pose> pose;
         bool warm{};
+        std::vector<StreamedTextureDigest> texture_digests;
     };
     struct Range {
         uint32_t first{}, count{};
@@ -887,7 +892,9 @@ private:
                 }
             }
             try {
-                result.scene.emplace(fetch(result));
+                auto scene = fetch(result);
+                result.texture_digests = digest_streamed_textures(scene.textures);
+                result.scene.emplace(std::move(scene));
             } catch (const std::exception& error) {
                 std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                           << " " << error.what() << std::endl;

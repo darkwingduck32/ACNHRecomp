@@ -50,6 +50,45 @@ Rgba pixel(const RenderedFrame& frame, std::size_t x, std::size_t y) {
             frame.rgba.at(offset + 2), frame.rgba.at(offset + 3)};
 }
 
+void test_streamed_texture_sharing() {
+    const Mesh repeat{
+        .positions = {{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}},
+        .indices = {0, 1, 2},
+        .texcoords = {{1.25f, .5f}, {1.25f, .5f}, {1.25f, .5f}},
+        .texture = 0,
+    };
+    auto clamp = repeat;
+    clamp.texture = 1;
+    const Texture colors{2, 1, {255, 0, 0, 255, 0, 255, 0, 255}};
+    auto clamped = colors;
+    clamped.clamp = true;
+    const std::array textures{colors};
+    OffscreenRenderer renderer(128, 96, std::span(&repeat, 1), textures);
+    const native_scene::StreamedTextureDigest digest{7};
+    const std::array pair_digests{digest, digest};
+    const auto first = renderer.register_asset({.meshes = {repeat, clamp}, .textures = {colors, clamped}},
+                                               pair_digests);
+    const auto first_use = renderer.streamed_asset_usage();
+    require(first_use.reused_textures == 1, "textures in one streamed batch did not share their image");
+    const auto second = renderer.register_asset({.meshes = {repeat, clamp}, .textures = {colors, clamped}},
+                                                pair_digests);
+    const auto second_use = renderer.streamed_asset_usage();
+    require(second == first + 2 && second_use.reused_textures == 3 &&
+            second_use.bytes - first_use.bytes + colors.rgba.size() == first_use.bytes,
+            "shared streamed textures were charged again or changed mesh IDs");
+
+    const Rgba white{255, 255, 255, 255};
+    const std::array instances{place(first, white, -.5f, .2f), place(second + 1, white, .5f, .2f)};
+    const auto frame = renderer.render(identity, instances);
+    require(pixel(frame, 32, 48) == red && pixel(frame, 96, 48) == green,
+            "shared streamed image lost its independent repeat and clamp samplers");
+    auto srgb = colors;
+    srgb.srgb = true;
+    renderer.register_asset({.meshes = {repeat}, .textures = {srgb}}, std::span(&digest, 1));
+    require(renderer.streamed_asset_usage().reused_textures == second_use.reused_textures,
+            "streamed image reuse ignored its Vulkan format");
+}
+
 void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,
                             std::span<const Instance> instances) {
     try {
@@ -1222,6 +1261,7 @@ int main() {
     try {
         run();
         test_textures();
+        test_streamed_texture_sharing();
         test_park_sky_atmosphere();
         test_frustum_culling();
         test_texture_alpha_mask();

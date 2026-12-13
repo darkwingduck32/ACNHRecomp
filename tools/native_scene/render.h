@@ -62,6 +62,13 @@ struct GpuRenderTiming {
     std::optional<double> shadow_casters_ms;
 };
 
+using StreamedTextureDigest = std::array<uint8_t, 32>;
+
+struct StreamedAssetCacheUsage {
+    uint64_t bytes{};
+    uint64_t reused_textures{};
+};
+
 // Owns the render targets and immutable uploaded assets at a fixed extent.
 // Call render serially. The default waits for completion and can return independently owned pixels.
 class OffscreenRenderer {
@@ -80,8 +87,10 @@ public:
     std::string_view device_name() const noexcept;
     bool supports_streamed_signed_bc5(const Texture& texture) const;
     // Append decoded meshes and textures without changing prior mesh or texture IDs.
+    // Optional digests cover each texture's base and mip payloads in order.
     // Call on the render thread after the bootstrap's texture layout exists.
-    std::uint32_t register_asset(const Scene& asset);
+    std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.

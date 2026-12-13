@@ -917,6 +917,9 @@ int wmain(int argc, wchar_t** argv) {
         if (follow) {
             std::cout << "scene_channel_version=" << follow->transport_version() << '\n';
             std::cout << "recovered_scene_frames=" << recovered_scene_frames << '\n';
+            const auto usage = renderer.streamed_asset_usage();
+            std::cout << "streamed_asset_bytes=" << usage.bytes
+                      << " reused_texture_images=" << usage.reused_textures << '\n';
         }
         std::cout << "presented_frames=" << frames << '\n';
         return 0;

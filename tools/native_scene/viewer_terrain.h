@@ -3,6 +3,7 @@
 #include "game_world.h"
 #include "render.h"
 #include "viewer_playback.h"
+#include "viewer_texture_digests.h"
 
 #include <condition_variable>
 #include <atomic>
@@ -31,6 +32,7 @@ public:
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         Batch ready;
         Scene world;
+        std::vector<StreamedTextureDigest> texture_digests;
         {
             std::lock_guard lock(mutex_);
             size_t texture_bytes = 0;
@@ -49,6 +51,7 @@ public:
                 }
                 world.textures.insert(world.textures.end(), std::make_move_iterator(next.textures.begin()),
                                       std::make_move_iterator(next.textures.end()));
+                texture_digests.insert(texture_digests.end(), next.digests.begin(), next.digests.end());
                 ready.meshes.push_back(std::move(next.mesh));
                 texture_bytes += bytes;
                 ready_.pop_front();
@@ -59,7 +62,7 @@ public:
             uint32_t first;
             if (world_) {
                 world.meshes = std::move(ready.meshes);
-                first = renderer.register_asset(world);
+                first = renderer.register_asset(world, texture_digests);
             } else {
                 first = renderer.register_terrain(ready.meshes, ready.ids);
             }
@@ -136,6 +139,7 @@ private:
         uint32_t id;
         Mesh mesh;
         std::vector<Texture> textures;
+        std::vector<StreamedTextureDigest> digests;
     };
 
     struct TerrainSource {
@@ -204,7 +208,9 @@ private:
                         try {
                             if (world_) {
                                 auto decoded = world_assets.decode(std::get<WorldMeshRecipe>(source));
-                                results[index].push_back({id, std::move(decoded.meshes.front()), std::move(decoded.textures)});
+                                auto digests = digest_streamed_textures(decoded.textures);
+                                results[index].push_back({id, std::move(decoded.meshes.front()), std::move(decoded.textures),
+                                                         std::move(digests)});
                             } else {
                                 const auto& entry = std::get<TerrainSource>(source);
                                 results[index].push_back({id, terrain->mesh(entry.model, entry.shape, entry.uv), {}});

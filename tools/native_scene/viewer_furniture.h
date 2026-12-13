@@ -384,7 +384,7 @@ private:
             (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
             return ViewRole::resident;
         if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit ||
-            asset.kind == Kind::npc_attachment)
+            asset.kind == Kind::npc_attachment || asset.kind == Kind::museum_exhibit)
             return ViewRole::actor;
         if (asset.kind == Kind::furniture || asset.kind == Kind::field || asset.kind == Kind::house ||
             asset.kind == Kind::television ||
@@ -798,15 +798,23 @@ private:
                       << " frames=" << asset.item_id << " in C++\n" << std::flush;
             return std::move(decoded->scene);
         }
-        if (asset.kind == Kind::field || asset.kind == Kind::localized_sign) {
+        if (asset.kind == Kind::field || asset.kind == Kind::localized_sign || asset.kind == Kind::museum_exhibit) {
             const auto model = Asset::name(asset.model);
+            const bool museum = asset.kind == Kind::museum_exhibit;
+            if (museum) {
+                if (!museum_exhibits_) museum_exhibits_.emplace(romfs_);
+                if (!museum_exhibits_->contains(model))
+                    throw std::runtime_error("missing authored museum exhibit");
+            }
             const auto archive = open_archive(Asset::name(asset.archive));
             const auto body = Asset::name(asset.body);
             const bool sign = asset.kind == Kind::localized_sign;
-            auto decoded = sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
+            auto decoded = museum ? archive.museum_exhibit(*museum_exhibits_, model, asset.bone_count, asset.item_id) :
+                sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
                 archive.field_model(model, asset.bone_count, {body, asset.body_digest},
                                     {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_);
-            if (!decoded) throw std::runtime_error("no supported authored field sections");
+            if (!decoded) throw std::runtime_error(museum ? "no supported authored exhibit sections" :
+                                                           "no supported authored field sections");
             if (asset.bone_count > 1)
                 request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
             std::ostringstream trace;
@@ -815,6 +823,7 @@ private:
                 trace << "live localized sign decoded " << model << " shape=" << asset.item_id
                       << " archive=" << selected_body;
             } else {
+                if (museum) trace << "live museum exhibit " << model << " bones=" << asset.bone_count << '\n';
                 trace << "live asset decoded " << model << " body=" << (selected_body.empty() ? "-" : selected_body)
                       << " fabric=" << (selected_fabric.empty() ? "-" : selected_fabric)
                       << " meshes=" << decoded->scene.meshes.size();
@@ -1009,6 +1018,7 @@ private:
     const bool park_surfaces_;
     const bool actor_block_albedo_;
     std::optional<GameItemResources> item_resources_;
+    std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;
     std::map<uint64_t, std::string> television_programs_;

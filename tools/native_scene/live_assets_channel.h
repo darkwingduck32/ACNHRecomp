@@ -2,6 +2,7 @@
 
 #include "windows_channel.h"
 #include "field_model_names.h"
+#include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
@@ -38,6 +39,7 @@ enum class Kind : uint32_t {
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
     television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
+    museum_exhibit = 30,
 };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
@@ -276,6 +278,11 @@ struct Asset {
                                     (kind == Kind::winter_plant && !item_id && bone_count == 1 &&
                                      winter_plant_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
+                                    (kind == Kind::museum_exhibit && item_id && bone_count <= 256 &&
+                                     name(archive) == museum_exhibits::archive_for_model(name(model)) &&
+                                     name(model) == museum_exhibits::model_for_archive(name(archive)) &&
+                                     museum_exhibits::wing(name(model)) != museum_exhibits::Wing::none &&
+                                     !body.front() && !fabric.front() && !body_digest && !fabric_digest) ||
                                     (kind == Kind::localized_sign && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && name(model).starts_with("Strc") &&
                                      (!body.front() || localized_structure(name(body)) == name(model)) &&

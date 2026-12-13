@@ -95,6 +95,10 @@ struct PoweredTelevision {
     uint32_t bones, shape;
     float intensity;
 };
+struct MuseumExhibitPose {
+    std::string model;
+    uint32_t bones, visible_shapes;
+};
 struct AssetPose {
     uint32_t mesh;
     Affine transform;
@@ -106,6 +110,7 @@ struct AssetPose {
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
     bool night_emission{};
     std::optional<PoweredTelevision> television;
+    std::optional<MuseumExhibitPose> museum_exhibit;
 };
 struct RoomShellPose {
     struct Surface { uint32_t mesh; bool wall; uint16_t shape; };
@@ -218,6 +223,19 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
         if (i == 0) transform = world;
     }
     return true;
+}
+
+inline std::optional<AssetPose> find_museum_exhibit_pose(const native_models::EvaluatedModel& model, U wrapper, U heap) {
+    uint16_t shapes{};
+    if (!heap || model.bone_count > 256 || !read(shapes, model.resource + 106) || !shapes || shapes > 32) return {};
+    const auto visible = native_models::read_visibility(wrapper, model.resource, shapes);
+    if (!visible || !visible->shapes.front()) return {};
+    AssetPose pose{};
+    if (!read_asset_world(model, pose.transform, pose.palette, model.bone_count > 1)) return {};
+    pose.scene_heap = heap;
+    pose.scene_parent = scene_heap_parent(heap);
+    pose.museum_exhibit = MuseumExhibitPose{std::string(model.name()), model.bone_count, visible->shapes.front()};
+    return pose;
 }
 
 inline void aquarium_reflection(AssetPose& pose, U base) {
@@ -1326,6 +1344,12 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
             facility_asset->scene_parent = scene_heap_parent(scene_heap);
         }
     }
+    const bool museum_exhibit = !facility_asset && stream_facilities && scene_owner &&
+        native_scene::museum_exhibits::wing(evaluated->name()) != native_scene::museum_exhibits::Wing::none;
+    if (museum_exhibit) {
+        const U exhibit_heap = scene_owner(wrapper, component, assembly, base);
+        facility_asset = find_museum_exhibit_pose(*evaluated, wrapper, exhibit_heap);
+    }
     const bool separate_outfit = native_scene::asset_channel::special_outfit_model(evaluated->name()) != nullptr;
     auto villager = collect_actor || (facility_actor && (scene_heap || separate_outfit))
         ? find_villager_pose(*evaluated, wrapper, attachment) : std::nullopt;
@@ -1356,7 +1380,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 aquarium_reflection(*furniture, base);
         }
     }
-    if (!furniture && !villager && !facility_asset && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
+    if (!furniture && !villager && !facility_asset && !museum_exhibit && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
         !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -1425,6 +1449,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     }
     if (facility_asset)
         frame.facility_assets.insert_or_assign(wrapper, std::move(*facility_asset));
+    else if (museum_exhibit)
+        frame.facility_assets.erase(wrapper);
 #endif
     if (field) frame.field_poses.insert_or_assign(wrapper, std::move(*field));
     for (size_t i = 0; i < facilities.size(); ++i) {
@@ -1555,9 +1581,18 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                                      (frame.facility_parent && asset.scene_parent == frame.facility_parent);
                 if (!belongs || poses->contains(wrapper)) continue;
             }
+            uint32_t mesh = asset.mesh;
+            if (asset.museum_exhibit) {
+                const auto& exhibit = *asset.museum_exhibit;
+                if (!native_scene::museum_exhibits::belongs_in(count.facility, exhibit.model)) continue;
+                const auto reference = native_furniture_source::museum_exhibit_reference(
+                    exhibit.model, exhibit.bones, exhibit.visible_shapes);
+                if (!reference) continue;
+                mesh = *reference;
+            }
             if (instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES) return false;
             if (!count.objects) palette_offsets.resize(instances.size(), UINT32_MAX);
-            NativeSceneLiveInstance instance{asset.mesh, {1, 1, 1, 1}, {}};
+            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
             const auto first_emission = surface_emission ? surface_emission->size() : 0;
             if (asset.television && broadcast.id == id && !broadcast.conflict && surface_emission &&
                 surface_emission->size() < native_scene::max_surface_emission_motion) {

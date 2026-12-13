@@ -187,7 +187,8 @@ inline void opened_archive(std::string_view path) {
         return;
     }
     if (!name.starts_with("Ftr") && !(stream_field() && field_model(name)) &&
-        !(stream_facilities() && facility_model(name)) &&
+        !(stream_facilities() && (facility_model(name) ||
+          native_scene::museum_exhibits::wing(name) != native_scene::museum_exhibits::Wing::none)) &&
         !(stream_rooms() && native_scene::asset_channel::room_shell_model(name)) &&
         !native_scene::asset_channel::npc_body_model(name) &&
         !native_scene::asset_channel::npc_outfit_model(name) &&
@@ -225,6 +226,20 @@ inline std::optional<uint32_t> enroll(const Asset& request) {
         (void)reported;
         return {};
     }
+}
+
+inline std::optional<uint32_t> museum_exhibit_reference(std::string_view model, uint32_t bones, uint32_t shapes) {
+    if (!stream_facilities()) return {};
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::museum_exhibit;
+    request.bone_count = bones;
+    request.item_id = shapes;
+    const auto archive = native_scene::museum_exhibits::archive_for_model(model);
+    if (!Asset::assign(request.archive, archive) || !Asset::assign(request.model, model) || !request.valid()) return {};
+    std::lock_guard guard(lock);
+    const auto opened_archive = opened.find(archive);
+    if (opened_archive == opened.end() || !opened_archive->second.base) return {};
+    return enroll(request);
 }
 
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,

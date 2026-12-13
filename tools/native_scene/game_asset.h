@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -45,6 +46,15 @@ public:
 
 private:
     std::unordered_map<uint16_t, std::string> names_;
+};
+
+class GameMuseumExhibits {
+public:
+    explicit GameMuseumExhibits(const std::filesystem::path& romfs);
+    bool contains(std::string_view model) const { return models_.contains(model); }
+
+private:
+    std::set<std::string, std::less<>> models_;
 };
 
 struct GameRoadModel {
@@ -178,6 +188,8 @@ public:
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                                 GameMaterialVariant fabric, uint32_t shape_mask = 0,
                                                 bool park_surfaces = false) const;
+    std::optional<DecodedGameModel> museum_exhibit(const GameMuseumExhibits& exhibits, std::string_view model,
+                                                  uint32_t bones, uint32_t shape_mask) const;
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
                                                   GameMaterialVariant locale) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,

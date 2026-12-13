@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
+#include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -4763,6 +4764,73 @@ std::string_view GameItemResources::name(uint32_t item) const {
     return match->second;
 }
 
+GameMuseumExhibits::GameMuseumExhibits(const std::filesystem::path& romfs) {
+    const auto root = romfs / "Bcsv";
+    const auto item_data = read_asset_file(root / "ItemParam.bcsv", 64ull << 20);
+    const BcsvTable items(item_data);
+    constexpr uint32_t unique_id = 0x54706054, resource = 0x48ef0398, item_kind = 0x5270eb75, item_id = 0x20cb67bc;
+    const auto item_ids = items.column(unique_id, 2);
+    const auto item_names = items.column(resource, 64);
+    const auto item_kinds = items.column(item_kind, 4);
+    const auto name = [](const BinaryView& row, uint32_t offset, uint32_t size) {
+        const auto field = row.bytes(offset, size);
+        const auto end = std::ranges::find(field, uint8_t{0});
+        const std::string_view value(reinterpret_cast<const char*>(field.data()), end - field.begin());
+        return end != field.end() && archive_name(value) ? value : std::string_view{};
+    };
+    struct Item {
+        std::string_view model;
+        uint32_t kind;
+        bool operator==(const Item&) const = default;
+    };
+    std::map<uint16_t, Item> catalog;
+    for (uint32_t i = 0; i < items.count(); ++i) {
+        const auto row = items.row(i);
+        const Item item{name(row, item_names, 64), row.u32(item_kinds)};
+        const auto [entry, inserted] = catalog.try_emplace(row.u16(item_ids), item);
+        if (!inserted && entry->second != item) entry->second = {};
+    }
+
+    using museum_exhibits::Wing;
+    struct Status {
+        const char* file;
+        Wing wing;
+        uint32_t kind, normal_name, exhibit_name;
+    };
+    constexpr Status statuses[]{
+        {"FishStatusParam.bcsv", Wing::fish, 0x9f46eb0d, resource, 0x1c8856db},
+        {"SeafoodStatusParam.bcsv", Wing::fish, 0xe47038b8, resource, 0x1c8856db},
+        {"InsectStatusParam.bcsv", Wing::insects, 0x91b9b8d3, 0x11b0b143, 0xe4b73f7d},
+    };
+    for (const auto& status : statuses) {
+        const auto data = read_asset_file(root / status.file, 1 << 20);
+        const BcsvTable table(data);
+        const auto ids = table.column(item_id, 2);
+        const auto normal_names = table.column(status.normal_name, 32);
+        const auto exhibit_names = table.column(status.exhibit_name, 32);
+        for (uint32_t i = 0; i < table.count(); ++i) {
+            const auto row = table.row(i);
+            const auto item = catalog.find(row.u16(ids));
+            if (item == catalog.end() || item->second.kind != status.kind) continue;
+            const auto exhibit = name(row, exhibit_names, 32);
+            const auto model = museum_exhibits::model_for_archive(exhibit.empty() ? name(row, normal_names, 32) : exhibit);
+            if (museum_exhibits::wing(model) == status.wing) models_.emplace(model);
+        }
+    }
+
+    for (const auto& [filename, wing] : {std::pair{"MuseumFossilDonateInfo.bcsv", Wing::fossils},
+                                         std::pair{"MuseumArtDonateInfo.bcsv", Wing::art}}) {
+        const auto data = read_asset_file(root / filename, 1 << 20);
+        const BcsvTable table(data);
+        const auto item_ids = table.column(0xb76b7d37, 2);
+        for (uint32_t i = 0; i < table.count(); ++i) {
+            const auto item = catalog.find(table.row(i).u16(item_ids));
+            if (item != catalog.end() && museum_exhibits::wing(item->second.model) == wing)
+                models_.emplace(item->second.model);
+        }
+    }
+}
+
 GameRoadResources::GameRoadResources(const std::filesystem::path& romfs) {
     const auto data = read_asset_file(romfs / "Bcsv/FieldLandMakingUnitModelParam.bcsv", 64ull << 20);
     const BcsvTable table(data);
@@ -6792,6 +6860,15 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
         return result;
     }
     return assemble_field(model, bones, body, fabric, nullptr, shape_mask, park_surfaces);
+}
+
+std::optional<DecodedGameModel> GameAssetArchive::museum_exhibit(const GameMuseumExhibits& exhibits,
+                                                                std::string_view model, uint32_t bones,
+                                                                uint32_t shape_mask) const {
+    if (archive_->name != museum_exhibits::archive_for_model(model) || !exhibits.contains(model) ||
+        !bones || bones > 256 || !shape_mask)
+        return std::nullopt;
+    return assemble_field(model, bones, {}, {}, nullptr, shape_mask, false);
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_view model, uint32_t bones, uint32_t shape,

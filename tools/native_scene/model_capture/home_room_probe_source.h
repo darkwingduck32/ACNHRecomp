@@ -53,13 +53,18 @@ public:
         }
         const std::array eye{environment->probe_eye_gain[0], environment->probe_eye_gain[1],
                              environment->probe_eye_gain[2]};
-        if (!layout_ || (source != layout_source_ && source - layout_source_ != 1) ||
-            layout_->floor_owner != layout->floor_owner || !same_eye(room_eye_, eye)) {
+        // A brief unavailable primary camera can skip publication while the same
+        // room and probe stay evaluated. Keep the previous generation across that gap.
+        constexpr uint64_t max_source_step = 3;
+        const auto source_step = source - layout_source_;
+        const bool shell_matches = layout_ && layout_->same_shell(*layout);
+        if (!layout_ || layout_->floor_owner != layout->floor_owner || !same_eye(room_eye_, eye) ||
+            source_step > max_source_step || (source_step > 1 && !shell_matches)) {
             reset_room(source);
             room_identity_ = source;
             room_eye_ = eye;
         }
-        if (!layout_ || !layout_->same_shell(*layout)) {
+        if (!layout_ || !shell_matches) {
             layout_first_ = source;
             ready_.reset();
         }

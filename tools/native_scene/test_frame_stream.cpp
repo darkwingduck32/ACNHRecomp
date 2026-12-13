@@ -241,6 +241,12 @@ void check_home_room_probe_stream() {
     const auto held = publisher.publish(8, layout, light, IndoorSurfaceEnvironment{}, latch);
     if (!held || held->bone_palette != generation->bone_palette)
         throw std::runtime_error("the published home cube generation lost its immutable curtain pose");
+    const auto after_gap = publisher.publish(11, layout, light, IndoorSurfaceEnvironment{}, latch);
+    if (!after_gap || after_gap->room_identity != held->room_identity || after_gap->revision != held->revision)
+        throw std::runtime_error("two missing primary views discarded an evaluated same-room probe");
+    layout.floor_owner = 21;
+    if (publisher.publish(12, layout, light, IndoorSurfaceEnvironment{}, latch))
+        throw std::runtime_error("a different floor owner borrowed an earlier room probe generation");
 }
 
 void check_stream() {

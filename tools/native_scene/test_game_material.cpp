@@ -163,6 +163,74 @@ void check_signed_resident_faces(const std::filesystem::path& romfs) {
         throw std::runtime_error("Signed resident normal-only expression pair lost its distinct data");
 }
 
+void check_probe_terrain(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive source(romfs, "FldEnvMap"), field(romfs, "FldUnit");
+    const auto proxy = source.probe_terrain(field);
+    const auto verify_mesh = [&](const Mesh& mesh, std::string_view shape, size_t elements) {
+        const auto authored = source.mesh("FldEnvMap", shape, true);
+        if (mesh.indices.size() != elements || mesh.indices != authored.indices || mesh.positions != authored.positions ||
+            mesh.texcoords != authored.texcoords || mesh.surface_normals.size() != mesh.positions.size() ||
+            mesh.surface_tangents.size() != mesh.positions.size() || !mesh.skin.empty())
+            throw std::runtime_error("Park probe does not use the authored rigid geometry");
+    };
+    verify_mesh(proxy.cliff.mesh, "pCylinder2__mCliff", 96);
+    verify_mesh(proxy.grass.mesh, "pCylinder2__mGrass", 432);
+    const auto verify_controls = [](const auto& material) {
+        return material.dielectric_f0 == .04f && material.metalness == 0.f && material.ambient == 1.5f;
+    };
+    if (!verify_controls(proxy.cliff.material) || !verify_controls(proxy.grass.material) ||
+        proxy.grass.edge_exponent != 6.f || proxy.grass.normal_bias != .2f ||
+        proxy.grass.uv_transform != std::array{std::array{1.f, 1.f, 0.f, 0.f}, std::array{.2f, .2f, 0.f, .8f}})
+        throw std::runtime_error("Park probe lost the original material control values");
+    const auto verify_texture = [](const Texture& texture, uint32_t width, uint32_t height, size_t levels,
+                                  bool srgb, bool clamp, bool bc5_signed) {
+        if (texture.width != width || texture.height != height || texture.rgba.size() != texture_payload_bytes(texture) ||
+            texture.lower_mips.size() + 1 != levels || !valid_texture_mips(texture) || texture.srgb != srgb ||
+            texture.clamp != clamp || texture.bc5_signed != bc5_signed || !texture.anisotropic_4x)
+            throw std::runtime_error("Invalid Park probe texture or sampler properties");
+    };
+    verify_texture(proxy.cliff.albedo, 512, 512, 10, true, false, false);
+    verify_texture(proxy.cliff.normal, 512, 512, 10, false, false, true);
+    verify_texture(proxy.cliff.mix, 512, 512, 10, false, false, false);
+    verify_texture(proxy.grass.normal, 256, 256, 9, false, false, true);
+    verify_texture(proxy.grass.mix, 256, 256, 9, false, false, false);
+    verify_texture(proxy.grass.gradation, 64, 96, 1, true, true, false);
+    verify_texture(proxy.grass.edge_gradation, 32, 48, 6, true, true, false);
+    // Expected FNV-1a across all authored levels, independently untiled from FldUnit.
+    const auto digest = [](const Texture& texture) {
+        uint64_t hash = 14695981039346656037ull;
+        const auto update = [&](std::span<const uint8_t> bytes) {
+            for (const auto byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+        };
+        update(texture.rgba);
+        for (const auto& mip : texture.lower_mips) update(mip);
+        return hash;
+    };
+    if (digest(proxy.cliff.normal) != 0xa1de60835574f53full ||
+        digest(proxy.grass.normal) != 0xef526834f2c2b13full || digest(proxy.grass.mix) != 0xb5021bf39cb15e0eull ||
+        digest(proxy.grass.gradation) != 0x6645a9ee3ee2df43ull ||
+        digest(proxy.grass.edge_gradation) != 0xa13842c56f5bb0d7ull)
+        throw std::runtime_error("Park probe texture bytes differ from the original FldUnit inputs");
+    bool distinct_blue = false;
+    const auto cliff_alpha = [&](std::span<const uint8_t> rgba) {
+        for (size_t i = 3; i < rgba.size(); i += 4) {
+            if (rgba[i] != rgba[i - 1]) return false;
+            distinct_blue |= rgba[i] != 255;
+        }
+        return true;
+    };
+    if (!cliff_alpha(proxy.cliff.mix.rgba) || !std::ranges::all_of(proxy.cliff.mix.lower_mips, cliff_alpha) ||
+        !distinct_blue)
+        throw std::runtime_error("Park probe lost the cliff Mix blue-to-alpha mapping");
+    try {
+        (void)source.probe_terrain(source);
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("Park probe accepted a different texture archive");
+}
+
 void check_park_surface_inputs(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -1940,6 +2008,7 @@ int main(int argc, char** argv) {
     if (argc == 2) {
         try {
             check_park_surface_inputs(argv[1]);
+            check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);
             check_reaction_list_atlas(argv[1]);

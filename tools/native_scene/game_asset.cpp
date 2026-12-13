@@ -465,6 +465,21 @@ void attach_authored_mips(Texture& base, const TextureRecord* color, const Textu
     }
 }
 
+bool apply_park_texture_alpha(Texture& texture, uint32_t swizzle) {
+    constexpr uint32_t rgba_channels = 0x05040302;
+    constexpr uint32_t rgb_one_channels = 0x01040302;
+    constexpr uint32_t rgb_blue_channels = 0x04040302;
+    if (swizzle == rgba_channels) return true;
+    if (swizzle != rgb_one_channels && swizzle != rgb_blue_channels) return false;
+    const auto apply = [blue_alpha = swizzle == rgb_blue_channels](std::span<uint8_t> rgba) {
+        for (size_t i = 3; i < rgba.size(); i += 4)
+            rgba[i] = blue_alpha ? rgba[i - 1] : uint8_t{255};
+    };
+    apply(texture.rgba);
+    for (auto& level : texture.lower_mips) apply(level);
+    return true;
+}
+
 std::optional<Texture> decode_surface_emission(const TextureRecord& source) {
     // The surface emission program reads RGB and supplies its own opacity.
     const auto swizzle = source.file.u32(source.info + 0x58);
@@ -2788,6 +2803,106 @@ public:
         return ParkSurfaceSource{normal, mix, roughness == "2" ? 2u : 3u, two_sided == "1"};
     }
 
+    ProbeTerrainAsset probe_terrain_geometry() const {
+        const auto model = model_record("FldEnvMap");
+        if (file_.u16(model + 106) != 2) throw std::invalid_argument("unexpected FldEnvMap sections");
+        const auto cliff_shape = shape_record(model, "pCylinder2__mCliff");
+        const auto grass_shape = shape_record(model, "pCylinder2__mGrass");
+        const auto section = [&](uint64_t shape, std::string_view label) {
+            const auto material = material_record(model, shape);
+            if (!material || file_.name(file_.u64(*material + 8)) != label || file_.u8(shape + 90) ||
+                file_.u8(shape + 91) != 1)
+                throw std::invalid_argument("unexpected FldEnvMap material or mesh layout");
+            constexpr std::pair<std::string_view, std::string_view> states[]{
+                {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+                {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+                {"gsys_depth_test_write", "true"}, {"gsys_depth_test_func", "lequal"},
+                {"gsys_alpha_test_enable", "false"},
+            };
+            if (!std::ranges::all_of(states, [&](const auto& state) {
+                    return render_string(*material, state.first) == state.second;
+                })) throw std::invalid_argument("unsupported FldEnvMap raster state");
+            const auto assignment = file_.u64(*material + 32);
+            constexpr std::pair<std::string_view, std::string_view> common[]{
+                {"material_select_normal", "1"}, {"enable_normal_map", "1"}, {"enable_normal_map2", "0"},
+                {"gsys_normalmap_BC1", "0"}, {"enable_normal_both", "0"}, {"enable_normal_scale", "0"},
+                {"material_select_roughness", "2"}, {"material_select_metalness", "1000"},
+                {"material_select_occlusion", "2"}, {"material_select_occlusion_channel", "1"},
+                {"spec_texcoord", "0"}, {"enable_ibl", "1"}, {"enable_ibl_diffuse", "1"},
+                {"enable_ibl_specular", "1"}, {"enable_ambient_occlusion", "1"},
+            };
+            if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+                file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+                !std::ranges::all_of(common, [&](const auto& option) {
+                    return shader_option(assignment, option.first) == option.second;
+                })) throw std::invalid_argument("unsupported FldEnvMap shading model");
+            return std::pair{*material, assignment};
+        };
+        const auto [cliff_mat, cliff_assignment] = section(cliff_shape, "mCliff");
+        const auto [grass_mat, grass_assignment] = section(grass_shape, "mGrass");
+        constexpr std::pair<std::string_view, std::string_view> cliff_options[]{
+            {"material_diffuse_color", "0"}, {"normal_texcoord", "0"}, {"albed_texcoord", "0"},
+            {"material_select_roughness_channel", "3"}, {"tex_coord0_calc", "0"}, {"tex_coord0_mtx", "0"},
+        };
+        constexpr std::pair<std::string_view, std::string_view> grass_options[]{
+            {"material_diffuse_color", "200"}, {"normal_texcoord", "1"}, {"material_select_roughness_channel", "2"},
+            {"tex_coord0_calc", "5"}, {"tex_coord0_mtx", "0"}, {"tex_coord1_calc", "5"}, {"tex_coord1_mtx", "1"},
+            {"tev_tev0_calc_mode", "7"}, {"tev_tev1_calc_mode", "8"},
+            {"tev_tev0_color_a", "2"}, {"tev_tev0_color_b", "4"},
+        };
+        const auto matches = [&](uint64_t assignment, const auto& options) {
+            return std::ranges::all_of(options, [&](const auto& option) {
+                return shader_option(assignment, option.first) == option.second;
+            });
+        };
+        if (!matches(cliff_assignment, cliff_options) || !matches(grass_assignment, grass_options) ||
+            !sampler_texture(grass_mat, grass_assignment, "_a0").empty() ||
+            !linear_anisotropic_sampler(cliff_mat, cliff_assignment, "_a0", "mCliff_Alb", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(cliff_mat, cliff_assignment, "_n0", "mCliff_Nrm", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(cliff_mat, cliff_assignment, "_s0", "mCliff_Mix", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(grass_mat, grass_assignment, "_n0", "mGrass_Nrm", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(grass_mat, grass_assignment, "_s0", "mGrass_Mix", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(grass_mat, grass_assignment, "_ex0", "mGrass_Mix", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(grass_mat, grass_assignment, "_ex1", "mGrass_Grd", SamplerAddress::clamp, true) ||
+            !linear_anisotropic_sampler(grass_mat, grass_assignment, "_ex2", "mGrass_GrdEdge", SamplerAddress::clamp, true))
+            throw std::invalid_argument("unsupported FldEnvMap material selectors or bindings");
+
+        const auto scalar = [&](uint64_t mat, std::string_view name) {
+            return file_.f32(material_parameter(mat, name, 12, 4));
+        };
+        const auto coefficients = [&](uint64_t mat) {
+            const float f0 = scalar(mat, "material_fresnel_offset"), metalness = scalar(mat, "material_metalness");
+            const float ambient = scalar(mat, "material_tc_ambient");
+            if (!(f0 >= 0.f && f0 <= 1.f) || !(metalness >= 0.f && metalness <= 1.f) ||
+                !(ambient > 0.f && ambient <= 16.f)) throw std::invalid_argument("invalid FldEnvMap lighting parameters");
+            return ProbeTerrainMaterial{f0, metalness, ambient};
+        };
+        const auto transform = [&](uint64_t mat, std::string_view name) {
+            const auto p = material_parameter(mat, name, 30, sizeof(TextureSrt));
+            const auto uv = axis_aligned_texture_transform(TextureSrt{file_.u32(p), file_.f32(p + 4),
+                file_.f32(p + 8), file_.f32(p + 12), file_.f32(p + 16), file_.f32(p + 20)});
+            if (!uv) throw std::invalid_argument("invalid FldEnvMap UV transform");
+            return *uv;
+        };
+        ProbeTerrainAsset proxy{};
+        proxy.cliff.mesh = geometry(cliff_shape, true);
+        proxy.grass.mesh = geometry(grass_shape, true);
+        attach_surface_basis(proxy.cliff.mesh, cliff_shape);
+        attach_surface_basis(proxy.grass.mesh, grass_shape);
+        if (proxy.cliff.mesh.indices.size() != 96 || proxy.grass.mesh.indices.size() != 432 ||
+            transform(cliff_mat, "tex_srt0") != std::array{1.f, 1.f, 0.f, 0.f})
+            throw std::invalid_argument("unexpected FldEnvMap geometry or cliff UV transform");
+        proxy.cliff.material = coefficients(cliff_mat);
+        proxy.grass.material = coefficients(grass_mat);
+        proxy.grass.uv_transform = {transform(grass_mat, "tex_srt0"), transform(grass_mat, "tex_srt1")};
+        proxy.grass.edge_exponent = scalar(grass_mat, "const_float1");
+        proxy.grass.normal_bias = scalar(grass_mat, "const_float2");
+        if (!(proxy.grass.edge_exponent > 0.f && proxy.grass.edge_exponent <= 16.f) ||
+            !(proxy.grass.normal_bias >= 0.f && proxy.grass.normal_bias <= 1.f))
+            throw std::invalid_argument("invalid FldEnvMap grass edge parameters");
+        return proxy;
+    }
+
     void attach_surface_basis(Mesh& mesh, uint64_t shape) const {
         const auto vertex = file_.u64(shape + 16);
         const auto normals = vertex_stream(vertex, "_n0"), tangents = vertex_stream(vertex, "_t0");
@@ -3126,12 +3241,19 @@ private:
 
     bool repeat_anisotropic_sampler(uint64_t material, uint64_t assignment, std::string_view role,
                                     std::string_view texture) const {
-        if (sampler_texture(material, assignment, role, SamplerAddress::repeat) != texture) return false;
+        return linear_anisotropic_sampler(material, assignment, role, texture, SamplerAddress::repeat);
+    }
+
+    bool linear_anisotropic_sampler(uint64_t material, uint64_t assignment, std::string_view role,
+                                    std::string_view texture, SamplerAddress address, bool strict = false) const {
+        if (sampler_texture(material, assignment, role, address) != texture) return false;
         const auto samplers = file_.u64(material + 64);
         const auto index = dictionary_index(file_.u64(material + 72), shader_alias(assignment, role));
         if (!index) return false;
         const auto sampler = samplers + *index * 32;
         // The packed filter state selects linear magnification, minification and mip interpolation.
+        if (strict && (file_.u8(sampler + 2) != 2 || file_.u8(sampler + 3) || file_.u8(sampler + 4) ||
+                       file_.f32(sampler + 12) != 13.f)) return false;
         return file_.u8(sampler + 5) == 4 && file_.u16(sampler + 6) == 0x6a &&
                file_.f32(sampler + 8) == 0.0f && file_.f32(sampler + 12) >= 13.0f &&
                file_.f32(sampler + 16) == 0.0f;
@@ -4467,6 +4589,46 @@ VrMoonAsset GameAssetArchive::vr_moon() const {
     return moon;
 }
 
+ProbeTerrainAsset GameAssetArchive::probe_terrain(const GameAssetArchive& field) const {
+    if (archive_->name != "FldEnvMap" || field.archive_->name != "FldUnit")
+        throw std::invalid_argument("Park probe terrain requires the original FldEnvMap and FldUnit archives");
+    const ModelFile file(model_member(archive_->members));
+    auto proxy = file.probe_terrain_geometry();
+    const auto texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
+                             uint32_t width, uint32_t height, uint32_t levels, bool clamp = false) {
+        const auto* source = field.archive_->texture(name);
+        if (!source || source->file.u32(source->info + 0x1c) != format ||
+            source->file.u32(source->info + 0x58) != swizzle || source->file.u16(source->info + 0x18) != 1 ||
+            source->file.u16(source->info + 0x16) != levels)
+            throw std::invalid_argument("unexpected Park probe texture layout " + std::string(name));
+        Texture result{};
+        if (format == 0x1e02) {
+            auto normal = decode_surface_normal(*source, true);
+            if (!normal) throw std::invalid_argument("invalid Park probe signed normal " + std::string(name));
+            result = std::move(*normal);
+        } else {
+            result = decode_color(*source, false);
+            attach_authored_mips(result, source);
+            if (!apply_park_texture_alpha(result, swizzle))
+                throw std::invalid_argument("invalid Park probe texture channels " + std::string(name));
+        }
+        if (result.width != width || result.height != height || result.lower_mips.size() + 1 != levels ||
+            !valid_texture_mips(result)) throw std::invalid_argument("incomplete Park probe texture " + std::string(name));
+        result.srgb = format == 0x1a06 || format == 0x0b06;
+        result.clamp = clamp;
+        result.anisotropic_4x = true;
+        return result;
+    };
+    proxy.cliff.albedo = texture("mCliff_Alb", 0x1a06, 0x05040302, 512, 512, 10);
+    proxy.cliff.normal = texture("mCliff_Nrm", 0x1e02, 0x01000302, 512, 512, 10);
+    proxy.cliff.mix = texture("mCliff_Mix", 0x1a01, 0x04040302, 512, 512, 10);
+    proxy.grass.normal = texture("mGrass_Nrm", 0x1e02, 0x01000302, 256, 256, 9);
+    proxy.grass.mix = texture("mGrass_Mix", 0x2001, 0x05040302, 256, 256, 9);
+    proxy.grass.gradation = texture("mGrass_Grd", 0x0b06, 0x01040302, 64, 96, 1, true);
+    proxy.grass.edge_gradation = texture("mGrass_GrdEdge", 0x0b06, 0x05040302, 32, 48, 6, true);
+    return proxy;
+}
+
 Scene GameAssetArchive::fence_snow(std::string_view model) const {
     const ModelFile file(model_member(archive_->members));
     return file.fence_snow(file.model_record(model));
@@ -4781,12 +4943,6 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
     if (!normal_record || !mix_record || mix_record->file.u32(mix_record->info + 0x1c) != 0x1a01 ||
         mix_record->file.u16(mix_record->info + 0x18) != 1)
         return std::nullopt;
-    constexpr uint32_t rgba_channels = 0x05040302;
-    constexpr uint32_t rgb_one_channels = 0x01040302;
-    constexpr uint32_t rgb_blue_channels = 0x04040302;
-    const auto mix_swizzle = mix_record->file.u32(mix_record->info + 0x58);
-    if (mix_swizzle != rgba_channels && mix_swizzle != rgb_one_channels && mix_swizzle != rgb_blue_channels)
-        return std::nullopt;
     auto normal = decode_surface_normal(*normal_record, true);
     if (!normal) return std::nullopt;
     auto mix = decode_color(*mix_record, false);
@@ -4795,14 +4951,7 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
         mix.lower_mips.size() + 1 != mix_record->file.u16(mix_record->info + 0x16)) return std::nullopt;
     normal->anisotropic_4x = true;
     mix.anisotropic_4x = true;
-    if (mix_swizzle != rgba_channels) {
-        const auto apply_alpha_mapping = [blue_alpha = mix_swizzle == rgb_blue_channels](std::span<uint8_t> rgba) {
-            for (size_t i = 3; i < rgba.size(); i += 4)
-                rgba[i] = blue_alpha ? rgba[i - 1] : uint8_t{255};
-        };
-        apply_alpha_mapping(mix.rgba);
-        for (auto& mip : mix.lower_mips) apply_alpha_mapping(mip);
-    }
+    if (!apply_park_texture_alpha(mix, mix_record->file.u32(mix_record->info + 0x58))) return std::nullopt;
     auto basis = file.geometry(shape, true);
     file.attach_surface_basis(basis, shape);
     return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source->roughness_channel,

@@ -552,6 +552,7 @@ struct ParticleTexture {
     uint64_t identifier = reaction_particles::no_binding;
     std::string_view name;
     uint32_t sampling{};
+    bool operator==(const ParticleTexture&) const = default;
 };
 
 struct ParticleEmitter {
@@ -643,6 +644,10 @@ public:
         }
         if (!found) throw std::invalid_argument("missing particle texture " + std::string(name));
         return *found;
+    }
+
+    uint32_t emitter_program(const ParticleEmitter& emitter) const {
+        return file_.u32(emitter.section.data + 0x954);
     }
 
     std::array<float, 2> origin(const ParticleEmitter& emitter) const {
@@ -1033,8 +1038,8 @@ bool particle_gray_alpha(const TextureRecord& texture) {
            texture.file.u32(texture.info + 0x58) == 0x03020202;
 }
 
-Texture particle_image(const TextureRecord& source, bool white_mask) {
-    auto result = decode_color(source, false);
+Texture particle_image(const TextureRecord& source, bool white_mask, uint32_t level = 0) {
+    auto result = decode_color(source, false, level);
     result.clamp = true;
     const auto encoding = source.file.u32(source.info + 0x1c);
     result.srgb = (encoding & 0xff) == 6;
@@ -3840,6 +3845,21 @@ struct GameReactionArchive::Archive {
         return particle_surface(particle_quad(*origin), image);
     }
 
+    const Texture& joy_texture(const ParticleTexture& binding, uint32_t extent, uint32_t encoding, uint32_t swizzle) {
+        if (const auto image = joy_textures.find(binding.name); image != joy_textures.end()) return image->second;
+        const auto& source = file.texture(binding.name);
+        const auto levels = source.file.u16(source.info + 0x16);
+        if (source.file.u32(source.info + 0x1c) != encoding || source.file.u32(source.info + 0x58) != swizzle ||
+            source.file.u32(source.info + 0x24) != extent || source.file.u32(source.info + 0x28) != extent ||
+            levels != std::bit_width(extent))
+            throw std::invalid_argument("unexpected Joy texture format, components or mip chain");
+        auto image = particle_image(source, false);
+        image.clamp = binding.sampling == 0x0202;
+        for (uint32_t level = 1; level < levels; ++level)
+            image.lower_mips.push_back(particle_image(source, false, level).rgba);
+        return joy_textures.emplace(binding.name, std::move(image)).first->second;
+    }
+
     Scene flower(std::span<const ParticleEmitter> emitters) {
         if (emitters.empty()) throw std::invalid_argument("missing flower reaction emitters");
         const auto primitive = emitters.front().primitive;
@@ -3873,6 +3893,65 @@ struct GameReactionArchive::Archive {
                 if (map[j].name != expected[j]) throw std::invalid_argument("unexpected ripple texture binding");
         }
         return particle_surface(particle_quad(), atlas(masks[material], true));
+    }
+
+    Scene joy_flower(std::span<const ParticleEmitter> emitters) {
+        constexpr uint64_t primitive = 0x5f6dcea5;
+        constexpr std::array bindings{
+            ParticleTexture{0x46d2fa70, "flower02_petal", 0x0202},
+            ParticleTexture{0x2761784f, "flower02", 0x0202},
+            ParticleTexture{0x32f803e8, "flower02_alpha", 0x0202},
+        };
+        if (emitters.size() != 2 || !std::ranges::all_of(emitters, [&](const auto& emitter) {
+                return emitter.primitive == primitive && emitter.textures == bindings && file.emitter_program(emitter) == 0x17d &&
+                       file.reaction_values<1>(emitter, 0x5e8).front() == 0.f &&
+                       file.reaction_values<1>(emitter, 0x5f4).front() == 1.f;
+            }))
+            throw std::invalid_argument("unexpected flower primitive or material");
+        // This vertex program derives the four corners from its vertex index.
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{
+            .fade_range = 1.f, .alpha_reference = 0.f, .optical_density = true,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::layer_mix, 1, 2},
+        };
+        auto scene = particle_surface(std::move(mesh), joy_texture(bindings[0], 64, 0x1c06, 0x05040302));
+        scene.textures.push_back(joy_texture(bindings[1], 256, 0x1c06, 0x05040302));
+        scene.textures.push_back(joy_texture(bindings[2], 128, 0x1e01, 0x03020202));
+        return scene;
+    }
+
+    Scene joy_ripple(std::span<const ParticleEmitter> emitters, uint32_t material) {
+        constexpr ParticleTexture noise{0x2041f8bc, "noiz02", 0x0101};
+        constexpr ParticleTexture sparkle{0x6bcf3719, "circle07", 0x0202};
+        constexpr std::array masks{ParticleTexture{0x776da03e, "glow03", 0}, ParticleTexture{0x3a3f24bf, "ring05", 0}};
+        constexpr std::array programs{0x47u, 0x46u, 0x49u, 0x46u, 0x18au, 0x18au};
+        if (emitters.size() != programs.size() || material > masks.size())
+            throw std::invalid_argument("unexpected ripple emitter layout");
+        for (size_t i = 0; i < emitters.size(); ++i) {
+            const auto& emitter = emitters[i];
+            const bool is_sparkle = i >= 4;
+            const auto expected = is_sparkle ? std::array{sparkle, ParticleTexture{}, ParticleTexture{}} :
+                                               std::array{noise, masks[i % 2], ParticleTexture{}};
+            if (emitter.primitive != reaction_particles::no_binding || file.emitter_program(emitter) != programs[i] ||
+                emitter.textures != expected || file.reaction_values<1>(emitter, 0x5e8).front() != 0.f ||
+                file.reaction_values<1>(emitter, 0x5f4).front() != (is_sparkle ? 0.f : 1.f))
+                throw std::invalid_argument("unexpected ripple or sparkle material");
+        }
+        auto mesh = particle_quad();
+        if (material == masks.size()) {
+            mesh.soft_depth = SoftDepthMaterial{
+                .fade_range = 0.f, .alpha_reference = 0.f, .optical_density = true,
+                .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::optical_sprite, 0},
+            };
+            return particle_surface(std::move(mesh), joy_texture(sparkle, 256, 0x1d01, 0x02020202));
+        }
+        mesh.soft_depth = SoftDepthMaterial{
+            .fade_range = 1.f, .alpha_reference = 0.f, .optical_density = true,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::warped_mask, 1},
+        };
+        auto scene = particle_surface(std::move(mesh), joy_texture(noise, 128, 0x1d01, 0x02020202));
+        scene.textures.push_back(joy_texture(masks[material], material == 0 ? 128 : 256, 0x1d01, 0x02020202));
+        return scene;
     }
 
     Scene scare_billboard(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile,
@@ -4310,6 +4389,7 @@ struct GameReactionArchive::Archive {
     std::vector<uint8_t> data;
     ParticleFile file;
     std::map<std::pair<std::string_view, bool>, Texture> textures;
+    std::map<std::string_view, Texture> joy_textures;
     std::optional<Scene> shock_lines;
 };
 
@@ -4341,6 +4421,19 @@ Scene GameReactionArchive::fireplace() {
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {
     using namespace reaction_particles;
     if (model == sprite_model) return archive_->sprite(item, texture);
+    if (model == "Mnp_HappyFlowerLayered" && !item && !texture) {
+        constexpr uint32_t ordinal = 0x3c8;
+        if (archive_->file.name(ordinal) != "Mnp_HappyFlower")
+            throw std::invalid_argument("missing authored Joy flower set");
+        return archive_->joy_flower(archive_->file.emitters(ordinal));
+    }
+    const bool joy_sparkle = model == "Mnp_HappySparkle" && !item;
+    if (!texture && (joy_sparkle || (model == "Mnp_HappyRippleWarped" && item < 2))) {
+        constexpr uint32_t ordinal = 0x3c9;
+        if (archive_->file.name(ordinal) != "Mnp_HappyRipple")
+            throw std::invalid_argument("missing authored Joy ripple and sparkle set");
+        return archive_->joy_ripple(archive_->file.emitters(ordinal), joy_sparkle ? 2 : item);
+    }
     if (model == wisp_flame::model && !item && !texture) {
         const auto& file = archive_->file;
         if (file.name(wisp_flame::ordinal) != model)

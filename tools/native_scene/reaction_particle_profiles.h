@@ -535,6 +535,8 @@ inline constexpr uint32_t max_materials = [] {
 static_assert(max_materials <= 32);
 
 inline constexpr uint32_t materials(std::string_view name) {
+    if (name == "Mnp_HappyFlowerLayered" || name == "Mnp_HappySparkle") return 1;
+    if (name == "Mnp_HappyRippleWarped") return 2;
     if (name == chimney_smoke::name || name == festivale_paper || name == wisp_flame::model) return 1;
     for (const auto& effect : effects)
         if (effect.name == name) return effect.material_count;

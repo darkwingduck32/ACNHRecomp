@@ -301,6 +301,7 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::OutdoorLighting>& lighting = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::SkyScatterParameters>& sky = std::nullopt,
                     std::vector<native_scene::SurfaceEmissionMotion> emission_motion = {},
+                    std::vector<native_scene::ParticleMaterialMotion> particle_motion = {},
                     [[maybe_unused]] const std::optional<native_scene::HouseEntranceEnvironment>& entrance = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkSkyAtmosphere>& park_sky = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkCloudState>& park_clouds = std::nullopt,
@@ -316,9 +317,10 @@ struct Channel {
                                                          std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky,
                                                          std::move(emission_motion), entrance, park_sky, park_clouds,
                                                          scene_tone, moon, park_probe_sky, park_probe_surface,
-                                                         park_facade_controls}, digest);
+                                                         park_facade_controls, std::move(particle_motion)}, digest);
 #endif
-        if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
+        if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
+            return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
         const auto count = static_cast<uint32_t>(instances.size());
         if (!palette_offsets.empty() && palette_offsets.size() != instances.size())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1133,13 +1135,14 @@ struct FramePublication {
 #endif
         std::vector<float> foliage;
         const auto player_instances = instances.size() - room_instances;
+        std::vector<native_scene::ParticleMaterialMotion> particle_motion;
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES);
+        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, {}, &particle_motion);
         if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, {}, palette_offsets, bones,
                                               {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
-                                              std::move(emission_motion));
+                                              std::move(emission_motion), std::move(particle_motion));
         published = status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
@@ -1421,13 +1424,15 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
+        std::vector<native_scene::ParticleMaterialMotion> particle_motion;
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
         std::optional<std::array<float, 4>> particle_drum;
         if (deformation) {
             particle_drum.emplace();
             std::ranges::copy(deformation->drum, particle_drum->begin());
         }
-        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, particle_drum);
+        native_reaction_particles::append(frame_id, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES,
+                                          particle_drum, &particle_motion);
         if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
 #endif
         if (!foliage_v.empty()) foliage_v.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
@@ -1479,7 +1484,8 @@ struct FramePublication {
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
-                                              std::move(emission_motion), entrance, park_sky, park_clouds, scene_tone, moon,
+                                              std::move(emission_motion), std::move(particle_motion),
+                                              entrance, park_sky, park_clouds, scene_tone, moon,
                                               park_probe_sky, park_probe_surface, park_facade_controls);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE

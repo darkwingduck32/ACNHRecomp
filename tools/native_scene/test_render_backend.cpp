@@ -1156,6 +1156,89 @@ void test_streamed_soft_depth() {
             "soft particle color did not use its authored optical-density transfer");
 }
 
+void test_mapped_particle_material() {
+    using native_scene::ParticleMaterialMotion;
+    using native_scene::ParticleMaterialParameters;
+    using native_scene::ParticleSurfaceMaterial;
+    using native_scene::ParticleSurfaceMode;
+    using native_scene::SoftDepthMaterial;
+
+    const Mesh triangle{{{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}}, {0, 2, 1}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1),
+                               {.frustum_culling = true, .soft_depth = true});
+    auto flower = triangle;
+    flower.texcoords.assign(3, {.25f, .25f});
+    flower.texture = 0;
+    flower.alpha_blend = true;
+    flower.soft_depth = SoftDepthMaterial{
+        .fade_range = 1.f, .alpha_reference = 0.f, .optical_density = true,
+        .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::layer_mix, 1, 2},
+    };
+    auto ripple = flower;
+    ripple.texture = 3;
+    ripple.soft_depth->particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::warped_mask, 4};
+    const auto first = renderer.register_asset({
+        .meshes = {flower, ripple},
+        .textures = {
+            {2, 1, {112, 0, 0, 0, 0, 255, 0, 0}, true, true},
+            {2, 1, {0, 255, 0, 0, 0, 0, 112, 0}, true, true},
+            {2, 1, {153, 153, 153, 0, 153, 153, 153, 128}, false, true},
+            {1, 1, {255, 0, 0, 255}, false, true},
+            {2, 2, {0, 0, 0, 255, 192, 192, 192, 0, 0, 0, 0, 255, 0, 0, 0, 255}, false, true},
+        },
+    });
+
+    constexpr Rgba white_tint{255, 255, 255, 255};
+    constexpr Rgba backdrop{30, 40, 50, 255};
+    const std::array instances{
+        place(first, white_tint, 3.f, .5f),
+        place(first, white_tint, -.5f, .2f),
+        place(0, backdrop, 0, .8f),
+        place(first + 1, {0, 112, 0, 255}, .5f, .7f),
+        place(first, white_tint, -.5f, .6f),
+        place(first + 1, white_tint, 0, .1f),
+    };
+    ParticleMaterialParameters near_flower;
+    near_flower.secondary_uv[2] = .5f;
+    near_flower.mask_uv[2] = .5f;
+    near_flower.texture_mix[0] = .6f - 1.f / 6.f;
+    auto far_flower = near_flower;
+    far_flower.texture_mix[0] = .6f;
+    ParticleMaterialParameters warped_ripple;
+    warped_ripple.secondary_uv[3] = .5f;
+    warped_ripple.texture_mix = {0, 0, .5f, .5f};
+    const std::array motion{
+        ParticleMaterialMotion{0, {}},
+        ParticleMaterialMotion{1, near_flower},
+        ParticleMaterialMotion{3, warped_ripple},
+        ParticleMaterialMotion{4, far_flower},
+    };
+    const auto draw = [&](std::span<const ParticleMaterialMotion> shading) {
+        return renderer.render(identity, instances, {}, {}, {}, {}, {}, {}, 0, {},
+                               {}, {}, {}, {}, {}, {}, {}, {}, shading);
+    };
+    const auto frame = draw(motion);
+    const auto layered = pixel(frame, 32, 48);
+    const auto warped = pixel(frame, 96, 48);
+    require(frame.report.culled_instances == 1 && frame.report.draws == 4 && pixel(frame, 64, 48) == backdrop,
+            "mapped motion did not survive culling or a mapped draw borrowed an unrelated record");
+    // Source mask G is exposed as alpha. Each flower contributes at 128/255 coverage.
+    // The red far layer sits behind the half-red, half-blue near layer in linear pigment space.
+    require(layered[0] >= 69 && layered[0] <= 72 && layered[1] == 0 && layered[2] >= 40 && layered[2] <= 42 &&
+                layered[3] == 128,
+            "mapped flower lost its independent texture UVs, two-channel mask or sorted alpha");
+    // Noise moves (+U, -V) into the one texel with red 192 and alpha zero.
+    require(warped[0] == 0 && warped[1] >= 149 && warped[1] <= 152 && warped[2] == 0 && warped[3] == 192,
+            "mapped ripple lost its two-axis noise displacement or mask red channel");
+
+    auto unwarped = motion;
+    unwarped[2].shading.texture_mix = {};
+    const auto control = draw(unwarped);
+    require(pixel(control, 32, 48) == layered && pixel(control, 96, 48) == black,
+            "ripple motion update reused stale parameters or altered a different mapped instance");
+}
+
 void test_streamed_house_entrance() {
     const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
     const Texture white{1, 1, {255, 255, 255, 255}};
@@ -1361,6 +1444,7 @@ int main() {
         test_normal_mapped_surface_emission();
         test_resident_face_material();
         test_streamed_soft_depth();
+        test_mapped_particle_material();
         test_streamed_house_entrance();
         test_streamed_house_window();
         test_streamed_foliage();

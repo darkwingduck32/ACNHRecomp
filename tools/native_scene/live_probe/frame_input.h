@@ -11,6 +11,7 @@
 #include "../sky_capture/vr_moon.h"
 #include "../snapshot.h"
 #include "../surface_emission_motion.h"
+#include "../particle_material_motion.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +37,7 @@ struct RenderFrameInput {
     std::optional<ParkProbeSkyState> park_probe_sky{};
     std::optional<ParkProbeSurfaceState> park_probe_surface{};
     std::optional<ParkFacadeControls> park_facade_controls{};
+    std::vector<ParticleMaterialMotion> particle_material_motion;
 };
 
 template<size_t N>
@@ -49,6 +51,7 @@ struct MeshUse {
     bool foliage;
     uint32_t surface_emission_shape = UINT32_MAX;
     float aquarium_back_reflectance{};
+    bool particle_surface{};
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -56,7 +59,8 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     result.reserve(meshes.size());
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
-                          surface_emission_shape(mesh), mesh.aquarium_back_reflectance});
+                          surface_emission_shape(mesh), mesh.aquarium_back_reflectance,
+                          mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()});
     return result;
 }
 

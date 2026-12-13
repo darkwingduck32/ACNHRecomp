@@ -20,6 +20,49 @@ layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) in float vertex_coverage;
 
+#ifdef NATIVE_SCENE_MAPPED_PARTICLE
+layout(set = 3, binding = 0) uniform sampler2D secondary_map;
+layout(set = 3, binding = 1) uniform sampler2D mask_map;
+
+struct ParticleMaterialParameters {
+    vec4 primary_uv;
+    vec4 secondary_uv;
+    vec4 mask_uv;
+    vec4 opacity;
+    vec4 texture_mix;
+};
+
+layout(set = 2, binding = 2, std430) readonly buffer ParticleMaterialBuffer {
+    ParticleMaterialParameters materials[];
+} particles;
+
+vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
+
+vec4 mapped_particle_surface() {
+    ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
+    vec3 pigment = instance_color.rgb;
+    float coverage;
+    if (material.color_mode == 22u) {
+        vec2 mask_uv = uv - 0.5;
+        float c = cos(p.texture_mix.y), s = sin(p.texture_mix.y);
+        mask_uv = mat2(c, s, -s, c) * mask_uv + 0.5;
+        vec4 mask = texture(mask_map, mask_uv * p.mask_uv.xy + p.mask_uv.zw);
+        float mix_weight = clamp((mask.r - p.texture_mix.x) * 3.0, 0.0, 1.0);
+        vec3 primary = texture(albedo, particle_uv(p.primary_uv)).rgb;
+        vec3 secondary = texture(secondary_map, particle_uv(p.secondary_uv)).rgb;
+        pigment *= mix(primary, secondary, mix_weight);
+        coverage = clamp((mask.a - p.opacity.y) * p.opacity.x, 0.0, 1.0);
+    } else if (material.color_mode == 23u) {
+        vec2 noise = texture(albedo, particle_uv(p.primary_uv)).rg * 2.0 - 1.0;
+        vec2 warped = particle_uv(p.secondary_uv) + noise * p.texture_mix.zw;
+        coverage = fma(texture(secondary_map, warped).r, p.opacity.x, -p.opacity.y);
+    } else {
+        coverage = texture(albedo, particle_uv(p.primary_uv)).a;
+    }
+    return vec4(pigment, clamp(coverage * p.opacity.z, 0.0, 1.0) * p.opacity.w);
+}
+#endif
+
 vec2 chimney_rotate(vec2 p, float angle) {
     float c = cos(angle), s = sin(angle);
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
@@ -230,6 +273,14 @@ void main() {
     rgb += scatter * (clamp(dot(scatter, vec3(0.29891199, 0.35, 0.95)), 0.0, 1.0) / range);
     color = vec4(linear_to_display(rgb), alpha);
 #else
+#ifdef NATIVE_SCENE_MAPPED_PARTICLE
+    vec4 particle = mapped_particle_surface();
+    float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
+    if (particle_alpha <= material.alpha_reference) discard;
+    vec3 density = clamp(-log(max(1.0 - particle.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
+    color = vec4(linear_to_display(density), particle_alpha);
+    return;
+#endif
     if (material.color_mode == 20u) {
         float opacity = clamp(sleep_bubble_opacity() * instance_color.a, 0.0, 1.0) * intersection_fade();
         if (opacity <= material.alpha_reference) discard;

@@ -11,6 +11,7 @@
 #include "sky_capture/park_sky_atmosphere.h"
 #include "sky_parameters.h"
 #include "surface_emission_motion.h"
+#include "particle_material_motion.h"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +52,7 @@ struct TypedSceneFrame {
     std::optional<ParkProbeSkyState> park_probe_sky{};
     std::optional<ParkProbeSurfaceState> park_probe_surface{};
     std::optional<ParkFacadeControls> park_facade_controls{};
+    std::vector<ParticleMaterialMotion> particle_material_motion{};
 };
 
 struct FrameStreamInfo {
@@ -77,6 +79,7 @@ inline constexpr uint32_t has_vr_moon = 4096;
 inline constexpr uint32_t has_park_probe_sky = 8192;
 inline constexpr uint32_t has_park_probe_surface = 16384;
 inline constexpr uint32_t has_park_facade_controls = 32768;
+inline constexpr uint32_t has_particle_material_motion = 65536;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -152,6 +155,8 @@ public:
         const auto instances = frame.instances.size();
         const auto bones = frame.bone_palette.size();
         const auto overlays = frame.sprites.size();
+        if (!valid_particle_material_motion(frame.particle_material_motion, instances))
+            throw std::invalid_argument("invalid particle material motion in typed frame");
         if (!valid_surface_emission_records(frame.surface_emission_motion, instances))
             throw std::invalid_argument("invalid surface emission motion in typed frame");
         if (position_ >= info_.count || frame.id != info_.first + position_ ||
@@ -183,7 +188,8 @@ public:
                                (frame.moon ? has_vr_moon : 0) |
                                (frame.park_probe_sky ? has_park_probe_sky : 0) |
                                (frame.park_probe_surface ? has_park_probe_surface : 0) |
-                               (frame.park_facade_controls ? has_park_facade_controls : 0);
+                               (frame.park_facade_controls ? has_park_facade_controls : 0) |
+                               (frame.particle_material_motion.empty() ? 0 : has_particle_material_motion);
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
@@ -206,6 +212,10 @@ public:
         if (!frame.surface_emission_motion.empty()) {
             put(sink_, static_cast<uint32_t>(frame.surface_emission_motion.size()));
             put_many(sink_, std::span(frame.surface_emission_motion));
+        }
+        if (!frame.particle_material_motion.empty()) {
+            put(sink_, static_cast<uint32_t>(frame.particle_material_motion.size()));
+            put_many(sink_, std::span(frame.particle_material_motion));
         }
         put_many(sink_, std::span(frame.instances));
         put_many(sink_, std::span(frame.palette_offsets));
@@ -258,7 +268,7 @@ public:
             (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky |
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
                        has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
-                       has_park_facade_controls)) ||
+                       has_park_facade_controls | has_particle_material_motion)) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -308,6 +318,15 @@ public:
             take_many(source_, frame.surface_emission_motion, count);
             if (!valid_surface_emission_records(frame.surface_emission_motion, instances))
                 throw std::invalid_argument("invalid surface emission motion in typed frame");
+        }
+        frame.particle_material_motion.clear();
+        if (flags & has_particle_material_motion) {
+            const auto count = take<uint32_t>(source_);
+            if (!count || count > max_particle_material_motion)
+                throw std::invalid_argument("invalid particle material motion count");
+            take_many(source_, frame.particle_material_motion, count);
+            if (!valid_particle_material_motion(frame.particle_material_motion, instances))
+                throw std::invalid_argument("invalid particle material motion in typed frame");
         }
         take_many(source_, frame.instances, instances);
         take_many(source_, frame.palette_offsets, flags & has_palette_offsets ? instances : 0);

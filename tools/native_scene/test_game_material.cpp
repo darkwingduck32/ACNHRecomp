@@ -1661,6 +1661,82 @@ void check_cheering(const std::filesystem::path& romfs) {
     }
 }
 
+void check_joy_materials(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    GameReactionArchive archive(romfs);
+    const auto texture_is = [](const Texture& image, uint32_t extent, bool srgb, bool clamp) {
+        return image.width == extent && image.height == extent && image.srgb == srgb && image.clamp == clamp &&
+               image.rgba.size() == texture_payload_bytes(image) && valid_texture_mips(image) &&
+               image.lower_mips.size() + 1 == std::bit_width(extent);
+    };
+    const auto channel_swizzle_is = [](const Texture& texture, bool split_alpha) {
+        bool distinct_alpha = false;
+        const auto check = [&](const std::vector<uint8_t>& level) {
+            for (size_t i = 0; i < level.size(); i += 4) {
+                if (level[i] != level[i + 1] || level[i] != level[i + 2]) return false;
+                distinct_alpha |= level[i] != level[i + 3];
+                if (!split_alpha && distinct_alpha) return false;
+            }
+            return true;
+        };
+        return check(texture.rgba) && std::ranges::all_of(texture.lower_mips, check) && split_alpha == distinct_alpha;
+    };
+    const auto flower = archive.decode("Mnp_HappyFlowerLayered", 0, 0);
+    const auto legacy_flower = archive.decode("Mnp_HappyFlower", 0, 0);
+    const auto& mesh = flower.meshes.at(0);
+    const auto& old = legacy_flower.meshes.at(0);
+    if (flower.meshes.size() != 1 || flower.textures.size() != 3 || mesh.texture != 0 || !mesh.alpha_blend ||
+        mesh.positions.size() != 4 || mesh.indices.size() != 6 || mesh.texcoords.front() != std::array{0.f, 0.f} ||
+        mesh.texcoords[2] != std::array{1.f, 1.f} || old.positions.size() != 10 || old.indices.size() != 24 ||
+        legacy_flower.textures.size() != 1 ||
+        flower.textures[0].rgba != legacy_flower.textures[0].rgba || old.soft_depth || !mesh.soft_depth ||
+        mesh.soft_depth->fade_range != 1.f || mesh.soft_depth->alpha_reference != 0.f ||
+        !mesh.soft_depth->optical_density || !mesh.soft_depth->particle_surface ||
+        mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::layer_mix ||
+        mesh.soft_depth->particle_surface->secondary_texture != 1 || mesh.soft_depth->particle_surface->mask_texture != 2 ||
+        !texture_is(flower.textures[0], 64, true, true) || !texture_is(flower.textures[1], 256, true, true) ||
+        !texture_is(flower.textures[2], 128, false, true) || !channel_swizzle_is(flower.textures[2], true))
+        throw std::runtime_error("Joy flower lost its original primitive, color layers or two-channel mask");
+    for (uint32_t item = 0; item < 2; ++item) {
+        const auto ripple = archive.decode("Mnp_HappyRippleWarped", item, 0);
+        const auto legacy_ripple = archive.decode("Mnp_HappyRipple", item, 0);
+        const auto& quad = ripple.meshes.at(0);
+        if (ripple.meshes.size() != 1 || ripple.textures.size() != 2 || quad.texture != 0 || !quad.alpha_blend ||
+            quad.indices.size() != 6 || legacy_ripple.textures.size() != 1 || legacy_ripple.meshes[0].soft_depth ||
+            !quad.soft_depth || quad.soft_depth->fade_range != 1.f || quad.soft_depth->alpha_reference != 0.f ||
+            !quad.soft_depth->optical_density || !quad.soft_depth->particle_surface ||
+            quad.soft_depth->particle_surface->mode != ParticleSurfaceMode::warped_mask ||
+            quad.soft_depth->particle_surface->secondary_texture != 1 || quad.soft_depth->particle_surface->mask_texture ||
+            !texture_is(ripple.textures[0], 128, false, false) || !channel_swizzle_is(ripple.textures[0], false) ||
+            !texture_is(ripple.textures[1], item ? 256 : 128, false, false) || !channel_swizzle_is(ripple.textures[1], false))
+            throw std::runtime_error("Joy ripple lost its original noise, mask or optical soft depth");
+        const auto& legacy_mask = legacy_ripple.textures[0].rgba;
+        for (size_t i = 3; i < legacy_mask.size(); i += 4)
+            if (legacy_mask[i] != ripple.textures[1].rgba[i])
+                throw std::runtime_error("Joy ripple mask alpha differs from its original BC4 channel");
+    }
+    const auto sparkle = archive.decode("Mnp_HappySparkle", 0, 0);
+    const auto generic = archive.decode("Mnp_Billboard", 0x3c9, 0x6bcf3719);
+    const auto& quad = sparkle.meshes.at(0);
+    if (sparkle.meshes.size() != 1 || sparkle.textures.size() != 1 || quad.texture != 0 || !quad.alpha_blend ||
+        quad.indices.size() != 6 || !texture_is(sparkle.textures[0], 256, false, true) ||
+        !channel_swizzle_is(sparkle.textures[0], false) || !quad.soft_depth || !quad.soft_depth->optical_density ||
+        quad.soft_depth->alpha_reference != 0.f || quad.soft_depth->fade_range != 0.f || !quad.soft_depth->particle_surface ||
+        quad.soft_depth->particle_surface->mode != ParticleSurfaceMode::optical_sprite ||
+        quad.soft_depth->particle_surface->secondary_texture != 0 || quad.soft_depth->particle_surface->mask_texture ||
+        generic.textures.size() != 1 || generic.meshes.at(0).soft_depth)
+        throw std::runtime_error("Joy sparkle lost its original alpha or independent optical billboard");
+    for (size_t i = 3; i < generic.textures[0].rgba.size(); i += 4)
+        if (generic.textures[0].rgba[i] != sparkle.textures[0].rgba[i])
+            throw std::runtime_error("Joy sparkle alpha differs from the original circle07 mask");
+    for (const auto model : {"Mnp_HappyFlowerLayered", "Mnp_HappyRippleWarped", "Mnp_HappySparkle"}) {
+        bool rejected = false;
+        try { archive.decode(model, 2, 0); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("unsupported Joy asset material was admitted");
+    }
+}
+
 void check_soft_depth_materials(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     native_scene::GameReactionArchive reactions(romfs);
@@ -2243,6 +2319,7 @@ int main(int argc, char** argv) {
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);
             check_actor_mix_alpha(argv[1]);
+            check_joy_materials(argv[1]);
             check_soft_depth_materials(argv[1]);
             check_cheering(argv[1]);
             check_excited_sparkle(argv[1]);

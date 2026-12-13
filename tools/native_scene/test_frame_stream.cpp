@@ -42,6 +42,37 @@ template<class Test> void require_rejection(Test&& test) {
     throw std::runtime_error("invalid typed frame stream was accepted");
 }
 
+void check_particle_material_stream() {
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    TypedSceneFrame frame{.id = 1, .width = 1280, .height = 720};
+    frame.instances.resize(2);
+    const ParticleMaterialMotion motion{1, {
+        .primary_uv = {2.f, -1.f, .125f, .5f},
+        .opacity = {.75f, .25f, .5f, 1.f},
+        .texture_mix = {.2f, .7f, .1f, .23f},
+    }};
+    frame.particle_material_motion = {motion, motion};
+    require_rejection([&] { writer.append(frame); });
+    frame.particle_material_motion = {motion};
+    frame.particle_material_motion.front().instance = 2;
+    require_rejection([&] { writer.append(frame); });
+    frame.particle_material_motion.front() = motion;
+    frame.particle_material_motion.front().shading.secondary_uv[0] = std::numeric_limits<float>::infinity();
+    require_rejection([&] { writer.append(frame); });
+    frame.particle_material_motion.front() = motion;
+    writer.append(frame);
+    ++frame.id;
+    frame.particle_material_motion.clear();
+    writer.append(frame);
+    writer.finish();
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || decoded.particle_material_motion != std::vector{motion} ||
+        !reader.next(decoded) || !decoded.particle_material_motion.empty() || reader.next(decoded))
+        throw std::runtime_error("particle material wire records did not round-trip and clear");
+}
+
 void check_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1380, 2}, digest);
@@ -328,6 +359,7 @@ int main() {
     try {
         check_sky_source();
         check_stream();
+        check_particle_material_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -187,7 +187,8 @@ private:
         const size_t replacements = shore_ && revision == shore_revision_ &&
                                     shore_->size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - frame.instances.size()
                                         ? shore_->size() : 0;
-        replace_surface_emission_instance(frame.surface_emission_motion, index, replacements);
+        replace_instance_motion(frame.surface_emission_motion, index, replacements);
+        replace_instance_motion(frame.particle_material_motion, index, replacements);
         if (!replacements) return;
         frame.instances.insert(frame.instances.begin() + index, shore_->begin(), shore_->end());
         if (!frame.palette_offsets.empty())

@@ -140,16 +140,24 @@ public:
         palettes_.clear();
         foliage_.clear();
         surface_emission_motion_.clear();
-        SurfaceEmissionMotionCursor emission_motion(frame.surface_emission_motion);
+        particle_material_motion_.clear();
+        InstanceMotionCursor<ParticleMaterialMotion> particle_motion(frame.particle_material_motion);
+        InstanceMotionCursor<SurfaceEmissionMotion> emission_motion(frame.surface_emission_motion);
         for (size_t index = 0; index < frame.instances.size(); ++index) {
             auto item = frame.instances[index];
             const auto material_motion = emission_motion.take(index);
+            const auto particles = particle_motion.take(index);
+            const auto place_particle = [&](uint32_t mesh) {
+                if (!particles.empty() && mesh < meshes.size() && meshes[mesh].particle_surface)
+                    particle_material_motion_.push_back({static_cast<uint32_t>(instances_.size()), particles.front().shading});
+            };
             const auto palette = frame.palette_offsets.empty() ? UINT32_MAX : frame.palette_offsets[index];
             const auto foliage = frame.foliage_v.empty() ? no_foliage : frame.foliage_v[index];
             if (!(item.mesh & asset_channel::dynamic_bit)) {
                 if (!material_motion.empty() && item.mesh < meshes.size())
                     place_surface_emission_motion(surface_emission_motion_, material_motion, meshes[item.mesh],
                                                   static_cast<uint32_t>(instances_.size()));
+                place_particle(item.mesh);
                 instances_.push_back(item);
                 palettes_.push_back(palette);
                 foliage_.push_back(foliage);
@@ -227,6 +235,7 @@ public:
                     constexpr std::array<float, 12> identity{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
                     std::ranges::copy(identity, section.model);
                 }
+                place_particle(section.mesh);
                 instances_.push_back(section);
                 palettes_.push_back(skinned ? palette_start : UINT32_MAX);
                 foliage_.push_back(foliage);
@@ -243,6 +252,7 @@ public:
         if (!frame.palette_offsets.empty()) palettes_.swap(frame.palette_offsets);
         if (!frame.foliage_v.empty()) foliage_.swap(frame.foliage_v);
         surface_emission_motion_.swap(frame.surface_emission_motion);
+        particle_material_motion_.swap(frame.particle_material_motion);
     }
 
 private:
@@ -308,6 +318,11 @@ private:
                     park->albedo = remap.at(park->albedo);
                     park->mix = remap.at(park->mix);
                 }
+            }
+            if (mesh.soft_depth && mesh.soft_depth->particle_surface) {
+                auto& particle = *mesh.soft_depth->particle_surface;
+                particle.secondary_texture = remap.at(particle.secondary_texture);
+                if (particle.mask_texture) *particle.mask_texture = remap.at(*particle.mask_texture);
             }
             if (!mesh.surface_emission) continue;
             auto& material = *mesh.surface_emission;
@@ -957,6 +972,7 @@ private:
     std::vector<uint32_t> palettes_;
     std::vector<float> foliage_;
     std::vector<SurfaceEmissionMotion> surface_emission_motion_;
+    std::vector<ParticleMaterialMotion> particle_material_motion_;
     std::jthread worker_;
 };
 

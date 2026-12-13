@@ -64,6 +64,7 @@
 #include "wisp_material_frag_spv.h"
 #include "wisp_flame_vert_spv.h"
 #include "wisp_flame_frag_spv.h"
+#include "mapped_particle_frag_spv.h"
 #include "terrain_vert_spv.h"
 #include "sprite_frag_spv.h"
 #include "sprite_vert_spv.h"
@@ -461,6 +462,7 @@ struct MeshOffsets {
     bool seabed{};
     std::optional<WispMaterial> wisp;
     VkDescriptorSet wisp_maps{};
+    VkDescriptorSet particle_maps{};
     std::optional<ParkSurfaceBinding> park_surface;
 };
 
@@ -483,7 +485,8 @@ enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
-    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface
+    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
+    mapped_particle
 };
 
 struct Pipeline {
@@ -820,7 +823,8 @@ public:
                          const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone,
                          const std::optional<VrMoonState>& moon, const std::optional<ParkProbeSkyState>& probe,
                          const std::optional<ParkProbeSurfaceState>& probe_surface,
-                         const std::optional<ParkFacadeControls>& park_facade);
+                         const std::optional<ParkFacadeControls>& park_facade,
+                         std::span<const ParticleMaterialMotion> particle_material_motion);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
@@ -981,6 +985,7 @@ private:
     Pipeline skinned_soft_depth_;
     Pipeline wisp_outer_, wisp_inner_;
     Pipeline wisp_flame_;
+    Pipeline mapped_particle_;
     Pipeline soft_depth_multiply_;
     Pipeline house_entrance_;
     bool house_entrance_ready_{};
@@ -1162,6 +1167,9 @@ private:
     VkDescriptorSet soft_depth_set_{};
     Buffer soft_depth_uniform_;
     void* soft_depth_mapping_{};
+    Buffer particle_material_buffer_;
+    void* particle_material_mapping_{};
+    std::vector<uint32_t> particle_material_instances_;
     VkDescriptorSetLayout grass_layout_{};
     VkDescriptorPool grass_pool_{};
     VkDescriptorSet grass_set_{};
@@ -1242,6 +1250,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(wisp_outer_);
         destroy_pipeline(wisp_inner_);
         destroy_pipeline(wisp_flame_);
+        destroy_pipeline(mapped_particle_);
         destroy_pipeline(soft_depth_multiply_);
         destroy_pipeline(house_entrance_);
         destroy_pipeline(house_window_);
@@ -1335,6 +1344,8 @@ OffscreenRenderer::Impl::~Impl() {
             vkUnmapMemory(device_, house_window_buffer_.memory);
         if (soft_depth_mapping_)
             vkUnmapMemory(device_, soft_depth_uniform_.memory);
+        if (particle_material_mapping_)
+            vkUnmapMemory(device_, particle_material_buffer_.memory);
         if (grass_mapping_)
             vkUnmapMemory(device_, grass_buffer_.memory);
         if (shadow_mapping_)
@@ -1349,6 +1360,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(resident_face_buffer_);
         destroy_buffer(house_window_buffer_);
         destroy_buffer(soft_depth_uniform_);
+        destroy_buffer(particle_material_buffer_);
         destroy_buffer(grass_buffer_);
         destroy_buffer(shadow_uniform_);
         destroy_buffer(shadow_instances_);
@@ -2332,13 +2344,19 @@ void OffscreenRenderer::Impl::create_soft_depth_resources() {
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, soft_depth_layout_, soft_depth_pool_, soft_depth_set_);
     create_buffer(soft_depth_uniform_, sizeof(SoftDepthView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     check(vkMapMemory(device_, soft_depth_uniform_.memory, 0, VK_WHOLE_SIZE, 0, &soft_depth_mapping_),
           "vkMapMemory (soft depth)");
+    create_buffer(particle_material_buffer_, max_particle_material_motion * sizeof(ParticleMaterialParameters),
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    check(vkMapMemory(device_, particle_material_buffer_.memory, 0, VK_WHOLE_SIZE, 0, &particle_material_mapping_),
+          "vkMapMemory (particle materials)");
     const VkDescriptorImageInfo image{VK_NULL_HANDLE, depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     const VkDescriptorBufferInfo uniform{soft_depth_uniform_.handle, 0, sizeof(SoftDepthView)};
+    const VkDescriptorBufferInfo particles{particle_material_buffer_.handle, 0, VK_WHOLE_SIZE};
     const std::array writes{
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = soft_depth_set_,
                              .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
@@ -2346,9 +2364,12 @@ void OffscreenRenderer::Impl::create_soft_depth_resources() {
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = soft_depth_set_,
                              .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                              .pBufferInfo = &uniform},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = soft_depth_set_,
+                             .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                             .pBufferInfo = &particles},
     };
     const std::span<const VkWriteDescriptorSet> all(writes);
-    const auto active = reads_opaque_depth() ? all : all.last(1);
+    const auto active = reads_opaque_depth() ? all : all.subspan(1);
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(active.size()), active.data(), 0, nullptr);
 }
 
@@ -2377,6 +2398,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool wisp_inner = material == MaterialPass::wisp_inner;
     const bool wisp = wisp_inner || material == MaterialPass::wisp_outer;
     const bool wisp_flame = material == MaterialPass::wisp_flame;
+    const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool park_surface = material == MaterialPass::park_surface;
     const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
@@ -2384,7 +2406,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool room_environment = material == MaterialPass::room_environment;
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
     const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow ||
-                            furnishing_ring || furnishing_splash || wisp_flame;
+                            furnishing_ring || furnishing_splash || wisp_flame || mapped_particle;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
@@ -2427,6 +2449,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      house_window ? Bytecode(house_window_frag_spv) :
                                      room_environment ? Bytecode(room_environment_frag_spv) :
                                      wisp_flame ? Bytecode(wisp_flame_frag_spv) :
+                                     mapped_particle ? Bytecode(mapped_particle_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      wisp ? (wisp_inner && reads_opaque_depth() ? Bytecode(wisp_depth_frag_spv) :
                                                                                  Bytecode(wisp_material_frag_spv)) :
@@ -2642,7 +2665,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (surface_emission || resident_face) {
         layout.setLayoutCount = static_cast<uint32_t>(surface_layouts.size());
         layout.pSetLayouts = surface_layouts.data();
-    } else if (wisp || wisp_flame) {
+    } else if (wisp || wisp_flame || mapped_particle) {
         layout.setLayoutCount = static_cast<uint32_t>(wisp_layouts.size());
         layout.pSetLayouts = wisp_layouts.data();
     } else if (soft_depth) {
@@ -2738,10 +2761,21 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         const auto next_motion = surface_emission.empty() ? instances.size() : surface_emission.front().instance;
         const bool animated = next_motion == first;
         const auto stop = animated ? first + 1 : next_motion;
-        std::uint32_t end = first + 1;
-        while (end < stop && instances[end].mesh == mesh_index)
-            ++end;
         const MeshOffsets& offsets = offsets_[mesh_index];
+        const auto* mapped = offsets.soft_depth && offsets.soft_depth->particle_surface
+            ? &*offsets.soft_depth->particle_surface : nullptr;
+        std::uint32_t end = first + 1;
+        while (!mapped && end < stop && instances[end].mesh == mesh_index)
+            ++end;
+        uint32_t particle_slot = 0;
+        if (mapped) {
+            const auto slot = std::ranges::lower_bound(particle_material_instances_, first_instance + first);
+            if (slot == particle_material_instances_.end() || *slot != first_instance + first) {
+                first = end;
+                continue;
+            }
+            particle_slot = static_cast<uint32_t>(slot - particle_material_instances_.begin());
+        }
         if (offsets.water_mask) {
             first = end;
             continue;
@@ -2793,6 +2827,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->wisp_flame ? &wisp_flame_ :
+                mapped ? &mapped_particle_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 offsets.soft_depth->furnishing_flow ? &furnishing_flow_ :
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::ring ? &furnishing_ring_ :
@@ -2885,6 +2920,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (offsets.wisp_maps)
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                     &offsets.wisp_maps, 0, nullptr);
+        if (mapped)
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                    &offsets.particle_maps, 0, nullptr);
         if (const auto& wisp = offsets.wisp) {
             const auto pack = [](const auto& values) {
                 const auto channel = [](float value) { return static_cast<uint32_t>(std::lround(value * 1023.f)); };
@@ -2939,10 +2977,17 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                sizeof(material), &material);
             active_house_window = material;
         }
-        if (offsets.soft_depth && &*offsets.soft_depth != active_soft_depth) {
+        if (offsets.soft_depth && (mapped || &*offsets.soft_depth != active_soft_depth)) {
             active_soft_depth = &*offsets.soft_depth;
             SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference, 0u, 0.f};
-            if (active_soft_depth->multiply_tint) {
+            if (mapped) {
+                switch (mapped->mode) {
+                case ParticleSurfaceMode::layer_mix: parameters.color_mode = 22u; break;
+                case ParticleSurfaceMode::warped_mask: parameters.color_mode = 23u; break;
+                case ParticleSurfaceMode::optical_sprite: parameters.color_mode = 24u; break;
+                }
+                parameters.effect_control = static_cast<float>(particle_slot);
+            } else if (active_soft_depth->multiply_tint) {
                 parameters.color_mode = active_soft_depth->near_surface ? 11u : 10u;
             } else if (active_soft_depth->near_surface) {
                 parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
@@ -3007,6 +3052,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         vkCmdDrawIndexed(commands_, offsets.index_count, end - first, offsets.first_index, offsets.first_vertex,
                          first_instance + first);
         ++report.draws;
+        report.mapped_particle_draws += mapped != nullptr;
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
     }
@@ -3812,6 +3858,29 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             flame.gradation += first_texture;
             ++surface_map_count;
         }
+        if (mesh.soft_depth && mesh.soft_depth->particle_surface && !options_.soft_depth)
+            throw std::invalid_argument("mapped particles require soft depth");
+        if (auto& depth = offsets.back().soft_depth; depth && depth->particle_surface) {
+            auto& surface = *depth->particle_surface;
+            const auto& textures = asset.textures;
+            const auto color = [&](uint32_t slot, bool srgb) {
+                return slot < textures.size() && textures[slot].srgb == srgb && !textures[slot].bc5_signed;
+            };
+            const bool layered = surface.mode == ParticleSurfaceMode::layer_mix;
+            if (!mesh.texture || mesh.joint_count || !mesh.alpha_blend || mesh.wisp || furnishing_water ||
+                resident_face || surface_emission || emissive || house_window || depth->house_entrance ||
+                depth->wisp_flame || depth->multiply_tint || depth->furnishing_flow ||
+                depth->furnishing_impact != FurnishingImpact::none ||
+                (!layered && surface.mode != ParticleSurfaceMode::warped_mask &&
+                 surface.mode != ParticleSurfaceMode::optical_sprite) ||
+                !color(*mesh.texture, layered) || !color(surface.secondary_texture, layered) ||
+                layered != surface.mask_texture.has_value() ||
+                (surface.mask_texture && !color(*surface.mask_texture, false)))
+                throw std::invalid_argument("invalid mapped particle material");
+            surface.secondary_texture += first_texture;
+            if (surface.mask_texture) *surface.mask_texture += first_texture;
+            ++surface_map_count;
+        }
         if (mesh.wisp) {
             auto wisp = *mesh.wisp;
             const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
@@ -3955,6 +4024,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
             else if (mesh.soft_depth->wisp_flame)
                 ensure_pipeline(wisp_flame_, MaterialPass::wisp_flame);
+            else if (mesh.soft_depth->particle_surface)
+                ensure_pipeline(mapped_particle_, MaterialPass::mapped_particle);
             else if (mesh.soft_depth->furnishing_flow)
                 ensure_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
             else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
@@ -4132,6 +4203,10 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             mesh.wisp_maps = sets[index];
             const auto& flame = *mesh.soft_depth->wisp_flame;
             slots = {flame.pattern, flame.gradation};
+        } else if (mesh.soft_depth && mesh.soft_depth->particle_surface) {
+            mesh.particle_maps = sets[index];
+            const auto& surface = *mesh.soft_depth->particle_surface;
+            slots = {surface.secondary_texture, surface.mask_texture.value_or(surface.secondary_texture)};
         } else if (auto& surface = mesh.park_surface) {
             surface->maps = sets[index];
             slots = {surface->normal, surface->mix};
@@ -4181,7 +4256,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<VrMoonState>& moon,
                                               const std::optional<ParkProbeSkyState>& probe,
                                               const std::optional<ParkProbeSurfaceState>& probe_surface,
-                                              const std::optional<ParkFacadeControls>& park_facade) {
+                                              const std::optional<ParkFacadeControls>& park_facade,
+                                              std::span<const ParticleMaterialMotion> particle_material_motion) {
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
     const auto light = light_constants(lighting);
@@ -4199,6 +4275,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (instances.size() > UINT32_MAX ||
         instances.size() > std::numeric_limits<std::size_t>::max() / sizeof(Instance))
         throw std::invalid_argument("too many native scene instances");
+    if (!valid_particle_material_motion(particle_material_motion, instances.size()))
+        throw std::invalid_argument("invalid native particle material motion");
     if ((!palette.empty() && !palette_layout_) || palette.size() > max_bone_matrices ||
         palette.size_bytes() > properties_.limits.maxStorageBufferRange || !std::ranges::all_of(palette, finite<12>))
         throw std::invalid_argument("invalid native scene bone palette");
@@ -4265,6 +4343,10 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.width = extent_.width;
     frame.height = extent_.height;
     const auto source_instances = instances;
+    particle_material_instances_.clear();
+    std::vector<ParticleMaterialMotion> visible_particle_motion;
+    if (!particle_material_motion.empty() && options_.frustum_culling)
+        visible_particle_motion.reserve(particle_material_motion.size());
     constexpr double infinity = std::numeric_limits<double>::infinity();
     WorldBounds receivers{{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}, {},
                           options_.frustum_culling && options_.shadows && lighting.has_value()};
@@ -4293,6 +4375,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         };
         for (std::size_t index = 0; index < instances.size(); ++index) {
             const Instance& instance = instances[index];
+            const auto* particle = !particle_material_motion.empty() && particle_material_motion.front().instance == index
+                ? &particle_material_motion.front() : nullptr;
+            if (particle) particle_material_motion = particle_material_motion.subspan(1);
             auto& cached = world_bounds_[index];
             const auto& mesh = offsets_[instance.mesh];
             if (mesh.joint_count) {
@@ -4324,6 +4409,10 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 cached.visible = intersects_frustum(deformed ? cached.world : cached.affine, planes);
             // A stationary camera can reuse the visibility decision while the instance color changes.
             if (cached.visible) {
+                if (particle) {
+                    visible_particle_motion.push_back({static_cast<uint32_t>(visible_.size()),
+                                                       particle->shading});
+                }
                 visible_.push_back(instance);
                 if (receivers.bounded && !mesh.alpha_blend) include_receiver(deformed ? cached.world : cached.affine);
             }
@@ -4331,6 +4420,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         frame.report.culled_instances = static_cast<std::uint32_t>(instances.size() - visible_.size());
         frame.report.culling_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         instances = visible_;
+        particle_material_motion = visible_particle_motion;
     }
     std::optional<VertexConstants> shadow;
     if (options_.shadows && lighting) {
@@ -4377,7 +4467,21 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         ordered_instances_.insert(ordered_instances_.end(), furnishing_rings_.begin(), furnishing_rings_.end());
         ordered_instances_.insert(ordered_instances_.end(), refractive_placements_.begin(), refractive_placements_.end());
         std::ranges::stable_sort(blended_placements_, std::greater{}, &BlendedPlacement::depth);
-        for (const auto& placement : blended_placements_) ordered_instances_.push_back(*placement.instance);
+        auto* particle_buffer = static_cast<std::byte*>(particle_material_mapping_);
+        for (const auto& placement : blended_placements_) {
+            const auto& mesh = offsets_[placement.instance->mesh];
+            if (mesh.particle_maps && !particle_material_motion.empty()) {
+                const auto visible_index = static_cast<uint32_t>(placement.instance - instances.data());
+                const auto material = std::ranges::lower_bound(particle_material_motion, visible_index, {},
+                                                               &ParticleMaterialMotion::instance);
+                if (material != particle_material_motion.end() && material->instance == visible_index) {
+                    const size_t offset = particle_material_instances_.size() * sizeof(material->shading);
+                    std::memcpy(particle_buffer + offset, &material->shading, sizeof(material->shading));
+                    particle_material_instances_.push_back(static_cast<uint32_t>(ordered_instances_.size()));
+                }
+            }
+            ordered_instances_.push_back(*placement.instance);
+        }
         instances = ordered_instances_;
     }
     std::vector<SurfaceEmissionDraw> animated_draws;
@@ -4655,9 +4759,11 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<VrMoonState>& moon,
                                         const std::optional<ParkProbeSkyState>& probe,
                                         const std::optional<ParkProbeSurfaceState>& probe_surface,
-                                        const std::optional<ParkFacadeControls>& park_facade) {
+                                        const std::optional<ParkFacadeControls>& park_facade,
+                                        std::span<const ParticleMaterialMotion> particle_material_motion) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface, park_facade);
+                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
+                         park_facade, particle_material_motion);
 }
 
 }  // namespace native_scene

@@ -227,6 +227,14 @@ struct WispFlameMaterial {
 enum class FurnishingImpact { none, ring, splash };
 enum class ReactionWind { ribbon, wisp };
 
+enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite };
+
+struct ParticleSurfaceMaterial {
+    ParticleSurfaceMode mode;
+    uint32_t secondary_texture;
+    std::optional<uint32_t> mask_texture;
+};
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -253,6 +261,7 @@ struct SoftDepthMaterial {
     bool love_glow{};
     std::optional<float> sleep_bubble_warp;
     std::optional<WispFlameMaterial> wisp_flame;
+    std::optional<ParticleSurfaceMaterial> particle_surface;
 };
 
 struct Mesh {

@@ -74,11 +74,12 @@ private:
 };
 
 // Consume records in the same forward order as instance compaction or expansion.
-class SurfaceEmissionMotionCursor {
+template<class Record>
+class InstanceMotionCursor {
 public:
-    explicit SurfaceEmissionMotionCursor(std::span<const SurfaceEmissionMotion> records) : remaining_(records) {}
+    explicit InstanceMotionCursor(std::span<const Record> records) : remaining_(records) {}
 
-    std::span<const SurfaceEmissionMotion> take(size_t instance) {
+    std::span<const Record> take(size_t instance) {
         while (!remaining_.empty() && remaining_.front().instance < instance) remaining_ = remaining_.subspan(1);
         size_t count = 0;
         while (count < remaining_.size() && remaining_[count].instance == instance) ++count;
@@ -87,8 +88,18 @@ public:
         return records;
     }
 
+    size_t compact(std::span<Record> output, size_t source, uint32_t target) {
+        const auto records = take(source);
+        for (size_t i = 0; i < records.size(); ++i) {
+            auto record = records[i];
+            record.instance = target;
+            output[i] = record;
+        }
+        return records.size();
+    }
+
 private:
-    std::span<const SurfaceEmissionMotion> remaining_;
+    std::span<const Record> remaining_;
 };
 
 inline void place_surface_emission_motion(std::vector<SurfaceEmissionMotion>& output,
@@ -102,8 +113,8 @@ inline void place_surface_emission_motion(std::vector<SurfaceEmissionMotion>& ou
     }
 }
 
-inline void replace_surface_emission_instance(std::vector<SurfaceEmissionMotion>& records,
-                                              size_t instance, size_t replacements) {
+template<class Record>
+inline void replace_instance_motion(std::vector<Record>& records, size_t instance, size_t replacements) {
     std::erase_if(records, [=](const auto& record) { return record.instance == instance; });
     for (auto& record : records)
         if (record.instance > instance) record.instance = static_cast<uint32_t>(record.instance - 1 + replacements);
@@ -132,6 +143,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     }
     input.lighting = frame.lighting;
     input.surface_emission_motion = frame.surface_emission_motion;
+    input.particle_material_motion = frame.particle_material_motion;
     input.entrance = frame.entrance;
     input.park_sky = frame.park_sky;
     input.park_clouds = frame.park_clouds;

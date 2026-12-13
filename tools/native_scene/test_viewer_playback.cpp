@@ -127,12 +127,12 @@ void check_surface_emission_remapping() {
     const SurfaceEmissionMotion bulb{3, 3, {1, 1, .625f, 0}, 13.9f};
     const SurfaceEmissionMotion lamp{4, 0, {1, 1, 0, 0}, 0};
     std::vector records{bulb, lamp};
-    replace_surface_emission_instance(records, 0, 4);
+    replace_instance_motion(records, 0, 4);
     require(records[0].instance == 6 && records[1].instance == 7,
             "shoreline insertion changed which instances own the lights");
-    replace_surface_emission_instance(records, 7, 0);
+    replace_instance_motion(records, 7, 0);
     require(records.size() == 1 && records[0].instance == 6, "removed instance kept its emission parameters");
-    SurfaceEmissionMotionCursor cursor(records);
+    InstanceMotionCursor<SurfaceEmissionMotion> cursor(records);
     require(cursor.take(5).empty(), "animation attached to an unrelated object");
     const auto input = cursor.take(6);
     std::vector<SurfaceEmissionMotion> expanded;
@@ -141,6 +141,16 @@ void check_surface_emission_remapping() {
     place_surface_emission_motion(expanded, input, glow, 11);
     require(expanded == std::vector<SurfaceEmissionMotion>{{11, 3, bulb.uv_transform, bulb.intensity}},
             "one scene update changed the whole stall instead of its light mesh");
+
+    std::vector<ParticleMaterialMotion> particles{{2, {}}, {4, {.texture_mix = {.25f, 0, 1, 0}}}};
+    replace_instance_motion(particles, 1, 4);
+    require(particles[0].instance == 5 && particles[1].instance == 7,
+            "shoreline expansion moved a particle material to the wrong instance");
+    InstanceMotionCursor<ParticleMaterialMotion> particle_cursor(particles);
+    auto compacted = particle_cursor.compact(particles, 7, 3);
+    particles.resize(compacted);
+    require(particles == std::vector<ParticleMaterialMotion>{{3, {.texture_mix = {.25f, 0, 1, 0}}}},
+            "terrain compaction lost the surviving particle material");
 }
 
 void check_first_view_geometry() {

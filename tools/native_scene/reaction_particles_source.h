@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model_capture/furniture_source.h"
+#include "particle_material_motion.h"
 
 #include <nx/runtime.h>
 
@@ -58,6 +59,7 @@ struct ParticlePlacement {
     float distance_limit{};
     float minimum_size_distance{};
     Address emitter_source{};
+    std::optional<native_scene::ParticleMaterialParameters> material_motion;
 };
 
 inline std::mutex capture_lock;
@@ -488,6 +490,224 @@ inline uint64_t sprite_texture(Address emitter) {
     return texture == no_binding ? 0 : texture;
 }
 
+inline bool joy_sparkle_resource(Address resource) {
+    return resource && nx::ld<uint32_t>(resource + 0x954) == 0x18a &&
+           nx::ld<uint64_t>(resource + 0x8c0) == no_binding &&
+           nx::ld<uint64_t>(resource + 0xa40) == 0x6bcf3719 &&
+           nx::ld<uint64_t>(resource + 0xa60) == no_binding && nx::ld<uint64_t>(resource + 0xa80) == no_binding;
+}
+
+inline bool read_joy_uv_stream(Address emitter, std::span<Attribute> values) {
+    // NwFX custom slot 0 is copied to stage-0 storage binding 1 after the evaluator (main+0x21ee2c).
+    return (nx::ld<uint8_t>(emitter + 0x8bc) & 1) && nx::ld<uint32_t>(emitter + 0x8b8) == 2 &&
+           nx::ld<uint64_t>(emitter + 0x8c0) >= values.size_bytes() &&
+           read(values.data(), nx::ld<Address>(emitter + 0x8b0), values.size_bytes());
+}
+
+inline std::optional<size_t> sample_joy_sparkles(Address emitter, Address resource, uint32_t effect,
+                                                 std::span<ParticlePlacement> output) {
+    const auto count = std::min({size_t(nx::ld<uint32_t>(emitter + 0x28)), output.size(), emitter_limit});
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    const auto palette_count = nx::ld<uint32_t>(resource + 0x60);
+    const auto flags = nx::ld<uint32_t>(resource + 0x50);
+    // v01442 uses lifetime phases and one full texture cell on both emitters.
+    if (!count || active >= 3 || palette_count < 2 || palette_count > 3 ||
+        flags != 0x20000001 || nx::ld<uint32_t>(resource + 0x64) != 4 ||
+        nx::ld<uint32_t>(resource + 0x70) != 3 || nx::ld<float>(resource + 0x84) != 0.f ||
+        nx::ld<float>(resource + 0x90) != 0.f || nx::ld<std::array<float, 2>>(resource + 0xd0) != std::array{0.f, 0.f} ||
+        nx::ld<Attribute>(resource + 0x300) != Attribute{1.f, 1.f, 1.f, 1.f}) return {};
+
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+    const auto drag = nx::ld<float>(resource + 0xc0);
+    const auto brightness = nx::ld<float>(resource + 0x3b0);
+    std::array<Attribute, 4> dynamic{};
+    std::array<Attribute, 3> palette{};
+    Attribute gravity{};
+    BillboardCurve alpha, scale;
+    const auto angular = read_billboard_angular_motion(resource, flags);
+    if (!read(dynamic.data(), buffer, sizeof(dynamic)) || !std::isfinite(dynamic[2][0]) ||
+        !(dynamic[2][3] >= 0.f && dynamic[2][3] <= 1.f) ||
+        !(dynamic[0][3] >= 0.f && dynamic[0][3] <= 1.f) || !(dynamic[3][0] >= 0.f && dynamic[3][0] <= 1.f) ||
+        !(drag > 0.f && drag <= 1.f) || !(brightness >= 0.f && std::isfinite(brightness)) || !angular ||
+        !read(gravity.data(), resource + 0xb0, sizeof(gravity)) ||
+        !read(palette.data(), resource + 0x3c0, palette_count * sizeof(Attribute)) ||
+        !read_billboard_curve(resource + 0x440, alpha, 4) || !read_billboard_curve(resource + 0x600, scale, 3) ||
+        !std::ranges::all_of(std::span(alpha.keys).first<4>(), [](const auto& key) { return key[0] <= 1.f; })) return {};
+    const DampedMotion motion{{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]}, drag, 0.f};
+
+    std::array<Attribute, emitter_limit> position, velocity, size, seed, rotation, row_x, row_y, row_z, custom_uv;
+    // The evaluator and draw streams agree throughout the live Joy witness. Read the evaluator's births.
+    if (!read_attributes(emitter, 0x1d0, {position.data(), count}) ||
+        !read_attributes(emitter, 0x1d8, {velocity.data(), count}) ||
+        !read_attributes(emitter, 0x1e8, {size.data(), count}) ||
+        !read_attributes(emitter, 0x1f0, {seed.data(), count}) ||
+        !read_attributes(emitter, 0x1f8, {rotation.data(), count}) ||
+        !read_attributes(emitter, 0x108, {row_x.data(), count}) ||
+        !read_attributes(emitter, 0x110, {row_y.data(), count}) ||
+        !read_attributes(emitter, 0x118, {row_z.data(), count}) ||
+        !read_joy_uv_stream(emitter, {custom_uv.data(), count})) return {};
+
+    static const auto mesh = native_furniture_source::reaction_reference("Mnp_HappySparkle", 0);
+    if (!mesh) return {};
+    size_t accepted{};
+    for (size_t i = 0; i < count; ++i) {
+        const float lifetime = std::trunc(position[i][3]);
+        const float elapsed = dynamic[2][0] - velocity[i][3];
+        if (!std::isfinite(lifetime) || !(elapsed >= 0.f && elapsed < lifetime) ||
+            !std::ranges::all_of(seed[i], [](float value) { return value >= 0.f && value < 1.f; })) continue;
+        const float phase = elapsed / lifetime;
+        const auto& color = palette[uint32_t(seed[i][0] * palette_count)];
+        const auto growth = scale.evaluate(phase);
+        ParticlePlacement particle{.mesh = *mesh, .effect = effect, .material = UINT32_MAX, .billboard = true};
+        for (size_t channel = 0; channel < 3; ++channel)
+            particle.rgba[channel] = color[channel] * dynamic[0][channel] * brightness;
+        particle.rgba[3] = 1.f;
+        const float u_offset = nx::ld<float>(resource + 0x2e0) * custom_uv[i][0];
+        if (!std::isfinite(u_offset)) continue;
+        auto& shading = particle.material_motion.emplace();
+        shading.primary_uv[2] = u_offset;
+        shading.opacity = {1.f, 0.f, alpha.evaluate(phase)[0] * dynamic[0][3], dynamic[3][0]};
+        particle.billboard_scale = {0.5f * growth[0] * size[i][0] * dynamic[3][1],
+                                    0.5f * growth[1] * size[i][1] * dynamic[3][2], 1.f};
+        particle.billboard_rotation = angular->rotation(rotation[i], seed[i], elapsed);
+        const auto offset = motion.displacement(velocity[i], elapsed + dynamic[2][3]);
+        const auto rows = std::array{row_x[i], row_y[i], row_z[i]};
+        for (size_t row = 0; row < rows.size(); ++row) {
+            auto& center = particle.model[4 * row + 3];
+            center = rows[row][3];
+            for (size_t axis = 0; axis < 3; ++axis)
+                center += rows[row][axis] * std::fma(offset[axis], size[i][3], position[i][axis]);
+        }
+        const auto finite = [](float value) { return std::isfinite(value) && std::abs(value) < 100000.f; };
+        if (std::ranges::all_of(particle.model, finite) && std::ranges::all_of(particle.rgba, finite) &&
+            std::ranges::all_of(particle.billboard_scale, finite) &&
+            std::ranges::all_of(*particle.billboard_rotation, finite)) output[accepted++] = particle;
+    }
+    return accepted;
+}
+
+struct JoyLayerFrame {
+    bool flower;
+    uint32_t mesh;
+    std::array<Attribute, 4> dynamic;
+    BillboardCurve scale, pigment, threshold, opacity, texture_mix;
+    Attribute primary_scale, secondary_scale, mask_scale;
+    Attribute primary_atlas, secondary_atlas, mask_atlas;
+    std::array<uint32_t, 4> primary_tiles{}, secondary_tiles{};
+    std::array<Attribute, emitter_limit> uv;
+    DampedMotion motion;
+    BillboardAngularMotion angular;
+    float brightness{}, scroll_u{}, mask_rotation{}, warp_u{}, warp_v{};
+};
+
+inline std::optional<JoyLayerFrame> read_joy_layer(Address emitter, Address resource, const Emitter& binding,
+                                                   uint32_t effect, size_t count) {
+    const auto program = nx::ld<uint32_t>(resource + 0x954);
+    const bool flower = effect == 0 && program == 0x17d;
+    const bool ripple = effect == 1 && (program == 0x46 || program == 0x47 || program == 0x49);
+    if (!flower && !ripple) return {};
+    JoyLayerFrame joy{.flower = flower};
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    const auto flags = nx::ld<uint32_t>(resource + 0x50);
+    const auto scale_keys = nx::ld<uint32_t>(resource + 0x70);
+    const auto mix_keys = nx::ld<uint32_t>(resource + 0x74);
+    if (active >= 3 || flags != (flower ? 0x40881u : 1u) ||
+        nx::ld<uint32_t>(resource + 0x64) != 3 || nx::ld<uint32_t>(resource + 0x6c) != (flower ? 2u : 3u) ||
+        nx::ld<float>(resource + 0x84) != 0.f || nx::ld<float>(resource + 0x8c) != 0.f ||
+        nx::ld<float>(resource + 0x90) != 0.f || nx::ld<float>(resource + 0x5e8) != 0.f ||
+        nx::ld<float>(resource + 0x5f4) != 1.f ||
+        !read_billboard_curve(resource + 0x600, joy.scale, scale_keys) ||
+        !read_billboard_curve(resource + 0x440, joy.threshold, 3) ||
+        !read_billboard_curve(resource + 0x540, joy.opacity, flower ? 2u : 1u) ||
+        !read_billboard_curve(resource + 0x680, joy.texture_mix, mix_keys) ||
+        !read_joy_uv_stream(emitter, {joy.uv.data(), count})) return {};
+
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+    const auto angular = read_billboard_angular_motion(resource, flags);
+    const auto gravity = nx::ld<Attribute>(resource + 0xb0);
+    const auto drag = nx::ld<float>(resource + 0xc0);
+    if (!angular || !(drag > 0.f && drag <= 1.f) || !read(joy.dynamic.data(), buffer, sizeof(joy.dynamic)) ||
+        !std::ranges::all_of(joy.dynamic, [](const auto& lanes) {
+            return std::ranges::all_of(lanes, [](auto value) { return std::isfinite(value); });
+        })) return {};
+    joy.angular = *angular;
+    joy.motion = {{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]}, drag, 0.f};
+    joy.brightness = nx::ld<float>(resource + 0x3b0);
+    joy.primary_scale = nx::ld<Attribute>(resource + 0x2e0);
+    joy.secondary_scale = nx::ld<Attribute>(resource + 0x330);
+    joy.mask_scale = nx::ld<Attribute>(resource + 0x380);
+    joy.primary_atlas = nx::ld<Attribute>(resource + 0x300);
+    joy.secondary_atlas = nx::ld<Attribute>(resource + 0x350);
+    joy.mask_atlas = nx::ld<Attribute>(resource + 0x3a0);
+    joy.scroll_u = nx::ld<float>(resource + 0x2c0);
+    joy.mask_rotation = nx::ld<float>(resource + 0x398);
+    joy.warp_u = nx::ld<float>(resource + 0x100);
+    joy.warp_v = nx::ld<float>(resource + 0x104);
+    for (const auto& atlas : {joy.primary_atlas, joy.secondary_atlas, joy.mask_atlas})
+        if (!std::ranges::all_of(atlas, [](float v) { return v == 1.f || v == 2.f; })) return {};
+    if (flower) {
+        if (nx::ld<uint32_t>(resource + 0x60) != 5 || !(nx::ld<uint32_t>(resource + 0x54) & 1) ||
+            nx::ld<float>(resource + 0x110) != 4.f || nx::ld<float>(resource + 0x1a0) != 4.f ||
+            !read_billboard_curve(resource + 0x3c0, joy.pigment, 5) ||
+            !read(joy.primary_tiles.data(), resource + 0x120, sizeof(joy.primary_tiles)) ||
+            !read(joy.secondary_tiles.data(), resource + 0x1b0, sizeof(joy.secondary_tiles))) return {};
+        static const auto mesh = native_furniture_source::reaction_reference("Mnp_HappyFlowerLayered", 0);
+        if (!mesh) return {};
+        joy.mesh = *mesh;
+    } else {
+        if (nx::ld<uint32_t>(resource + 0x60) != 3 || binding.material >= 2 ||
+            !read(joy.pigment.keys.data(), resource + 0x3c0, 3 * sizeof(Attribute))) return {};
+        static const std::array references{
+            native_furniture_source::reaction_reference("Mnp_HappyRippleWarped", 0),
+            native_furniture_source::reaction_reference("Mnp_HappyRippleWarped", 1),
+        };
+        if (!references[binding.material]) return {};
+        joy.mesh = *references[binding.material];
+    }
+    return joy;
+}
+
+inline Attribute joy_uv_transform(Attribute scale, Attribute atlas, uint32_t tile, float shift_u) {
+    const auto columns = uint32_t(atlas[2]);
+    const auto row = tile / columns, col = tile % columns;
+    const float tile_u = atlas[0] / atlas[2], tile_v = atlas[1] / atlas[3];
+    return {scale[0] * tile_u, scale[1] * tile_v,
+            (0.5f * (1.f - scale[0]) + float(col)) * tile_u + shift_u,
+            (0.5f * (1.f - scale[1]) + float(row)) * tile_v};
+}
+
+inline void apply_joy_layer(const JoyLayerFrame& joy, size_t i, float elapsed, float phase, const Attribute& seed,
+                            ParticlePlacement& item) {
+    auto& shading = item.material_motion.emplace();
+    const auto& uv = joy.uv[i];
+    const auto& dynamic = joy.dynamic;
+    const auto mix = joy.texture_mix.evaluate(phase);
+    shading.opacity = {joy.flower ? mix[0] : 1.f, joy.threshold.evaluate(phase)[0] * dynamic[0][3],
+                       joy.opacity.evaluate(phase)[0] * dynamic[1][3], dynamic[3][0]};
+    if (joy.flower) {
+        const uint32_t tile = std::min(uint32_t(seed[0] * 4), 3u);
+        shading.primary_uv = joy_uv_transform(joy.primary_scale, joy.primary_atlas, joy.primary_tiles[tile],
+                                              joy.primary_scale[0] * uv[0]);
+        shading.secondary_uv = joy_uv_transform(joy.secondary_scale, joy.secondary_atlas, joy.secondary_tiles[tile],
+                                                joy.secondary_scale[0] * uv[1]);
+        shading.mask_uv = joy_uv_transform(joy.mask_scale, joy.mask_atlas, 0, joy.mask_scale[0] * uv[2]);
+        // The stock rotation is in quad coordinates with Y up. The texture transport has V down.
+        shading.texture_mix = {mix[1], (1.f + seed[2]) * joy.mask_rotation, 0.f, 0.f};
+        const float pigment = joy.pigment.evaluate(phase)[0] * dynamic[0][0] * joy.brightness;
+        item.rgba = {pigment, pigment, pigment, 1.f};
+    } else {
+        shading.primary_uv = joy_uv_transform(joy.primary_scale, joy.primary_atlas, 0,
+                                              joy.primary_scale[0] * uv[0] - joy.scroll_u * elapsed);
+        shading.secondary_uv = joy_uv_transform(joy.secondary_scale, joy.secondary_atlas, 0,
+                                                joy.secondary_scale[0] * uv[1]);
+        shading.texture_mix = {0.f, 0.f, mix[0] * joy.warp_u, mix[0] * joy.warp_v};
+        const auto& pigment = joy.pigment.keys[std::min(uint32_t(seed[0] * 3), 2u)];
+        item.rgba = {pigment[0] * dynamic[0][0] * joy.brightness, pigment[1] * dynamic[0][1] * joy.brightness,
+                     pigment[2] * dynamic[0][2] * joy.brightness, 1.f};
+    }
+    item.mesh = joy.mesh;
+}
+
 inline Vector unit_axis(Vector axis);
 inline Vector cross(Vector a, Vector b);
 inline float dot(Vector a, Vector b);
@@ -503,6 +723,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         nx::ld<uint64_t>(resource + 0xa80) != binding.tertiary) return 0;
     const auto count = std::min({size_t(nx::ld<uint32_t>(emitter + 0x28)), output.size(), emitter_limit});
     if (!count) return 0;
+    const auto joy = read_joy_layer(emitter, resource, binding, effect, count);
     std::optional<BillboardPlayback> playback;
     BillboardFrame billboard_frame{nx::ld<float>(emitter + 0x44), 1.f, {1.f, 1.f, 1.f}, {1.f, 1.f, 1.f}};
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
@@ -518,6 +739,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         }
         billboard_frame = *evaluated;
     }
+    if (joy) billboard_frame.age = joy->dynamic[2][0];
     if (!std::isfinite(billboard_frame.age)) return 0;
 
     const auto fishing = binding.authored_billboard ? binding.authored_billboard->fishing : std::nullopt;
@@ -526,7 +748,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const auto oops = binding.authored_billboard ? binding.authored_billboard->oops : std::nullopt;
     const auto love = binding.authored_billboard ? binding.authored_billboard->love : std::nullopt;
     const bool water_ring = fishing == FishingParticle::ring;
-    const bool billboard = binding.primitive == no_binding && !water_ring;
+    const bool billboard = joy || (binding.primitive == no_binding && !water_ring);
     const bool layered = billboard && binding.tertiary != no_binding;
     const bool ripple = billboard && binding.secondary != no_binding && !layered;
     Attribute tint{1, 1, 1, 1};
@@ -540,7 +762,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     // The authored billboard's CPU evaluator has written the birth by this point.
     // Its draw streams can still hold prior contents until the first particle upload.
     // Position.w carries lifespan and velocity.w carries birth time in both stream sets.
-    const auto position_stream = playback ? 0x1d0 : 0xc8;
+    const auto position_stream = playback || joy ? 0x1d0 : 0xc8;
     std::array<Attribute, emitter_limit> positions, velocities, scales, basis_x, basis_y, basis_z;
     if (!read_attributes(emitter, position_stream, {positions.data(), count}) ||
         !read_attributes(emitter, position_stream + 0x08, {velocities.data(), count}) ||
@@ -560,13 +782,13 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     const bool layered_smoke = binding.authored_billboard && binding.authored_billboard->layered_smoke;
     const bool scare_aura = binding.authored_billboard && binding.authored_billboard->scare == ScareLayer::aura;
     const auto scare_mirror = scare_aura ? nx::ld<uint32_t>(resource + 0x50) & 0x180000u : 0u;
-    const bool has_roll = billboard_roll || angular || layered || fishing == FishingParticle::droplet ||
+    const bool has_roll = joy || billboard_roll || angular || layered || fishing == FishingParticle::droplet ||
                           (sprite && nx::ld<Address>(emitter + rotation_stream));
     std::array<Attribute, emitter_limit> rotations;
     if (has_roll && !read_attributes(emitter, rotation_stream, {rotations.data(), count})) return 0;
     const float roll_variance = playback ? playback->roll_variance : 0.f;
     std::array<Attribute, emitter_limit> random;
-    if ((roll_variance || angular || random_tile || random_color_phase || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
+    if ((joy || roll_variance || angular || random_tile || random_color_phase || tears || scare_aura || palette_pairs || love == LoveLayer::glow) &&
         !read_attributes(emitter, position_stream + 0x20, {random.data(), count})) return 0;
     // World-space births have three row streams. Local billboards stay attached to the current emitter transform.
     const auto x = nx::ld<Address>(emitter + 0x108);
@@ -591,7 +813,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
     size_t accepted{};
     for (size_t i = 0; i < count; ++i) {
         const auto elapsed = billboard_frame.age - velocities[i][3];
-        const auto lifetime = playback ? std::trunc(positions[i][3]) : positions[i][3];
+        const auto lifetime = playback || joy ? std::trunc(positions[i][3]) : positions[i][3];
         if (!std::isfinite(lifetime) || !(elapsed >= 0 && elapsed < lifetime)) continue;
         const auto progress = elapsed / lifetime;
         const float tile_seed = random_tile || random_color_phase ? random[i][0] : 0.f;
@@ -656,7 +878,15 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         }
         ParticlePlacement item{*references[material], effect, sprite ? UINT32_MAX : material, tint, {},
                                {scales[i][0] * size[0], scales[i][1] * size[1], scales[i][2]}, roll, billboard};
-        if (playback) {
+        if (joy) {
+            if (!std::ranges::all_of(random[i], [](float v) { return v >= 0.f && v < 1.f; }) ||
+                !std::ranges::all_of(joy->uv[i], [](float v) { return std::isfinite(v); })) continue;
+            apply_joy_layer(*joy, i, elapsed, progress, random[i], item);
+            const auto growth = joy->scale.evaluate(progress);
+            item.billboard_scale = {0.5f * scales[i][0] * growth[0] * joy->dynamic[3][1],
+                                    0.5f * scales[i][1] * growth[1] * joy->dynamic[3][2], 1.f};
+            item.billboard_rotation = joy->angular.rotation(rotations[i], random[i], elapsed);
+        } else if (playback) {
             item.minimum_size_distance = minimum_size_distance;
             item.origin_x = binding.authored_billboard->origin_x;
             item.origin_y = binding.authored_billboard->origin_y;
@@ -757,7 +987,10 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
         // The falling star, cast, and steam upload positions already stepped by the game.
         if (fishing || angry || oops == OopsLayer::falling_star) displacement = {};
         Vector stretch{};
-        if (playback && playback->motion) {
+        if (joy) {
+            displacement = joy->motion.displacement(velocities[i], elapsed + joy->dynamic[2][3]);
+            for (auto& component : displacement) component *= scales[i][3];
+        } else if (playback && playback->motion) {
             const auto& motion = *playback->motion;
             const float step = billboard_frame.subframe > 0.f ? billboard_frame.subframe : 1.f;
             const auto before = motion.displacement(velocities[i], elapsed);
@@ -1161,8 +1394,15 @@ inline void observe(Address set) {
     size_t count{};
     for (size_t i = 0; emitter && i < 16 && count < particles.size(); ++i) {
         auto remaining = std::span(particles).subspan(count);
+        std::optional<size_t> sparkle;
+        if (ordinal == 0x3c9) {
+            const auto resource = nx::ld<Address>(emitter + 0xa0);
+            if (joy_sparkle_resource(resource)) sparkle = sample_joy_sparkles(emitter, resource, effect, remaining);
+        }
         const auto* binding = member == effects.end() ? nullptr : emitter_binding(*member, emitter, i);
-        if (binding) {
+        if (sparkle) {
+            count += *sparkle;
+        } else if (binding) {
             count += sample_emitter(emitter, *binding, effect, references[effect], remaining);
         } else if (reaction && nx::ld<uint32_t>(emitter + 0x28)) {
             if (const auto texture = sprite_texture(emitter)) {
@@ -1215,7 +1455,8 @@ inline std::array<Vector, 2> rotated_billboard_axes(const Vector& rotation) {
 
 template <class Instance>
 inline void append(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances, size_t limit,
-                   std::optional<std::array<float, 4>> drum = {}) {
+                   std::optional<std::array<float, 4>> drum = {},
+                   std::vector<native_scene::ParticleMaterialMotion>* particle_motion = nullptr) {
     if (!native_furniture_source::enabled()) return;
     std::lock_guard guard(capture_lock);
     if (frame != observed_frame || !observed_count || instances.size() >= limit) return;
@@ -1233,6 +1474,8 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
     std::optional<Vector> eye;
     for (size_t i = 0; i < count; ++i) {
         const auto& particle = observed[i];
+        if (particle_motion && particle.material_motion)
+            particle_motion->push_back({static_cast<uint32_t>(instances.size()), *particle.material_motion});
         auto& instance = instances.emplace_back();
         instance.mesh = particle.mesh;
         std::ranges::copy(particle.rgba, instance.rgba);

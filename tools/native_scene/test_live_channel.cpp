@@ -154,6 +154,17 @@ void check_paged_asset_registry(const std::wstring& name) {
     require(id == (dynamic_bit | (2 * page_capacity + 17)), "a late expression failed to register");
     require(Asset::assign(face.body, "PlayerEyeBite00") && writer.enroll(face) == id,
             "a different search hint duplicated an expression on a later page");
+    Asset particle;
+    particle.kind = Kind::reaction_particle;
+    particle.bone_count = 1;
+    require(Asset::assign(particle.archive, "Park_Static"), "fixture particle archive was rejected");
+    for (const auto model : {"Mnp_HappyFlowerLayered", "Mnp_HappyRippleWarped", "Mnp_HappySparkle"}) {
+        require(Asset::assign(particle.model, model) && particle.valid(),
+                "mapped Joy material was rejected before it could reach the viewer");
+        particle.item_id = 2;
+        require(!particle.valid(), "unknown mapped Joy material was accepted");
+        particle.item_id = 0;
+    }
     rejects([&] { (void)reader.at(reader.size()); }, "an unpublished asset resolved to a valid entry");
 }
 

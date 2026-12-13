@@ -15,6 +15,7 @@
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
 #include "room_probe.h"
+#include "home_room_probe_scene.h"
 #include "indoor_lighting.h"
 #include "indoor_surface_environment.h"
 
@@ -30,6 +31,8 @@ namespace native_scene {
 
 struct VulkanDeviceContext;
 struct VulkanSceneImage;
+struct HomeRoomProbeSurfaceKey;
+struct HomeRoomProbeSurface;
 
 struct RenderOptions {
     bool frustum_culling{};
@@ -72,6 +75,9 @@ struct RenderReport {
     bool reflection_atlas_updated{};
     uint32_t park_surface_draws{};
     uint32_t indoor_surface_draws{};
+    std::optional<uint32_t> home_room_probe_face;
+    bool home_room_probe_atlas_updated{};
+    bool home_room_probe_atlas_sampled{};
     uint32_t mapped_particle_draws{};
     std::optional<uint32_t> room_probe_face;
     bool room_probe_atlas_updated{};
@@ -130,6 +136,7 @@ public:
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
@@ -153,7 +160,8 @@ public:
                          std::span<const ParticleMaterialMotion> particle_material_motion = {},
                          const std::optional<RoomProbeFrame>& room_probe = std::nullopt,
                          const std::optional<IndoorLighting>& indoor_lighting = std::nullopt,
-                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface = std::nullopt);
+                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface = std::nullopt,
+                         const HomeRoomProbeScene* home_room_probe = nullptr);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

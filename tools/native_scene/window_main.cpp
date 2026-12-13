@@ -1,4 +1,5 @@
 #include "viewer_furniture.h"
+#include "viewer_home_room_probe_assets.h"
 #include "viewer_minimap.h"
 #include "viewer_terrain.h"
 #define WIN32_LEAN_AND_MEAN
@@ -513,12 +514,18 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
                                         input.park_probe_surface, input.park_facade_controls, input.particle_material_motion,
                                         input.room_probe,
-                                        input.indoor_lighting, input.indoor_surface).report;
+                                        input.indoor_lighting, input.indoor_surface,
+                                        input.home_room_probe ? &*input.home_room_probe : nullptr).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
                   << " clouds=" << report.reflection_clouds_drawn << '\n';
     }
+    if (report.home_room_probe_atlas_updated)
+        std::cout << "live home room probe atlas source=" << input.id << '\n';
+    if (report.home_room_probe_atlas_sampled && report.indoor_surface_draws)
+        std::cout << "live home room probe received source=" << input.id
+                  << " draws=" << report.indoor_surface_draws << '\n';
     if (report.indoor_surface_draws)
         std::cout << "live indoor Park surface draws=" << report.indoor_surface_draws << " source=" << input.id << '\n';
     if (report.park_surface_draws)
@@ -799,6 +806,8 @@ int wmain(int argc, wchar_t** argv) {
         using RoomProxySources = std::array<std::optional<RoomProbeProxySource>, max_room_probe_placements>;
         std::future<RoomProxySources> room_proxies;
         bool requested_room_proxies = false;
+        std::optional<LiveHomeRoomProbeAssets> home_probe_assets;
+        if (reflection_probe && game_assets) home_probe_assets.emplace(*game_assets);
         std::future<ParkCloudAsset> clouds;
         if (game_assets)
             clouds = std::async(std::launch::async, [romfs = *game_assets] {
@@ -933,6 +942,11 @@ int wmain(int argc, wchar_t** argv) {
                         }
                     } else if (!reflection_probe) live_frame.room_probe.reset();
                     live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
+                    if (!reflection_probe) live_frame.home_room_probe.reset();
+                    if (home_probe_assets) {
+                        home_probe_assets->request(!live_title && live_frame.home_room_probe ? &*live_frame.home_room_probe : nullptr);
+                        home_probe_assets->poll(renderer);
+                    }
                     if (furniture && !live_title) {
                         const bool scene_indoors = furniture->indoors(live_frame);
                         preparing_view |= indoors.has_value() && *indoors != scene_indoors;

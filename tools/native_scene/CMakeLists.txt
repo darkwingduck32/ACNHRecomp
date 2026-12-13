@@ -372,6 +372,14 @@ foreach(stage vert frag)
     list(APPEND shader_headers "${header}")
 endforeach()
 
+compile_native_scene_shader(sky_capture/room_probe_finish.vert room_probe_finish_vert
+    INCLUDES sky_capture/room_probe_finish_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_finish.frag room_probe_finish_wall_frag
+    INCLUDES sky_capture/room_probe_finish_material.glsl park_surface_probe.glsl park_surface_brdf.glsl)
+compile_native_scene_shader(sky_capture/room_probe_finish.frag room_probe_finish_floor_frag
+    DEFINES NATIVE_HOME_CUBE_FLOOR=1
+    INCLUDES sky_capture/room_probe_finish_material.glsl park_surface_probe.glsl park_surface_brdf.glsl)
+
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
     sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})
 target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)

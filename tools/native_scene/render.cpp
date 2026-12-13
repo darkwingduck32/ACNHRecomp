@@ -1,4 +1,6 @@
 #include "render_vulkan.h"
+#include "game_asset.h"
+#include "sky_capture/home_room_probe_ranges.h"
 #include "world_deformation.h"
 #include "park_surface.h"
 #include "sky_capture/park_probe_atlas.h"
@@ -6,6 +8,7 @@
 #include "sky_capture/park_probe_cloud.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "sky_capture/room_probe_cycle.h"
+#include "sky_capture/home_room_probe_cycle.h"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +33,9 @@
 #include "park_indoor_surface_frag_spv.h"
 #include "room_probe_proxy_vert_spv.h"
 #include "room_probe_proxy_frag_spv.h"
+#include "room_probe_finish_vert_spv.h"
+#include "room_probe_finish_wall_frag_spv.h"
+#include "room_probe_finish_floor_frag_spv.h"
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
@@ -903,11 +909,13 @@ public:
                          std::span<const ParticleMaterialMotion> particle_material_motion,
                          const std::optional<RoomProbeFrame>& room_probe,
                          const std::optional<IndoorLighting>& indoor_lighting,
-                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface);
+                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
+                         const HomeRoomProbeScene* home_room_probe);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -935,6 +943,9 @@ private:
                          std::span<const uint32_t> image_sources = {});
     void upload_texture_images(std::span<const Texture> textures, std::span<Image> images, VkDeviceSize bytes,
                                std::span<const uint32_t> image_sources = {});
+    template<class Upload>
+    void upload_texture_payloads(std::span<const Upload> textures, std::span<Image> images, VkDeviceSize bytes,
+                                  std::span<const uint32_t> image_sources = {});
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
     void append_texture_descriptors(std::span<const Texture> textures);
@@ -962,6 +973,16 @@ private:
                            uint64_t source_frame, RenderReport& report);
     void create_room_probe_pipeline();
     void record_room_probe(const std::optional<RoomProbeFrame>& frame, uint64_t source_frame, RenderReport& report);
+    std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
+                                                                           const std::array<float, 12>& model) const;
+    bool prepare_home_room_probe_face(VkRenderPass pass, std::span<const HomeRoomProbeRange> ranges,
+        const VkDescriptorImageInfo& prior, const IndoorLighting& lighting,
+        const IndoorSurfaceEnvironment& environment, const std::array<float, 3>& eye);
+    void record_home_room_probe_face(VkCommandBuffer command, std::span<const HomeRoomProbeRange> ranges,
+                                     const HomeRoomProbeClip& clip_from_world);
+    void create_home_room_probe_pipelines(VkRenderPass pass);
+    void destroy_home_room_probe() noexcept;
+    void record_home_room_probe(const HomeRoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
     void create_park_surface_scene();
     void create_indoor_surface_scene();
     void record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
@@ -998,6 +1019,7 @@ private:
                   const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                   const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
                   const std::optional<ParkFacadeControls>& park_facade, const std::optional<RoomProbeFrame>& room_probe,
+                  const HomeRoomProbeScene* home_room_probe,
                   const std::optional<IndoorSurfaceScene>& indoor_scene, uint64_t source_frame, RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -1124,9 +1146,42 @@ private:
     };
     std::array<RoomProxyGeometry, max_room_probe_placements> room_probe_proxies_{};
     RoomProbeCycle room_probe_cycle_;
+    HomeRoomProbeCycle home_room_probe_cycle_;
+    std::unique_ptr<ParkProbeCube> home_room_probe_cube_;
+    std::unique_ptr<ParkProbeAtlas> home_room_probe_atlas_;
+    std::vector<HomeRoomProbeRange> home_room_probe_ranges_;
     std::unique_ptr<ParkProbeCube> room_probe_cube_;
     std::unique_ptr<ParkProbeAtlas> room_probe_atlas_;
     Pipeline room_probe_pipeline_;
+    struct HomeRoomProbeGpuAsset {
+        Buffer geometry;
+        VkDeviceSize index_offset{};
+        uint32_t index_count{};
+        bool floor{};
+        std::array<HomeRoomProbeRow, 5> material{};
+        std::array<VkDescriptorImageInfo, 5> maps{};
+        std::vector<std::pair<VkDescriptorImageInfo, VkDescriptorSet>> descriptors;
+    };
+    struct HomeRoomProbeGpuFinish {
+        std::array<Image, 5> images{};
+        std::array<VkDescriptorImageInfo, 5> maps{};
+    };
+    struct HomeRoomProbeGpu {
+        VkDescriptorSetLayout descriptor_layout{};
+        VkPipelineLayout layout{};
+        std::array<VkPipeline, 2> pipelines{};
+        std::vector<VkDescriptorPool> pools;
+        uint32_t pool_used{};
+        Buffer materials, lighting;
+        VkDeviceSize material_stride{};
+        std::vector<std::byte> material_rows;
+        Image seed_image;
+        VkDescriptorImageInfo seed{};
+        std::map<HomeRoomProbeSurfaceKey, uint32_t> handles;
+        std::map<std::pair<std::string, std::array<uint16_t, 2>>, HomeRoomProbeGpuFinish> finishes;
+        std::vector<HomeRoomProbeGpuAsset> assets;
+        std::vector<VkDescriptorSet> face_descriptors;
+    } home_room_probe_;
     std::unique_ptr<ParkProbeCloud> probe_cloud_;
     std::unique_ptr<ParkProbeTerrain> probe_terrain_;
     std::optional<ProbeTerrainAsset> probe_terrain_asset_;
@@ -1319,6 +1374,8 @@ constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(lin
 #include "sky_capture/atmosphere_vulkan.inc"
 #include "sky_capture/park_probe_vulkan.inc"
 #include "sky_capture/room_probe_vulkan.inc"
+#include "sky_capture/home_room_probe_finish_vulkan.inc"
+#include "sky_capture/home_room_probe_vulkan.inc"
 #include "park_surface_vulkan.inc"
 #include "sky_capture/park_cloud_vulkan.inc"
 #include "sky_capture/vr_moon_vulkan.inc"
@@ -1350,7 +1407,10 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(park_surface_uniform_);
         probe_atlas_.reset();
         probe_cube_.reset();
+        destroy_home_room_probe();
         destroy_pipeline(room_probe_pipeline_);
+        home_room_probe_atlas_.reset();
+        home_room_probe_cube_.reset();
         room_probe_atlas_.reset();
         room_probe_cube_.reset();
         for (const auto& proxy : room_probe_proxies_) destroy_buffer(proxy.geometry);
@@ -1986,6 +2046,12 @@ void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures,
 
 void OffscreenRenderer::Impl::upload_texture_images(std::span<const Texture> textures, std::span<Image> images,
                                                     VkDeviceSize total, std::span<const uint32_t> image_sources) {
+    upload_texture_payloads(textures, images, total, image_sources);
+}
+
+template<class Upload>
+void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> textures, std::span<Image> images,
+                                                      VkDeviceSize total, std::span<const uint32_t> image_sources) {
     size_t copy_count = 0;
     std::vector<VkImageMemoryBarrier> barriers;
     barriers.reserve(textures.size());
@@ -3574,6 +3640,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
                                        const std::optional<ParkFacadeControls>& park_facade,
                                        const std::optional<RoomProbeFrame>& room_probe,
+                                       const HomeRoomProbeScene* home_room_probe,
                                        const std::optional<IndoorSurfaceScene>& indoor_scene,
                                        uint64_t source_frame,
                                        RenderReport& report) {
@@ -3593,10 +3660,18 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (sky) record_sky_atlas(sky->parameters.scatter);
     record_park_probe(sky.has_value(), probe, probe_clouds, source_frame, report);
     record_room_probe(room_probe, source_frame, report);
+    record_home_room_probe(home_room_probe, source_frame, report);
     record_park_surface(sky, probe, park_facade, scene_tone);
     std::optional<VkDescriptorImageInfo> indoor_probe;
     if (indoor_scene) {
-        if (const auto slot = room_probe_cycle_.active_slot()) indoor_probe = room_probe_atlas_->sampled(*slot);
+        if (home_room_probe) {
+            if (const auto slot = home_room_probe_cycle_.active_slot_for(indoor_scene->probe_eye_gain)) {
+                indoor_probe = home_room_probe_atlas_->sampled(*slot);
+                report.home_room_probe_atlas_sampled = true;
+            }
+        } else if (const auto slot = room_probe_cycle_.active_slot()) {
+            indoor_probe = room_probe_atlas_->sampled(*slot);
+        }
     }
     record_indoor_surface(indoor_scene, indoor_probe);
     fish_mask_active_ = draw_fish_mask(constants, instances);
@@ -4649,9 +4724,12 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               std::span<const ParticleMaterialMotion> particle_material_motion,
                                               const std::optional<RoomProbeFrame>& room_probe,
                                               const std::optional<IndoorLighting>& indoor_lighting,
-                                              const std::optional<IndoorSurfaceEnvironment>& indoor_surface) {
+                                              const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
+                                              const HomeRoomProbeScene* home_room_probe) {
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
+    if (home_room_probe && (room_probe || !valid_home_room_probe_scene(*home_room_probe)))
+        throw std::invalid_argument("invalid native home room probe scene");
     if (room_probe && !valid_room_probe_frame(*room_probe))
         throw std::invalid_argument("invalid native room probe frame");
     const auto light = light_constants(lighting);
@@ -5083,7 +5161,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
-                                            room_probe, indoor_scene, source_frame, frame.report);
+                                            room_probe, home_room_probe, indoor_scene, source_frame, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -5160,6 +5238,11 @@ void OffscreenRenderer::register_park_probe_terrain(ProbeTerrainAsset asset) {
     impl_->register_park_probe_terrain(std::move(asset));
 }
 
+uint32_t OffscreenRenderer::register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
+                                                              const HomeRoomProbeSurface& source) {
+    return impl_->register_home_room_probe_surface(key, source);
+}
+
 void OffscreenRenderer::register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source) {
     impl_->register_room_probe_proxy(id, source);
 }
@@ -5201,10 +5284,11 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         std::span<const ParticleMaterialMotion> particle_material_motion,
                                         const std::optional<RoomProbeFrame>& room_probe,
                                         const std::optional<IndoorLighting>& indoor_lighting,
-                                        const std::optional<IndoorSurfaceEnvironment>& indoor_surface) {
+                                        const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
+                                        const HomeRoomProbeScene* home_room_probe) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
-                         park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface);
+                         park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface, home_room_probe);
 }
 
 }  // namespace native_scene

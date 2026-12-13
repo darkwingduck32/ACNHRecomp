@@ -695,6 +695,7 @@ void check_bulletin_board_surfaces(const std::filesystem::path& romfs) {
         {"EvtobjBbsWood", "EvtobjBbsWood_pCube805__mBbsWood", "mBbsWood_Alb"},
     };
     native_scene::GameWorldAssets world(romfs);
+    native_scene::GameWorldAssets park_world(romfs, true);
     for (const auto& board : boards) {
         const native_scene::WorldMeshRecipe recipe{
             .archive = board.model, .model = board.model, .shape = board.shape,
@@ -712,6 +713,28 @@ void check_bulletin_board_surfaces(const std::filesystem::path& romfs) {
             base.indices != field.indices || base.texcoords != field.texcoords ||
             streamed.textures.at(*base.texture).rgba != placed->scene.textures.at(*field.texture).rgba)
             throw std::runtime_error(std::string("Bulletin board lost its original opaque geometry or paper ordering for ") + board.model);
+
+        const auto park_placed = asset.field_model(board.model, 1, {}, {}, 1, true);
+        if (!park_placed || park_placed->scene.meshes.size() != 1)
+            throw std::runtime_error(std::string("Missing the Park field board for ") + board.model);
+        const auto park_streamed = park_world.decode(recipe);
+        const auto check_material = [&](const native_scene::Scene& scene) {
+            const auto& mesh = scene.meshes.at(0);
+            if (scene.meshes.size() != 1 || !mesh.park_surface || !mesh.texture || !mesh.rigid_wave ||
+                mesh.positions != base.positions || mesh.indices != base.indices || mesh.texcoords != base.texcoords ||
+                mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+                throw std::runtime_error(std::string("Park changed the authored board geometry for ") + board.model);
+            const auto& material = *mesh.park_surface;
+            const auto& albedo = scene.textures.at(material.albedo);
+            const auto& normal = scene.textures.at(material.normal);
+            const auto& mix = scene.textures.at(material.mix);
+            if (material.roughness_channel != 2 || material.dielectric_f0 != .04f || material.ambient != 1.5f ||
+                !albedo.bc1 || !albedo.srgb || albedo.lower_mips.size() != 9 ||
+                !normal.bc5_signed || normal.lower_mips.size() != 9 || !mix.bc1 || mix.srgb || mix.lower_mips.size() != 8)
+                throw std::runtime_error(std::string("Park lost the original board texture chains for ") + board.model);
+        };
+        check_material(park_streamed);
+        check_material(park_placed->scene);
     }
 }
 

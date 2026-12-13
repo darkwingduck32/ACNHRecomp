@@ -5217,7 +5217,8 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     const bool house_shell = archive_->name == model_name &&
         (model_name.starts_with("HouseWall") || model_name.starts_with("HouseRoof"));
     const bool plaza = archive_->name == "PlazaA01" && model_name == "PlazaA01";
-    if ((!facility && !house_shell && !plaza) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
+    const bool board = archive_->name == model_name && bulletin_board(model_name);
+    if ((!facility && !house_shell && !plaza && !board) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
         (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
         return;

@@ -96,12 +96,22 @@ public:
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
             const auto id = instance.mesh & ~asset_channel::dynamic_bit;
-            if (id >= entries_.size() || entries_[id].range.finished) continue;
-            const auto role = entries_[id].role;
+            if (id >= entries_.size()) continue;
+            const auto& entry = entries_[id];
+            if (entry.range.count) continue;
+            const auto role = entry.role;
             const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
-                (role == ViewRole::furnishing && near_view(frame.camera, instance));
-            // A large mesh can be visible even when its origin is outside the view.
-            demand.add(id, required);
+                ((role == ViewRole::furnishing || role == ViewRole::actor) && near_view(frame, instance));
+            if (required && entry.villager_neutral != missing_asset) {
+                const auto& neutral = entries_[entry.villager_neutral].range;
+                auto readiness = LiveAssetReadiness::pending;
+                if (neutral.count) readiness = LiveAssetReadiness::ready;
+                else if (neutral.finished) readiness = LiveAssetReadiness::unavailable;
+                demand.require_variant(id, !entry.range.finished, entry.villager_neutral, readiness);
+            } else if (!entry.range.finished) {
+                // A large mesh can be visible even when its origin is outside the view.
+                demand.add(id, required);
+            }
         }
         const auto waiting = demand.required_count();
         {
@@ -312,7 +322,7 @@ private:
         scene.textures = std::move(available);
     }
 
-    enum class ViewRole : uint8_t { background, room_shell, resident, furnishing };
+    enum class ViewRole : uint8_t { background, room_shell, resident, furnishing, actor };
     enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, cheeks_slot,
                                   left_ear_slot, right_ear_slot, nose_slot, resident_slot_count };
     using ResidentParts = std::array<uint32_t, resident_slot_count>;
@@ -345,6 +355,9 @@ private:
         if (slot != no_resident_slot || asset.kind == Kind::hair || asset.kind == Kind::clothing ||
             (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
             return ViewRole::resident;
+        if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit ||
+            asset.kind == Kind::npc_attachment)
+            return ViewRole::actor;
         if (asset.kind == Kind::furniture || asset.kind == Kind::field || asset.kind == Kind::house ||
             asset.kind == Kind::television ||
             asset.kind == Kind::custom_shirt)
@@ -382,7 +395,7 @@ private:
             entry.role = view_role(asset, entry.slot);
             if (asset.kind == asset_channel::Kind::face && reuse_face(index, asset)) continue;
             if (asset.kind == asset_channel::Kind::villager) {
-                const auto key = std::pair{asset.archive, asset.item_id};
+                const auto key = std::tuple{asset.archive, asset.model, asset.item_id, asset.bone_count};
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, index);
                 else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
                     entry.villager_neutral = neutral->second;
@@ -935,7 +948,7 @@ private:
     LiveAssetViewDemand view_demand_;
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
-    std::map<std::pair<std::array<char, 64>, uint32_t>, uint32_t> villager_sections_;
+    std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint32_t, uint32_t>, uint32_t> villager_sections_;
     std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint64_t, uint32_t>, uint32_t> televisions_;
     ResidentParts previous_resident_ = empty_resident;
     std::vector<NativeSceneLiveInstance> instances_;

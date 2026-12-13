@@ -2,6 +2,7 @@
 
 #include "frame_stream.h"
 #include "live_probe/frame_input.h"
+#include "world_deformation.h"
 
 #include <cmath>
 #include <set>
@@ -9,23 +10,34 @@
 
 namespace native_scene {
 
-inline bool near_view(const std::array<float, 16>& camera, const NativeSceneLiveInstance& instance) {
+inline bool near_view(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance) {
+    // The deformed origin stands in for bounds until the mesh has been decoded.
+    std::array<double, 3> origin{instance.model[3], instance.model[7], instance.model[11]};
+    if (frame.deformation)
+        origin = deform_world_point(origin, frame.deformation->wave, frame.deformation->drum);
     const auto project = [&](size_t row) {
-        const auto* plane = camera.data() + 4 * row;
-        return plane[0] * instance.model[3] + plane[1] * instance.model[7] +
-               plane[2] * instance.model[11] + plane[3];
+        const auto* plane = frame.camera.data() + 4 * row;
+        return plane[0] * origin[0] + plane[1] * origin[1] + plane[2] * origin[2] + plane[3];
     };
-    const float w = project(3);
-    // The origin stands in for bounds until the mesh has been decoded.
-    return w > 0 && std::abs(project(0)) <= 1.25f * w && std::abs(project(1)) <= 1.25f * w &&
-           project(2) >= -.25f * w && project(2) <= 1.25f * w;
+    const double w = project(3);
+    return w > 0 && std::abs(project(0)) <= 1.25 * w && std::abs(project(1)) <= 1.25 * w &&
+           project(2) >= -.25 * w && project(2) <= 1.25 * w;
 }
+
+enum class LiveAssetReadiness : uint8_t { unavailable, pending, ready };
 
 class LiveAssetViewDemand {
 public:
     void add(uint32_t id, bool required) {
         if (required) required_.insert(id);
         else referenced_.insert(id);
+    }
+
+    // A compatible authored section is enough to reveal the view. Its exact
+    // expression can change while the substitute is being loaded.
+    void require_variant(uint32_t exact, bool exact_pending, uint32_t substitute, LiveAssetReadiness substitute_state) {
+        if (substitute_state == LiveAssetReadiness::pending) add(substitute, true);
+        if (exact_pending) add(exact, substitute_state == LiveAssetReadiness::unavailable);
     }
 
     size_t required_count() const { return required_.size(); }

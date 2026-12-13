@@ -1,4 +1,5 @@
 #include "render_vulkan.h"
+#include "world_deformation.h"
 #include "park_surface.h"
 #include "sky_capture/park_probe_atlas.h"
 #include "sky_capture/park_probe_cube.h"
@@ -509,21 +510,7 @@ double instance_depth(const WorldBounds& world, const VertexConstants& constants
     Point center{};
     for (size_t i = 0; i < center.size(); ++i) center[i] = (world.lo[i] + world.hi[i]) * 0.5;
     const auto& [wave, drum] = constants.deformation;
-    const auto wave_height = [](double t) {
-        const double fundamental = std::cos(t);
-        return fundamental * fundamental * std::cos(3 * t) * std::cos(5 * t);
-    };
-    // Use the same order as deform_world() in drum.glsl.
-    const double x = center[0], z = center[2];
-    if (wave[1] != 0) center[0] += 0.5 * wave[1] * wave_height(z * wave[2]);
-    if (wave[3] != 0) center[2] += 0.5 * wave[3] * wave_height(x * wave[0]);
-    if (drum[2] != 0) {
-        const double angle = (center[2] + drum[1]) * drum[0] * (std::numbers::pi / (180.0 * 160.0));
-        const double radius = double(drum[3]) / drum[0];
-        const double height = center[1] + radius;
-        center[1] += drum[2] * (height * std::cos(angle) - radius - center[1]);
-        center[2] += drum[2] * (height * std::sin(angle) - center[2]);
-    }
+    center = deform_world_point(center, wave, drum);
     const auto& m = constants.camera;
     const double w = m[12] * center[0] + m[13] * center[1] + m[14] * center[2] + m[15];
     const double depth = (m[8] * center[0] + m[9] * center[1] + m[10] * center[2] + m[11]) / w;

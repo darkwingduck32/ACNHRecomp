@@ -143,6 +143,46 @@ void check_surface_emission_remapping() {
             "one scene update changed the whole stall instead of its light mesh");
 }
 
+void check_first_view_geometry() {
+    TypedSceneFrame frame{};
+    frame.camera = {1,0,0,0, 0,1,0,0, 0,0,.5f,-1.5f, 0,0,1,-3};
+    NativeSceneLiveInstance instance{};
+    instance.model[11] = 1.f;
+    require(!near_view(frame, instance), "undistorted point behind the camera was admitted");
+    frame.deformation = NativeSceneLiveDrum{{}, {14400.f,0.f,1.f,288000.f}};
+    require(near_view(frame, instance), "outdoor Drum bend was omitted from first-view admission");
+    frame.deformation.reset();
+    instance.model[11] = 5.f;
+    require(near_view(frame, instance), "an indoor origin in front of the camera was skipped");
+}
+
+void check_actor_expression_demand() {
+    struct Request { uint32_t index; };
+    std::deque<Request> scene{{270}};
+    std::deque<Request> other{{308}, {309}, {375}, {408}};
+    LiveAssetViewDemand cold;
+    cold.require_variant(408, true, 309, LiveAssetReadiness::pending);
+    cold.add(308, true);
+    cold.add(375, false);
+    require(cold.required_count() == 2, "a cold actor must wait for the body and one compatible head");
+    const auto body = cold.take(scene, other);
+    require(body && body->index == 308, "cold actor lost its body priority");
+    const auto head = cold.take(scene, other);
+    require(head && head->index == 309, "neutral head must precede unrelated and exact-expression uploads");
+    LiveAssetViewDemand blinking;
+    blinking.require_variant(408, true, 309, LiveAssetReadiness::ready);
+    const auto exact = blinking.take(scene, other);
+    require(!blinking.required_count() && exact && exact->index == 408,
+            "a ready neutral head must remain drawable while the blink loads");
+    LiveAssetViewDemand fallback_failed;
+    fallback_failed.require_variant(408, true, 309, LiveAssetReadiness::unavailable);
+    require(fallback_failed.required_count() == 1 && fallback_failed.priority(408) == 2,
+            "a failed neutral must leave the exact variant required");
+    LiveAssetViewDemand failed;
+    failed.require_variant(408, false, 309, LiveAssetReadiness::unavailable);
+    require(!failed.required_count() && !failed.priority(408), "terminal head failures must release startup");
+}
+
 void check_live_asset_view_demand() {
     struct Request { uint32_t index; bool warm{}; };
     std::deque<Request> scene{{270}, {269}, {348}};
@@ -180,6 +220,8 @@ int main() {
         check_playback();
         check_surface_emission_remapping();
         check_live_asset_view_demand();
+        check_first_view_geometry();
+        check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

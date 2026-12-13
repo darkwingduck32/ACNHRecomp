@@ -9,6 +9,7 @@
 #include "television_program.h"
 
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <ranges>
 #include <stdexcept>
@@ -349,7 +350,6 @@ void check_park_facade_admission(const std::filesystem::path& romfs) {
     const auto baseline = asset.field_model(office, 12, {}, {});
     const auto admitted = asset.field_model(office, 12, {}, {}, 0, true);
     if (!baseline || !admitted || baseline->scene.meshes.size() != admitted->scene.meshes.size() ||
-        admitted->scene.textures.size() != baseline->scene.textures.size() + 3 ||
         baseline->bindings.size() != admitted->bindings.size() ||
         !std::ranges::equal(baseline->bindings, admitted->bindings, [](const auto& a, const auto& b) {
             return a.bone == b.bone && a.inverse == b.inverse;
@@ -363,7 +363,7 @@ void check_park_facade_admission(const std::filesystem::path& romfs) {
             original.skin != mesh.skin || original.joint_count != mesh.joint_count ||
             fallback != admitted->scene.textures.at(mesh.texture.value()))
             throw std::runtime_error("Park facade changed the original field geometry, palette or texture");
-        if (!mesh.park_surface) continue;
+        if (mesh.indices.size() != 5730) continue;
         ++park_sections;
         check_maps(admitted->scene, mesh, fallback);
         if (!mesh.joint_count || mesh.skin.size() != mesh.positions.size() ||
@@ -398,6 +398,67 @@ void check_park_facade_admission(const std::filesystem::path& romfs) {
     unsupported.material.color->name = "mRoof_Alb";
     if (world_assets.decode(unsupported).meshes.front().park_surface)
         throw std::runtime_error("Park admission accepted an overridden facade albedo");
+}
+
+void check_common_park_exteriors(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const auto check = [](const Scene& enabled, const Scene& fallback, size_t mesh_index, std::string_view model) {
+        const auto& mesh = enabled.meshes.at(mesh_index);
+        const auto& original = fallback.meshes.at(mesh_index);
+        if (!mesh.park_surface || original.park_surface || !mesh.texture || !original.texture ||
+            enabled.textures.at(*mesh.texture) != fallback.textures.at(*original.texture) ||
+            original.positions != mesh.positions || original.texcoords != mesh.texcoords ||
+            original.indices != mesh.indices || original.skin != mesh.skin || original.joint_count != mesh.joint_count ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+            throw std::runtime_error("Park exterior admission changed the fallback draw for " + std::string(model));
+        const auto& material = *mesh.park_surface;
+        const auto& albedo = enabled.textures.at(material.albedo);
+        const auto& normal = enabled.textures.at(material.normal);
+        const auto& mix = enabled.textures.at(material.mix);
+        if (material.albedo == *mesh.texture || material.roughness_channel != 2 || material.dielectric_f0 != .04f ||
+            material.ambient != 1.5f || !albedo.srgb || albedo.bc5_signed || !normal.bc5_signed || normal.srgb ||
+            mix.srgb || mix.bc5_signed || albedo.rgba != fallback.textures.at(*original.texture).rgba)
+            throw std::runtime_error("Park exterior lost its original map types");
+        for (const auto* map : {&albedo, &normal, &mix}) {
+            const auto levels = std::bit_width(std::max(map->width, map->height));
+            if (!map->anisotropic_4x || map->lower_mips.size() + 1 != levels || !valid_texture_mips(*map))
+                throw std::runtime_error("Park exterior lost an authored mip level");
+        }
+    };
+
+    for (const auto house : {"HouseWallPA00StandardA", "HouseRoofPA00StandardA"}) {
+        const GameAssetArchive archive(romfs, house);
+        const auto fallback = archive.house_exterior(house, 1, 0);
+        const auto enabled = archive.house_exterior(house, 1, 0, true);
+        if (enabled.meshes.size() != fallback.meshes.size() || enabled.textures.size() != fallback.textures.size() + 3 ||
+            std::ranges::any_of(enabled.meshes | std::views::drop(1), [](const Mesh& mesh) { return mesh.park_surface.has_value(); }))
+            throw std::runtime_error("Park house shell admission changed specialty sections");
+        check(enabled, fallback, 0, house);
+    }
+
+    constexpr auto museum = "StrcMuseumA01";
+    const WorldMeshRecipe wall{
+        .archive = museum, .model = museum, .shape = "BaseL1__mWall",
+        .material = {.color = WorldTextureSource{museum, "mWall_Alb"}},
+    };
+    GameWorldAssets world(romfs, true);
+    check(world.decode(wall), GameWorldAssets(romfs).decode(wall), 0, museum);
+    auto substituted = wall;
+    substituted.material.color->name = "mRoofPaving_Alb";
+    if (world.decode(substituted).meshes.front().park_surface)
+        throw std::runtime_error("Park exterior admission accepted a different material's albedo");
+
+    constexpr auto office = "StrcOfficeA01";
+    const GameAssetArchive archive(romfs, office);
+    const auto fallback = archive.field_model(office, 12, {}, {});
+    const auto enabled = archive.field_model(office, 12, {}, {}, 0, true);
+    if (!fallback || !enabled || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
+        enabled->scene.textures.size() != fallback->scene.textures.size() + 6)
+        throw std::runtime_error("Park field admission changed exterior assembly");
+    const auto roof = std::ranges::find_if(enabled->scene.meshes, [](const Mesh& mesh) { return mesh.indices.size() == 8961; });
+    if (roof == enabled->scene.meshes.end())
+        throw std::runtime_error("Park field assembly lost the Resident Services roof");
+    check(enabled->scene, fallback->scene, static_cast<size_t>(roof - enabled->scene.meshes.begin()), office);
 }
 
 void check_surface_emission(const std::filesystem::path& romfs) {
@@ -1362,10 +1423,14 @@ void check_house_curtain(const std::filesystem::path& romfs) {
 void check_house_window(const std::filesystem::path& romfs) {
     constexpr std::string_view model = "HouseDoorWindowAR";
     const native_scene::GameAssetArchive door(romfs, model);
-    const auto hinge = door.house_exterior(model, 3, 1);
+    const auto fallback = door.house_exterior(model, 3, 1);
+    const auto hinge = door.house_exterior(model, 3, 1, true);
     const auto knob = door.house_exterior(model, 3, 2);
     if (hinge.meshes.size() != 2 || knob.meshes.size() != 1 || knob.meshes[0].house_window)
         throw std::runtime_error("House window geometry did not attach to the hinge");
+    if (hinge.textures != fallback.textures ||
+        std::ranges::any_of(hinge.meshes, [](const auto& mesh) { return mesh.park_surface.has_value(); }))
+        throw std::runtime_error("Park exterior admission changed the split house door or window materials");
     if (!hinge.meshes.front().rigid_wave || !hinge.meshes.back().rigid_wave || !knob.meshes.front().rigid_wave)
         throw std::runtime_error("Door leaf, glass and knob lost their authored wave setting");
     const auto& glass = hinge.meshes.back();
@@ -2089,6 +2154,7 @@ int main(int argc, char** argv) {
         try {
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
+            check_common_park_exteriors(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);

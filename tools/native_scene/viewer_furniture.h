@@ -594,7 +594,8 @@ private:
                 std::cout << "live house curtain decoded " << model << " in C++\n" << std::flush;
                 return std::move(decoded->scene);
             }
-            auto scene = open_archive(Asset::name(asset.archive)).house_exterior(model, asset.bone_count, asset.item_id);
+            auto scene = open_archive(Asset::name(asset.archive)).house_exterior(model, asset.bone_count, asset.item_id,
+                                                                               park_surfaces_);
             std::ostringstream trace;
             trace << "live house decoded " << model << " attachment=" << asset.item_id << " in C++\n";
             std::cout << trace.str() << std::flush;

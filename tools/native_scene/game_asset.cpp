@@ -1574,6 +1574,11 @@ struct ParkSurfaceSource {
     bool flip_backface_normal;
 };
 
+struct ParkOpaqueSurface {
+    ParkSurfaceSource maps;
+    ParkSurfaceMaterial material;
+};
+
 struct HairSection {
     Mesh mesh;
     std::string_view albedo;
@@ -2109,6 +2114,8 @@ public:
         if (matches.size() != 1) throw std::invalid_argument("expected one authored mesh for the surface");
         return matches.front();
     }
+
+    std::string_view shape_name(uint64_t shape) const { return file_.name(file_.u64(shape + 8)); }
 
     std::vector<std::string_view> surface_textures(const SurfaceSection& surface) const {
         const auto count = file_.u8(surface.material + 157);
@@ -2832,15 +2839,15 @@ public:
         return ParkSurfaceSource{normal, mix, roughness == "2" ? 2u : 3u, two_sided == "1"};
     }
 
-    std::optional<ParkSurfaceMaterial> park_facade_material(uint64_t model, uint64_t shape) const {
+    std::optional<ParkOpaqueSurface> park_opaque_surface(uint64_t model, uint64_t shape, std::string_view albedo,
+                                                        bool facade, bool posed) const {
         const auto material = material_record(model, shape);
-        if (!material || file_.name(file_.u64(*material + 8)) != "mWall" ||
-            file_.u8(shape + 90) != 1 || file_.u8(shape + 91) != 1)
-            return std::nullopt;
+        const auto influences = file_.u8(shape + 90);
+        if (!material || file_.u8(shape + 91) != 1 || influences > 1) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         const auto surface = park_surface_source(model, shape);
         if (!surface || surface->roughness_channel != 2 || surface->flip_backface_normal ||
-            !park_facade_shader_options(assignment))
+            !park_opaque_shader_options(assignment, facade))
             return std::nullopt;
 
         constexpr std::pair<std::string_view, std::string_view> render_states[]{
@@ -2852,25 +2859,41 @@ public:
         if (!std::ranges::all_of(render_states, [&](const auto& entry) {
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
-        if (!linear_anisotropic_sampler(*material, assignment, "_a0", "mWall_Alb", SamplerAddress::repeat, true) ||
-            !linear_anisotropic_sampler(*material, assignment, "_n0", "mWall_Nrm", SamplerAddress::repeat, true) ||
-            !linear_anisotropic_sampler(*material, assignment, "_s0", "mWall_Mix", SamplerAddress::repeat, true))
+        if (!linear_anisotropic_sampler(*material, assignment, "_a0", albedo, SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_n0", surface->normal, SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_s0", surface->mix, SamplerAddress::repeat, true))
             return std::nullopt;
 
-        const auto joints = vertex_stream(file_.u64(shape + 16), "_i0");
-        if (joints.format != VertexFormat::uint8 || joints.count != 2018) return std::nullopt;
-        for (uint64_t i = 0; i < joints.count; ++i)
-            if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
+        if (facade) {
+            if (file_.name(file_.u64(*material + 8)) != "mWall" || influences != 1 ||
+                albedo != "mWall_Alb" || surface->normal != "mWall_Nrm" || surface->mix != "mWall_Mix")
+                return std::nullopt;
+            const auto joints = vertex_stream(file_.u64(shape + 16), "_i0");
+            if (joints.format != VertexFormat::uint8 || joints.count != 2018) return std::nullopt;
+            for (uint64_t i = 0; i < joints.count; ++i)
+                if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
+        } else {
+            if (!sampler_texture(*material, assignment, "_e0").empty() ||
+                !sampler_texture(*material, assignment, "_op0").empty())
+                return std::nullopt;
+            if (influences && !posed &&
+                !house_root_attached(model, shape, vertex_stream(file_.u64(shape + 16), "_p0").count))
+                return std::nullopt;
+        }
 
+        const auto transform = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(transform), file_.f32(transform + 4), file_.f32(transform + 8),
+                             file_.f32(transform + 12), file_.f32(transform + 16), file_.f32(transform + 20)};
+        if (axis_aligned_texture_transform(srt) != std::array{1.f, 1.f, 0.f, 0.f}) return std::nullopt;
         const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
         const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
         const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
         if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
-            scalar("material_emission_intensity") != 0.f || scalar("material_game_fill_ratio") != 0.f ||
+            (facade && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
-        return ParkSurfaceMaterial{.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient};
+        return ParkOpaqueSurface{*surface, {.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient}};
     }
 
     ProbeTerrainAsset probe_terrain_geometry() const {
@@ -3289,11 +3312,9 @@ private:
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
     }
 
-    bool park_facade_shader_options(uint64_t assignment) const {
-        // The stock bc449fbb2be39f27 facade observation is the 3.0.3 mWall
-        // assignment. Hash each FMAT dictionary key and value including its NUL.
-        // Guard the entire option set so other Park_UBER branches stay on their
-        // existing material paths, including branches with the same three maps.
+    bool park_opaque_shader_options(uint64_t assignment, bool facade) const {
+        // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
+        // (Resident Services wall) and a30679e7f8e12246 (opaque exterior).
         const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
         if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return false;
         std::vector<uint8_t> options;
@@ -3304,7 +3325,8 @@ private:
                 options.push_back(0);
             }
         }
-        return texture_fingerprint(options) == 0xf9913864d9db7fc5ull;
+        const auto fingerprint = facade ? 0xf9913864d9db7fc5ull : 0x5d229200df881600ull;
+        return texture_fingerprint(options) == fingerprint;
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
@@ -4724,7 +4746,8 @@ Scene GameAssetArchive::fence_snow(std::string_view model) const {
     return file.fence_snow(file.model_record(model));
 }
 
-Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const {
+Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, uint32_t attachment,
+                                      bool park_surfaces) const {
     if (archive_->name != model || !bones || bones > 3 || attachment >= bones)
         throw std::invalid_argument("invalid live house archive or attachment");
     const bool door = model.starts_with("HouseDoor");
@@ -4748,6 +4771,7 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
         auto mesh = door ? file.house_door_attachment(record, surface, bones, attachment) : file.rigid_house_shell(record, surface);
         mesh.rigid_wave = file.drum_without_wave(record, surface.shape);
         mesh.texture = 0;
+        if (park_surfaces && !door) attach_park_surface(scene, mesh, model, file.shape_name(surface.shape), albedo);
         scene.meshes.push_back(std::move(mesh));
     }
     if (wall) {
@@ -5050,36 +5074,45 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
 
 void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model_name,
                                           std::string_view shape_name, std::string_view albedo_name) const {
-    if (archive_->name != "StrcOfficeA01" || model_name != "StrcOfficeA01" ||
-        shape_name != "EntranceParts01_low__mWall" || albedo_name != "mWall_Alb" ||
-        !mesh.texture || *mesh.texture >= scene.textures.size() || mesh.indices.size() != 5730 ||
-        mesh.alpha_cutoff.value_or(0.f) != 0.f || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
+    const bool facility = archive_->name.starts_with("Strc") && model_name.starts_with("Strc");
+    const bool house_shell = archive_->name == model_name &&
+        (model_name.starts_with("HouseWall") || model_name.starts_with("HouseRoof"));
+    if ((!facility && !house_shell) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
+        mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
         (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
         return;
+    const bool facade = archive_->name == "StrcOfficeA01" && model_name == "StrcOfficeA01" &&
+        shape_name == "EntranceParts01_low__mWall";
+    if (facade && mesh.indices.size() != 5730) return;
     try {
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
-        auto material = file.park_facade_material(model, shape);
-        if (!material) return;
+        auto surface = file.park_opaque_surface(model, shape, albedo_name, facade, !mesh.skin.empty());
+        if (!surface) return;
 
-        const auto original_texture = [&](std::string_view name, uint32_t size, uint32_t format,
-                                          uint32_t swizzle, uint32_t levels) -> const TextureRecord* {
+        const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
+                                          uint32_t facade_size, uint32_t facade_levels) -> const TextureRecord* {
             const auto* record = archive_->texture(name);
             if (!record || record->file.u32(record->info + 0x1c) != format ||
-                record->file.u32(record->info + 0x24) != size || record->file.u32(record->info + 0x28) != size ||
-                record->file.u32(record->info + 0x58) != swizzle || record->file.u16(record->info + 0x16) != levels ||
+                record->file.u32(record->info + 0x58) != swizzle ||
                 record->file.u16(record->info + 0x18) != 1)
+                return nullptr;
+            const auto width = record->file.u32(record->info + 0x24);
+            const auto height = record->file.u32(record->info + 0x28);
+            const auto levels = record->file.u16(record->info + 0x16);
+            if (!width || !height || levels != std::bit_width(std::max(width, height)) ||
+                (facade && (width != facade_size || height != facade_size || levels != facade_levels)))
                 return nullptr;
             return record;
         };
-        const auto* color = original_texture(albedo_name, 1024, 0x1a06, 0x05040302, 11);
-        if (!color || !original_texture("mWall_Nrm", 1024, 0x1e02, 0x01000302, 11) ||
-            !original_texture("mWall_Mix", 512, 0x1a01, 0x01040302, 10)) return;
+        const auto* color = original_texture(albedo_name, 0x1a06, 0x05040302, 1024, 11);
+        if (!color || !original_texture(surface->maps.normal, 0x1e02, 0x01000302, 1024, 11) ||
+            !original_texture(surface->maps.mix, 0x1a01, 0x01040302, 512, 10)) return;
 
         // Start from the already decoded albedo and retain its fallback slot.
         auto albedo = scene.textures[*mesh.texture];
         attach_authored_mips(albedo, color);
-        if (albedo.lower_mips.size() != 10 || !valid_texture_mips(albedo)) return;
+        if (albedo.lower_mips.size() + 1 != color->file.u16(color->info + 0x16) || !valid_texture_mips(albedo)) return;
         albedo.srgb = albedo.anisotropic_4x = true;
         auto inputs = park_surface_inputs(model_name, shape_name);
         if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
@@ -5087,15 +5120,16 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
             return;
 
         scene.textures.reserve(scene.textures.size() + 3);
-        material->albedo = static_cast<uint32_t>(scene.textures.size());
-        material->normal = material->albedo + 1;
-        material->mix = material->albedo + 2;
+        auto& material = surface->material;
+        material.albedo = static_cast<uint32_t>(scene.textures.size());
+        material.normal = material.albedo + 1;
+        material.mix = material.albedo + 2;
         scene.textures.push_back(std::move(albedo));
         scene.textures.push_back(std::move(inputs->normal));
         scene.textures.push_back(std::move(inputs->mix));
         mesh.surface_normals = std::move(inputs->basis.surface_normals);
         mesh.surface_tangents = std::move(inputs->basis.surface_tangents);
-        mesh.park_surface = *material;
+        mesh.park_surface = material;
     } catch (const std::invalid_argument&) {
         // Missing or incompatible optional maps leave the fallback draw usable.
     }

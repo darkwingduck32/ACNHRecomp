@@ -2767,7 +2767,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             bind_geometry(geometry_batch, instances_.handle);
         }
         if (offsets.park_surface && park_surface_slot_ && !animated) {
-            draw_park_surface(offsets.rigid_wave ? rigid : constants, offsets, end - first, first_instance + first, report);
+            // Both admitted Park exterior variants use Drum without the field Wave.
+            draw_park_surface(rigid, offsets, end - first, first_instance + first, report);
             vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
                                sizeof(lighting), &lighting);
             active = nullptr;

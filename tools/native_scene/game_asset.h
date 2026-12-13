@@ -155,7 +155,8 @@ public:
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;
     std::optional<ParkSurfaceInputs> park_surface_inputs(std::string_view model, std::string_view shape) const;
-    Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
+    Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment,
+                         bool park_surfaces = false) const;
     Scene house_snow(std::string_view model) const;
     Scene winter_plant(std::string_view model) const;
     Scene fence_snow(std::string_view model) const;

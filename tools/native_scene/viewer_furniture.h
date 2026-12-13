@@ -453,6 +453,7 @@ private:
             (asset.kind == Kind::field && !asset_channel::facility_shell(asset_channel::Asset::name(asset.model)).empty()))
             return ViewRole::room_shell;
         if (slot != no_resident_slot || asset.kind == Kind::hair || asset.kind == Kind::clothing ||
+            (asset.kind == Kind::held_tool && asset_channel::Asset::name(asset.model) != "Sub") ||
             (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
             return ViewRole::resident;
         if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit ||

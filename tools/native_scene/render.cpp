@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -123,6 +124,35 @@ static_assert(sizeof(SkyAtmosphereDraw) == 208);
 struct Bounds {
     std::array<float, 3> lo, hi;
 };
+
+void extend_bounds(Bounds& bounds, const std::array<float, 3>& position) {
+    for (size_t axis = 0; axis < position.size(); ++axis) {
+        bounds.lo[axis] = std::min(bounds.lo[axis], position[axis]);
+        bounds.hi[axis] = std::max(bounds.hi[axis], position[axis]);
+    }
+}
+
+struct JointRestBounds {
+    uint32_t joint;
+    Bounds bounds;
+};
+
+std::vector<JointRestBounds> joint_rest_bounds(const Mesh& mesh) {
+    if (mesh.skin.empty()) return {};
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    const Bounds empty{{inf, inf, inf}, {-inf, -inf, -inf}};
+    std::vector<Bounds> by_joint(mesh.joint_count, empty);
+    for (size_t vertex = 0; vertex < mesh.skin.size(); ++vertex) {
+        const auto& skin = mesh.skin[vertex];
+        for (size_t weight = 0; weight < skin.weights.size(); ++weight)
+            if (skin.weights[weight])
+                extend_bounds(by_joint[skin.joints[weight]], mesh.positions[vertex]);
+    }
+    std::vector<JointRestBounds> used;
+    for (uint32_t joint = 0; joint < mesh.joint_count; ++joint)
+        if (by_joint[joint].lo[0] <= by_joint[joint].hi[0]) used.push_back({joint, by_joint[joint]});
+    return used;
+}
 
 struct WorldBounds {
     std::array<double, 3> lo, hi, magnitude;
@@ -288,6 +318,35 @@ WorldBounds affine_bounds(const Bounds& bounds, const Instance& instance) {
         }
     }
     world.bounded = true;
+    return world;
+}
+
+WorldBounds skin_world_bounds(std::span<const JointRestBounds> joints, std::span<const BoneMatrix> palette,
+                              const Instance& instance) {
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    if (joints.empty()) return {};
+    std::array<double, 3> lo{inf, inf, inf}, hi{-inf, -inf, -inf}, magnitude{};
+    for (const auto& rest : joints) {
+        Instance pose{};
+        pose.model = palette[rest.joint];
+        const auto joint = affine_bounds(rest.bounds, pose);
+        for (size_t axis = 0; axis < lo.size(); ++axis) {
+            lo[axis] = std::min(lo[axis], joint.lo[axis]);
+            hi[axis] = std::max(hi[axis], joint.hi[axis]);
+            magnitude[axis] = std::max(magnitude[axis], joint.magnitude[axis]);
+        }
+    }
+    if (std::ranges::max(magnitude) > bounds_magnitude_limit) return {};
+    Bounds local{};
+    // Positive normalized weights keep each posed vertex within the envelope
+    // of its influencing joints. Pad before casting to float for the dot and blend.
+    for (size_t axis = 0; axis < lo.size(); ++axis) {
+        const double margin = 4e-6 * magnitude[axis] + 1e-6;
+        local.lo[axis] = static_cast<float>(lo[axis] - margin);
+        local.hi[axis] = static_cast<float>(hi[axis] + margin);
+    }
+    auto world = affine_bounds(local, instance);
+    world.bounded = std::ranges::max(world.magnitude) <= bounds_magnitude_limit;
     return world;
 }
 
@@ -980,6 +1039,7 @@ private:
     void* readback_mapping_{};
     std::vector<MeshOffsets> offsets_;
     std::vector<Bounds> bounds_;
+    std::vector<std::vector<JointRestBounds>> skin_bounds_;
     std::vector<CachedBounds> world_bounds_;
     std::array<float, 16> bounded_camera_{};
     DrumParameters bounded_drum_{};
@@ -1376,6 +1436,8 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
     const bool needs_bounds = options_.frustum_culling || options_.shadows || has_alpha_blend_;
     if (needs_bounds)
         bounds_.reserve(meshes.size());
+    if (options_.frustum_culling)
+        skin_bounds_.reserve(meshes.size());
     for (const Mesh& mesh : meshes) {
         if (mesh.positions.empty() || mesh.positions.size() > UINT32_MAX ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX || mesh.indices.size() % 3)
@@ -1438,14 +1500,10 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         index_count += mesh.indices.size();
         if (needs_bounds) {
             Bounds bounds{mesh.positions.front(), mesh.positions.front()};
-            for (const auto& position : mesh.positions) {
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    bounds.lo[axis] = std::min(bounds.lo[axis], position[axis]);
-                    bounds.hi[axis] = std::max(bounds.hi[axis], position[axis]);
-                }
-            }
+            for (const auto& position : mesh.positions) extend_bounds(bounds, position);
             bounds_.push_back(bounds);
         }
+        if (options_.frustum_culling) skin_bounds_.push_back(joint_rest_bounds(mesh));
     }
     texcoords_offset_ = vertex_count * sizeof(std::array<float, 3>);
     skin_offset_ = texcoords_offset_ + (has_texcoords_ ? vertex_count * sizeof(TexturedVertex) : 0);
@@ -3207,6 +3265,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto texture_limit = resident_materials ? texture_images_.size() : asset.textures.size();
     std::vector<MeshOffsets> offsets;
     std::vector<Bounds> bounds;
+    std::vector<std::vector<JointRestBounds>> skin_bounds;
+    if (options_.frustum_culling) skin_bounds.reserve(asset.meshes.size());
     std::vector<SurfaceEmissionConstants> surface_emission_materials;
     std::vector<ResidentFaceConstants> resident_face_materials;
     std::vector<HouseWindowMaterial> house_window_materials;
@@ -3434,12 +3494,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
         Bounds box{mesh.positions.front(), mesh.positions.front()};
-        for (const auto& point : mesh.positions)
-            for (size_t axis = 0; axis < point.size(); ++axis) {
-                box.lo[axis] = std::min(box.lo[axis], point[axis]);
-                box.hi[axis] = std::max(box.hi[axis], point[axis]);
-            }
+        for (const auto& point : mesh.positions) extend_bounds(box, point);
         bounds.push_back(box);
+        if (options_.frustum_culling) skin_bounds.push_back(joint_rest_bounds(mesh));
     }
     VkDeviceSize texture_bytes = 0;
     uint64_t reused_textures = 0;
@@ -3634,6 +3691,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
+    skin_bounds_.insert(skin_bounds_.end(), std::make_move_iterator(skin_bounds.begin()),
+                        std::make_move_iterator(skin_bounds.end()));
     offsets_.insert(offsets_.end(), offsets.begin(), offsets.end());
     live_asset_bytes_ += texture_bytes + geometry_bytes;
     reused_live_textures_ += reused_textures;
@@ -3871,14 +3930,14 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             const auto& mesh = offsets_[instance.mesh];
             if (mesh.joint_count) {
                 cached.mesh = UINT32_MAX;
-                visible_.push_back(instance);
-                if (receivers.bounded && !mesh.alpha_blend) {
-                    const auto local = posed_bounds(bounds_[instance.mesh],
-                                                   palette.subspan(instance.palette_offset, mesh.joint_count), true);
-                    auto world = affine_bounds(local, instance);
-                    if (deformed)
-                        world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation_bounds);
-                    include_receiver(world);
+                auto world = skin_world_bounds(skin_bounds_[instance.mesh],
+                                               palette.subspan(instance.palette_offset, mesh.joint_count), instance);
+                if (deformed && world.bounded)
+                    world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation_bounds);
+                cached.visible = intersects_frustum(world, planes);
+                if (cached.visible) {
+                    visible_.push_back(instance);
+                    if (receivers.bounded && !mesh.alpha_blend) include_receiver(world);
                 }
                 continue;
             }
@@ -3964,7 +4023,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const auto draws_opaque = [&](uint32_t index) {
             const auto& mesh = offsets_[source_instances[index].mesh];
             return !mesh.alpha_blend && !refracts(mesh) &&
-                   (!culled || mesh.joint_count || world_bounds_[index].visible);
+                   (!culled || world_bounds_[index].visible);
         };
         const bool reordered = culled || opaque_count != instances.size();
         uint32_t source = 0, visible_opaque = 0;

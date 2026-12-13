@@ -397,13 +397,16 @@ void test_drum_bending() {
                 renderer.render(camera, instances, curved).rgba == bent.rgba,
             "changing Drum parameters leaked between fenced frames");
 
-    auto animated = place(2, blue, -.4f, .4f);
+    auto animated = place(2, {255, 255, 255, 255}, -.4f, .4f);
     animated.palette_offset = 0;
+    animated.model[7] = left.model[7];
     const std::array<native_scene::BoneMatrix, 1> palette{{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}}};
     const DrumParameters other_curve{{}, {90, 0, 1, 90}};
     require(renderer.render(camera, instances, other_curve).report.culled_instances == 2,
             "alternate Drum fixture should remain clipped");
-    renderer.render(camera, std::array{animated, right}, curved, palette);
+    const auto bent_pose = renderer.render(camera, std::array{animated, right}, curved, palette);
+    require(bent_pose.report.culled_instances == 0 && pixel(bent_pose, 38, 58) == green,
+            "skinned culling missed a mesh bent into view by Drum");
     require(renderer.render(camera, instances, curved).rgba == bent.rgba,
             "a skinned replacement left stale culling bounds at its rigid instance slot");
 
@@ -425,23 +428,23 @@ void test_resident_skinning() {
     const native_scene::SkinInfluence influence{{0, 1, 255, 255}, {128, 127, 0, 0}};
     const std::array<Mesh, 1> meshes{{
         {{{2.3f, -.37f, 0}, {2.7f, -.37f, 0}, {2.5f, .37f, 0}}, {0, 1, 2},
-         {{0, 0}, {1, 0}, {.5f, 1}}, 0, .5f, {influence, influence, influence}, 2},
+         {{0, 0}, {1, 0}, {.5f, 1}}, 0, .5f, {influence, influence, influence}, 3},
     }};
     const std::array textures{Texture{1, 1, {0, 255, 0, 255}}};
     OffscreenRenderer renderer(width, height, meshes, textures, {.frustum_culling = true});
     auto instance = place(0, white, 0, .4f);
     instance.palette_offset = 0;
     const auto bone = [](float x) { return place(0, white, x, 0).model; };
-    const std::array first{bone(-2.95f), bone(-2.25f)};
-    const std::array second{bone(5.0f), bone(-2.35f), bone(-1.65f)};
+    const std::array first{bone(-2.95f), bone(-2.25f), bone(8.0f)};
+    const std::array second{bone(5.0f), bone(-2.35f), bone(-1.65f), bone(8.0f)};
     const auto render = [&](const auto& palette) { return renderer.render(identity, std::span(&instance, 1), {}, palette); };
     const auto left = render(first);
-    require(left.report.culled_instances == 0 && left.report.palette_matrices == 2 &&
+    require(left.report.culled_instances == 0 && left.report.palette_matrices == 3 &&
             left.report.palette_upload_ms && pixel(left, 58, 48) == green && pixel(left, 96, 48) == black,
             "joint weights did not bring a masked mesh into view");
     instance.palette_offset = 1;
     const auto right = render(second);
-    require(right.report.palette_matrices == 3 && pixel(right, 96, 48) == green && pixel(right, 58, 48) == black,
+    require(right.report.palette_matrices == 4 && pixel(right, 96, 48) == green && pixel(right, 58, 48) == black,
             "resized palette did not use the current instance range");
     bool rejected = false;
     try {
@@ -451,6 +454,13 @@ void test_resident_skinning() {
     }
     require(rejected, "invalid skinned instance palette range was accepted");
     instance.palette_offset = 0;
+    const std::array outside{bone(0.f), bone(.3f), bone(-2.5f)};
+    const auto absent = render(outside);
+    require(absent.report.culled_instances == 1 && absent.report.draws == 0,
+            "an unused joint prevented culling an offscreen animated mesh");
+    const std::array extreme{bone(1e10f), bone(1e10f), bone(0.f)};
+    require(render(extreme).report.culled_instances == 0,
+            "a numerically uncertain pose was culled on the CPU");
     require(render(first).rgba == left.rgba, "palette leaked between fenced frames");
 }
 
@@ -838,6 +848,18 @@ void test_streamed_surface_emission() {
     require(dim_red[0] > 0 && dim_red[0] < red_surface[0] && dim_red[1] == 0 && dim_red[2] == 100 &&
             pixel(animated_skin, 60, 48) == black,
             "skinned surface emission lost the instance's animated UV transform, intensity or pose");
+    auto second_skin = animation;
+    second_skin.palette_offset = 1;
+    const std::array skin_instances{animation, second_skin};
+    const std::array bones{place(0, red, 4.f, .2f).model, pose.front()};
+    const std::array skin_overrides{
+        native_scene::SurfaceEmissionMotion{0, display_shape, {1, 1, .75f, .5f}, 1.f},
+        native_scene::SurfaceEmissionMotion{1, display_shape, {1, 1, .25f, .5f}, .25f},
+    };
+    const auto compacted = renderer.render(identity, skin_instances, {}, bones, {}, {}, {}, {}, 0, skin_overrides);
+    require(compacted.report.culled_instances == 1 && compacted.report.draws == 1 &&
+            compacted.rgba == animated_skin.rgba,
+            "culling a skinned emitter changed another instance's animation");
 }
 
 void test_furnishing_water_refraction() {

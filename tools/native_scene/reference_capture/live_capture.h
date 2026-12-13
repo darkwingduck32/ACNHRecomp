@@ -305,14 +305,15 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::ParkSkyAtmosphere>& park_sky = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkCloudState>& park_clouds = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::SceneTone>& scene_tone = std::nullopt,
-                    [[maybe_unused]] const std::optional<native_scene::VrMoonState>& moon = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::VrMoonState>& moon = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::ParkProbeSkyState>& park_probe_sky = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
                                                          std::move(palette_offsets), std::move(bones), grass, 0,
                                                          std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky,
                                                          std::move(emission_motion), entrance, park_sky, park_clouds,
-                                                         scene_tone, moon}, digest);
+                                                         scene_tone, moon, park_probe_sky}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
         const auto count = static_cast<uint32_t>(instances.size());
@@ -1434,6 +1435,7 @@ struct FramePublication {
         std::optional<native_scene::ParkCloudState> park_clouds;
         std::optional<native_scene::SceneTone> scene_tone;
         std::optional<native_scene::VrMoonState> moon;
+        std::optional<native_scene::ParkProbeSkyState> park_probe_sky;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
@@ -1442,6 +1444,8 @@ struct FramePublication {
             if (park_sky) {
                 sky = park_sky->scatter;
                 scene_tone = native_scene_tone_source::read(module_base, width, height, read_metadata);
+                if (live_mode() == LiveMode::terrain)
+                    park_probe_sky = native_sky_source::read_park_probe_sky(scene, read_metadata);
             } else if (const auto input = native_sky_source::read(scene, read_metadata)) {
                 sky = input->scatter;
             }
@@ -1460,7 +1464,8 @@ struct FramePublication {
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
-                                              std::move(emission_motion), entrance, park_sky, park_clouds, scene_tone, moon);
+                                              std::move(emission_motion), entrance, park_sky, park_clouds, scene_tone, moon,
+                                              park_probe_sky);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

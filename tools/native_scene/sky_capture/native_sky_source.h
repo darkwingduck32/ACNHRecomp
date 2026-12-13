@@ -2,6 +2,7 @@
 
 #include "../sky_parameters.h"
 #include "outdoor_sky_environment.h"
+#include "park_probe_sky.h"
 #include "park_sky_atmosphere.h"
 
 #include <array>
@@ -66,6 +67,22 @@ inline std::optional<native_scene::ParkSkyAtmosphere> read_park_sky_atmosphere(u
         {env->transition[0], env->horizon[2], env->horizon[3], 0.f},
     };
     return native_scene::valid_park_sky_atmosphere(sky) ? std::optional{sky} : std::nullopt;
+}
+
+// ACNH 3.0.3 packs the evaluated probe eye and material gain in Common[16],
+// the sky-only scatter gain in Common[17].y, and the scatter origin in Common[80].xyz.
+// Sample these inputs at the same outdoor frame seal as ParkSkyAtmosphere.
+template<class Reader>
+inline std::optional<native_scene::ParkProbeSkyState> read_park_probe_sky(uint64_t scene, const Reader& read_guest) {
+    std::array<float, 4> position_gain{};
+    native_scene::ParkProbeSkyState probe{};
+    if (!scene || !read_guest(position_gain.data(), scene + 0x360, sizeof(position_gain)) ||
+        !read_guest(&probe.sky_scatter_gain, scene + 0x374, sizeof(probe.sky_scatter_gain)) ||
+        !read_guest(probe.scatter_origin.data(), scene + 0x6f8, sizeof(probe.scatter_origin)))
+        return std::nullopt;
+    probe.eye = {position_gain[0], position_gain[1], position_gain[2]};
+    probe.material_probe_gain = position_gain[3];
+    return native_scene::valid_park_probe_sky(probe) ? std::optional{probe} : std::nullopt;
 }
 
 } // namespace native_sky_source

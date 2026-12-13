@@ -1,6 +1,7 @@
 #include "frame_stream.h"
 #include "sky_capture/native_sky_source.h"
 
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -96,6 +97,11 @@ void check_stream() {
     const VrMoonState moon{.texture_keys = {1, 2, 3, 4}, .uv = *moon_uv, .emission = 15.f,
         .force_alpha = 1.f, .prepass_alpha = 1.f, .scatter_start = 20.f, .scatter_range = 45.f};
     frame.moon = moon;
+    const ParkProbeSkyState probe{{0, 20, 0}, {721.8368f, -31.431412f, -123.826904f}, 1.f, 2.5f};
+    frame.park_probe_sky = probe;
+    frame.park_probe_sky->scatter_origin[0] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
+    frame.park_probe_sky = probe;
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);
@@ -136,6 +142,8 @@ void check_stream() {
     frame.scene_tone = tone;
     require_rejection([&] { writer.append(frame); });
     frame.scene_tone.reset();
+    require_rejection([&] { writer.append(frame); });  // The probe also requires ParkVR.
+    frame.park_probe_sky.reset();
     writer.append(frame);
     writer.finish();
 
@@ -156,11 +164,12 @@ void check_stream() {
         decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
         decoded.park_clouds != park_clouds || decoded.scene_tone != tone || decoded.moon != moon ||
+        decoded.park_probe_sky != probe ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
         decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds || decoded.moon ||
-        decoded.scene_tone || !decoded.surface_emission_motion.empty() ||
+        decoded.scene_tone || decoded.park_probe_sky || !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))
@@ -174,6 +183,17 @@ void check_stream() {
         FrameStreamReader short_stream(truncated, digest);
         short_stream.next(decoded);
         short_stream.next(decoded);
+    });
+    const auto probe_offset = bytes.find(std::string_view(reinterpret_cast<const char*>(&probe), sizeof(probe)));
+    if (probe_offset == std::string::npos) throw std::runtime_error("probe controls absent from stream");
+    auto corrupted = bytes;
+    const float invalid_gain = std::numeric_limits<float>::infinity();
+    std::memcpy(corrupted.data() + probe_offset + offsetof(ParkProbeSkyState, sky_scatter_gain),
+                &invalid_gain, sizeof(invalid_gain));
+    require_rejection([&] {
+        std::istringstream nonfinite(corrupted);
+        FrameStreamReader corrupt_reader(nonfinite, digest);
+        corrupt_reader.next(decoded);
     });
     require_rejection([&] {
         std::istringstream padded(bytes + '!');

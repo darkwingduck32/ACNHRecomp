@@ -6,6 +6,7 @@
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
 #include "../sky_capture/park_clouds.h"
+#include "../sky_capture/park_probe_sky.h"
 #include "../sky_capture/vr_moon.h"
 #include "../snapshot.h"
 #include "../surface_emission_motion.h"
@@ -31,6 +32,7 @@ struct RenderFrameInput {
     std::optional<ParkCloudState> park_clouds;
     std::optional<SceneTone> scene_tone{};
     std::optional<VrMoonState> moon{};
+    std::optional<ParkProbeSkyState> park_probe_sky{};
 };
 
 template<size_t N>

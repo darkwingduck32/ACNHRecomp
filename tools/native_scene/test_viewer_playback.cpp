@@ -50,6 +50,11 @@ TypedSceneFrame rich_frame() {
     frame.grass = NativeSceneLiveGrass{{1, 0, 0, 0}, {0, 0, 1, 0}, {2, 2, 0, 0}, {1, 1, .5f, .5f}, .75f};
     frame.sprites = {{{0}, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, .5f}}};
     frame.foliage_v = {-2, -2, 1.2f};
+    auto& sky = frame.park_sky.emplace();
+    sky.scatter = {{10, .0298527f, .102947f, 0}, {0, -1, 0, 0}};
+    sky.light_direction = {0, -1, 0, 0};
+    sky.exposure = {0, 1, .5f, 0};
+    frame.park_probe_sky = ParkProbeSkyState{{0, 20, 0}, {721.8368f, -31.431412f, -123.826904f}, 1.f, 2.5f};
     return frame;
 }
 
@@ -68,7 +73,8 @@ std::stringstream frame_stream_data(const TypedSceneFrame& first) {
 }
 
 void check_playback() {
-    auto wire = frame_stream_data(rich_frame());
+    const auto frame = rich_frame();
+    auto wire = frame_stream_data(frame);
     const auto assets = catalog();
     ViewerPlayback playback(wire, digest, assets);
     require(playback.count() == 2, "unexpected stream count");
@@ -78,13 +84,15 @@ void check_playback() {
             first.deformation && first.deformation->drum[3] == 200 && first.bone_palette[0][3] == 7 &&
             first.grass && first.grass->season == .75f && first.sprites[0].rgba[3] == .5f,
             "renderer input omitted some of the typed frame");
+    require(first.park_probe_sky == frame.park_probe_sky, "viewer input omitted outdoor probe sky controls");
     const auto position = wire.tellg();
-    require(playback.current().camera[12] == 42 && wire.tellg() == position,
+    require(playback.current().camera[12] == 42 && playback.current().park_probe_sky == frame.park_probe_sky &&
+            wire.tellg() == position,
             "retry advanced before a successful present");
     require(playback.presented() == 1380, "first present published an incorrect ID");
     const auto& clear = playback.current();
     require(clear.camera[5] == 11 && clear.instances.empty() && !clear.deformation &&
-            clear.bone_palette.empty() && !clear.grass && clear.sprites.empty(),
+            clear.bone_palette.empty() && !clear.grass && clear.sprites.empty() && !clear.park_probe_sky,
             "empty successor retained input from the previous frame");
     require(playback.presented() == 1381, "second present published an incorrect ID");
 

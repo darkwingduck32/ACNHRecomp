@@ -36,6 +36,7 @@
 #include "surface_emission_edge_vert_spv.h"
 #include "resident_face_frag_spv.h"
 #include "soft_depth_frag_spv.h"
+#include "depth_biased_particle_vert_spv.h"
 #include "house_entrance_frag_spv.h"
 #include "house_entrance_vert_spv.h"
 #include "house_window_frag_spv.h"
@@ -488,7 +489,7 @@ enum class MaterialPass {
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    mapped_particle
+    mapped_particle, depth_biased_particle
 };
 
 struct Pipeline {
@@ -504,6 +505,10 @@ struct VertexConstants {
 
     VertexConstants without_wave() const {
         return {camera, {{}, deformation.drum}};
+    }
+
+    VertexConstants with_particle_depth_bias(float bias) const {
+        return {camera, {{bias, 0.f, 0.f, 0.f}, deformation.drum}};
     }
 };
 
@@ -985,6 +990,7 @@ private:
     Pipeline skinned_resident_face_;
     Pipeline soft_depth_;
     Pipeline skinned_soft_depth_;
+    Pipeline depth_biased_particle_;
     Pipeline wisp_outer_, wisp_inner_;
     Pipeline wisp_flame_;
     Pipeline mapped_particle_;
@@ -1250,6 +1256,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
         destroy_pipeline(skinned_soft_depth_);
+        destroy_pipeline(depth_biased_particle_);
         destroy_pipeline(wisp_outer_);
         destroy_pipeline(wisp_inner_);
         destroy_pipeline(wisp_flame_);
@@ -2413,6 +2420,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool wisp = wisp_inner || material == MaterialPass::wisp_outer;
     const bool wisp_flame = material == MaterialPass::wisp_flame;
     const bool mapped_particle = material == MaterialPass::mapped_particle;
+    const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool park_surface = material == MaterialPass::park_surface;
     const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
@@ -2420,7 +2428,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool room_environment = material == MaterialPass::room_environment;
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
     const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow ||
-                            furnishing_ring || furnishing_splash || wisp_flame || mapped_particle;
+                            furnishing_ring || furnishing_splash || wisp_flame || mapped_particle || depth_biased_particle;
     const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
@@ -2444,6 +2452,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                                         Bytecode(surface_emission_edge_vert_spv)) :
                              house_entrance ? Bytecode(house_entrance_vert_spv) :
                              wisp_flame ? Bytecode(wisp_flame_vert_spv) :
+                             depth_biased_particle ? Bytecode(depth_biased_particle_vert_spv) :
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
     auto fragment_code = park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
@@ -2842,6 +2851,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->wisp_flame ? &wisp_flame_ :
                 mapped ? &mapped_particle_ :
+                offsets.soft_depth->oops_star_depth_bias ? &depth_biased_particle_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 offsets.soft_depth->furnishing_flow ? &furnishing_flow_ :
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::ring ? &furnishing_ring_ :
@@ -2904,7 +2914,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_soft_depth = nullptr;
             rigid_wave.reset();
         }
-        if (rigid_wave != offsets.rigid_wave) {
+        if (selected == &depth_biased_particle_) {
+            const auto draw = constants.with_particle_depth_bias(*offsets.soft_depth->oops_star_depth_bias);
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(draw), &draw);
+        } else if (rigid_wave != offsets.rigid_wave) {
             const auto& draw = offsets.rigid_wave ? rigid : constants;
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(draw), &draw);
             rigid_wave = offsets.rigid_wave;
@@ -3018,7 +3031,6 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.effect_control = *active_soft_depth->reaction_wind == ReactionWind::wisp ? 1.f : 0.f;
             } else if (active_soft_depth->oops_star_depth_bias) {
                 parameters.color_mode = 17u;
-                parameters.effect_control = *active_soft_depth->oops_star_depth_bias;
             } else if (active_soft_depth->love_glow) {
                 parameters.color_mode = 19u;
             } else if (active_soft_depth->sleep_bubble_warp) {
@@ -4043,6 +4055,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 ensure_pipeline(wisp_flame_, MaterialPass::wisp_flame);
             else if (mesh.soft_depth->particle_surface)
                 ensure_pipeline(mapped_particle_, MaterialPass::mapped_particle);
+            else if (mesh.soft_depth->oops_star_depth_bias)
+                ensure_pipeline(depth_biased_particle_, MaterialPass::depth_biased_particle);
             else if (mesh.soft_depth->furnishing_flow)
                 ensure_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
             else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {

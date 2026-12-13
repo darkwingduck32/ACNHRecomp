@@ -221,7 +221,7 @@ float sleep_bubble_opacity() {
 }
 #endif
 
-float intersection_fade(float depth_bias) {
+float intersection_fade() {
     float background = subpassLoad(scene_depth).r;
     bool near_surface = material.color_mode == 7u || material.color_mode == 8u || material.color_mode == 11u;
     if (background >= 1.0 || depth_view.valid == 0u || material.fade_range == 0.0)
@@ -232,20 +232,20 @@ float intersection_fade(float depth_bias) {
     } else {
         vec2 ndc = gl_FragCoord.xy * depth_view.inverse_extent * 2.0 - 1.0;
         float back_w = dot(depth_view.clip_to_world_w, vec4(ndc, background, 1.0));
-        if (back_w <= 0.0 || gl_FragCoord.w <= 0.0)
+        float particle_w = material.color_mode == 17u ?
+            dot(depth_view.clip_to_world_w, vec4(ndc, gl_FragCoord.z, 1.0)) : gl_FragCoord.w;
+        if (back_w <= 0.0 || particle_w <= 0.0)
             return near_surface ? 0.0 : 1.0;
-        // Reciprocal clip W is interpolated for the particle and recovered from the opaque depth.
-        distance_behind = 1.0 / back_w - 1.0 / gl_FragCoord.w;
+        // The depth-biased vertex keeps the original clip W and supplies the biased depth as Z.
+        distance_behind = 1.0 / back_w - 1.0 / particle_w;
     }
     if (material.color_mode == 7u && material.effect_control > 0.0)
         return distance_behind < material.effect_control ? clamp(distance_behind / material.fade_range, 0.0, 1.0) : 0.0;
     if (near_surface)
         return abs(distance_behind) < material.fade_range ? 1.0 : 0.0;
     float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;
-    return clamp((distance_behind + depth_bias - fade_start) / material.fade_range, 0.0, 1.0);
+    return clamp((distance_behind - fade_start) / material.fade_range, 0.0, 1.0);
 }
-
-float intersection_fade() { return intersection_fade(0.0); }
 
 void main() {
 #ifdef NATIVE_SCENE_HOUSE_ENTRANCE
@@ -306,7 +306,7 @@ void main() {
     }
     if (material.color_mode == 17u) {
         vec4 star = oops_star_surface();
-        float alpha = star.a * intersection_fade(material.effect_control);
+        float alpha = star.a * intersection_fade();
         if (alpha <= material.alpha_reference) discard;
         vec3 density = clamp(-log(max(1.0 - star.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
         color = vec4(linear_to_display(density), alpha);

@@ -1129,9 +1129,13 @@ void test_streamed_soft_depth() {
     auto optical = faded;
     optical.texture = 1;
     optical.soft_depth->optical_density = true;
+    auto star = optical;
+    star.texture = 2;
+    star.soft_depth = native_scene::SoftDepthMaterial{.fade_range = .2f, .optical_density = true,
+                                                      .oops_star_depth_bias = .25f};
     native_scene::Scene asset;
-    asset.meshes = {faded, optical};
-    asset.textures = {white, Texture{1, 1, {128, 128, 128, 255}, true}};
+    asset.meshes = {faded, optical, star};
+    asset.textures = {white, Texture{1, 1, {128, 128, 128, 255}, true}, Texture{2, 1, {255, 0, 0, 255, 255, 0, 0, 255}}};
     const auto first = renderer.register_asset(asset);
 
     const auto center = [&](const auto& camera, const auto& instances) {
@@ -1154,6 +1158,13 @@ void test_streamed_soft_depth() {
     const auto density = center(identity, std::array{place(first + 1, {255, 255, 255, 255}, 0, .2f)});
     require(density[0] >= 134 && density[0] <= 137 && density[0] == density[1] && density[1] == density[2],
             "soft particle color did not use its authored optical-density transfer");
+
+    const auto crosses_depth = [&](const auto& camera, float opaque, float particle) {
+        const auto pixel = center(camera, std::array{place(0, blue, 0, opaque), place(first + 2, blue, 0, particle)});
+        return pixel[0] >= 17 && pixel[0] <= 21 && pixel[1] == 0 && pixel[2] >= 234 && pixel[2] <= 238;
+    };
+    require(crosses_depth(identity, .6f, .8f) && crosses_depth(perspective, 2.4f, 2.6f),
+            "authored particle depth did not reach both the hardware test and soft intersection");
 }
 
 void test_mapped_particle_material() {

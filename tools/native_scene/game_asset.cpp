@@ -440,25 +440,28 @@ Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0
     return result;
 }
 
-void attach_cutout_mips(Texture& base, const TextureRecord* color, const TextureRecord* opacity) {
-    if (!color || !opacity) return;
+void attach_authored_mips(Texture& base, const TextureRecord* color, const TextureRecord* opacity = nullptr) {
+    if (!color) return;
     try {
         const uint32_t levels = color->file.u16(color->info + 0x16);
-        if (levels < 2 || levels != opacity->file.u16(opacity->info + 0x16) ||
-            levels != std::bit_width(std::max(base.width, base.height)) ||
-            color->file.u32(color->info + 0x24) != base.width || color->file.u32(color->info + 0x28) != base.height ||
-            opacity->file.u32(opacity->info + 0x24) != base.width || opacity->file.u32(opacity->info + 0x28) != base.height)
+        const auto matches = [&](const TextureRecord& record) {
+            return record.file.u16(record.info + 0x16) == levels &&
+                   record.file.u32(record.info + 0x24) == base.width &&
+                   record.file.u32(record.info + 0x28) == base.height;
+        };
+        if (levels < 2 || levels != std::bit_width(std::max(base.width, base.height)) ||
+            !matches(*color) || (opacity && !matches(*opacity)))
             return;
         std::vector<std::vector<uint8_t>> mips;
         mips.reserve(levels - 1);
         for (uint32_t level = 1; level < levels; ++level) {
             auto pigment = decode_color(*color, false, level);
-            const auto coverage = decode_color(*opacity, true, level);
-            mips.push_back(apply_opacity(std::move(pigment), coverage).rgba);
+            if (opacity) pigment = apply_opacity(std::move(pigment), decode_color(*opacity, true, level));
+            mips.push_back(std::move(pigment.rgba));
         }
         base.lower_mips = std::move(mips);
     } catch (const std::invalid_argument&) {
-        // The base cutout remains usable when an optional level cannot be loaded.
+        // Keep the base texture usable if an optional level cannot be loaded.
     }
 }
 
@@ -5955,8 +5958,12 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                     pixels = section.tint ? tint_opacity(*opacity, *section.tint) : apply_opacity(std::move(*pixels), *opacity);
                     const bool masked_garland = (model == "EvtobjChristmasDecorations" || model == "EvtobjChristmasGarland") &&
                         section.alpha_cutoff && (section.material == "mLeaf" || section.material == "mEvtobjChristmasGarland");
-                    if (masked_garland)
-                        attach_cutout_mips(*pixels, archive_->texture(section.color), archive_->texture(section.opacity));
+                    if (masked_garland) {
+                        if (const auto* source = archive_->texture(section.opacity))
+                            attach_authored_mips(*pixels, archive_->texture(section.color), source);
+                    }
+                } else if (pixels && model == "EvtobjChristmasGarland" && section.material == "mEvtobjChristmasKazari") {
+                    attach_authored_mips(*pixels, archive_->texture(section.color));
                 }
             }
             auto mesh = file.geometry(section.shape, true);
@@ -6242,9 +6249,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                     color = tint_enclosure_albedo(std::move(*color), *opacity, *pigment);
                 else
                     color = tint ? tint_opacity(*opacity, *tint) : apply_opacity(std::move(*color), *opacity);
-                if (door_ornament && section->alpha_cutoff && !section->alpha_blend && !tint)
-                    attach_cutout_mips(*color, texture_archive(section->color).archive_->texture(section->color),
-                                       texture_archive(section->opacity).archive_->texture(section->opacity));
+                if (door_ornament && section->alpha_cutoff && !section->alpha_blend && !tint) {
+                    if (const auto* source = texture_archive(section->opacity).archive_->texture(section->opacity))
+                        attach_authored_mips(*color, texture_archive(section->color).archive_->texture(section->color), source);
+                }
             }
             result.scene.textures.push_back(std::move(*color));
         }

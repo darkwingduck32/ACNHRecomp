@@ -505,6 +505,19 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
                                          std::string(shape.name));
             const auto& texture = model.scene.textures.at(mesh.texture.value());
+            if (shape.name == "LineL__mEvtobjChristmasKazari") {
+                constexpr std::array<uint8_t, 4> ribbon_colors[]{
+                    {165, 65, 57, 255}, {165, 60, 49, 255}, {165, 44, 33, 255}, {165, 36, 24, 255},
+                    {165, 32, 8, 255}, {140, 28, 8, 255}, {132, 52, 16, 255}, {115, 81, 57, 255},
+                };
+                if (texture.width != 256 || texture.height != 256 || !valid_texture_mips(texture) ||
+                    texture.lower_mips.size() != std::size(ribbon_colors))
+                    throw std::runtime_error("Resident Services ribbon lost its authored color mip chain");
+                for (size_t i = 0; i < std::size(ribbon_colors); ++i)
+                    if (!std::ranges::equal(ribbon_colors[i], std::span(texture.lower_mips[i]).first<4>()))
+                        throw std::runtime_error("Resident Services ribbon lost its authored mip colors");
+                return;
+            }
             if (!valid_texture_mips(texture) ||
                 (shape.opacity.empty() ? !texture.lower_mips.empty() :
                  texture.lower_mips.size() + 1 != shape.opacity.size() ||

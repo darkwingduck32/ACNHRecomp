@@ -1,0 +1,16 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform samplerCube radiance;
+
+#include "park_probe_atlas.glsl"
+
+void main() {
+    uvec2 index = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(index, params.output_state.xy))) return;
+    vec3 ray = spherical_ray(spherical_angles(vec2(index) + 0.5));
+    // The cube's stored Z axis is reversed relative to the spherical lookup.
+    vec3 source = textureLod(radiance, ray * vec3(1.0, 1.0, -1.0), 0.0).rgb;
+    store_probe(index, ray, max(source, vec3(0.0)));
+}

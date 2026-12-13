@@ -6,6 +6,7 @@
 #include "outdoor_lighting.h"
 #include "scene_tone.h"
 #include "sky_capture/park_sky_atmosphere.h"
+#include "sky_capture/park_probe_sky.h"
 #include "sky_capture/park_cloud_asset.h"
 #include "sky_capture/vr_moon_asset.h"
 #include "surface_emission_motion.h"
@@ -30,6 +31,7 @@ struct RenderOptions {
     bool shadows{};
     bool soft_depth{};     // Read the opaque depth attachment while drawing blended materials.
     bool sky_tone{true};   // Resolve sky radiance when the frame supplies a supported tone.
+    bool reflection_probe{};  // Generate the native daylight probe for verification.
 };
 
 struct RenderReport {
@@ -54,6 +56,8 @@ struct RenderReport {
     bool clouds_drawn{};
     bool moon_drawn{};
     bool sky_tone_applied{};
+    std::optional<uint32_t> reflection_cube_face;
+    bool reflection_atlas_updated{};
 };
 
 struct RenderedFrame {
@@ -117,7 +121,8 @@ public:
                          std::optional<ParkSkyAtmosphere> park_sky = std::nullopt,
                          const std::optional<ParkCloudState>& park_clouds = std::nullopt,
                          std::optional<SceneTone> scene_tone = std::nullopt,
-                         const std::optional<VrMoonState>& moon = std::nullopt);
+                         const std::optional<VrMoonState>& moon = std::nullopt,
+                         const std::optional<ParkProbeSkyState>& probe = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

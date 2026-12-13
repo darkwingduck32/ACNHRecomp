@@ -35,6 +35,7 @@ EXPORTS
     vkCmdPipelineBarrier
     vkCmdPushConstants
     vkCmdResetQueryPool
+    vkCmdUpdateBuffer
     vkCmdWriteTimestamp
     vkCreateBuffer
     vkCreateCommandPool

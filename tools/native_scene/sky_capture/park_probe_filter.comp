@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int tap_count = 4;
+layout(set = 0, binding = 0) uniform sampler2D radiance;
+
+#include "park_probe_atlas.glsl"
+
+// The filter first visits the four cardinal directions, then angular pairs
+// on the same ring. Its widest version also visits the four outer cardinal taps.
+const float tap_angles[20] = float[20](
+    -90.0, 180.0, 90.0, 0.0,
+    -135.0, 135.0, 45.0, -45.0, -112.5, -157.5, 157.5, 112.5,
+    67.5, 22.5, -22.5, -67.5, -90.0, 180.0, 90.0, 0.0);
+
+vec2 atlas_uv(vec3 direction) {
+    float longitude = atan(direction.z, direction.x) / (2.0 * pi);
+    float latitude = acos(clamp(direction.y, -1.0, 1.0)) / pi;
+    return vec2(longitude, latitude);
+}
+
+void main() {
+    uvec2 index = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(index, params.output_state.xy))) return;
+    vec2 angles = spherical_angles(vec2(index) + 0.5);
+    vec3 ray = spherical_ray(angles);
+    vec3 east = vec3(-sin(angles.x), 0.0, cos(angles.x));
+    vec3 south = vec3(cos(angles.x) * cos(angles.y), -sin(angles.y),
+                      sin(angles.x) * cos(angles.y));
+    float radius = atan(8.0 / float(textureSize(radiance, 0).y));
+    vec3 result = vec3(0.0);
+    for (int i = 0; i < tap_count; ++i) {
+        float distance = i < 16 ? radius : 2.0 * radius;
+        float azimuth = radians(tap_angles[i]);
+        vec3 tangent = south * cos(azimuth) + east * sin(azimuth);
+        vec3 direction = ray * cos(distance) + tangent * sin(distance);
+        vec3 sample_value = textureLod(radiance, atlas_uv(direction), 0.0).rgb;
+        result = fma(sample_value, vec3(1.0 / float(tap_count)), result);
+    }
+    store_probe(index, ray, result);
+}

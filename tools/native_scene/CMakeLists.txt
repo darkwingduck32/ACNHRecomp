@@ -300,7 +300,25 @@ foreach(stage IN ITEMS vert frag)
     list(APPEND shader_headers "${grass_edge}")
 endforeach()
 
-add_library(native_scene_vulkan STATIC render.cpp ${shader_headers})
+foreach(probe_shader IN ITEMS park_probe_project park_probe_filter park_probe_atmosphere_frag)
+    set(probe_stage comp)
+    set(probe_source "${probe_shader}")
+    if(probe_shader STREQUAL "park_probe_atmosphere_frag")
+        set(probe_stage frag)
+        set(probe_source park_probe_atmosphere)
+    endif()
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/${probe_source}.${probe_stage}")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${probe_shader}_spv.h")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn "${probe_shader}_spv" -o "${header}" "${source}"
+        DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/park_probe_atlas.glsl"
+                           "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/park_sky.glsl"
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
+add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
+    sky_capture/park_probe_cube.cpp ${shader_headers})
 target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)
 target_include_directories(native_scene_vulkan
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"

@@ -1621,6 +1621,47 @@ struct ParkOpaqueSurface {
     ParkSurfaceMaterial material;
 };
 
+enum class HomeProbeFinish { embedded, wall, ceiling_and_wall, curtain };
+
+struct HomeProbeShellSpec {
+    std::string_view model, shape, material;
+    uint32_t ordinal, bones;
+    uint64_t fingerprint;
+    HomeRoomProbeShellProfile profile;
+    HomeProbeFinish finish;
+};
+
+constexpr HomeProbeShellSpec home_probe_shells[]{
+    {"RoomMdlCeling6x6", "Celing__mDummyCeling", "mDummyCeling", 0, 1, 0x6cc4fa93a292522eull,
+     HomeRoomProbeShellProfile::ceiling, HomeProbeFinish::ceiling_and_wall},
+    {"RoomMdlEntranceNml2m", "Celing__mDummyCeling", "mDummyCeling", 0, 1, 0x0b4e96e25e3a48dcull,
+     HomeRoomProbeShellProfile::entrance_ceiling, HomeProbeFinish::ceiling_and_wall},
+    {"RoomMdlEntranceNml2m", "Landing__mDummyLanding", "mDummyLanding", 1, 1, 0x5ff0574d12dc6db2ull,
+     HomeRoomProbeShellProfile::landing, HomeProbeFinish::wall},
+    {"RoomMdlEntranceBothCover", "polySurface2__mDummyLanding", "mDummyLanding", 0, 1, 0x5ff0574d12dc6db2ull,
+     HomeRoomProbeShellProfile::landing, HomeProbeFinish::embedded},
+    {"RoomMdlWindowSquareCrossWood03", "cross00__mFrame", "mFrame", 1, 1, 0x43d08e7b1b96e431ull,
+     HomeRoomProbeShellProfile::window_frame, HomeProbeFinish::embedded},
+    {"RoomMdlWindowSquareCrossWood03", "Glass__mGlass", "mGlass", 0, 1, 0xf33dfd11c1888547ull,
+     HomeRoomProbeShellProfile::window_glass, HomeProbeFinish::embedded},
+    {"RoomMdlCurtainNml", "CurtainNml__mDummyCurtain", "mDummyCurtain", 0, 10, 0x82a902aa73d029e4ull,
+     HomeRoomProbeShellProfile::curtain, HomeProbeFinish::curtain},
+};
+
+struct HomeProbeShellSampler {
+    std::string_view texture;
+    bool clamp_v;
+};
+
+struct HomeProbeShellSection {
+    uint64_t shape;
+    std::array<HomeProbeShellSampler, 3> maps;
+    std::optional<HomeProbeShellSampler> auxiliary;
+    HomeRoomProbeMaterial material;
+    std::array<TextureSrt, 2> tex_srt0_and_1;
+    float dielectric_f0, roughness;
+};
+
 enum class ParkOpaqueProfile { facade, exterior, plaza, furniture };
 
 struct HairSection {
@@ -1784,6 +1825,33 @@ public:
             for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
         }
         return mesh;
+    }
+
+    std::optional<RoomProbeProxySource> room_probe_black_vr() const {
+        const auto model = model_record("black_vr");
+        const auto shape = shape_record(model, "SkyDaytime__VR_SkyDaytime00");
+        if (file_.u16(model + 106) != 1 || !root_surface(shape) || file_.u8(shape + 91) != 1) return {};
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != "VR_SkyDaytime00") return {};
+        const auto assignment = file_.u64(*material + 32);
+        // Original Park cube program v06459 uses the constant color and output alpha.
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            park_shader_fingerprint(assignment) != 0x3896ed4580920f6cull) return {};
+        constexpr std::pair<std::string_view, std::string_view> states[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "false"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(states, [&](auto entry) { return render_string(*material, entry.first) == entry.second; }) ||
+            file_.f32(material_parameter(*material, "material_game_fill_ratio", 12, 4)) != 0.f) return {};
+        const auto color = material_parameter(*material, "const_color0", 15, 16);
+        const auto alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
+        const std::array radiance{file_.f32(color), file_.f32(color + 4), file_.f32(color + 8), file_.f32(alpha)};
+        if (radiance != std::array{0.f, 0.f, 0.f, 1.f}) return {};
+        auto mesh = geometry(model, shape, false);
+        RoomProbeProxySource result{std::move(mesh.positions), std::move(mesh.indices), radiance};
+        return valid_room_probe_source(result) ? std::optional{std::move(result)} : std::nullopt;
     }
 
     std::optional<RoomProbeProxySource> room_probe_proxy(const RoomProbeProxySpec& proxy) const {
@@ -3266,14 +3334,17 @@ public:
         if (floor ? !sampler("_ex0", "mDummyFloor_OclMlp") || !sampler("_ex1", "mDummyFloor_FlrGrd") :
                     !sampler("_ex0", "mDummyWall_OclMlp") || !sampler("_ind", "mDummyWall_Hgt"))
             return {};
+        return home_probe_material_values(*material);
+    }
 
-        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+    std::optional<HomeRoomProbeMaterial> home_probe_material_values(uint64_t material) const {
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(material, key, 12, 4)); };
         const auto color = [&](std::string_view key) {
-            const auto offset = material_parameter(*material, key, 15, 16);
+            const auto offset = material_parameter(material, key, 15, 16);
             return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8), file_.f32(offset + 12)};
         };
-        const auto indirect = material_parameter(*material, "indirect_scale", 13, 8);
-        const auto srt = material_parameter(*material, "tex_srt2", 30, sizeof(TextureSrt));
+        const auto indirect = material_parameter(material, "indirect_scale", 13, 8);
+        const auto srt = material_parameter(material, "tex_srt2", 30, sizeof(TextureSrt));
         const HomeRoomProbeMaterial response{
             scalar("inside_ao_multiply_intensity"), scalar("ibl_const_albedo_brightness"), scalar("material_indirect_scale"),
             scalar("const_float0"), scalar("const_float1"), {file_.f32(indirect), file_.f32(indirect + 4)},
@@ -3287,6 +3358,81 @@ public:
             !std::ranges::all_of(response.const_color1, finite) || !axis_aligned_texture_transform(response.tex_srt2))
             return {};
         return response;
+    }
+
+    std::optional<HomeProbeShellSection> home_probe_shell_section(uint64_t model, const HomeProbeShellSpec& spec) const {
+        const auto shape = shape_record(model, spec.shape);
+        const bool curtain = spec.profile == HomeRoomProbeShellProfile::curtain;
+        if (shape != file_.u64(model + 40) + 96ull * spec.ordinal || file_.u8(shape + 91) != 1 ||
+            file_.u16(shape + 84) != 0 || file_.u8(shape + 90) != (curtain ? 3 : 0)) return {};
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != spec.material) return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" || park_shader_fingerprint(assignment) != spec.fingerprint)
+            return {};
+        constexpr std::pair<std::string_view, std::string_view> states[]{
+            {"gsys_cube_map_only", "0"}, {"gsys_render_state_display_face", "front"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(states, [&](const auto& state) { return render_string(*material, state.first) == state.second; }))
+            return {};
+        const bool glass = spec.profile == HomeRoomProbeShellProfile::window_glass;
+        if (render_string(*material, "gsys_render_state_mode") != (glass ? "translucent" : "opaque") ||
+            render_string(*material, "gsys_render_state_blend_mode") != (glass ? "color" : "none") ||
+            render_string(*material, "gsys_depth_test_write") != (glass ? "false" : "true")) return {};
+
+        const auto sampler = [&](std::string_view role) -> std::optional<HomeProbeShellSampler> {
+            const auto name = sampler_texture(*material, assignment, role);
+            if (name.empty()) return {};
+            if (linear_anisotropic_sampler(*material, assignment, role, name, SamplerAddress::repeat, true))
+                return HomeProbeShellSampler{name, false};
+            if (linear_anisotropic_sampler(*material, assignment, role, name, SamplerAddress::repeat, true, SamplerAddress::clamp))
+                return HomeProbeShellSampler{name, true};
+            return {};
+        };
+        const auto albedo = sampler("_a0"), normal = sampler("_n0"), mix = sampler("_s0");
+        if (!albedo || !normal || !mix) return {};
+        std::optional<HomeProbeShellSampler> auxiliary;
+        const bool ceiling = spec.finish == HomeProbeFinish::ceiling_and_wall;
+        if (ceiling || spec.profile == HomeRoomProbeShellProfile::landing || glass) {
+            auxiliary = sampler(glass ? "_op0" : "_ex0");
+            if (!auxiliary || auxiliary->texture != (ceiling ? "mDummyFloor_OclMlp" : glass ? "mGlass_OP" : "mDummyWall_OclMlp"))
+                return {};
+        }
+
+        const auto response = home_probe_material_values(*material);
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+        const float f0 = scalar("material_fresnel_offset"), roughness = scalar("material_roughness");
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        const auto alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
+        if (!response || !unit(f0) || !unit(roughness) || file_.f32(alpha) != 1.f || scalar("material_force_alpha") != 1.f)
+            return {};
+        const auto texture_srt = [&](std::string_view key) {
+            const auto p = material_parameter(*material, key, 30, sizeof(TextureSrt));
+            return TextureSrt{file_.u32(p), file_.f32(p + 4), file_.f32(p + 8), file_.f32(p + 12), file_.f32(p + 16), file_.f32(p + 20)};
+        };
+        const std::array srt{texture_srt("tex_srt0"), texture_srt("tex_srt1")};
+        for (const auto& value : srt) {
+            if (value.mode != 0 || !std::ranges::all_of(std::array{value.scale_u, value.scale_v, value.angle,
+                                                                  value.translate_u, value.translate_v},
+                                                        [](float lane) { return std::isfinite(lane); })) return {};
+        }
+        return HomeProbeShellSection{shape, {*albedo, *normal, *mix}, auxiliary, *response, srt, f0, roughness};
+    }
+
+    std::vector<std::array<float, 2>> home_probe_shell_uv1(uint64_t shape, size_t positions) const {
+        const auto uv = vertex_stream(file_.u64(shape + 16), "_u1");
+        if (uv.count != positions || (uv.format != VertexFormat::unorm8x2 && uv.format != VertexFormat::float2))
+            throw std::invalid_argument("unsupported room probe secondary coordinates");
+        return attributes<2>(uv);
+    }
+
+    std::vector<std::array<float, 4>> home_probe_shell_colors(uint64_t shape, size_t positions) const {
+        const auto color = vertex_stream(file_.u64(shape + 16), "_c0");
+        if (color.count != positions || (color.format != VertexFormat::unorm8x4 && color.format != VertexFormat::float4))
+            throw std::invalid_argument("unsupported room probe vertex colors");
+        return attributes<4>(color);
     }
 
     ProbeTerrainAsset probe_terrain_geometry() const {
@@ -5324,6 +5470,15 @@ Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
 }
 
+std::optional<RoomProbeProxySource> GameAssetArchive::room_probe_black_vr() const {
+    if (archive_->name != "BlackVR") return {};
+    try {
+        return ModelFile(model_member(archive_->members)).room_probe_black_vr();
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
+}
+
 std::optional<RoomProbeProxySource> GameAssetArchive::room_probe_proxy(RoomProbeProxyId id) const {
     const auto* proxy = room_probe_proxy_spec(id);
     if (!proxy || proxy->archive != archive_->name) return {};
@@ -5749,15 +5904,15 @@ Scene GameAssetArchive::environment_backdrop(const GameAssetArchive& images, uin
 
 namespace {
 
-Texture decode_park_color_blocks(const TextureRecord& source) {
-    constexpr uint32_t bc1_block_bytes = 8;
-    auto [width, height, blocks] = untile_base_level(source, 4, bc1_block_bytes);
+Texture decode_park_color_blocks(const TextureRecord& source, bool bc7 = false) {
+    const uint32_t block_bytes = bc7 ? 16 : 8;
+    auto [width, height, blocks] = untile_base_level(source, 4, block_bytes);
     const auto levels = source.file.u16(source.info + 0x16);
     Texture result{.width = width, .height = height, .rgba = std::move(blocks),
-        .srgb = source.file.u32(source.info + 0x1c) == 0x1a06, .anisotropic_4x = true, .bc1 = true};
+        .srgb = source.file.u32(source.info + 0x1c) == 0x1a06, .anisotropic_4x = true, .bc1 = !bc7, .bc7 = bc7};
     result.lower_mips.reserve(levels - 1);
     for (uint32_t level = 1; level < levels; ++level)
-        result.lower_mips.push_back(untile_level(source, 4, bc1_block_bytes, 0, level).bytes);
+        result.lower_mips.push_back(untile_level(source, 4, block_bytes, 0, level).bytes);
     return result;
 }
 
@@ -5794,14 +5949,14 @@ bool complete_park_room_texture(const TextureRecord* source, uint32_t format, ui
 }
 
 std::optional<std::array<Texture, 3>> decode_park_room_maps(const TextureRecord* color, const TextureRecord* normal,
-                                                          const TextureRecord* mix, bool clamp_v) {
-    // The original mix view repeats blue in alpha. The room programs read RGB.
+                                                          const TextureRecord* mix, bool clamp_v, bool bc7_mix = false) {
+    // Rigid room finishes use the RGBB mix view. The observed curtain uses a BC7 RGBA mix.
     if (!complete_park_room_texture(color, 0x1a06, 0x05040302) || !complete_park_room_texture(normal, 0x1e02, 0x01000302) ||
-        !complete_park_room_texture(mix, 0x1a01, 0x04040302))
+        !complete_park_room_texture(mix, bc7_mix ? 0x2001 : 0x1a01, bc7_mix ? 0x05040302 : 0x04040302))
         return {};
     auto normals = decode_surface_normal(*normal, true);
     if (!normals) return {};
-    std::array maps{decode_park_color_blocks(*color), std::move(*normals), decode_park_color_blocks(*mix)};
+    std::array maps{decode_park_color_blocks(*color), std::move(*normals), decode_park_color_blocks(*mix, bc7_mix)};
     if (!std::ranges::all_of(maps, valid_texture_mips)) return {};
     for (auto& map : maps) {
         map.anisotropic_4x = true;
@@ -7299,6 +7454,82 @@ std::optional<HomeRoomProbeSurface> GameAssetArchive::home_room_probe_surface(co
         mesh.park_surface = *surface;
         return HomeRoomProbeSurface{std::move(mesh), std::move(*maps), *material, std::move(*occlusion),
                                     floor ? std::move(detail) : std::nullopt, wall ? std::move(detail) : std::nullopt};
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
+}
+
+std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(const HomeRoomProbeShellKey& key,
+                                                                              const GameAssetArchive* shared_textures,
+                                                                              const GameAssetArchive* finish,
+                                                                              const GameAssetArchive* ceiling_finish) const {
+    const auto& section = key.section;
+    const auto spec = std::ranges::find_if(home_probe_shells, [&](const HomeProbeShellSpec& candidate) {
+        return candidate.model == section.model && candidate.ordinal == section.shape;
+    });
+    if (spec == std::end(home_probe_shells) || section.room_size != std::array<uint16_t, 2>{6, 6} ||
+        section.model != archive_->name) return {};
+
+    const bool ceiling = spec->finish == HomeProbeFinish::ceiling_and_wall;
+    const bool curtain = spec->finish == HomeProbeFinish::curtain;
+    const bool glass = spec->profile == HomeRoomProbeShellProfile::window_glass;
+    const auto match = [&](const GameAssetArchive* source, std::string_view name, std::string_view prefix) {
+        return source && source->archive_->romfs == archive_->romfs && name == source->archive_->name && name.starts_with(prefix);
+    };
+    if (spec->finish == HomeProbeFinish::embedded ? (finish || !section.finish.empty()) :
+        !match(finish, section.finish, curtain ? "RoomTexCurtain" : "RoomTexWall")) return {};
+    if (ceiling ? !match(ceiling_finish, key.ceiling_finish, "RoomTexCeling") :
+        (ceiling_finish || !key.ceiling_finish.empty())) return {};
+    if ((ceiling || spec->profile == HomeRoomProbeShellProfile::landing) &&
+        !match(shared_textures, "RoomTexShareTexture", "RoomTexShareTexture")) return {};
+
+    try {
+        const ModelFile file(model_member(archive_->members));
+        const auto model = file.model_record(section.model);
+        const auto decoded = file.home_probe_shell_section(model, *spec);
+        if (!decoded) return {};
+        constexpr std::array<std::string_view, 3> suffixes{"_Alb", "_Nrm", "_Mix"};
+        std::array<const TextureRecord*, 3> textures{};
+        for (size_t i = 0; i < textures.size(); ++i) {
+            const auto* owner = ceiling && i ? ceiling_finish : finish;
+            textures[i] = owner ? owner->archive_->texture(std::string(owner->archive_->name).append(suffixes[i])) :
+                                  archive_->texture(decoded->maps[i].texture);
+        }
+        auto maps = decode_park_room_maps(textures[0], textures[1], textures[2], false, curtain);
+        if (!maps) return {};
+        for (size_t i = 0; i < maps->size(); ++i) (*maps)[i].clamp_v = decoded->maps[i].clamp_v;
+
+        HomeRoomProbeShellSource result{.profile = spec->profile, .maps = std::move(*maps),
+            .material = decoded->material, .tex_srt0_and_1 = decoded->tex_srt0_and_1,
+            .dielectric_f0 = decoded->dielectric_f0, .roughness = decoded->roughness};
+        if (const auto auxiliary = decoded->auxiliary) {
+            const auto* original = glass ? archive_->texture(auxiliary->texture) :
+                shared_textures->archive_->texture(ceiling ? "RoomTexShareTextureFloorAO6x6_OclMlp" : "RoomTexShareTextureWallAO_OclMlp");
+            const auto width = glass ? result.maps[0].width : ceiling ? 768u : 2048u;
+            const auto height = glass ? result.maps[0].height : ceiling ? 768u : 1024u;
+            auto blocks = decode_park_room_bc4(original, width, height, auxiliary->clamp_v);
+            if (!blocks) return {};
+            (glass ? result.opacity : result.occlusion) = std::move(blocks);
+        }
+
+        auto& mesh = result.mesh;
+        mesh = file.geometry(model, decoded->shape, true);
+        file.attach_surface_basis(mesh, decoded->shape, true);
+        mesh.front_faces_only = true;
+        mesh.alpha_blend = glass;
+        mesh.texture = 0;
+        if (ceiling) result.secondary_texcoords = file.home_probe_shell_uv1(decoded->shape, mesh.positions.size());
+        if (spec->profile == HomeRoomProbeShellProfile::entrance_ceiling || spec->profile == HomeRoomProbeShellProfile::landing)
+            result.vertex_colors = file.home_probe_shell_colors(decoded->shape, mesh.positions.size());
+        if (curtain) {
+            const auto skeleton = file.skeleton(model, spec->bones);
+            if (!skeleton) return {};
+            size_t authored_bindings = 0;
+            file.attach_skin(mesh, decoded->shape, *skeleton, result.bindings, authored_bindings);
+            mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+            if (!mesh.joint_count || mesh.skin.size() != mesh.positions.size()) return {};
+        }
+        return result;
     } catch (const std::invalid_argument&) {
         return {};
     }

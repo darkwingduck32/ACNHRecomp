@@ -77,6 +77,28 @@ struct HomeRoomProbeSurface {
     std::optional<HomeRoomProbeBlockMap> floor_gradation, wall_height;
 };
 
+enum class HomeRoomProbeShellProfile : uint8_t { ceiling, entrance_ceiling, landing, window_frame, window_glass, curtain };
+
+struct HomeRoomProbeShellKey {
+    HomeRoomProbeSurfaceKey section;
+    std::string ceiling_finish;
+
+    auto operator<=>(const HomeRoomProbeShellKey&) const = default;
+};
+
+struct HomeRoomProbeShellSource {
+    HomeRoomProbeShellProfile profile;
+    Mesh mesh;
+    std::array<Texture, 3> maps;
+    std::optional<HomeRoomProbeBlockMap> occlusion, opacity;
+    std::vector<std::array<float, 2>> secondary_texcoords;
+    std::vector<std::array<float, 4>> vertex_colors;
+    std::vector<GameSkinBinding> bindings;
+    HomeRoomProbeMaterial material;
+    std::array<TextureSrt, 2> tex_srt0_and_1;
+    float dielectric_f0, roughness;
+};
+
 class GameItemResources {
 public:
     explicit GameItemResources(const std::filesystem::path& romfs);
@@ -201,9 +223,15 @@ public:
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;
+    // BlackVR is an opaque depth-read-only writer outside the Fish2 proxy roster.
+    std::optional<RoomProbeProxySource> room_probe_black_vr() const;
     std::optional<HomeRoomProbeSurface> home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                                const GameAssetArchive& finish,
                                                                const GameAssetArchive& shared_textures) const;
+    std::optional<HomeRoomProbeShellSource> home_room_probe_shell(const HomeRoomProbeShellKey& key,
+                                                                const GameAssetArchive* shared_textures = nullptr,
+                                                                const GameAssetArchive* finish = nullptr,
+                                                                const GameAssetArchive* ceiling_finish = nullptr) const;
     ParkCloudAsset park_clouds() const;
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;

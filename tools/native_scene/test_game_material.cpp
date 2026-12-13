@@ -1088,6 +1088,19 @@ void check_room_finish_sampling(const std::filesystem::path& romfs) {
         throw std::runtime_error("Room material admission changed the curtain fallback");
 }
 
+void check_room_probe_black_vr(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive background(romfs, "BlackVR");
+    const auto source = background.room_probe_black_vr();
+    const auto original = background.mesh("black_vr", "SkyDaytime__VR_SkyDaytime00", false);
+    if (!source || !valid_room_probe_source(*source) || source->indices.size() != 2160 ||
+        source->indices != original.indices || source->positions != original.positions ||
+        source->color != std::array{0.f, 0.f, 0.f, 1.f})
+        throw std::runtime_error("Room probe changed the verified original BlackVR shape or radiance");
+    if (GameAssetArchive(romfs, "RoomMdlFloor6x6").room_probe_black_vr())
+        throw std::runtime_error("BlackVR admitted an unrelated room model");
+}
+
 void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -1160,6 +1173,80 @@ void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
         wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 1, {6, 6}}, finish, shared) ||
         wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {6, 6}}, finish, wall))
         throw std::runtime_error("Home probe accepted an unwitnessed layout, finish, section or shared archive");
+}
+
+void check_home_room_probe_shell(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    using Profile = HomeRoomProbeShellProfile;
+    struct Fixture {
+        const char* model;
+        const char* shape_name;
+        const char* finish;
+        uint32_t shape, indices;
+        Profile profile;
+        bool mix_clamp;
+    };
+    constexpr Fixture fixtures[]{
+        {"RoomMdlCeling6x6", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false},
+        {"RoomMdlEntranceNml2m", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 12, Profile::entrance_ceiling, false},
+        {"RoomMdlEntranceNml2m", "Landing__mDummyLanding", "RoomTexWallCountry03", 1, 60, Profile::landing, true},
+        {"RoomMdlEntranceBothCover", "polySurface2__mDummyLanding", nullptr, 0, 84, Profile::landing, true},
+        {"RoomMdlWindowSquareCrossWood03", "cross00__mFrame", nullptr, 1, 282, Profile::window_frame, false},
+        {"RoomMdlWindowSquareCrossWood03", "Glass__mGlass", nullptr, 0, 24, Profile::window_glass, false},
+        {"RoomMdlCurtainNml", "CurtainNml__mDummyCurtain", "RoomTexCurtainNmlCheck02", 0, 1188, Profile::curtain, false},
+    };
+    const GameAssetArchive shared(romfs, "RoomTexShareTexture"), ceiling_finish(romfs, "RoomTexCelingWood00");
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive shell(romfs, fixture.model);
+        std::optional<GameAssetArchive> finish;
+        if (fixture.finish) finish.emplace(romfs, fixture.finish);
+        const bool ceiling = fixture.profile == Profile::ceiling || fixture.profile == Profile::entrance_ceiling;
+        const bool landing = fixture.profile == Profile::landing;
+        const bool colors = fixture.profile == Profile::entrance_ceiling || landing;
+        const bool curtain = fixture.profile == Profile::curtain;
+        const bool glass = fixture.profile == Profile::window_glass;
+        const HomeRoomProbeShellKey key{{fixture.model, fixture.finish ? fixture.finish : "", fixture.shape, {6, 6}},
+                                         ceiling ? "RoomTexCelingWood00" : ""};
+        const auto source = shell.home_room_probe_shell(key, ceiling || landing ? &shared : nullptr,
+                                                      finish ? &*finish : nullptr, ceiling ? &ceiling_finish : nullptr);
+        if (!source || source->profile != fixture.profile)
+            throw std::runtime_error("Missing verified home probe shell source for " + key.section.model + " " + fixture.shape_name);
+        const auto& mesh = source->mesh;
+        const auto original = shell.mesh(fixture.model, fixture.shape_name, true);
+        if (mesh.indices.size() != fixture.indices || mesh.positions != original.positions || mesh.indices != original.indices ||
+            mesh.texcoords != original.texcoords || !mesh.front_faces_only || mesh.alpha_blend != glass ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            source->secondary_texcoords.size() != (ceiling ? mesh.positions.size() : 0u) ||
+            source->vertex_colors.size() != (colors ? mesh.positions.size() : 0u))
+            throw std::runtime_error("Home probe shell geometry or input lanes changed");
+        if ((curtain && (mesh.skin.size() != mesh.positions.size() || source->bindings.size() != 10 || mesh.joint_count != 10)) ||
+            (!curtain && (!mesh.skin.empty() || !source->bindings.empty() || mesh.joint_count)))
+            throw std::runtime_error("Home probe lost curtain skin bindings or skinned a rigid section");
+        if (!source->maps[0].bc1 || !source->maps[0].srgb || !source->maps[1].bc5_signed ||
+            source->maps[2].bc7 != curtain || source->maps[2].bc1 == curtain || source->maps[2].srgb ||
+            source->maps[2].clamp_v != fixture.mix_clamp)
+            throw std::runtime_error("Home probe lost original shell texture encodings or addressing");
+        for (const auto& map : source->maps)
+            if (!map.anisotropic_4x || !valid_texture_mips(map) ||
+                map.lower_mips.size() + 1 != std::bit_width(std::max(map.width, map.height)))
+                throw std::runtime_error("Home probe lost original shell mip levels");
+        if (ceiling && (source->maps[0].width != 256 || source->maps[1].width != 1024 || source->maps[2].width != 1024))
+            throw std::runtime_error("Ceiling did not join wall albedo with its own finish maps");
+        if (source->occlusion.has_value() != (ceiling || landing) || source->opacity.has_value() != glass)
+            throw std::runtime_error("Home probe did not bind its exact BC4 auxiliary map");
+        if (source->occlusion && (source->occlusion->width != (ceiling ? 768u : 2048u) ||
+                                  source->occlusion->mips.size() != (ceiling ? 10u : 12u)))
+            throw std::runtime_error("Home probe shell read the wrong shared AO mip chain");
+        if (source->opacity && (source->opacity->width != 256 || source->opacity->height != 256 ||
+                                source->opacity->mips.size() != 9 || source->tex_srt0_and_1[1].angle == 0.f))
+            throw std::runtime_error("Home probe glass lost original opacity or texture rotation");
+    }
+    const GameAssetArchive ceiling(romfs, "RoomMdlCeling6x6"), wall_finish(romfs, "RoomTexWallCountry03");
+    const HomeRoomProbeShellKey key{{"RoomMdlCeling6x6", "RoomTexWallCountry03", 0, {6, 6}}, "RoomTexCelingWood00"};
+    if (ceiling.home_room_probe_shell(key, &shared, &wall_finish) ||
+        ceiling.home_room_probe_shell(key, &shared, &wall_finish, &wall_finish) ||
+        ceiling.home_room_probe_shell(key, nullptr, &wall_finish, &ceiling_finish))
+        throw std::runtime_error("Home probe substituted a missing or wrong ceiling finish");
 }
 
 void check_furniture_view_glass(const std::filesystem::path& romfs) {
@@ -2843,7 +2930,9 @@ int main(int argc, char** argv) {
             check_furnishing_admission(argv[1]);
             check_directional_caster_assets(argv[1]);
             check_room_finish_sampling(argv[1]);
+            check_room_probe_black_vr(argv[1]);
             check_home_room_probe_surfaces(argv[1]);
+            check_home_room_probe_shell(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

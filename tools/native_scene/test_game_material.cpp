@@ -2020,6 +2020,71 @@ void check_actor_cap_visibility(const std::filesystem::path& romfs) {
     }
 }
 
+void check_park_villager_outfits(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* model;
+        const char* maps;
+        uint32_t bones;
+        float edge_specular_intensity;
+        uint64_t albedo, opacity;
+    };
+    constexpr Fixture fixtures[]{
+        {"NpcNmlTopsCatOnepieceN", "TopsTexOnepieceBoxNRetro0", 18, .1f, 0x59efe667343cf9a4ull, 0x96c32e09921f7e98ull},
+        {"NpcNmlTopsPbrTshirtsL", "TopsTexTopOuterLFlight1", 15, .05f, 0x22f20e7b210085c2ull, 0x4f5b7644778f8a52ull},
+        {"NpcNmlTopsShpTshirtsL", "TopsTexTopOuterLFlowerknit0", 22, .1f, 0xec838e5078d710acull, 0x17e2c7078ffe0affull},
+    };
+    const std::array<std::string, 3> opened{fixtures[2].maps, fixtures[0].maps, fixtures[1].maps};
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.model);
+        ActorAssetRequest request{ActorAssetKind::outfit, fixture.bones, 0, fixture.albedo, fixture.opacity, opened};
+        const auto original = archive.actor_section(request);
+        request.park_surfaces = true;
+        const auto mapped = archive.actor_section(request);
+        if (!original || !mapped || original->texture_archive != fixture.maps || mapped->texture_archive != fixture.maps ||
+            mapped->material != "mTops" || mapped->albedo != "mTops_Alb" ||
+            original->model.scene.meshes.size() != 1 || mapped->model.scene.meshes.size() != 1 ||
+            original->model.attachment != mapped->model.attachment ||
+            !std::ranges::equal(original->model.bindings, mapped->model.bindings, [](const auto& a, const auto& b) {
+                return a.bone == b.bone && a.inverse == b.inverse;
+            }))
+            throw std::runtime_error(std::string("Park villager outfit changed the authored assembly for ") + fixture.model);
+        const auto& base = original->model.scene.meshes.front();
+        const auto& mesh = mapped->model.scene.meshes.front();
+        const auto& textures = mapped->model.scene.textures;
+        if (!mesh.texture || !base.texture || base.park_surface || mesh.positions != base.positions ||
+            mesh.texcoords != base.texcoords || mesh.indices != base.indices || mesh.skin != base.skin ||
+            mesh.joint_count != base.joint_count || mesh.alpha_cutoff != .5f || mesh.alpha_cutoff != base.alpha_cutoff ||
+            mesh.alpha_blend || mesh.front_faces_only ||
+            textures.at(*mesh.texture) != original->model.scene.textures.at(*base.texture))
+            throw std::runtime_error(std::string("Park villager outfit changed the fallback draw for ") + fixture.model);
+        if (!mesh.park_surface || !mesh.park_surface->equipment || !mesh.park_surface->opacity ||
+            mesh.park_surface->equipment->profile != ParkEquipmentProfile::masked_wearable ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+            throw std::runtime_error(std::string("Park villager outfit profile rejected ") + fixture.model);
+
+        const auto& surface = *mesh.park_surface;
+        const auto& albedo = textures.at(surface.albedo);
+        const auto& normal = textures.at(surface.normal);
+        const auto& mix = textures.at(surface.mix);
+        const auto& opacity = textures.at(*surface.opacity);
+        if (!albedo.bc7 || !albedo.srgb || !normal.bc5_signed || !mix.bc7 || mix.srgb || opacity.srgb ||
+            texture_block_bytes(opacity) || albedo.width != 320 || opacity.width != 256 ||
+            surface.equipment->edge_specular_intensity != fixture.edge_specular_intensity)
+            throw std::runtime_error("Park villager outfit lost the selected original maps");
+        for (const auto* map : {&albedo, &normal, &mix, &opacity})
+            if (!map->clamp || !map->anisotropic_4x || map->lower_mips.size() != 8 || !valid_texture_mips(*map))
+                throw std::runtime_error("Park villager outfit lost an authored mip chain");
+    }
+
+    const GameAssetArchive cat(romfs, fixtures[0].model);
+    if (cat.actor_section({ActorAssetKind::outfit, fixtures[0].bones, 0, fixtures[0].albedo,
+                           fixtures[1].opacity, opened, false, true}) ||
+        cat.actor_section({ActorAssetKind::outfit, fixtures[0].bones, 255, fixtures[0].albedo,
+                           fixtures[0].opacity, opened, false, true}))
+        throw std::runtime_error("Park villager outfit used the wrong evaluated shape or texture pairing");
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -3174,6 +3239,7 @@ int main(int argc, char** argv) {
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);
             check_actor_cap_visibility(argv[1]);
+            check_park_villager_outfits(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_joy_materials(argv[1]);
             check_soft_depth_materials(argv[1]);

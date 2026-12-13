@@ -7561,8 +7561,16 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     }
     if (part->blend == BlendFaces::back || part->blend == BlendFaces::both)
         reverse_blend_faces(mesh.indices, part->blend == BlendFaces::both);
-    result.model.scene.meshes.push_back(std::move(mesh));
     result.model.scene.textures.push_back(std::move(*color));
+    if (request.park_surfaces && outfit && !special && mesh.alpha_cutoff && !mesh.skin.empty()) {
+        // Use the evaluated actor section and the archive that matched both live texture bindings.
+        const ModelSection section{.shape = part->shape, .material = part->material, .color = albedo,
+                                   .opacity = part->opacity, .alpha_cutoff = part->cutoff};
+        if (file.single_mesh(section))
+            attach_park_equipment_maps(result.model.scene, mesh, file, model, section,
+                                       [&](std::string_view slot) { return source.archive_->texture(slot); });
+    }
+    result.model.scene.meshes.push_back(std::move(mesh));
     return result;
 }
 

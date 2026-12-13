@@ -217,6 +217,7 @@ struct ActorAssetRequest {
     uint64_t color_binding{}, opacity_binding{};
     std::span<const std::string> opened_outfits;
     bool block_albedo{};
+    bool park_surfaces{};
 };
 
 struct DecodedActorSection {

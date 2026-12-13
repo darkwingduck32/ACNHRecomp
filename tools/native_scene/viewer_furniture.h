@@ -720,7 +720,7 @@ private:
         }
         const auto archive = open_archive(Asset::name(asset.archive));
         auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
-                                              asset.fabric_digest, opened, actor_block_albedo_});
+                                              asset.fabric_digest, opened, actor_block_albedo_, park_surfaces_});
         if (!decoded) throw std::runtime_error("unsupported authored actor section");
         const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
             kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";
@@ -739,6 +739,9 @@ private:
         const auto& albedo = decoded->model.scene.textures.front();
         if (albedo.bc7) trace << " mip_levels=" << albedo.lower_mips.size() + 1 << " format=BC7";
         trace << " in C++\n";
+        if (kind == ActorAssetKind::outfit && decoded->model.scene.meshes.front().park_surface)
+            trace << "live villager Park outfit " << name << " shape=" << asset.item_id
+                  << " archive=" << decoded->texture_archive << '\n';
         request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->model.scene);

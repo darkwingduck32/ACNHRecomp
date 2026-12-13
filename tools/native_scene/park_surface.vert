@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "vertex_skinning.glsl"
+
+layout(location = 5) in vec3 texcoord_coverage;
+layout(location = 9) in vec3 local_normal;
+layout(location = 10) in vec4 local_tangent;
+
+layout(location = 0) out vec2 surface_uv;
+layout(location = 1) out vec3 bent_world;
+layout(location = 2) out float original_z;
+layout(location = 3) out vec3 surface_tangent;
+layout(location = 4) out vec3 surface_bitangent;
+layout(location = 5) out vec3 surface_normal;
+
+vec3 posed_direction(vec3 local_direction) {
+#ifdef NATIVE_SCENE_SKINNING
+    local_direction = skin_position(vec4(local_direction, 0.0));
+#endif
+    return vertex_world_position(vec4(local_direction, 0.0));
+}
+
+vec3 bend_direction(vec3 direction, float cosine, float sine) {
+    vec2 rotated = vec2(cosine * direction.y - sine * direction.z,
+                        sine * direction.y + cosine * direction.z);
+    return normalize(vec3(direction.x, mix(direction.yz, rotated, camera.drum.z)));
+}
+
+void main() {
+    vec3 posed = vertex_world_position(local_vertex_position());
+    bent_world = deform_world(posed, camera.wave, camera.drum);
+    gl_Position = transform_clip_position(camera.camera_rows, bent_world);
+    original_z = posed.z;
+    surface_uv = texcoord_coverage.xy;
+
+    float angle = radians((posed.z + camera.drum.y) * camera.drum.x) / 160.0;
+    surface_normal = bend_direction(posed_direction(local_normal), cos(angle), sin(angle));
+    surface_tangent = bend_direction(posed_direction(local_tangent.xyz), cos(angle), sin(angle));
+    surface_bitangent = cross(surface_normal, surface_tangent) * local_tangent.w;
+}

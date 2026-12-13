@@ -13,6 +13,7 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     if (probe_terrain_) probe_terrain_->release_uploads();
     if (!source_frame || !sky_ready || !inputs.probe) {
         probe_last_frame_.reset();
+        park_surface_atlas_.reset();
         probe_next_face_ = 0;
         return;
     }
@@ -23,6 +24,7 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     const uint32_t layer = probe_next_face_ % park_probe_face_count;
     const auto face = make_park_probe_atmosphere_face(layer, inputs.sky, inputs.probe);
     if (!face) {
+        park_surface_atlas_.reset();
         probe_next_face_ = 0;
         return;
     }
@@ -80,6 +82,7 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     probe_atlas_initialized_[slot] = true;
     probe_next_atlas_ = 1 - slot;
+    park_surface_atlas_ = probe_face_has_terrain_ && probe_face_cloud_model_ ? std::optional{slot} : std::nullopt;
     probe_next_face_ = 0;
     report.reflection_atlas_updated = true;
 }

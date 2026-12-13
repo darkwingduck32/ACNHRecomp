@@ -174,7 +174,8 @@ public:
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                               GameMaterialVariant fabric) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
-                                                GameMaterialVariant fabric, uint32_t shape_mask = 0) const;
+                                                GameMaterialVariant fabric, uint32_t shape_mask = 0,
+                                                bool park_surfaces = false) const;
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
                                                   GameMaterialVariant locale) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
@@ -219,7 +220,8 @@ private:
     };
     std::optional<DecodedGameModel> assemble_field(std::string_view model, uint32_t bones,
                                                    GameMaterialVariant body, GameMaterialVariant fabric,
-                                                   const FieldSign* sign, uint32_t shape_mask = 0) const;
+                                                   const FieldSign* sign, uint32_t shape_mask = 0,
+                                                   bool park_surfaces = false) const;
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
                                                   const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,
@@ -230,6 +232,8 @@ private:
                                                        std::string_view color, std::string_view opacity,
                                                        uint64_t color_binding, uint64_t opacity_binding,
                                                        std::string_view species = {}) const;
+    void attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model, std::string_view shape,
+                             std::string_view albedo) const;
     std::optional<Texture> texture(std::string_view name, bool mask = false) const;
     bool matches_texture(std::string_view name, uint64_t fingerprint) const;
     struct Archive;

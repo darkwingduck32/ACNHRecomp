@@ -323,6 +323,83 @@ void check_park_surface_inputs(const std::filesystem::path& romfs) {
         throw std::runtime_error("Park_UBER surface maps were selected for the plaza material's alternate diffuse mode");
 }
 
+void check_park_facade_admission(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr std::string_view office = "StrcOfficeA01", facade = "EntranceParts01_low__mWall";
+    const auto check_maps = [](const Scene& scene, const Mesh& mesh, const Texture& fallback) {
+        const auto& material = mesh.park_surface;
+        if (!material || material->roughness_channel != 2 || material->dielectric_f0 != .04f ||
+            material->ambient != 1.5f || mesh.positions.size() != 2018 || mesh.indices.size() != 5730 ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            !mesh.texture || material->albedo == *mesh.texture || scene.textures.at(*mesh.texture) != fallback)
+            throw std::runtime_error("Resident Services facade lost its Park material or fallback draw");
+        const auto& albedo = scene.textures.at(material->albedo);
+        const auto& normal = scene.textures.at(material->normal);
+        const auto& mix = scene.textures.at(material->mix);
+        if (!albedo.srgb || !albedo.anisotropic_4x || albedo.rgba != fallback.rgba || albedo.width != 1024 ||
+            albedo.lower_mips.size() != 10 || !valid_texture_mips(albedo) ||
+            !normal.bc5_signed || normal.srgb || !normal.anisotropic_4x || normal.width != 1024 ||
+            normal.lower_mips.size() != 10 || !valid_texture_mips(normal) ||
+            mix.srgb || mix.bc5_signed || !mix.anisotropic_4x || mix.width != 512 ||
+            mix.lower_mips.size() != 9 || !valid_texture_mips(mix))
+            throw std::runtime_error("Resident Services facade lost its original Park texture chain");
+    };
+
+    const GameAssetArchive asset(romfs, office);
+    const auto baseline = asset.field_model(office, 12, {}, {});
+    const auto admitted = asset.field_model(office, 12, {}, {}, 0, true);
+    if (!baseline || !admitted || baseline->scene.meshes.size() != admitted->scene.meshes.size() ||
+        admitted->scene.textures.size() != baseline->scene.textures.size() + 3 ||
+        baseline->bindings.size() != admitted->bindings.size() ||
+        !std::ranges::equal(baseline->bindings, admitted->bindings, [](const auto& a, const auto& b) {
+            return a.bone == b.bone && a.inverse == b.inverse;
+        })) throw std::runtime_error("Park facade changed the field asset layout");
+    size_t park_sections = 0;
+    for (size_t i = 0; i < admitted->scene.meshes.size(); ++i) {
+        const auto& original = baseline->scene.meshes[i];
+        const auto& mesh = admitted->scene.meshes[i];
+        const auto& fallback = baseline->scene.textures.at(original.texture.value());
+        if (original.park_surface || original.positions != mesh.positions || original.indices != mesh.indices ||
+            original.skin != mesh.skin || original.joint_count != mesh.joint_count ||
+            fallback != admitted->scene.textures.at(mesh.texture.value()))
+            throw std::runtime_error("Park facade changed the original field geometry, palette or texture");
+        if (!mesh.park_surface) continue;
+        ++park_sections;
+        check_maps(admitted->scene, mesh, fallback);
+        if (!mesh.joint_count || mesh.skin.size() != mesh.positions.size() ||
+            !std::ranges::all_of(mesh.skin, [](const SkinInfluence& influence) {
+                return influence.joints[0] == 9 && influence.weights == std::array<uint8_t, 4>{255, 0, 0, 0};
+            })) throw std::runtime_error("Park facade lost its original rigid palette attachment");
+    }
+    if (park_sections != 1) throw std::runtime_error("Park admission selected the wrong field sections");
+
+    const WorldMeshRecipe recipe{
+        .archive = std::string(office), .model = std::string(office), .shape = std::string(facade),
+        .material = {.color = WorldTextureSource{std::string(office), "mWall_Alb"}},
+    };
+    GameWorldAssets world_assets(romfs, true);
+    const auto world = world_assets.decode(recipe);
+    const auto disabled = GameWorldAssets(romfs).decode(recipe);
+    if (world.meshes.size() != 1 || disabled.meshes.size() != 1 || disabled.textures.size() != 1 ||
+        world.textures.size() != 4 || disabled.meshes.front().park_surface ||
+        disabled.meshes.front().positions != world.meshes.front().positions ||
+        disabled.meshes.front().indices != world.meshes.front().indices)
+        throw std::runtime_error("Park admission changed the world facade fallback draw");
+    check_maps(world, world.meshes.front(), disabled.textures.front());
+    auto unsupported = recipe;
+    unsupported.faces = WorldFaces::both;
+    if (world_assets.decode(unsupported).meshes.front().park_surface)
+        throw std::runtime_error("Park admission accepted a two-sided world recipe");
+    unsupported = recipe;
+    unsupported.cutoff = .5f;
+    if (world_assets.decode(unsupported).meshes.front().park_surface)
+        throw std::runtime_error("Park admission accepted an alpha-cutout world recipe");
+    unsupported = recipe;
+    unsupported.material.color->name = "mRoof_Alb";
+    if (world_assets.decode(unsupported).meshes.front().park_surface)
+        throw std::runtime_error("Park admission accepted an overridden facade albedo");
+}
+
 void check_surface_emission(const std::filesystem::path& romfs) {
     struct Fixture {
         std::string_view model, image;
@@ -2011,6 +2088,7 @@ int main(int argc, char** argv) {
     if (argc == 2) {
         try {
             check_park_surface_inputs(argv[1]);
+            check_park_facade_admission(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);

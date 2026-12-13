@@ -156,6 +156,12 @@ struct SurfaceEmission {
     std::optional<SurfaceEmissionEdge> edge;
 };
 
+// Authored Park material maps use scene-local texture IDs until upload.
+struct ParkSurfaceMaterial {
+    uint32_t albedo, normal, mix, roughness_channel;
+    float dielectric_f0, ambient;
+};
+
 struct ResidentFaceMaterial {
     uint32_t albedo, mix, normal;
     std::array<float, 3> skin, rim, iris;
@@ -255,7 +261,14 @@ struct Mesh {
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
     std::optional<WispMaterial> wisp;
+    std::optional<ParkSurfaceMaterial> park_surface;
 };
+
+inline void discard_park_surface(Mesh& mesh) {
+    mesh.park_surface.reset();
+    mesh.surface_normals.clear();
+    mesh.surface_tangents.clear();
+}
 
 inline uint32_t surface_emission_shape(const Mesh& mesh) {
     if (mesh.surface_emission) return mesh.surface_emission->shape;

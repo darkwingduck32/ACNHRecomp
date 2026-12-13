@@ -32,7 +32,7 @@ using namespace native_scene;
 constexpr VkFormat scene_format = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto window_class = L"NativeSceneViewerWindow";
 constexpr auto usage = "usage: native_scene_viewer <catalog.nxs> [--stream <frames.nxf> | --follow <channel> [--input] "
-    "[--reflection-probe] [--game-assets <romfs> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>] [--live-world-models <manifest>]] "
+    "[--reflection-probe] [--park-surfaces] [--game-assets <romfs> [--live-minimap] [--live-shoreline] [--live-terrain <manifest>] [--live-world-models <manifest>]] "
     "[--camera-trace <file>] [--deadline-trace <file> [--present-stages <file>]]] [--frames N] [--frustum-cull] [--shadows]\n";
 
 // The source's Windows monotonic clock uses the same system-wide QPC epoch.
@@ -510,12 +510,14 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
                                         input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
-                                        input.park_probe_surface).report;
+                                        input.park_probe_surface, input.park_facade_controls).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
                   << " clouds=" << report.reflection_clouds_drawn << '\n';
     }
+    if (report.park_surface_draws)
+        std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
     if (report.reflection_atlas_updated)
         std::cout << "live reflection atlas source=" << input.id << '\n';
     if (report.sky_tone_applied && !reported_sky_tone) {
@@ -617,6 +619,7 @@ int wmain(int argc, wchar_t** argv) {
         bool shadows = false;
         bool sky_tone = true;
         bool reflection_probe = false;
+        bool park_surfaces = false;
         bool input_enabled = false;
         bool live_minimap = false;
         bool live_shoreline = false;
@@ -626,6 +629,8 @@ int wmain(int argc, wchar_t** argv) {
                 frustum_cull = true;
             else if (flag == L"--shadows" && !shadows)
                 shadows = true;
+            else if (flag == L"--park-surfaces" && !park_surfaces)
+                park_surfaces = true;
             else if (flag == L"--reflection-probe" && !reflection_probe)
                 reflection_probe = true;
             else if (flag == L"--display-sky" && sky_tone)
@@ -666,7 +671,9 @@ int wmain(int argc, wchar_t** argv) {
                 return 2;
             }
         }
+        reflection_probe |= park_surfaces;
         if (((input_enabled || deadline_path || camera_path || game_assets) && !channel_name) ||
+            (park_surfaces && !game_assets) ||
             ((live_minimap || live_shoreline || terrain_manifest || world_manifest) && !game_assets) ||
             (reflection_probe && !channel_name && !stream_path) ||
             (camera_path && (camera_path == deadline_path || camera_path == stages_path)) ||
@@ -758,15 +765,15 @@ int wmain(int argc, wchar_t** argv) {
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,
-                                    .reflection_probe = reflection_probe});
+                                    .reflection_probe = reflection_probe, .park_surfaces = park_surfaces});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
-        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true);
+        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true, park_surfaces);
         if (terrain_manifest) terrain.emplace(*game_assets, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
-        if (game_assets) furniture.emplace(*channel_name, *game_assets);
+        if (game_assets) furniture.emplace(*channel_name, *game_assets, park_surfaces);
         std::future<ProbeTerrainAsset> probe_terrain;
         if (reflection_probe && game_assets)
             probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {

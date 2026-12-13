@@ -122,6 +122,19 @@ void check_stream() {
     frame.park_probe_sky.reset();
     require_rejection([&] { writer.append(frame); });
     frame.park_probe_sky = probe;
+    const ParkFacadeControls facade{
+        .direct_compensation = 1.25f,
+        .feature_albedo = .25f,
+        .edge_color = {.05f, .1f, .3f, 1.f},
+        .edge_direction = {0, -1, 0},
+        .edge_view_axis = {1, 0, 0},
+        .edge_curve = {1, 2, .5f, 1.5f},
+        .edge_grazing = .75f,
+    };
+    frame.park_facade_controls = facade;
+    frame.park_facade_controls->edge_curve[2] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
+    frame.park_facade_controls = facade;
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);
@@ -166,6 +179,8 @@ void check_stream() {
     frame.park_probe_sky.reset();
     require_rejection([&] { writer.append(frame); });  // The surface requires the probe context.
     frame.park_probe_surface.reset();
+    require_rejection([&] { writer.append(frame); });  // The facade also requires the probe context.
+    frame.park_facade_controls.reset();
     writer.append(frame);
     writer.finish();
 
@@ -186,12 +201,13 @@ void check_stream() {
         decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
         decoded.park_clouds != park_clouds || decoded.scene_tone != tone || decoded.moon != moon ||
-        decoded.park_probe_sky != probe || decoded.park_probe_surface != surface ||
+        decoded.park_probe_sky != probe || decoded.park_probe_surface != surface || decoded.park_facade_controls != facade ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
         decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds || decoded.moon ||
-        decoded.scene_tone || decoded.park_probe_sky || decoded.park_probe_surface || !decoded.surface_emission_motion.empty() ||
+        decoded.scene_tone || decoded.park_probe_sky || decoded.park_probe_surface || decoded.park_facade_controls ||
+        !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))
@@ -234,6 +250,23 @@ void check_stream() {
         FrameStreamReader short_stream(truncated, digest);
         short_stream.next(decoded);
     });
+    const auto facade_offset = surface_offset + sizeof(surface);
+    if (facade_offset + sizeof(facade) > bytes.size() ||
+        std::memcmp(bytes.data() + facade_offset, &facade, sizeof(facade)) != 0)
+        throw std::runtime_error("facade controls did not follow the probe surface controls");
+    corrupted = bytes;
+    std::memcpy(corrupted.data() + facade_offset + offsetof(ParkFacadeControls, edge_grazing),
+                &invalid_gain, sizeof(invalid_gain));
+    require_rejection([&] {
+        std::istringstream nonfinite(corrupted);
+        FrameStreamReader corrupt_reader(nonfinite, digest);
+        corrupt_reader.next(decoded);
+    });
+    require_rejection([&] {
+        std::istringstream truncated(bytes.substr(0, facade_offset + sizeof(facade) - 1));
+        FrameStreamReader short_stream(truncated, digest);
+        short_stream.next(decoded);
+    });
 
     constexpr size_t first_frame_flags = 4 + 3 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + digest.size();
     uint32_t flags;
@@ -248,14 +281,36 @@ void check_stream() {
         orphan_reader.next(decoded);
     });
 
+    // Keep only the facade extension while removing the required probe sky context.
+    orphan = bytes;
+    const uint32_t facade_orphan_flags = orphan_flags & ~frame_stream::has_park_probe_surface;
+    std::memcpy(orphan.data() + first_frame_flags, &facade_orphan_flags, sizeof(facade_orphan_flags));
+    orphan.erase(probe_offset, sizeof(probe) + sizeof(surface));
+    require_rejection([&] {
+        std::istringstream missing_probe(orphan);
+        FrameStreamReader orphan_reader(missing_probe, digest);
+        orphan_reader.next(decoded);
+    });
+
     auto legacy = bytes;
-    const uint32_t legacy_flags = flags & ~frame_stream::has_park_probe_surface;
+    const uint32_t pre_facade_flags = flags & ~frame_stream::has_park_facade_controls;
+    std::memcpy(legacy.data() + first_frame_flags, &pre_facade_flags, sizeof(pre_facade_flags));
+    legacy.erase(facade_offset, sizeof(facade));
+    std::istringstream pre_facade(legacy);
+    FrameStreamReader pre_facade_reader(pre_facade, digest);
+    decoded.park_facade_controls = facade;
+    if (!pre_facade_reader.next(decoded) || decoded.park_probe_surface != surface || decoded.park_facade_controls ||
+        decoded.surface_emission_motion != std::vector{motion} || decoded.instances.at(0).mesh != 3 ||
+        !pre_facade_reader.next(decoded) || pre_facade_reader.next(decoded))
+        throw std::runtime_error("legacy frame with probe surface controls did not decode");
+
+    const uint32_t legacy_flags = pre_facade_flags & ~frame_stream::has_park_probe_surface;
     std::memcpy(legacy.data() + first_frame_flags, &legacy_flags, sizeof(legacy_flags));
     legacy.erase(surface_offset, sizeof(surface));
     std::istringstream older(legacy);
     FrameStreamReader older_reader(older, digest);
     decoded.park_probe_surface = surface;
-    if (!older_reader.next(decoded) || decoded.park_probe_sky != probe || decoded.park_probe_surface ||
+    if (!older_reader.next(decoded) || decoded.park_probe_sky != probe || decoded.park_probe_surface || decoded.park_facade_controls ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.at(0).mesh != 3 ||
         !older_reader.next(decoded) || older_reader.next(decoded))
         throw std::runtime_error("legacy frame with probe sky controls did not decode");

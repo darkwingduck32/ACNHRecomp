@@ -1,4 +1,5 @@
 #include "render_vulkan.h"
+#include "park_surface.h"
 #include "sky_capture/park_probe_atlas.h"
 #include "sky_capture/park_probe_cube.h"
 #include "sky_capture/park_probe_cloud.h"
@@ -21,6 +22,9 @@
 #include <string>
 #include <vector>
 
+#include "park_surface_vert_spv.h"
+#include "park_surface_skinned_vert_spv.h"
+#include "park_surface_frag_spv.h"
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
@@ -420,6 +424,12 @@ struct ResidentFaceBinding {
     VkDescriptorSet maps{};
 };
 
+struct ParkSurfaceBinding {
+    uint32_t albedo, normal, mix;
+    float dielectric_f0;
+    VkDescriptorSet maps{};
+};
+
 struct MeshOffsets {
     std::int32_t first_vertex;
     std::uint32_t first_index;
@@ -447,6 +457,7 @@ struct MeshOffsets {
     bool seabed{};
     std::optional<WispMaterial> wisp;
     VkDescriptorSet wisp_maps{};
+    std::optional<ParkSurfaceBinding> park_surface;
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -468,7 +479,7 @@ enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
-    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame
+    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface
 };
 
 struct Pipeline {
@@ -818,7 +829,8 @@ public:
                          std::optional<ParkSkyAtmosphere> park_sky,
                          const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone,
                          const std::optional<VrMoonState>& moon, const std::optional<ParkProbeSkyState>& probe,
-                         const std::optional<ParkProbeSurfaceState>& probe_surface);
+                         const std::optional<ParkProbeSurfaceState>& probe_surface,
+                         const std::optional<ParkFacadeControls>& park_facade);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
@@ -871,6 +883,11 @@ private:
     void record_sky_atlas(const SkyScatterParameters& parameters);
     void record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& clouds,
                            uint64_t source_frame, RenderReport& report);
+    void create_park_surface_scene();
+    void record_park_surface(const std::optional<SkyAtmosphereDraw>& sky, const ParkProbeTerrainInputs& probe,
+                             const std::optional<ParkFacadeControls>& facade);
+    void draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
+                           uint32_t count, uint32_t first, RenderReport& report);
     void draw_sky(bool linear);
     void create_sky_tone();
     void resolve_sky(SceneTone tone);
@@ -897,7 +914,7 @@ private:
                   const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
                   const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                   const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
-                  uint64_t source_frame, RenderReport& report);
+                  const std::optional<ParkFacadeControls>& park_facade, uint64_t source_frame, RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                         std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report);
@@ -1019,6 +1036,13 @@ private:
     std::optional<uint64_t> probe_last_frame_;
     uint32_t probe_next_face_{}, probe_next_atlas_{};
     std::array<bool, 2> probe_atlas_initialized_{};
+    std::optional<uint32_t> park_surface_atlas_, park_surface_slot_;
+    VkDescriptorSetLayout park_surface_scene_layout_{};
+    VkDescriptorPool park_surface_pool_{};
+    std::array<VkDescriptorSet, 2> park_surface_sets_{};
+    Buffer park_surface_uniform_;
+    Pipeline park_surface_, skinned_park_surface_;
+    bool has_park_surfaces_{};
     struct ParkCloudResources {
         struct Geometry {
             Buffer vertices, indices;
@@ -1175,6 +1199,7 @@ constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(lin
 
 #include "sky_capture/atmosphere_vulkan.inc"
 #include "sky_capture/park_probe_vulkan.inc"
+#include "park_surface_vulkan.inc"
 #include "sky_capture/park_cloud_vulkan.inc"
 #include "sky_capture/vr_moon_vulkan.inc"
 #include "sky_capture/sky_tone_vulkan.inc"
@@ -1193,6 +1218,11 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_park_clouds();
         destroy_vr_moon();
         destroy_sky_tone();
+        destroy_pipeline(skinned_park_surface_);
+        destroy_pipeline(park_surface_);
+        vkDestroyDescriptorPool(device_, park_surface_pool_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, park_surface_scene_layout_, nullptr);
+        destroy_buffer(park_surface_uniform_);
         probe_atlas_.reset();
         probe_cube_.reset();
         destroy_sky_resources();
@@ -2350,7 +2380,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool wisp_inner = material == MaterialPass::wisp_inner;
     const bool wisp = wisp_inner || material == MaterialPass::wisp_outer;
     const bool wisp_flame = material == MaterialPass::wisp_flame;
-    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp;
+    const bool park_surface = material == MaterialPass::park_surface;
+    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
@@ -2362,7 +2393,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend || seabed ||
-                          surface_emission || resident_face || house_window || room_environment || furnishing_water || wisp;
+                          surface_emission || resident_face || house_window || room_environment || furnishing_water || wisp || park_surface;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -2371,7 +2402,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool water_fish = material == MaterialPass::water_fish || material == MaterialPass::ocean_fish;
     const bool water = material == MaterialPass::water || water_fish || ocean;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
-    auto vertex_code = sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
+    auto vertex_code = park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
+                             sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? Bytecode(water_surface_vert_spv) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
                              ground ? Bytecode(terrain_grass_vert_spv) :
@@ -2381,7 +2413,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              wisp_flame ? Bytecode(wisp_flame_vert_spv) :
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
-    auto fragment_code = sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
+    auto fragment_code = park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
                                      ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
@@ -2526,7 +2558,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !shadow_apply && !furnishing_ring;
     depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
-    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window || wisp) ?
+    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState rgba{};
     rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -2579,7 +2611,11 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     const std::array ocean_layouts{water_fish ? fish_layout_ : furnishing_layout_,
                                    furnishing_layout_, furnishing_layout_};
-    if (shadow_apply) {
+    const std::array park_layouts{texture_layout_, surface_map_layout_, park_surface_scene_layout_, palette_layout_};
+    if (park_surface) {
+        layout.setLayoutCount = skinned ? 4 : 3;
+        layout.pSetLayouts = park_layouts.data();
+    } else if (shadow_apply) {
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &shadow_layout_;
     } else if (ocean) {
@@ -2728,6 +2764,14 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (geometry_batch != offsets.geometry_batch) {
             geometry_batch = offsets.geometry_batch;
             bind_geometry(geometry_batch, instances_.handle);
+        }
+        if (offsets.park_surface && park_surface_slot_ && !animated) {
+            draw_park_surface(offsets.rigid_wave ? rigid : constants, offsets, end - first, first_instance + first, report);
+            vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
+                               sizeof(lighting), &lighting);
+            active = nullptr;
+            first = end;
+            continue;
         }
         const Pipeline* selected = &flat_;
         if (offsets.grass) {
@@ -3218,7 +3262,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
                                        const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                                        const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
-                                       uint64_t source_frame, RenderReport& report) {
+                                       const std::optional<ParkFacadeControls>& park_facade, uint64_t source_frame,
+                                       RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
     VkCommandBufferBeginInfo recording{};
@@ -3234,6 +3279,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 1);
     if (sky) record_sky_atlas(sky->parameters.scatter);
     record_park_probe(sky.has_value(), probe, probe_clouds, source_frame, report);
+    record_park_surface(sky, probe, park_facade);
     fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};
@@ -3720,6 +3766,23 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
         offsets.back().seabed = mesh.seabed;
+        if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
+            !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
+            !mesh.water_mask && !mesh.soft_depth && !mesh.seabed && !mesh.wisp && !mesh.room_environment &&
+            (!mesh.surface_emission || (!mesh.surface_emission->edge && mesh.surface_emission->intensity == 0.f)) &&
+            !mesh.house_window && !mesh.resident_face && !mesh.emissive &&
+            !mesh.furnishing_water && valid_surface_basis(mesh)) {
+            const auto& surface = *mesh.park_surface;
+            const auto& textures = asset.textures;
+            if (surface.albedo < textures.size() && surface.normal < textures.size() && surface.mix < textures.size() &&
+                textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
+                !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == 2 &&
+                surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f) {
+                offsets.back().park_surface = ParkSurfaceBinding{surface.albedo + first_texture,
+                    surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0};
+                ++surface_map_count;
+            }
+        }
         if (auto& depth = offsets.back().soft_depth; depth && depth->wisp_flame) {
             auto& flame = *depth->wisp_flame;
             const auto mask = [&](uint32_t slot, bool clamp) {
@@ -3927,7 +3990,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
-        if (mesh.resident_face || mesh.furnishing_water || mesh.wisp || (mesh.surface_emission && mesh.surface_emission->edge) ||
+        if (offset.park_surface || mesh.resident_face || mesh.furnishing_water || mesh.wisp ||
+            (mesh.surface_emission && mesh.surface_emission->edge) ||
             (mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
             auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
             for (size_t j = 0; j < mesh.positions.size(); ++j)
@@ -3944,6 +4008,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         append_texture_descriptors(asset.textures);
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
+    has_park_surfaces_ |= std::ranges::any_of(offsets, [](const auto& mesh) { return mesh.park_surface.has_value(); });
     if (!surface_emission_materials.empty()) {
         upload_surface_emission(surface_emission_materials);
         surface_emission_materials_.insert(surface_emission_materials_.end(),
@@ -4051,6 +4116,9 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             mesh.wisp_maps = sets[index];
             const auto& flame = *mesh.soft_depth->wisp_flame;
             slots = {flame.pattern, flame.gradation};
+        } else if (auto& surface = mesh.park_surface) {
+            surface->maps = sets[index];
+            slots = {surface->normal, surface->mix};
         } else {
             continue;
         }
@@ -4096,7 +4164,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               std::optional<SceneTone> scene_tone,
                                               const std::optional<VrMoonState>& moon,
                                               const std::optional<ParkProbeSkyState>& probe,
-                                              const std::optional<ParkProbeSurfaceState>& probe_surface) {
+                                              const std::optional<ParkProbeSurfaceState>& probe_surface,
+                                              const std::optional<ParkFacadeControls>& park_facade) {
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
     const auto light = light_constants(lighting);
@@ -4469,7 +4538,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const ParkProbeTerrainInputs probe_inputs{park_sky, probe, probe_surface, lighting, grass, drum, entrance};
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
-                                            scene_tone, moon_phase, probe_inputs, park_clouds, source_frame, frame.report);
+                                            scene_tone, moon_phase, probe_inputs, park_clouds, park_facade, source_frame, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -4569,9 +4638,10 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         std::optional<SceneTone> scene_tone,
                                         const std::optional<VrMoonState>& moon,
                                         const std::optional<ParkProbeSkyState>& probe,
-                                        const std::optional<ParkProbeSurfaceState>& probe_surface) {
+                                        const std::optional<ParkProbeSurfaceState>& probe_surface,
+                                        const std::optional<ParkFacadeControls>& park_facade) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface);
+                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface, park_facade);
 }
 
 }  // namespace native_scene

@@ -35,6 +35,7 @@ struct RenderFrameInput {
     std::optional<VrMoonState> moon{};
     std::optional<ParkProbeSkyState> park_probe_sky{};
     std::optional<ParkProbeSurfaceState> park_probe_surface{};
+    std::optional<ParkFacadeControls> park_facade_controls{};
 };
 
 template<size_t N>

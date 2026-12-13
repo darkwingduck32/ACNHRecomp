@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "display_color.glsl"
+#include "park_surface_probe.glsl"
+
+layout(set = 0, binding = 0) uniform sampler2D albedo_texture;
+layout(set = 1, binding = 0) uniform sampler2D normal_texture;
+layout(set = 1, binding = 1) uniform sampler2D mix_texture;
+layout(set = 2, binding = 0) uniform sampler2D probe_atlas;
+layout(set = 2, binding = 1, std140) uniform ParkSurfaceScene {
+    vec4 camera_position;
+    vec4 light_travel;
+    vec4 light_rgb;
+    vec4 hemisphere_top;
+    vec4 hemisphere_bottom;
+    vec4 drum_feature;
+    vec4 probe_controls;
+    vec4 feature_targets;
+    vec4 surface_controls;
+    vec4 edge_direction;
+    vec4 edge_color;
+    vec4 edge_view_axis;
+    vec4 edge_curve;
+} scene;
+layout(push_constant) uniform ParkSurfacePush {
+    layout(offset = 112) float dielectric_f0;
+    float feature;
+} material;
+
+layout(location = 0) in vec2 uv;
+layout(location = 1) in vec3 world_position;
+layout(location = 2) in float unshifted_world_z;
+layout(location = 3) in vec3 tangent;
+layout(location = 4) in vec3 bitangent;
+layout(location = 5) in vec3 normal;
+layout(location = 0) out vec4 color;
+
+void main() {
+    // Stock bc449fbb2be39f27 uses CCW front faces, backface culling and unflipped N/T/B.
+    vec3 mapped_normal = park_tangent_normal(texture(normal_texture, uv).xy, normal, tangent, bitangent);
+    vec3 to_viewer = normalize(scene.camera_position.xyz - world_position);
+    vec3 to_light = -scene.light_travel.xyz;
+    vec3 source_albedo = texture(albedo_texture, uv).rgb;
+    vec3 mix_sample = texture(mix_texture, uv).rgb;
+    float metalness = mix_sample.r;
+    float feature = park_feature_amount(scene.drum_feature.w, material.feature);
+    vec3 light_normal = park_light_normal(mapped_normal, normal, feature, scene.feature_targets.x);
+    vec3 albedo = park_adjusted_albedo(source_albedo, feature, scene.surface_controls.y, 0.35);
+    vec3 fresnel0 = park_fresnel0(source_albedo, metalness, material.dielectric_f0,
+                                 feature, scene.feature_targets.y);
+    float roughness = park_roughness(mix_sample.b, 0.9, feature, scene.feature_targets.z);
+
+    // This opt-in draw has no projected World AO, stock shadow or clustered lights.
+    // Authored AO and the independent feature AO still apply. Until the vertex
+    // ground lookup is bound, negative-facing normals retain the diffuse probe.
+    const float spatial_occlusion = 0.0;
+    const float shadow_strength = 0.0;
+    float world_occlusion = park_world_occlusion(feature, 0.95, scene.feature_targets.w, spatial_occlusion);
+    ParkOcclusion occlusion = park_occlusion(mix_sample.g, world_occlusion, albedo,
+                                             scene.probe_controls.w, shadow_strength);
+    ParkDirectional primary = park_directional(mapped_normal, light_normal, to_viewer, to_light,
+                                                scene.light_rgb.rgb, fresnel0, roughness, occlusion);
+
+    vec3 probe_diffuse = park_sample_diffuse_probe(probe_atlas, mapped_normal);
+    vec3 hemisphere = mix(scene.hemisphere_bottom.rgb, scene.hemisphere_top.rgb, fma(light_normal.y, 0.5, 0.5));
+    vec3 environment_diffuse = park_diffuse_environment(light_normal, probe_diffuse, probe_diffuse, hemisphere,
+        fresnel0, primary.diffuse_weight, occlusion, scene.probe_controls.z, scene.probe_controls.x,
+        scene.surface_controls.x, scene.probe_controls.y);
+    vec3 diffuse = park_diffuse_radiance(primary.diffuse_weight, environment_diffuse, albedo, metalness);
+
+    float ndotv = park_saturate(dot(mapped_normal, to_viewer));
+    vec3 reflection = park_reflected_probe_direction(mapped_normal, to_viewer, unshifted_world_z, scene.drum_feature.xyz);
+    vec3 probe_specular = park_sample_specular_probe(probe_atlas, reflection, 3.0 * roughness);
+    vec3 edge = park_probe_edge_radiance(light_normal, to_viewer, ndotv, scene.edge_direction.xyz,
+        scene.edge_view_axis.xyz, scene.edge_curve, scene.surface_controls.z, scene.edge_color.rgb);
+    vec3 environment_specular = park_specular_environment(probe_specular, fresnel0, ndotv, roughness,
+        dot(light_normal, to_light), metalness, shadow_strength, scene.surface_controls.x,
+        scene.probe_controls.z, scene.probe_controls.x, occlusion, edge);
+
+    // The viewer's UNORM target expects display-encoded RGB. This diagnostic
+    // exercises surface lighting; stock atmosphere and material overrides are absent.
+    color = vec4(linear_to_display(diffuse + primary.specular + environment_specular), 1.0);
+}

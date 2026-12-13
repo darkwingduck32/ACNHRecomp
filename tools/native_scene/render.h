@@ -34,6 +34,7 @@ struct RenderOptions {
     bool soft_depth{};     // Read the opaque depth attachment while drawing blended materials.
     bool sky_tone{true};   // Resolve sky radiance when the frame supplies a supported tone.
     bool reflection_probe{};  // Generate the native daylight probe for verification.
+    bool park_surfaces{};      // Use the live probe for eligible Park materials.
 };
 
 struct RenderReport {
@@ -62,6 +63,7 @@ struct RenderReport {
     bool reflection_terrain_drawn{};
     bool reflection_clouds_drawn{};
     bool reflection_atlas_updated{};
+    uint32_t park_surface_draws{};
 };
 
 struct RenderedFrame {
@@ -128,7 +130,8 @@ public:
                          std::optional<SceneTone> scene_tone = std::nullopt,
                          const std::optional<VrMoonState>& moon = std::nullopt,
                          const std::optional<ParkProbeSkyState>& probe = std::nullopt,
-                         const std::optional<ParkProbeSurfaceState>& probe_surface = std::nullopt);
+                         const std::optional<ParkProbeSurfaceState>& probe_surface = std::nullopt,
+                         const std::optional<ParkFacadeControls>& park_facade = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

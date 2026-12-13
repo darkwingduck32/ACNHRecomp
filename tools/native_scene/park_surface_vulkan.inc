@@ -1,0 +1,108 @@
+// Included from render.cpp after OffscreenRenderer::Impl is defined.
+
+void OffscreenRenderer::Impl::create_park_surface_scene() {
+    const VkDescriptorSetLayoutBinding bindings[]{
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+    };
+    const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        nullptr, 0, 2, bindings};
+    check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
+          "create Park surface scene layout");
+    const VkDescriptorPoolSize sizes[]{
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+    };
+    const VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, sizes};
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &park_surface_pool_), "create Park surface atlas descriptors");
+    const std::array layouts{park_surface_scene_layout_, park_surface_scene_layout_};
+    const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+        park_surface_pool_, static_cast<uint32_t>(layouts.size()), layouts.data()};
+    check(vkAllocateDescriptorSets(device_, &allocate, park_surface_sets_.data()), "allocate Park surface atlas descriptors");
+    create_buffer(park_surface_uniform_, sizeof(ParkSurfaceScene),
+                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const VkDescriptorBufferInfo uniform{park_surface_uniform_.handle, 0, sizeof(ParkSurfaceScene)};
+    for (uint32_t slot = 0; slot < park_surface_sets_.size(); ++slot) {
+        const auto image = probe_atlas_->sampled(slot);
+        const VkWriteDescriptorSet writes[]{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, park_surface_sets_[slot], 0, 0, 1,
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &image},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, park_surface_sets_[slot], 1, 0, 1,
+                VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &uniform},
+        };
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
+}
+
+void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosphereDraw>& sky,
+                                                 const ParkProbeTerrainInputs& inputs,
+                                                 const std::optional<ParkFacadeControls>& facade) {
+    park_surface_slot_.reset();
+    if (!options_.park_surfaces || !has_park_surfaces_ || !park_surface_atlas_ || !sky || !facade ||
+        !inputs.surface || !inputs.probe || !inputs.lighting)
+        return;
+
+    const auto& inverse = sky->inverse_projection;
+    const std::array eye{inverse[2] / inverse[14], inverse[6] / inverse[14], inverse[10] / inverse[14], 1.f};
+    if (!finite(eye) || !valid_park_facade_controls(*facade) || facade->edge_curve[1] < 0.f || facade->edge_curve[2] < 0.f)
+        return;
+    const auto& state = *inputs.surface;
+    const auto& light = *inputs.lighting;
+    const auto drum = inputs.deformation.value_or(DrumParameters{}).drum;
+    const auto rgb = [](const std::array<float, 4>& color, float scale) {
+        return std::array{color[0] * scale, color[1] * scale, color[2] * scale, 0.f};
+    };
+    const auto direction = [](const std::array<float, 3>& value) {
+        return std::array{value[0], value[1], value[2], 0.f};
+    };
+    const ParkSurfaceScene uniform{
+        .camera_position = eye,
+        .light_travel = direction(light.direction),
+        .light_rgb = rgb(light.direct_color, light.direct_intensity),
+        // The matched stock Env rows are zero. The display terrain palette is a separate source.
+        .hemisphere_top = {},
+        .hemisphere_bottom = {},
+        .drum_feature = {drum[0], drum[1], drum[2], state.material_response},
+        .probe_controls = {inputs.probe->material_probe_gain, facade->direct_compensation, state.atlas_color_weight,
+                           state.ambient_occlusion_weight},
+        .feature_targets = state.material_response_controls,
+        .surface_controls = {state.environment_override, facade->feature_albedo, facade->edge_grazing, 0.f},
+        .edge_direction = direction(facade->edge_direction),
+        .edge_color = facade->edge_color,
+        .edge_view_axis = direction(facade->edge_view_axis),
+        .edge_curve = facade->edge_curve,
+    };
+    if (!park_surface_scene_layout_) create_park_surface_scene();
+    ensure_pipeline(park_surface_, MaterialPass::park_surface);
+    if (palette_layout_) ensure_pipeline(skinned_park_surface_, MaterialPass::park_surface, true);
+
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_UNIFORM_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        park_surface_uniform_.handle, 0, sizeof(uniform)};
+    vkCmdPipelineBarrier(commands_, fragment, transfer, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    vkCmdUpdateBuffer(commands_, park_surface_uniform_.handle, 0, sizeof(uniform), &uniform);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(commands_, transfer, fragment, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+    park_surface_slot_ = park_surface_atlas_;
+}
+
+void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
+                                               uint32_t count, uint32_t first, RenderReport& report) {
+    const auto& surface = *mesh.park_surface;
+    const auto& program = mesh.joint_count ? skinned_park_surface_ : park_surface_;
+    const ParkSurfacePush material{surface.dielectric_f0, 1.f};
+    static_assert(park_surface_material_offset == light_offset);
+    const std::array sets{texture_sets_[surface.albedo], surface.maps, park_surface_sets_[*park_surface_slot_], palette_set_};
+    vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
+    vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
+                            mesh.joint_count ? 4u : 3u, sets.data(), 0, nullptr);
+    vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
+    vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
+                       sizeof(material), &material);
+    vkCmdDrawIndexed(commands_, mesh.index_count, count, mesh.first_index, mesh.first_vertex, first);
+    ++report.draws;
+    ++report.park_surface_draws;
+    report.triangles += uint64_t{mesh.index_count / 3} * count;
+}

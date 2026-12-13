@@ -1,0 +1,39 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace native_scene {
+
+// std140 scene data for the rigid, opaque Park_UBER facade fragment.
+struct alignas(16) ParkSurfaceScene {
+    std::array<float, 4> camera_position{};
+    std::array<float, 4> light_travel{};       // Env[23].xyz
+    std::array<float, 4> light_rgb{};          // Env[5].rgb
+    std::array<float, 4> hemisphere_top{};     // Env[1].rgb
+    std::array<float, 4> hemisphere_bottom{};  // Env[2].rgb
+    std::array<float, 4> drum_feature{};       // angle, offset, weight, Common[37].x
+    std::array<float, 4> probe_controls{};     // gain, direct compensation, saturation, world-shadow mix
+    std::array<float, 4> feature_targets{};    // Common[39]
+    std::array<float, 4> surface_controls{};   // ground rejection, feature albedo, edge grazing, unused
+    std::array<float, 4> edge_direction{};     // Common[10].xyz
+    std::array<float, 4> edge_color{};         // Common[72].rgb
+    std::array<float, 4> edge_view_axis{};     // Common[75].xyz
+    std::array<float, 4> edge_curve{};         // Common[76]
+};
+
+// The fragment range follows the vertex constants in the same pipeline layout.
+inline constexpr uint32_t park_surface_material_offset = 112;
+struct alignas(16) ParkSurfacePush {
+    float dielectric_f0{};  // Material[7].w
+    float feature{};        // Material[23].w
+    std::array<float, 2> reserved{};
+};
+
+static_assert(sizeof(ParkSurfaceScene) == 208 && alignof(ParkSurfaceScene) == 16);
+static_assert(offsetof(ParkSurfaceScene, edge_curve) == 192);
+static_assert(offsetof(ParkSurfacePush, feature) == 4);
+static_assert(park_surface_material_offset + sizeof(ParkSurfacePush) == 128);
+
+}  // namespace native_scene

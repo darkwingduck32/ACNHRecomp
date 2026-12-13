@@ -26,8 +26,8 @@ namespace native_scene {
 
 class LiveFurniture {
 public:
-    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs)
-        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)),
+    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false)
+        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
@@ -244,11 +244,20 @@ private:
             return texture.bc5_signed && !renderer.supports_streamed_signed_bc5(texture);
         };
         if (std::ranges::none_of(scene.textures, unavailable)) return;
+        std::vector<bool> remove(scene.textures.size());
+        for (size_t i = 0; i < scene.textures.size(); ++i) remove[i] = unavailable(scene.textures[i]);
+        // Park map slots belong to this material's optional three-image bundle.
+        for (const auto& mesh : scene.meshes) {
+            if (const auto& park = mesh.park_surface; park && remove.at(park->normal)) {
+                remove.at(park->albedo) = true;
+                remove.at(park->mix) = true;
+            }
+        }
         std::vector<uint32_t> remap(scene.textures.size(), UINT32_MAX);
         std::vector<Texture> available;
         available.reserve(scene.textures.size());
         for (size_t i = 0; i < scene.textures.size(); ++i) {
-            if (unavailable(scene.textures[i])) continue;
+            if (remove[i]) continue;
             remap[i] = static_cast<uint32_t>(available.size());
             digests[available.size()] = digests[i];
             available.push_back(std::move(scene.textures[i]));
@@ -280,6 +289,14 @@ private:
                 } else {
                     face.albedo = remap.at(face.albedo);
                     face.mix = remap.at(face.mix);
+                }
+            }
+            if (auto& park = mesh.park_surface) {
+                park->normal = remap.at(park->normal);
+                if (park->normal == UINT32_MAX) discard_park_surface(mesh);
+                else {
+                    park->albedo = remap.at(park->albedo);
+                    park->mix = remap.at(park->mix);
                 }
             }
             if (!mesh.surface_emission) continue;
@@ -702,7 +719,7 @@ private:
             const bool sign = asset.kind == Kind::localized_sign;
             auto decoded = sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
                 archive.field_model(model, asset.bone_count, {body, asset.body_digest},
-                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id);
+                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_);
             if (!decoded) throw std::runtime_error("no supported authored field sections");
             if (asset.bone_count > 1)
                 request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
@@ -908,6 +925,7 @@ private:
     asset_channel::Registry registry_;
     std::wstring channel_;
     std::filesystem::path romfs_;
+    const bool park_surfaces_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;

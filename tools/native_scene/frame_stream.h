@@ -50,6 +50,7 @@ struct TypedSceneFrame {
     std::optional<VrMoonState> moon{};
     std::optional<ParkProbeSkyState> park_probe_sky{};
     std::optional<ParkProbeSurfaceState> park_probe_surface{};
+    std::optional<ParkFacadeControls> park_facade_controls{};
 };
 
 struct FrameStreamInfo {
@@ -75,6 +76,7 @@ inline constexpr uint32_t has_scene_tone = 2048;
 inline constexpr uint32_t has_vr_moon = 4096;
 inline constexpr uint32_t has_park_probe_sky = 8192;
 inline constexpr uint32_t has_park_probe_surface = 16384;
+inline constexpr uint32_t has_park_facade_controls = 32768;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -166,7 +168,8 @@ public:
             (frame.scene_tone && (!frame.park_sky || !valid_scene_tone(*frame.scene_tone))) ||
             (frame.moon && (!frame.park_sky || !valid_vr_moon(*frame.moon))) ||
             (frame.park_probe_sky && (!frame.park_sky || !valid_park_probe_sky(*frame.park_probe_sky))) ||
-            (frame.park_probe_surface && (!frame.park_probe_sky || !valid_park_probe_surface(*frame.park_probe_surface))))
+            (frame.park_probe_surface && (!frame.park_probe_sky || !valid_park_probe_surface(*frame.park_probe_surface))) ||
+            (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls))))
             throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
         const uint32_t flags = (frame.deformation ? has_drum : 0) | (frame.grass ? has_grass : 0) |
                                (frame.palette_offsets.empty() ? 0 : has_palette_offsets) |
@@ -179,7 +182,8 @@ public:
                                (frame.scene_tone ? has_scene_tone : 0) |
                                (frame.moon ? has_vr_moon : 0) |
                                (frame.park_probe_sky ? has_park_probe_sky : 0) |
-                               (frame.park_probe_surface ? has_park_probe_surface : 0);
+                               (frame.park_probe_surface ? has_park_probe_surface : 0) |
+                               (frame.park_facade_controls ? has_park_facade_controls : 0);
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
@@ -198,6 +202,7 @@ public:
         if (frame.moon) put(sink_, *frame.moon);
         if (frame.park_probe_sky) put(sink_, *frame.park_probe_sky);
         if (frame.park_probe_surface) put(sink_, *frame.park_probe_surface);
+        if (frame.park_facade_controls) put(sink_, *frame.park_facade_controls);
         if (!frame.surface_emission_motion.empty()) {
             put(sink_, static_cast<uint32_t>(frame.surface_emission_motion.size()));
             put_many(sink_, std::span(frame.surface_emission_motion));
@@ -252,7 +257,8 @@ public:
         if (frame.id != info_.first + position_ ||
             (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky |
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
-                       has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface)) ||
+                       has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
+                       has_park_facade_controls)) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -290,6 +296,10 @@ public:
                                                                  : std::nullopt;
         if (frame.park_probe_surface && (!frame.park_probe_sky || !valid_park_probe_surface(*frame.park_probe_surface)))
             throw std::invalid_argument("invalid outdoor probe surface controls in typed frame");
+        frame.park_facade_controls = flags & has_park_facade_controls ? std::optional{take<ParkFacadeControls>(source_)}
+                                                                     : std::nullopt;
+        if (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls)))
+            throw std::invalid_argument("invalid outdoor Park facade controls in typed frame");
         frame.surface_emission_motion.clear();
         if (flags & has_surface_emission_motion) {
             const auto count = take<uint32_t>(source_);

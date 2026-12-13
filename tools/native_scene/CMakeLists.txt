@@ -326,6 +326,28 @@ foreach(stage IN ITEMS vert frag)
     list(APPEND shader_headers "${header}")
 endforeach()
 
+foreach(variant IN ITEMS vert skinned_vert frag)
+    set(stage vert)
+    set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
+    if(variant STREQUAL "skinned_vert")
+        list(APPEND defines -DNATIVE_SCENE_SKINNING=1 -DNATIVE_SCENE_PALETTE_SET=3)
+    elseif(variant STREQUAL "frag")
+        set(stage frag)
+        set(defines)
+    endif()
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/park_surface.${stage}")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/park_surface_${variant}_spv.h")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
+                --vn "park_surface_${variant}_spv" -o "${header}" "${source}"
+        DEPENDS "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_probe.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
     sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})
 target_compile_features(native_scene_vulkan PUBLIC cxx_std_20)

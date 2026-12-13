@@ -37,4 +37,20 @@ inline std::optional<native_scene::ParkProbeSurfaceState> read_park_probe_surfac
     return native_scene::valid_park_probe_surface(state) ? std::optional{state} : std::nullopt;
 }
 
+// The same Common packer supplies the facade inputs at rows 10, 17, 65, 72, 75, 76 and 77.
+template<class Reader>
+inline std::optional<native_scene::ParkFacadeControls> read_park_facade_controls(uint64_t scene, const Reader& read) {
+    native_scene::ParkFacadeControls state{};
+    if (!scene || !read(&state.direct_compensation, scene + 0x370, sizeof(state.direct_compensation)) ||
+        !read(&state.feature_albedo, scene + 0x62c, sizeof(state.feature_albedo)) ||
+        !read(state.edge_color.data(), scene + 0x694, sizeof(state.edge_color)) ||
+        !read(state.edge_direction.data(), scene + 0x318, sizeof(state.edge_direction)) ||
+        !read(state.edge_view_axis.data(), scene + 0x6bc, sizeof(state.edge_view_axis)) ||
+        !read(state.edge_curve.data(), scene + 0x6c8, sizeof(state.edge_curve)) ||
+        !read(&state.edge_grazing, scene + 0x6d8, sizeof(state.edge_grazing)))
+        return std::nullopt;
+
+    return native_scene::valid_park_facade_controls(state) ? std::optional{state} : std::nullopt;
+}
+
 }  // namespace native_sky_source

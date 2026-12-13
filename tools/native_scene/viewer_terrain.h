@@ -24,9 +24,10 @@ namespace native_scene {
 
 class LiveTerrain {
 public:
-    LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes, bool world = false)
+    LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes,
+                bool world = false, bool park_surfaces = false)
         : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size(), UINT32_MAX),
-          requested_(resident_.size()), world_(world),
+          requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
@@ -38,12 +39,23 @@ public:
             size_t texture_bytes = 0;
             while (!ready_.empty()) {
                 auto& next = ready_.front();
+                if (const auto& park = next.mesh.park_surface;
+                    park && !renderer.supports_streamed_signed_bc5(next.textures.at(park->normal))) {
+                    next.textures.resize(park->albedo);
+                    next.digests.resize(park->albedo);
+                    discard_park_surface(next.mesh);
+                }
                 const auto bytes = std::accumulate(next.textures.begin(), next.textures.end(), size_t{0},
                     [](size_t total, const Texture& texture) { return total + texture_storage_bytes(texture); });
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
                 ready.ids.push_back(next.id);
                 const auto first_texture = static_cast<uint32_t>(world.textures.size());
                 if (next.mesh.texture && world_) *next.mesh.texture += first_texture;
+                if (auto& park = next.mesh.park_surface) {
+                    park->albedo += first_texture;
+                    park->normal += first_texture;
+                    park->mix += first_texture;
+                }
                 if (auto& foliage = next.mesh.foliage) {
                     foliage->gray += first_texture;
                     foliage->gradient += first_texture;
@@ -199,7 +211,7 @@ private:
                 if (index >= groups.size()) return;
                 const auto& [archive, slots] = *groups[index];
                 try {
-                    GameWorldAssets world_assets(romfs_);
+                    GameWorldAssets world_assets(romfs_, park_surfaces_);
                     std::optional<GameAssetArchive> terrain;
                     if (!world_) terrain.emplace(romfs_, archive);
                     for (const auto id : slots) {
@@ -273,7 +285,8 @@ private:
     std::vector<std::optional<Source>> selected_;
     std::vector<uint32_t> resident_;
     std::vector<bool> requested_;
-    bool world_, reported_{}, reported_foliage_{};
+    const bool world_, park_surfaces_;
+    bool reported_{}, reported_foliage_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::vector<uint32_t> pending_;

@@ -2832,6 +2832,47 @@ public:
         return ParkSurfaceSource{normal, mix, roughness == "2" ? 2u : 3u, two_sided == "1"};
     }
 
+    std::optional<ParkSurfaceMaterial> park_facade_material(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material || file_.name(file_.u64(*material + 8)) != "mWall" ||
+            file_.u8(shape + 90) != 1 || file_.u8(shape + 91) != 1)
+            return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        const auto surface = park_surface_source(model, shape);
+        if (!surface || surface->roughness_channel != 2 || surface->flip_backface_normal ||
+            !park_facade_shader_options(assignment))
+            return std::nullopt;
+
+        constexpr std::pair<std::string_view, std::string_view> render_states[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"},
+            {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(render_states, [&](const auto& entry) {
+                return render_string(*material, entry.first) == entry.second;
+            })) return std::nullopt;
+        if (!linear_anisotropic_sampler(*material, assignment, "_a0", "mWall_Alb", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_n0", "mWall_Nrm", SamplerAddress::repeat, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_s0", "mWall_Mix", SamplerAddress::repeat, true))
+            return std::nullopt;
+
+        const auto joints = vertex_stream(file_.u64(shape + 16), "_i0");
+        if (joints.format != VertexFormat::uint8 || joints.count != 2018) return std::nullopt;
+        for (uint64_t i = 0; i < joints.count; ++i)
+            if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
+
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+        const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
+        const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
+        if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
+            scalar("material_emission_intensity") != 0.f || scalar("material_game_fill_ratio") != 0.f ||
+            scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
+            file_.f32(output_alpha) != 1.f)
+            return std::nullopt;
+        return ParkSurfaceMaterial{.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient};
+    }
+
     ProbeTerrainAsset probe_terrain_geometry() const {
         const auto model = model_record("FldEnvMap");
         if (file_.u16(model + 106) != 2) throw std::invalid_argument("unexpected FldEnvMap sections");
@@ -3246,6 +3287,24 @@ private:
 
     std::string_view shader_option(uint64_t assignment, std::string_view key) const {
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
+    }
+
+    bool park_facade_shader_options(uint64_t assignment) const {
+        // The stock bc449fbb2be39f27 facade observation is the 3.0.3 mWall
+        // assignment. Hash each FMAT dictionary key and value including its NUL.
+        // Guard the entire option set so other Park_UBER branches stay on their
+        // existing material paths, including branches with the same three maps.
+        const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
+        if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return false;
+        std::vector<uint8_t> options;
+        options.reserve(9588);
+        for (uint64_t i = 0; i < 379; ++i) {
+            for (const auto text : {file_.name(file_.u64(dictionary + 32 + i * 16)), file_.name(file_.u64(table + i * 8))}) {
+                options.insert(options.end(), text.begin(), text.end());
+                options.push_back(0);
+            }
+        }
+        return texture_fingerprint(options) == 0xf9913864d9db7fc5ull;
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
@@ -4989,6 +5048,59 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
                              source->flip_backface_normal};
 }
 
+void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model_name,
+                                          std::string_view shape_name, std::string_view albedo_name) const {
+    if (archive_->name != "StrcOfficeA01" || model_name != "StrcOfficeA01" ||
+        shape_name != "EntranceParts01_low__mWall" || albedo_name != "mWall_Alb" ||
+        !mesh.texture || *mesh.texture >= scene.textures.size() || mesh.indices.size() != 5730 ||
+        mesh.alpha_cutoff.value_or(0.f) != 0.f || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
+        (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
+        return;
+    try {
+        const ModelFile file(model_member(archive_->members));
+        const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
+        auto material = file.park_facade_material(model, shape);
+        if (!material) return;
+
+        const auto original_texture = [&](std::string_view name, uint32_t size, uint32_t format,
+                                          uint32_t swizzle, uint32_t levels) -> const TextureRecord* {
+            const auto* record = archive_->texture(name);
+            if (!record || record->file.u32(record->info + 0x1c) != format ||
+                record->file.u32(record->info + 0x24) != size || record->file.u32(record->info + 0x28) != size ||
+                record->file.u32(record->info + 0x58) != swizzle || record->file.u16(record->info + 0x16) != levels ||
+                record->file.u16(record->info + 0x18) != 1)
+                return nullptr;
+            return record;
+        };
+        const auto* color = original_texture(albedo_name, 1024, 0x1a06, 0x05040302, 11);
+        if (!color || !original_texture("mWall_Nrm", 1024, 0x1e02, 0x01000302, 11) ||
+            !original_texture("mWall_Mix", 512, 0x1a01, 0x01040302, 10)) return;
+
+        // Start from the already decoded albedo and retain its fallback slot.
+        auto albedo = scene.textures[*mesh.texture];
+        attach_authored_mips(albedo, color);
+        if (albedo.lower_mips.size() != 10 || !valid_texture_mips(albedo)) return;
+        albedo.srgb = albedo.anisotropic_4x = true;
+        auto inputs = park_surface_inputs(model_name, shape_name);
+        if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
+            inputs->basis.texcoords != mesh.texcoords || !valid_texture_mips(inputs->mix))
+            return;
+
+        scene.textures.reserve(scene.textures.size() + 3);
+        material->albedo = static_cast<uint32_t>(scene.textures.size());
+        material->normal = material->albedo + 1;
+        material->mix = material->albedo + 2;
+        scene.textures.push_back(std::move(albedo));
+        scene.textures.push_back(std::move(inputs->normal));
+        scene.textures.push_back(std::move(inputs->mix));
+        mesh.surface_normals = std::move(inputs->basis.surface_normals);
+        mesh.surface_tangents = std::move(inputs->basis.surface_tangents);
+        mesh.park_surface = *material;
+    } catch (const std::invalid_argument&) {
+        // Missing or incompatible optional maps leave the fallback draw usable.
+    }
+}
+
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {
     const auto* found = archive_->texture(name);
     return found ? std::optional{decode_color(*found, mask)} : std::nullopt;
@@ -5063,6 +5175,10 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
          file.drum_without_wave(model, shape));
     if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
     if (recipe.faces != WorldFaces::front) reverse_blend_faces(mesh.indices, recipe.faces == WorldFaces::both);
+    if (park_surfaces_ && recipe.faces == WorldFaces::front && recipe.material.color &&
+        recipe.material.color->archive == recipe.archive && !recipe.material.gradient && !recipe.material.opacity &&
+        !recipe.material.tint && !recipe.material.channel)
+        asset.attach_park_surface(scene, mesh, recipe.model, recipe.shape, recipe.material.color->name);
     scene.meshes.push_back(std::move(mesh));
     return scene;
 }
@@ -6287,7 +6403,7 @@ std::optional<DecodedGameModel> GameAssetArchive::television(const GameAssetArch
 
 std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
-                                                            uint32_t shape_mask) const {
+                                                            uint32_t shape_mask, bool park_surfaces) const {
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model))) return std::nullopt;
     if (model == field_wisp_model) {
@@ -6346,7 +6462,7 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
         result.scene.textures.push_back(std::move(palette));
         return result;
     }
-    return assemble_field(model, bones, body, fabric, nullptr, shape_mask);
+    return assemble_field(model, bones, body, fabric, nullptr, shape_mask, park_surfaces);
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
@@ -6393,7 +6509,8 @@ std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_vie
 
 std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_view model, uint32_t bones,
                                                                 GameMaterialVariant body, GameMaterialVariant fabric,
-                                                                const FieldSign* sign, uint32_t shape_mask) const {
+                                                                const FieldSign* sign, uint32_t shape_mask,
+                                                                bool park_surfaces) const {
     const ModelFile file(model_member(archive_->members));
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, false);
@@ -6515,6 +6632,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
                 (use_material_wave_setting && file.drum_without_wave(record, section.shape));
+            if (park_surfaces && !sign && !body_archive && !fabric_archive && !section.tint && section.opacity.empty())
+                attach_park_surface(result.scene, mesh, model, section.name, section.color);
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);
             authored_bindings = source_count;

@@ -35,6 +35,28 @@ struct ParkProbeSurfaceState {
 };
 static_assert(sizeof(ParkProbeSurfaceState) == 136);
 
+struct ParkFacadeControls {
+    float direct_compensation;
+    float feature_albedo;
+    ParkProbeSurfaceState::Row edge_color;
+    std::array<float, 3> edge_direction;
+    std::array<float, 3> edge_view_axis;
+    ParkProbeSurfaceState::Row edge_curve;
+    float edge_grazing;
+
+    bool operator==(const ParkFacadeControls&) const = default;
+};
+static_assert(sizeof(ParkFacadeControls) == 68);
+
+inline bool valid_park_facade_controls(const ParkFacadeControls& state) {
+    const auto finite = [](const auto& values) {
+        return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+    };
+    return finite(std::array{state.direct_compensation, state.feature_albedo, state.edge_grazing}) &&
+           finite(state.edge_color) && finite(state.edge_direction) && finite(state.edge_view_axis) &&
+           finite(state.edge_curve);
+}
+
 inline bool valid_park_probe_surface(const ParkProbeSurfaceState& state) {
     const auto finite = [](const auto& values) {
         return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });

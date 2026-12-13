@@ -35,6 +35,7 @@ struct HomeRoomProbeSurfaceKey;
 struct HomeRoomProbeSurface;
 struct HomeRoomProbeShellKey;
 struct HomeRoomProbeShellSource;
+struct HomeRoomProbeEnvironmentSource;
 
 struct RenderOptions {
     bool frustum_culling{};
@@ -142,6 +143,7 @@ public:
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
+    uint32_t register_home_room_probe_environment(uint32_t binding, const HomeRoomProbeEnvironmentSource& source);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.

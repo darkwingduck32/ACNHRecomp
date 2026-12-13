@@ -1621,7 +1621,7 @@ struct ParkOpaqueSurface {
     ParkSurfaceMaterial material;
 };
 
-enum class HomeProbeFinish { embedded, wall, ceiling_and_wall, curtain };
+enum class HomeProbeFinish { embedded, wall, ceiling_and_wall, curtain, stairs };
 
 struct HomeProbeShellSpec {
     std::string_view model, shape, material;
@@ -1646,6 +1646,8 @@ constexpr HomeProbeShellSpec home_probe_shells[]{
      HomeRoomProbeShellProfile::window_glass, HomeProbeFinish::embedded},
     {"RoomMdlCurtainNml", "CurtainNml__mDummyCurtain", "mDummyCurtain", 0, 10, 0x82a902aa73d029e4ull,
      HomeRoomProbeShellProfile::curtain, HomeProbeFinish::curtain},
+    {"RoomMdlStairsNml", "MatOutside__mDummyStairs", "mDummyStairs", 0, 1, 0x35fd19da9ee9c72bull,
+     HomeRoomProbeShellProfile::stairs, HomeProbeFinish::stairs},
 };
 
 struct HomeProbeShellSampler {
@@ -2701,6 +2703,34 @@ public:
             for (auto& uv : mesh.texcoords) uv[1] -= std::floor(top[1]);
         }
         mesh.room_environment = true;
+        return mesh;
+    }
+
+    Mesh home_probe_environment() const {
+        auto mesh = environment_backdrop(room_environment::archive);
+        const auto model = model_record(room_environment::archive);
+        const auto shape = file_.u64(model + 40);
+        const auto material = material_record(model, shape);
+        if (!material) throw std::invalid_argument("Missing original Home backdrop material");
+        const auto assignment = file_.u64(*material + 32);
+        if (park_shader_fingerprint(assignment) != 0x523d22381a09d967ull ||
+            render_string(*material, "gsys_depth_test_enable") != "true" ||
+            render_string(*material, "gsys_depth_test_func") != "lequal" ||
+            render_string(*material, "gsys_render_state_blend_mode") != "none" ||
+            render_string(*material, "gsys_cube_map_only") != "0" ||
+            mesh.positions.size() != 4 || mesh.indices.size() != 6)
+            throw std::invalid_argument("Unsupported original Home backdrop profile");
+        for (uint8_t slot = 0; slot < 4; ++slot) {
+            const auto role = "_ex" + std::to_string(slot);
+            const auto address = slot == 0 ? SamplerAddress::repeat : SamplerAddress::clamp;
+            if (!linear_anisotropic_sampler(*material, assignment, role, room_environment::texture_name(slot), address, true))
+                throw std::invalid_argument("Unsupported original Home backdrop sampler");
+        }
+        const auto normal = vertex_stream(file_.u64(shape + 16), "_n0");
+        if (normal.count != mesh.positions.size() || normal.format != VertexFormat::snorm10x3)
+            throw std::invalid_argument("Unsupported original Home backdrop normals");
+        mesh.surface_normals = attributes<3>(normal);
+        mesh.front_faces_only = true;
         return mesh;
     }
 
@@ -7445,6 +7475,28 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     return result;
 }
 
+std::optional<HomeRoomProbeEnvironmentSource> GameAssetArchive::home_room_probe_environment(uint32_t binding) const {
+    if (archive_->name != room_environment::archive) return {};
+    const auto slots = room_environment::textures(binding);
+    if (std::ranges::any_of(slots, [](auto slot) { return slot >= room_environment::texture_count; })) return {};
+    try {
+        const ModelFile file(model_member(archive_->members));
+        HomeRoomProbeEnvironmentSource backdrop{.mesh = file.home_probe_environment()};
+        for (const auto slot : slots) {
+            if (std::ranges::find(backdrop.images, slot, &std::pair<uint8_t, Texture>::first) != backdrop.images.end())
+                continue;
+            const auto* source = archive_->texture(room_environment::texture_name(slot));
+            if (!complete_park_room_texture(source, 0x1a06, 0x05040302)) return {};
+            auto image = decode_park_color_blocks(*source);
+            if (image.width != 512 || image.height != 256 || !valid_texture_mips(image)) return {};
+            backdrop.images.emplace_back(slot, std::move(image));
+        }
+        return backdrop;
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
+}
+
 std::optional<HomeRoomProbeSurface> GameAssetArchive::home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                                             const GameAssetArchive& finish,
                                                                             const GameAssetArchive& shared_textures) const {
@@ -7515,11 +7567,13 @@ std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(
     if (!room_ao) return {};
     const bool curtain = spec->finish == HomeProbeFinish::curtain;
     const bool glass = spec->profile == HomeRoomProbeShellProfile::window_glass;
+    const bool stairs = spec->finish == HomeProbeFinish::stairs;
     const auto match = [&](const GameAssetArchive* source, std::string_view name, std::string_view prefix) {
         return source && source->archive_->romfs == archive_->romfs && name == source->archive_->name && name.starts_with(prefix);
     };
+    const auto finish_prefix = curtain ? "RoomTexCurtain" : stairs ? "RoomTexStairs" : "RoomTexWall";
     if (spec->finish == HomeProbeFinish::embedded ? (finish || !section.finish.empty()) :
-        !match(finish, section.finish, curtain ? "RoomTexCurtain" : "RoomTexWall")) return {};
+        !match(finish, section.finish, finish_prefix)) return {};
     if (ceiling ? !match(ceiling_finish, key.ceiling_finish, "RoomTexCeling") :
         (ceiling_finish || !key.ceiling_finish.empty())) return {};
     if ((ceiling || spec->profile == HomeRoomProbeShellProfile::landing) &&
@@ -7560,7 +7614,8 @@ std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(
         mesh.alpha_blend = glass;
         mesh.texture = 0;
         if (ceiling) result.secondary_texcoords = file.home_probe_shell_uv1(decoded->shape, mesh.positions.size());
-        if (spec->profile == HomeRoomProbeShellProfile::entrance_ceiling || spec->profile == HomeRoomProbeShellProfile::landing)
+        if (spec->profile == HomeRoomProbeShellProfile::entrance_ceiling || spec->profile == HomeRoomProbeShellProfile::landing ||
+            stairs)
             result.vertex_colors = file.home_probe_shell_colors(decoded->shape, mesh.positions.size());
         if (curtain) {
             const auto skeleton = file.skeleton(model, spec->bones);

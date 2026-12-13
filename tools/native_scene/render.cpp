@@ -1,5 +1,6 @@
 #include "render_vulkan.h"
 #include "game_asset.h"
+#include "room_environment.h"
 #include "sky_capture/home_room_probe_ranges.h"
 #include "world_deformation.h"
 #include "park_surface.h"
@@ -922,6 +923,7 @@ public:
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
+    uint32_t register_home_room_probe_environment(uint32_t binding, const HomeRoomProbeEnvironmentSource& source);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -986,6 +988,8 @@ private:
                                                                            const std::array<float, 12>& model) const;
     std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_shell(const HomeRoomProbeShellKey& key,
                                                                          const std::array<float, 12>& model) const;
+    std::optional<HomeRoomProbeIndexRange> resolve_home_room_probe_environment(uint32_t binding,
+                                                                               const std::array<float, 12>& model) const;
     bool prepare_home_room_probe_face(VkRenderPass pass, std::span<const HomeRoomProbeRange> ranges,
         const VkDescriptorImageInfo& prior, const IndoorLighting& lighting,
         const IndoorSurfaceEnvironment& environment, const std::array<float, 3>& eye);
@@ -1204,6 +1208,8 @@ private:
         std::map<std::tuple<std::string, std::array<uint16_t, 2>, HomeRoomProbeFloorAo>, HomeRoomProbeGpuFinish> finishes;
         std::map<HomeRoomProbeShellKey, uint32_t> shell_handles;
         std::map<HomeRoomProbeShellKey, HomeRoomProbeGpuFinish> shell_finishes;
+        std::map<uint32_t, uint32_t> environment_handles;
+        std::array<Image, room_environment::texture_count> environment_images{};
         std::vector<HomeRoomProbeGpuAsset> assets;
         std::vector<VkDescriptorSet> face_descriptors;
         std::vector<uint32_t> face_offsets;
@@ -5280,6 +5286,10 @@ void OffscreenRenderer::register_home_room_probe_black(const RoomProbeProxySourc
 uint32_t OffscreenRenderer::register_home_room_probe_shell(const HomeRoomProbeShellKey& key,
                                                             const HomeRoomProbeShellSource& source) {
     return impl_->register_home_room_probe_shell(key, source);
+}
+
+uint32_t OffscreenRenderer::register_home_room_probe_environment(uint32_t binding, const HomeRoomProbeEnvironmentSource& source) {
+    return impl_->register_home_room_probe_environment(binding, source);
 }
 
 void OffscreenRenderer::register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source) {

@@ -12,6 +12,7 @@ layout(set = 0, binding = 6, std140) uniform RoomProbeFinishMaterial {
     vec4 surface_controls; // Roughness scale and probe albedo brightness.
 #ifdef NATIVE_HOME_PROBE_SHELL
     vec4 shell_controls; // Profile, glass alpha exponent, grazing gain, grazing exponent.
+    vec4 environment_controls; // Three backdrop blend weights and linear emission strength.
     vec4 shell_skin[27]; // Three affine rows for each of nine authored curtain bindings.
 #endif
 } authored;
@@ -22,6 +23,8 @@ const int home_entrance_ceiling = 1;
 const int home_landing = 2;
 const int home_window_glass = 4;
 const int home_curtain = 5;
+const int home_stairs = 6;
+const int home_environment = 7;
 #endif
 
 vec2 room_probe_uv(vec2 uv, vec4 transform, vec2 translation) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "animated_texture_binding.h"
+#include "home_room_probe_scene.h"
 #include "snapshot.h"
 #include "room_probe.h"
 #include "texture_srt.h"
@@ -43,8 +44,6 @@ struct ParkSurfaceInputs {
     bool flip_backface_normal;
 };
 
-enum class HomeRoomProbeFloorAo : uint8_t { unspecified, floor_6x6, floor_8x8, floor_10x6 };
-
 struct HomeRoomProbeSurfaceKey {
     std::string model, finish;
     uint32_t shape{};
@@ -81,7 +80,9 @@ struct HomeRoomProbeSurface {
     std::optional<HomeRoomProbeBlockMap> floor_gradation, wall_height;
 };
 
-enum class HomeRoomProbeShellProfile : uint8_t { ceiling, entrance_ceiling, landing, window_frame, window_glass, curtain };
+enum class HomeRoomProbeShellProfile : uint8_t {
+    ceiling, entrance_ceiling, landing, window_frame, window_glass, curtain, stairs, environment
+};
 
 struct HomeRoomProbeShellKey {
     HomeRoomProbeSurfaceKey section;
@@ -101,6 +102,11 @@ struct HomeRoomProbeShellSource {
     HomeRoomProbeMaterial material;
     std::array<TextureSrt, 2> tex_srt0_and_1;
     float dielectric_f0, roughness;
+};
+
+struct HomeRoomProbeEnvironmentSource {
+    Mesh mesh;
+    std::vector<std::pair<uint8_t, Texture>> images;  // Original RoomMdlEnv table indices.
 };
 
 class GameItemResources {
@@ -250,6 +256,7 @@ public:
     Scene ground_design(std::span<const uint8_t> pixels) const;
     Scene countdown_section(uint32_t shape, std::string_view locale) const;
     Scene environment_backdrop(const GameAssetArchive& images, uint32_t binding) const;
+    std::optional<HomeRoomProbeEnvironmentSource> home_room_probe_environment(uint32_t binding) const;
     uint64_t television_program_signature(uint32_t frames) const;
     std::vector<AnimatedTextureBinding> animated_texture_bindings(std::string_view model, uint32_t shape) const;
     std::optional<Texture> animated_texture(std::string_view model, const AnimatedTextureBinding& binding) const;

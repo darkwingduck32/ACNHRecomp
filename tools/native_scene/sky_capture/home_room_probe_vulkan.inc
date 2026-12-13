@@ -4,17 +4,19 @@ namespace {
 // finish and landing depth, the depth-read-only black enclosure, and finally glass.
 int home_room_probe_draw_order(const HomeRoomProbeAssetRef& asset) {
     const auto model = home_room_probe_name(asset.model);
-    if (model == "RoomMdlWindowSquareCrossWood03") return asset.shape == 1 ? 0 : 11;
+    if (model == "RoomMdlWindowSquareCrossWood03") return asset.shape == 1 ? 0 : 13;
     if (model == "RoomMdlCurtainNml") return 1;
     if (model == "RoomMdlEntranceNml2m") {
         if (asset.shape == 4) return 2;
         return asset.shape == 0 ? 6 : 9;
     }
     if (model == "RoomMdlWindowWallSquare2m") return 3;
-    if (model == "RoomMdlCeling6x6") return 5;
+    if (model.starts_with("RoomMdlCeling")) return 5;
     if (model.starts_with("RoomMdlFloor")) return 7;
     if (model == "RoomMdlEntranceBothCover") return 8;
-    if (model == "BlackVR") return 10;
+    if (model == "RoomMdlStairsNml") return 10;
+    if (model == room_environment::archive) return 11;
+    if (model == "BlackVR") return 12;
     return 4;
 }
 
@@ -45,13 +47,18 @@ void OffscreenRenderer::Impl::record_home_room_probe(const HomeRoomProbeScene* s
                 continue;
             }
             const HomeRoomProbeSurfaceKey key{std::string(home_room_probe_name(asset.model)),
-                std::string(home_room_probe_name(asset.finish)), asset.shape, requested.room_size};
-            const auto geometry = kind == HomeRoomProbeAssetKind::shell ?
-                resolve_home_room_probe_shell({key, std::string(home_room_probe_name(asset.auxiliary_finish))}, placed.world_from_model) :
-                resolve_home_room_probe_surface(key, placed.world_from_model);
+                std::string(home_room_probe_name(asset.finish)), asset.shape, requested.room_size, asset.floor_ao};
+            const auto geometry = [&] {
+                if (kind == HomeRoomProbeAssetKind::environment)
+                    return resolve_home_room_probe_environment(asset.environment_binding, placed.world_from_model);
+                if (kind == HomeRoomProbeAssetKind::shell)
+                    return resolve_home_room_probe_shell({key, std::string(home_room_probe_name(asset.auxiliary_finish))}, placed.world_from_model);
+                return resolve_home_room_probe_surface(key, placed.world_from_model);
+            }();
             if (!geometry) return false;
             draws.emplace_back(ready.size());
             auto& range = ready.emplace_back(*geometry, placed.base_uv, placed.ao_uv, placed.uv_translation);
+            range.environment_controls = placed.environment_controls;
             if (placed.palette_offset != UINT32_MAX) {
                 const auto first = requested.bone_palette.begin() + placed.palette_offset;
                 range.skin_palette.assign(first, first + home_room_probe_curtain_bones);

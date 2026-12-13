@@ -650,7 +650,14 @@ inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_
     return result;
 }
 
-inline std::optional<AssetPose> find_room_environment(const native_models::EvaluatedModel& evaluated, U wrapper) {
+struct RoomEnvironmentMaterialState {
+    MaterialParameters parameters;
+    uint32_t binding{};
+    std::array<float, 4> controls{};
+};
+
+inline std::optional<RoomEnvironmentMaterialState> read_room_environment_material(
+    const native_models::EvaluatedModel& evaluated, U wrapper) {
     U materials{}, name{};
     uint16_t shapes{}, count{};
     if (evaluated.bone_count != 1 || !read(shapes, evaluated.resource + 106) || shapes != 1 ||
@@ -661,11 +668,9 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
     if (!visibility || !visibility->visible(0) || !parameters || parameters->count <= 36 ||
         !read(name, parameters->resource + 8) || !material_name(name, "mEnv")) return {};
 
-    AssetPose pose{};
-    if (!read_asset_world(evaluated, pose.transform, pose.palette, false)) return {};
-    auto& values = pose.instance_parameters;
+    RoomEnvironmentMaterialState state{*parameters};
+    auto& values = state.controls;
     constexpr std::array<std::string_view, 3> keys{"const_float0", "const_float1", "const_float2"};
-    uint32_t binding = 0;
     for (size_t slot = 0; slot < 4; ++slot) {
         const auto texture = native_furniture_source::active_texture(materials, slot);
         std::array<char, 64> label{};
@@ -673,7 +678,7 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
         const auto index = native_scene::room_environment::texture_index(
             native_furniture_source::room_texture_name(name, label));
         if (!index) return {};
-        binding |= uint32_t(*index) << (8 * slot);
+        state.binding |= uint32_t(*index) << (8 * slot);
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!read_material_parameter(values[i], parameters->records + 32 * (34 + i), parameters->values,
@@ -683,9 +688,18 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
     if (!read_material_parameter(values[3], parameters->records + 32 * 13, parameters->values,
                                  "material_emission_intensity", 12, 52) ||
         !std::isfinite(values[3]) || values[3] < 0) return {};
-    const auto reference = native_furniture_source::room_environment_reference(evaluated.name(), binding);
+    return state;
+}
+
+inline std::optional<AssetPose> find_room_environment(const native_models::EvaluatedModel& evaluated, U wrapper) {
+    const auto state = read_room_environment_material(evaluated, wrapper);
+    if (!state) return {};
+    AssetPose pose{};
+    if (!read_asset_world(evaluated, pose.transform, pose.palette, false)) return {};
+    const auto reference = native_furniture_source::room_environment_reference(evaluated.name(), state->binding);
     if (!reference) return {};
     pose.mesh = *reference;
+    pose.instance_parameters = state->controls;
     return pose;
 }
 
@@ -1338,7 +1352,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     std::optional<Affine> home_probe_extra;
     const auto name = evaluated->name();
     if (enabled() && native_furniture_source::stream_rooms() && evaluated->bone_count == 1 &&
-        (name == "RoomMdlCeling6x6" || name == "RoomMdlEntranceBothCover" || name == "black_vr")) {
+        (name.starts_with("RoomMdlCeling") || name == "RoomMdlEntranceBothCover" || name == "black_vr" ||
+         name == native_scene::room_environment::archive)) {
         Affine transform{};
         std::vector<NativeSceneLiveBone> unused;
         if (read_asset_world(*evaluated, transform, unused, false)) home_probe_extra = transform;

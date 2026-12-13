@@ -152,7 +152,7 @@ void check_indoor_lighting_stream() {
 void check_home_room_probe_stream() {
     using namespace native_scene;
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
-    FrameStreamWriter writer(stream, {1280, 720, 11, 3}, digest);
+    FrameStreamWriter writer(stream, {1280, 720, 11, 4}, digest);
     TypedSceneFrame frame{.id = 11, .width = 1280, .height = 720};
     const IndoorLighting light{{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, -1, 0}, 3.f, .5f}};
     frame.indoor_lighting = light;
@@ -206,6 +206,29 @@ void check_home_room_probe_stream() {
     writer.append(frame);
     const auto extended = scene;
     ++frame.id;
+    scene.room_size = {6, 8};
+    auto set_model = [](HomeRoomProbeAssetRef& entry, std::string_view model_name) {
+        entry.model = {};
+        std::ranges::copy(model_name, entry.model.begin());
+    };
+    set_model(scene.assets[0], "RoomMdlFloor6x8");
+    scene.assets[0].shape = 1;
+    set_model(scene.assets[1], "RoomMdlCeling6x8");
+    require_rejection([&] { writer.append(frame); });
+    scene.assets[0].floor_ao = HomeRoomProbeFloorAo::floor_8x8;
+    scene.assets[1].floor_ao = HomeRoomProbeFloorAo::floor_8x8;
+    HomeRoomProbeAssetRef backdrop;
+    set_model(backdrop, room_environment::archive);
+    backdrop.environment_binding = 0x20120d05;
+    scene.assets.push_back(backdrop);
+    auto& backdrop_pose = scene.placements.emplace_back(placement);
+    backdrop_pose.asset = static_cast<uint32_t>(scene.assets.size() - 1);
+    backdrop_pose.environment_controls = {.25f, 1.f, .5f, -1.f};
+    require_rejection([&] { writer.append(frame); });
+    backdrop_pose.environment_controls[3] = 1.25f;
+    writer.append(frame);
+    const auto material_state = scene;
+    ++frame.id;
     frame.home_room_probe.reset();
     writer.append(frame);
     writer.finish();
@@ -219,24 +242,30 @@ void check_home_room_probe_stream() {
         decoded.home_room_probe->environment.probe_saturation != .6f || decoded.home_room_probe->illuminance != illuminance ||
         !reader.next(decoded) || !decoded.home_room_probe || decoded.home_room_probe->assets != extended.assets ||
         decoded.home_room_probe->placements != extended.placements || decoded.home_room_probe->bone_palette != extended.bone_palette ||
+        !reader.next(decoded) || !decoded.home_room_probe || decoded.home_room_probe->assets != material_state.assets ||
+        decoded.home_room_probe->placements != material_state.placements || decoded.home_room_probe->room_size != material_state.room_size ||
         !reader.next(decoded) || decoded.home_room_probe || reader.next(decoded))
         throw std::runtime_error("the home cube scene did not round-trip and clear");
 
     HomeRoomProbePublisher publisher;
     RoomProbeIlluminanceLatch latch;
     latch.observe({7, 19, 20, illuminance});
-    EvaluatedHomeProbeLayout layout{19, extended.room_size, extended.assets, extended.placements, extended.bone_palette};
+    EvaluatedHomeProbeLayout layout{19, material_state.room_size, material_state.assets, material_state.placements,
+                                    material_state.bone_palette};
     constexpr RoomCubeCamera camera{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, {1, 1000}};
     for (uint64_t source = 1; source <= home_room_probe_face_count; ++source) {
         publisher.face(source, 19, uint32_t(source - 1), camera);
         layout.bone_palette.back()[3] = static_cast<float>(source);
+        layout.assets.back().environment_binding = 0x20120d00 | static_cast<uint32_t>(source);
+        layout.placements.back().environment_controls[0] = static_cast<float>(source) / 8.f;
         if (publisher.publish(source, layout, light, IndoorSurfaceEnvironment{}, latch))
             throw std::runtime_error("the home cube published before its complete lobe bank");
     }
     layout.bone_palette.back()[3] = 7.f;
     const auto generation = publisher.publish(7, layout, light, IndoorSurfaceEnvironment{}, latch);
-    if (!generation || generation->revision != 7 || generation->bone_palette != layout.bone_palette)
-        throw std::runtime_error("animated curtain pose changes restarted or disappeared from the home cube generation");
+    if (!generation || generation->revision != 7 || generation->bone_palette != layout.bone_palette ||
+        generation->assets != layout.assets || generation->placements != layout.placements)
+        throw std::runtime_error("dynamic curtain or window backdrop state restarted the home cube generation");
     layout.bone_palette.back()[3] = 8.f;
     const auto held = publisher.publish(8, layout, light, IndoorSurfaceEnvironment{}, latch);
     if (!held || held->bone_palette != generation->bone_palette)

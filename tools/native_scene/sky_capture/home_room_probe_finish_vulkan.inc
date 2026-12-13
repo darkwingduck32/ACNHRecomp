@@ -23,8 +23,8 @@ static_assert(sizeof(HomeRoomProbeUniform) == 112);
 constexpr VkDeviceSize home_room_material_size = 8 * sizeof(HomeRoomProbeRow);
 constexpr uint32_t home_probe_curtain_bones = 10, home_probe_curtain_bindings = 9;
 constexpr VkDeviceSize home_room_shell_material_size =
-    home_room_material_size + sizeof(HomeRoomProbeRow) + home_probe_curtain_bindings * sizeof(BoneMatrix);
-static_assert(home_room_shell_material_size == 576);
+    home_room_material_size + 2 * sizeof(HomeRoomProbeRow) + home_probe_curtain_bindings * sizeof(BoneMatrix);
+static_assert(home_room_shell_material_size == 592);
 
 BoneMatrix home_probe_skin_matrix(const BoneMatrix& world, const BoneMatrix& inverse) {
     BoneMatrix result{};
@@ -85,7 +85,7 @@ uint32_t OffscreenRenderer::Impl::register_home_room_probe_surface(const HomeRoo
     const bool floor = source.floor_gradation.has_value();
     const auto gradation = axis_aligned_texture_transform(source.material.tex_srt2);
     if (key.model.empty() || !key.finish.starts_with(floor ? "RoomTexFloor" : "RoomTexWall") ||
-        key.room_size != std::array<uint16_t, 2>{6, 6} || floor == source.wall_height.has_value() ||
+        !home_room_probe_floor_shape(key.room_size) || floor == source.wall_height.has_value() ||
         !gradation || !valid_home_room_probe_mesh(source.mesh))
         throw std::invalid_argument("Invalid original Home probe finish");
     if (!repeat_anisotropic_sampler_ || !clamp_v_anisotropic_sampler_ || properties_.limits.maxSamplerAnisotropy < 4.f)
@@ -362,6 +362,12 @@ bool OffscreenRenderer::Impl::prepare_home_room_probe_face(VkRenderPass pass, st
         const bool curtain = gpu.assets[draw.handle].shell == HomeRoomProbeShellProfile::curtain;
         if (range.skin_palette.size() != (curtain ? home_probe_curtain_bones : 0u) ||
             !std::ranges::all_of(range.skin_palette, finite<12>)) return false;
+        const auto& controls = range.environment_controls;
+        if (gpu.assets[draw.handle].shell == HomeRoomProbeShellProfile::environment) {
+            if (!finite(controls) || controls[3] < 0.f ||
+                !std::ranges::all_of(std::span(controls).first<3>(), [](float value) { return value >= 0.f && value <= 1.f; }))
+                return false;
+        } else if (controls != HomeRoomProbeRow{}) return false;
     }
     create_home_room_probe_pipelines(pass);
     if (!gpu.pipelines[3] && std::ranges::any_of(ranges, [&](const auto& range) {
@@ -386,6 +392,8 @@ bool OffscreenRenderer::Impl::prepare_home_room_probe_face(VkRenderPass pass, st
         if (asset.shell) {
             std::memcpy(row + home_room_material_size, &asset.shell_controls, sizeof(asset.shell_controls));
             auto* destination = row + home_room_material_size + sizeof(asset.shell_controls);
+            std::memcpy(destination, &range.environment_controls, sizeof(range.environment_controls));
+            destination += sizeof(range.environment_controls);
             for (const auto& bind : asset.skin_bindings) {
                 const auto matrix = home_probe_skin_matrix(range.skin_palette[bind.bone], bind.inverse);
                 if (!finite(matrix)) return false;
@@ -499,5 +507,6 @@ void OffscreenRenderer::Impl::destroy_home_room_probe() noexcept {
         for (const auto& image : finish.images) destroy_image(image);
     for (const auto& [key, finish] : gpu.shell_finishes)
         for (const auto& image : finish.images) destroy_image(image);
+    for (const auto& image : gpu.environment_images) destroy_image(image);
     destroy_image(gpu.seed_image);
 }

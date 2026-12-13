@@ -58,7 +58,13 @@ void main() {
     gl_Position = vec4(dot(draw.clip_from_world[0], world), dot(draw.clip_from_world[1], world),
                        dot(draw.clip_from_world[2], world), dot(draw.clip_from_world[3], world));
     surface_bitangent = cross(surface_normal, surface_tangent) * tangent.w;
-    surface_uv = room_probe_uv(uv0, authored.base_transform, authored.base_ao_translation.xy);
+    vec2 input_uv = uv0;
+    if (profile == home_environment) {
+        // The clip matrix already negates the original cube view's Y row.
+        input_uv = 0.5 + 0.5 * vec2(dot(draw.clip_from_world[0].xyz, surface_normal),
+                                    dot(draw.clip_from_world[1].xyz, surface_normal));
+    }
+    surface_uv = room_probe_uv(input_uv, authored.base_transform, authored.base_ao_translation.xy);
     bool ceiling = profile == home_ceiling || profile == home_entrance_ceiling;
     mix_uv = ceiling ? room_probe_uv(uv1, authored.base_transform, authored.base_ao_translation.xy) : surface_uv;
     ao_uv = room_probe_uv(ceiling ? uv1 : uv0, authored.ao_transform, authored.base_ao_translation.zw);

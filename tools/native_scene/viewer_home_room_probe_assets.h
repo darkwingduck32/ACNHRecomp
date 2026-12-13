@@ -32,7 +32,8 @@ public:
             for (const auto& asset : scene->assets)
                 wanted.insert({home_room_probe_asset_kind(asset),
                     {{std::string(home_room_probe_name(asset.model)), std::string(home_room_probe_name(asset.finish)),
-                      asset.shape, scene->room_size}, std::string(home_room_probe_name(asset.auxiliary_finish))}});
+                      asset.shape, scene->room_size, asset.floor_ao}, std::string(home_room_probe_name(asset.auxiliary_finish))},
+                    asset.environment_binding});
         }
         {
             std::lock_guard lock(mutex_);
@@ -65,6 +66,8 @@ public:
                 renderer.register_home_room_probe_surface(result->job.key.section, *finish);
             else if (auto* shell = std::get_if<HomeRoomProbeShellSource>(&result->source))
                 renderer.register_home_room_probe_shell(result->job.key, *shell);
+            else if (auto* environment = std::get_if<HomeRoomProbeEnvironmentSource>(&result->source))
+                renderer.register_home_room_probe_environment(result->job.environment_binding, *environment);
             else
                 renderer.register_home_room_probe_black(std::get<RoomProbeProxySource>(result->source));
         } catch (const std::exception& error) {
@@ -76,10 +79,11 @@ private:
     struct Job {
         HomeRoomProbeAssetKind kind;
         HomeRoomProbeShellKey key;
+        uint32_t environment_binding{};
         auto operator<=>(const Job&) const = default;
     };
 
-    using Source = std::variant<HomeRoomProbeSurface, HomeRoomProbeShellSource, RoomProbeProxySource>;
+    using Source = std::variant<HomeRoomProbeSurface, HomeRoomProbeShellSource, HomeRoomProbeEnvironmentSource, RoomProbeProxySource>;
     struct Result { Job job; Source source; };
 
     static void log_unavailable(const HomeRoomProbeSurfaceKey& key, std::string_view reason) {
@@ -113,6 +117,10 @@ private:
         const auto model = archive(key.model);
         if (job.kind == HomeRoomProbeAssetKind::black) {
             if (auto source = model.room_probe_black_vr()) return std::move(*source);
+            return {};
+        }
+        if (job.kind == HomeRoomProbeAssetKind::environment) {
+            if (auto source = model.home_room_probe_environment(job.environment_binding)) return std::move(*source);
             return {};
         }
         if (job.kind == HomeRoomProbeAssetKind::finish) {

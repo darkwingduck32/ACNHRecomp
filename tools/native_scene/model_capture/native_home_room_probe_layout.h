@@ -2,36 +2,18 @@
 
 #include "home_room_probe_source.h"
 
-#include <charconv>
-
 namespace native_room_live {
 
 #ifdef NX_LIVE_FURNITURE
 
-inline std::optional<std::array<uint16_t, 2>> home_probe_room_size(std::string_view model) {
-    constexpr std::string_view floor_prefix = "RoomMdlFloor";
-    if (!model.starts_with(floor_prefix)) return {};
-    const auto layout = model.substr(floor_prefix.size());
-    const auto split = layout.find('x');
-    if (split == layout.npos) return {};
-    std::array<uint16_t, 2> size{};
-    const auto* end = layout.data() + layout.size();
-    const auto* middle = layout.data() + split;
-    const auto width = std::from_chars(layout.data(), middle, size[0]);
-    const auto depth = std::from_chars(middle + 1, end, size[1]);
-    if (width.ec != std::errc{} || width.ptr != middle || depth.ec != std::errc{} || depth.ptr != end || !size[0] || !size[1])
-        return {};
-    return size;
-}
-
-inline std::optional<uint16_t> home_probe_finish_shape(std::string_view model, bool floor) {
-    if (floor || model == "RoomMdlWall") return 0;
+inline std::optional<uint16_t> home_probe_wall_shape(std::string_view model) {
+    if (model == "RoomMdlWall") return 0;
     if (model == "RoomMdlWindowWallSquare2m") return 1;
     if (model == "RoomMdlEntranceNml2m") return 4;
     return {};
 }
 
-enum class HomeProbeFinishBinding { floor, wall, ceiling, curtain, embedded };
+enum class HomeProbeFinishBinding { floor, wall, ceiling, curtain, stairs, environment, embedded };
 
 struct HomeProbeShape {
     uint16_t ordinal;
@@ -45,39 +27,82 @@ struct HomeProbeShellShape {
 };
 
 inline constexpr HomeProbeShellShape home_probe_shell_shapes[]{
-    {"RoomMdlCeling6x6", {0, "mDummyCeling", HomeProbeFinishBinding::ceiling}},
+    {"RoomMdlCeling", {0, "mDummyCeling", HomeProbeFinishBinding::ceiling}},
     {"RoomMdlEntranceNml2m", {0, "mDummyCeling", HomeProbeFinishBinding::ceiling}},
     {"RoomMdlEntranceNml2m", {1, "mDummyLanding", HomeProbeFinishBinding::wall}},
     {"RoomMdlEntranceBothCover", {0, "mDummyLanding", HomeProbeFinishBinding::embedded}},
     {"RoomMdlWindowSquareCrossWood03", {0, "mGlass", HomeProbeFinishBinding::embedded}},
     {"RoomMdlWindowSquareCrossWood03", {1, "mFrame", HomeProbeFinishBinding::embedded}},
     {"RoomMdlCurtainNml", {0, "mDummyCurtain", HomeProbeFinishBinding::curtain}},
+    {"RoomMdlStairsNml", {0, "mDummyStairs", HomeProbeFinishBinding::stairs}},
+    {native_scene::room_environment::archive, {0, "mEnv", HomeProbeFinishBinding::environment}},
     {"black_vr", {0, "VR_SkyDaytime00", HomeProbeFinishBinding::embedded}},
 };
 
-inline bool read_home_probe_ceiling_finish(U material, U header, native_scene::HomeRoomProbeName& destination) {
+inline std::string_view read_home_probe_bound_texture(U material, U header, std::string_view authored,
+                                                       std::array<char, 64>& buffer) {
     uint8_t count{};
     U names{};
-    if (!read(count, header + 157) || count > 32 || !read(names, header + 48) || !names) return false;
+    if (!read(count, header + 157) || count > 32 || !read(names, header + 48) || !names) return {};
     for (size_t slot = 0; slot < count; ++slot) {
         U label{};
-        if (!read(label, names + slot * sizeof(U))) return false;
-        if (!material_name(label, "mDummyCeling_Nrm")) continue;
+        if (!read(label, names + slot * sizeof(U))) return {};
+        if (native_furniture_source::room_texture_name(label, buffer) != authored) continue;
         const auto texture = native_furniture_source::active_texture(material, slot);
-        if (!texture || !read(label, texture + 0x60)) return false;
-        std::array<char, 64> buffer{};
-        const auto name = native_furniture_source::room_texture_name(label, buffer);
-        if (!name.starts_with("RoomTexCeling") || !name.ends_with("_Nrm")) return false;
-        std::ranges::copy(name.substr(0, name.size() - 4), destination.begin());
-        return true;
+        if (!texture || !read(label, texture + 0x60)) return {};
+        return native_furniture_source::room_texture_name(label, buffer);
     }
-    return false;
+    return {};
+}
+
+inline bool read_home_probe_ceiling_finish(U material, U header, native_scene::HomeRoomProbeName& destination) {
+    std::array<char, 64> buffer{};
+    const auto name = read_home_probe_bound_texture(material, header, "mDummyCeling_Nrm", buffer);
+    if (!name.starts_with("RoomTexCeling") || !name.ends_with("_Nrm")) return false;
+    std::ranges::copy(name.substr(0, name.size() - 4), destination.begin());
+    return true;
+}
+
+inline std::optional<native_scene::HomeRoomProbeFloorAo> read_home_probe_floor_ao(U material, U header) {
+    using Ao = native_scene::HomeRoomProbeFloorAo;
+    std::array<char, 64> buffer{};
+    const auto name = read_home_probe_bound_texture(material, header, "mDummyFloor_OclMlp", buffer);
+    if (name == "RoomTexShareTextureFloorAO6x6_OclMlp") return Ao::floor_6x6;
+    if (name == "RoomTexShareTextureFloorAO8x8_OclMlp") return Ao::floor_8x8;
+    if (name == "RoomTexShareTextureFloorAO10x6_OclMlp") return Ao::floor_10x6;
+    return {};
+}
+
+inline native_scene::HomeRoomProbeRow home_probe_uv_columns(const native_scene::VrMoonState::Uv& rows) {
+    return {rows[0][0], rows[1][0], rows[0][1], rows[1][1]};
+}
+
+inline bool read_home_probe_environment(U wrapper, const native_models::EvaluatedModel& evaluated,
+                                        native_scene::HomeRoomProbeAssetRef& asset,
+                                        native_scene::HomeRoomProbePlacement& placement) {
+    const auto state = read_room_environment_material(evaluated, wrapper);
+    if (!state || state->parameters.count <= 63) return false;
+    const auto& parameters = state->parameters;
+    native_scene::TextureSrt base{};
+    if (!read_material_parameter(base, parameters.records + 32 * 63, parameters.values,
+                                 "tex_srt0", 30, 0x184)) return false;
+    const auto rows = native_scene::vr_moon_texture_transform(base);
+    if (!rows) return false;
+
+    std::ranges::copy(evaluated.name(), asset.model.begin());
+    asset.environment_binding = state->binding;
+    placement.environment_controls = state->controls;
+    placement.base_uv = home_probe_uv_columns(*rows);
+    placement.uv_translation = {(*rows)[0][2], (*rows)[1][2], 0.f, 0.f};
+    return true;
 }
 
 inline bool read_home_probe_material(U wrapper, const native_models::EvaluatedModel& evaluated,
                                      HomeProbeShape shape, native_scene::HomeRoomProbeAssetRef& asset,
                                      native_scene::HomeRoomProbePlacement& placement) {
     using namespace native_scene;
+    if (shape.binding == HomeProbeFinishBinding::environment)
+        return read_home_probe_environment(wrapper, evaluated, asset, placement);
     const bool curtain = shape.binding == HomeProbeFinishBinding::curtain;
     if (evaluated.bone_count != (curtain ? home_room_probe_curtain_bones : 1u)) return false;
     uint16_t shape_count{}, material_count{}, material_index{};
@@ -107,13 +132,20 @@ inline bool read_home_probe_material(U wrapper, const native_models::EvaluatedMo
     if (shape.binding != HomeProbeFinishBinding::embedded) {
         std::array<char, 64> finish_name{};
         const auto finish = native_furniture_source::active_room_finish(material, parameters->resource, finish_name);
-        const auto prefix = curtain ? "RoomTexCurtain" :
-                            shape.binding == HomeProbeFinishBinding::floor ? "RoomTexFloor" : "RoomTexWall";
+        std::string_view prefix = "RoomTexWall";
+        if (shape.binding == HomeProbeFinishBinding::floor) prefix = "RoomTexFloor";
+        else if (curtain) prefix = "RoomTexCurtain";
+        else if (shape.binding == HomeProbeFinishBinding::stairs) prefix = "RoomTexStairs";
         if (!finish || !finish->starts_with(prefix)) return false;
         std::ranges::copy(*finish, asset.finish.begin());
     }
     if (shape.binding == HomeProbeFinishBinding::ceiling &&
         !read_home_probe_ceiling_finish(material, parameters->resource, asset.auxiliary_finish)) return false;
+    if (shape.binding == HomeProbeFinishBinding::floor || shape.binding == HomeProbeFinishBinding::ceiling) {
+        const auto ao = read_home_probe_floor_ao(material, parameters->resource);
+        if (!ao) return false;
+        asset.floor_ao = *ao;
+    }
 
     TextureSrt base{}, ao{};
     if (!read_material_parameter(base, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 0x184) ||
@@ -123,11 +155,8 @@ inline bool read_home_probe_material(U wrapper, const native_models::EvaluatedMo
 
     std::ranges::copy(evaluated.name(), asset.model.begin());
     asset.shape = shape.ordinal;
-    const auto columns = [](const auto& rows) -> HomeRoomProbeRow {
-        return {rows[0][0], rows[1][0], rows[0][1], rows[1][1]};
-    };
-    placement.base_uv = columns(*base_rows);
-    placement.ao_uv = columns(*ao_rows);
+    placement.base_uv = home_probe_uv_columns(*base_rows);
+    placement.ao_uv = home_probe_uv_columns(*ao_rows);
     placement.uv_translation = {(*base_rows)[0][2], (*base_rows)[1][2], (*ao_rows)[0][2], (*ao_rows)[1][2]};
     return true;
 }
@@ -145,14 +174,18 @@ inline void add_home_probe_shell_shapes(native_scene::EvaluatedHomeProbeLayout& 
                                        const native_models::EvaluatedModel& evaluated, const Affine& transform,
                                        std::span<const NativeSceneLiveBone> palette = {}) {
     using namespace native_scene;
-    if (std::ranges::find(home_probe_shell_shapes, evaluated.name(), &HomeProbeShellShape::model) ==
-        std::end(home_probe_shell_shapes)) return;
+    const auto matches = [&](const HomeProbeShellShape& spec) {
+        if (spec.model == "RoomMdlCeling")
+            return home_room_probe_model_size(evaluated.name(), spec.model) == layout.room_size;
+        return spec.model == evaluated.name();
+    };
+    if (std::ranges::none_of(home_probe_shell_shapes, matches)) return;
     uint16_t count{};
     if (!read(count, evaluated.resource + 106)) return;
     const auto visibility = read_visibility(wrapper, evaluated.resource, count);
     if (!visibility) return;
     for (const auto& spec : home_probe_shell_shapes) {
-        if (spec.model != evaluated.name() || spec.shape.ordinal >= count ||
+        if (!matches(spec) || spec.shape.ordinal >= count ||
             !visibility->visible(spec.shape.ordinal)) continue;
         HomeRoomProbeAssetRef asset{};
         HomeRoomProbePlacement placement{.world_from_model = transform};
@@ -180,8 +213,8 @@ inline std::optional<native_scene::EvaluatedHomeProbeLayout> read_home_room_prob
         const auto evaluated = native_models::read(wrapper);
         if (!evaluated) return {};
         add_home_probe_shell_shapes(layout, wrapper, *evaluated, shell.transform, shell.palette);
-        const auto size = home_probe_room_size(evaluated->name());
-        const auto shape = home_probe_finish_shape(evaluated->name(), size.has_value());
+        const auto size = home_room_probe_model_size(evaluated->name(), "RoomMdlFloor");
+        const auto shape = size ? home_room_probe_floor_shape(*size) : home_probe_wall_shape(evaluated->name());
         if (!shape) continue;
         if (std::ranges::find(shell.surfaces, *shape, &RoomShellPose::Surface::shape) == shell.surfaces.end()) return {};
 

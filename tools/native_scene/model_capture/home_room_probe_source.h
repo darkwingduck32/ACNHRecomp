@@ -18,7 +18,21 @@ struct EvaluatedHomeProbeLayout {
     std::vector<HomeRoomProbeMatrix> bone_palette;
 
     bool same_shell(const EvaluatedHomeProbeLayout& other) const {
-        return room_size == other.room_size && assets == other.assets && placements == other.placements;
+        if (room_size != other.room_size || placements.size() != other.placements.size()) return false;
+        for (size_t i = 0; i < placements.size(); ++i) {
+            const auto& left = placements[i];
+            const auto& right = other.placements[i];
+            if (left.asset >= assets.size() || right.asset >= other.assets.size() || left.world_from_model != right.world_from_model)
+                return false;
+            const auto& left_asset = assets[left.asset];
+            const auto& right_asset = other.assets[right.asset];
+            // Slot selections and blend weights can change during a weather transition.
+            if (home_room_probe_name(left_asset.model) == room_environment::archive && left_asset.model == right_asset.model)
+                continue;
+            if (left_asset != right_asset || left.base_uv != right.base_uv || left.ao_uv != right.ao_uv ||
+                left.uv_translation != right.uv_translation || left.palette_offset != right.palette_offset) return false;
+        }
+        return true;
     }
 };
 

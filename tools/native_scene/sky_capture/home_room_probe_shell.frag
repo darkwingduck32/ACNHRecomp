@@ -8,6 +8,7 @@
 layout(set = 0, binding = 0) uniform sampler2D albedo_texture;
 layout(set = 0, binding = 1) uniform sampler2D normal_texture;
 layout(set = 0, binding = 2) uniform sampler2D mix_texture;
+layout(set = 0, binding = 3) uniform sampler2D backdrop_last_texture;
 layout(set = 0, binding = 4) uniform sampler2D auxiliary_texture;
 layout(set = 0, binding = 5) uniform sampler2D prior_room_atlas;
 layout(set = 0, binding = 7, std140) uniform HomeProbeShellScene {
@@ -27,8 +28,15 @@ layout(location = 0) out vec4 color;
 
 void main() {
     int profile = int(authored.shell_controls.x);
+    if (profile == home_environment) {
+        vec4 controls = authored.environment_controls;
+        vec3 first = mix(texture(albedo_texture, surface_uv).rgb, texture(normal_texture, surface_uv).rgb, controls.x);
+        vec3 second = mix(texture(mix_texture, surface_uv).rgb, texture(backdrop_last_texture, surface_uv).rgb, controls.y);
+        color = vec4(mix(first, second, controls.z) * (controls.w * scene.probe_controls.w), 1.0);
+        return;
+    }
     bool glass = profile == home_window_glass;
-    bool graded = profile == home_entrance_ceiling || profile == home_landing;
+    bool graded = profile == home_entrance_ceiling || profile == home_landing || profile == home_stairs;
     vec3 mapped_n = park_tangent_normal(texture(normal_texture, surface_uv).xy, surface_normal,
                                        surface_tangent, surface_bitangent);
     vec3 from_eye = world_position - scene.cube_eye.xyz;

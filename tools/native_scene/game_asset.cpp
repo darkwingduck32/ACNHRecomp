@@ -1695,6 +1695,35 @@ public:
         return result;
     }
 
+    ParkCloudWrapV park_cloud_wrap_v(std::string_view model_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, "cloud_vr__ParkVR_m");
+        const auto material = material_record(model, shape);
+        if (!material || file_.u8(*material + 157) != park_cloud_source_slots.size())
+            throw std::invalid_argument("unsupported CloudVR sampler bindings");
+        const auto textures = file_.u64(*material + 48);
+        const auto samplers = file_.u64(*material + 64);
+        file_.bytes(textures, park_cloud_source_slots.size() * 8);
+        file_.bytes(samplers, park_cloud_source_slots.size() * 32);
+        constexpr auto repeat = static_cast<uint8_t>(SamplerAddress::repeat);
+        constexpr auto clamp = static_cast<uint8_t>(SamplerAddress::clamp);
+        ParkCloudWrapV clamp_v{};
+        for (size_t slot = 0; slot < clamp_v.size(); ++slot) {
+            const auto source = park_cloud_source_slots[slot];
+            const auto sampler = samplers + source * 32;
+            const auto v = file_.u8(sampler + 1);
+            if (file_.name(file_.u64(textures + source * 8)) != park_cloud_texture_names[slot] ||
+                file_.u8(sampler) != repeat || (v != repeat && v != clamp) || file_.u8(sampler + 2) != clamp ||
+                file_.u8(sampler + 3) || file_.u8(sampler + 4) ||
+                file_.u8(sampler + 5) != park_cloud_anisotropy || file_.u16(sampler + 6) != 0x6a ||
+                file_.f32(sampler + 8) != 0.f || file_.f32(sampler + 12) != park_cloud_max_lod ||
+                file_.f32(sampler + 16) != 0.f)
+                throw std::invalid_argument("unsupported authored CloudVR sampler state");
+            clamp_v[slot] = v == clamp;
+        }
+        return clamp_v;
+    }
+
     Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices) const {
         const auto model = file_.u64(0x28) + 120ull * ordinal;
         if (model != model_record(name) || file_.u16(model + 106) != 1)
@@ -4528,8 +4557,10 @@ ParkCloudAsset GameAssetArchive::park_clouds() const {
         throw std::invalid_argument("CloudVR requires its authored archive");
     const ModelFile file(model_member(archive_->members));
     ParkCloudAsset cloud{};
-    for (size_t i = 0; i < cloud.geometry.size(); ++i)
+    for (size_t i = 0; i < cloud.geometry.size(); ++i) {
         cloud.geometry[i] = file.park_cloud_geometry(park_cloud_names[i]);
+        cloud.clamp_v[i] = file.park_cloud_wrap_v(park_cloud_names[i]);
+    }
     constexpr std::array formats{0x1d01u, 0x1e01u, 0x1e01u, 0x2001u};
     constexpr std::array swizzles{0x02020202u, 0x03020202u, 0x03020202u, 0x05040302u};
     for (size_t slot = 0; slot < cloud.textures.size(); ++slot) {

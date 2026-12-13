@@ -16,8 +16,13 @@ struct ParkCloudGeometry {
     std::vector<uint32_t> indices;
 };
 
+using ParkCloudWrapV = std::array<bool, park_cloud_texture_names.size()>;
+inline constexpr uint8_t park_cloud_anisotropy = 4;
+inline constexpr float park_cloud_max_lod = 13.f;
+
 struct ParkCloudAsset {
     std::array<ParkCloudGeometry, park_cloud_names.size()> geometry;
+    std::array<ParkCloudWrapV, park_cloud_names.size()> clamp_v{};
     std::array<Texture, park_cloud_texture_names.size()> textures;
     std::array<uint64_t, park_cloud_texture_names.size()> fingerprints;
 };

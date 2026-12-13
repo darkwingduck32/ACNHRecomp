@@ -75,7 +75,10 @@ void OffscreenRenderer::Impl::register_park_clouds(const ParkCloudAsset& asset) 
             .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
             .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
             .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-            .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT, .maxLod = VK_LOD_CLAMP_NONE};
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .anisotropyEnable = sampler_anisotropy_,
+            .maxAnisotropy = sampler_anisotropy_ ? std::min(float(park_cloud_anisotropy), properties_.limits.maxSamplerAnisotropy) : 1.f,
+            .maxLod = park_cloud_max_lod};
         check(vkCreateSampler(device_, &sampler, nullptr, &gpu.samplers[0]), "vkCreateSampler (CloudVR repeat)");
         sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         check(vkCreateSampler(device_, &sampler, nullptr, &gpu.samplers[1]), "vkCreateSampler (CloudVR clamp V)");
@@ -92,25 +95,33 @@ void OffscreenRenderer::Impl::register_park_clouds(const ParkCloudAsset& asset) 
             .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
         check(vkCreateDescriptorSetLayout(device_, &descriptor, nullptr, &gpu.descriptor_layout),
               "vkCreateDescriptorSetLayout (CloudVR)");
+        constexpr auto model_count = static_cast<uint32_t>(park_cloud_names.size());
+        constexpr auto texture_count = static_cast<uint32_t>(park_cloud_texture_names.size());
         constexpr VkDescriptorPoolSize sizes[]{
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, model_count},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, model_count * texture_count},
         };
         const VkDescriptorPoolCreateInfo pool{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = 1, .poolSizeCount = static_cast<uint32_t>(std::size(sizes)), .pPoolSizes = sizes};
+            .maxSets = model_count, .poolSizeCount = static_cast<uint32_t>(std::size(sizes)), .pPoolSizes = sizes};
         check(vkCreateDescriptorPool(device_, &pool, nullptr, &gpu.descriptor_pool), "vkCreateDescriptorPool (CloudVR)");
+        std::array<VkDescriptorSetLayout, model_count> layouts;
+        layouts.fill(gpu.descriptor_layout);
         const VkDescriptorSetAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            .descriptorPool = gpu.descriptor_pool, .descriptorSetCount = 1, .pSetLayouts = &gpu.descriptor_layout};
-        check(vkAllocateDescriptorSets(device_, &allocate, &gpu.descriptor), "vkAllocateDescriptorSets (CloudVR)");
-        write_buffer_descriptor(gpu.descriptor, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gpu.uniform, sizeof(ParkCloudDraw));
-        std::array<VkDescriptorImageInfo, 4> views{};
-        std::array<VkWriteDescriptorSet, 4> writes{};
-        for (uint32_t i = 0; i < views.size(); ++i) {
-            views[i] = {gpu.samplers[i == 1 || i == 2], gpu.textures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu.descriptor, .dstBinding = i + 1,
-                         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                         .pImageInfo = &views[i]};
+            .descriptorPool = gpu.descriptor_pool, .descriptorSetCount = model_count, .pSetLayouts = layouts.data()};
+        check(vkAllocateDescriptorSets(device_, &allocate, gpu.descriptors.data()), "vkAllocateDescriptorSets (CloudVR)");
+        for (uint32_t model = 0; model < model_count; ++model) {
+            const auto set = gpu.descriptors[model];
+            write_buffer_descriptor(set, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, gpu.uniform, sizeof(ParkCloudDraw));
+            std::array<VkDescriptorImageInfo, texture_count> views{};
+            std::array<VkWriteDescriptorSet, texture_count> writes{};
+            for (uint32_t i = 0; i < texture_count; ++i) {
+                views[i] = {gpu.samplers[asset.clamp_v[model][i]], gpu.textures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i + 1,
+                             .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &views[i]};
+            }
+            vkUpdateDescriptorSets(device_, texture_count, writes.data(), 0, nullptr);
         }
-        vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
         create_park_cloud_pipeline();
         gpu.fingerprints = asset.fingerprints;
     } catch (...) {
@@ -181,10 +192,11 @@ void OffscreenRenderer::Impl::create_park_cloud_pipeline() {
 
 void OffscreenRenderer::Impl::draw_park_clouds(ParkCloudModel model, bool linear) {
     const auto& gpu = park_cloud_;
-    const auto& mesh = gpu.geometry[static_cast<size_t>(model)];
+    const auto variant = static_cast<size_t>(model);
+    const auto& mesh = gpu.geometry[variant];
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, linear ? gpu.linear : gpu.pipeline.handle);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, gpu.pipeline.layout, 0, 1,
-                            &gpu.descriptor, 0, nullptr);
+                            &gpu.descriptors[variant], 0, nullptr);
     constexpr VkDeviceSize offset{};
     vkCmdBindVertexBuffers(commands_, 0, 1, &mesh.vertices.handle, &offset);
     vkCmdBindIndexBuffer(commands_, mesh.indices.handle, 0, VK_INDEX_TYPE_UINT32);

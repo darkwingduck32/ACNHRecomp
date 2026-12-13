@@ -1010,7 +1010,7 @@ private:
         void* mapping{};
         VkDescriptorSetLayout descriptor_layout{};
         VkDescriptorPool descriptor_pool{};
-        VkDescriptorSet descriptor{};
+        std::array<VkDescriptorSet, park_cloud_names.size()> descriptors{};
         Pipeline pipeline;
         VkPipeline linear{};
     } park_cloud_;

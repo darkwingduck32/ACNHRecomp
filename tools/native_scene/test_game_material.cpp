@@ -1342,6 +1342,9 @@ void check_park_clouds(const std::filesystem::path& romfs) {
     if (asset.fingerprints != fingerprints || asset.textures[0].lower_mips.size() != 8 ||
         !std::ranges::all_of(asset.textures, [](const auto& t) { return !t.srgb && valid_texture_mips(t); }))
         throw std::runtime_error("CloudVR lost its authored texture sources or mip levels");
+    if (asset.clamp_v[0] != ParkCloudWrapV{false, false, true, false} ||
+        asset.clamp_v[1] != ParkCloudWrapV{false, true, true, false})
+        throw std::runtime_error("CloudVR lost its authored seasonal sampler wrapping");
     for (const auto& geometry : asset.geometry)
         if (geometry.indices.size() != 2088 || geometry.vertices.size() != 410)
             throw std::runtime_error("CloudVR lost its authored meshes");

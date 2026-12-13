@@ -6,6 +6,7 @@
 #include "live_render.h"
 #include "outdoor_lighting.h"
 #include "room_probe.h"
+#include "room_shade_projection.h"
 #include "scene_tone.h"
 #include "sky_capture/park_clouds.h"
 #include "sky_capture/park_probe_sky.h"
@@ -59,6 +60,7 @@ struct TypedSceneFrame {
     std::optional<IndoorLighting> indoor_lighting{};
     std::optional<IndoorSurfaceEnvironment> indoor_surface{};
     std::optional<RoomProbeFrame> room_probe{};
+    std::optional<RoomShadeProjection> room_shade{};
 };
 
 struct FrameStreamInfo {
@@ -78,6 +80,7 @@ static_assert(sizeof(HouseEntranceEnvironment) == 128 && sizeof(ParkSkyAtmospher
 static_assert(sizeof(IndoorLighting) == 68);
 static_assert(sizeof(IndoorSurfaceEnvironment) == 112);
 static_assert(sizeof(RoomProbePlacement) == 52);
+static_assert(sizeof(RoomShadeProjection) == 52);
 
 inline constexpr std::array<char, 4> magic{'N', 'X', 'F', '1'};
 inline constexpr uint32_t has_drum = 1, has_grass = 2, has_palette_offsets = 4, has_foliage = 8, has_grass_edge = 16;
@@ -92,6 +95,7 @@ inline constexpr uint32_t has_particle_material_motion = 65536;
 inline constexpr uint32_t has_indoor_lighting = 131072;
 inline constexpr uint32_t has_indoor_surface = 262144;
 inline constexpr uint32_t has_room_probe = 524288;
+inline constexpr uint32_t has_room_shade = 1048576;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -181,6 +185,7 @@ public:
             (frame.indoor_lighting && (frame.lighting || !valid_indoor_lighting(*frame.indoor_lighting))) ||
             (frame.indoor_surface && (!frame.indoor_lighting || !valid_indoor_surface_environment(*frame.indoor_surface))) ||
             (frame.room_probe && (!frame.indoor_surface || !valid_room_probe_frame(*frame.room_probe))) ||
+            (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade))) ||
             (frame.sky && !valid_sky_scatter(*frame.sky)) ||
             (frame.entrance && !valid_house_entrance_environment(*frame.entrance)) ||
             (frame.park_sky && !valid_park_sky_atmosphere(*frame.park_sky)) ||
@@ -207,7 +212,8 @@ public:
                                (frame.particle_material_motion.empty() ? 0 : has_particle_material_motion) |
                                (frame.indoor_lighting ? has_indoor_lighting : 0) |
                                (frame.indoor_surface ? has_indoor_surface : 0) |
-                               (frame.room_probe ? has_room_probe : 0);
+                               (frame.room_probe ? has_room_probe : 0) |
+                               (frame.room_shade ? has_room_shade : 0);
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
@@ -235,6 +241,7 @@ public:
             put(sink_, static_cast<uint32_t>(frame.room_probe->placements.size()));
             put_many(sink_, std::span(frame.room_probe->placements));
         }
+        if (frame.room_shade) put(sink_, *frame.room_shade);
         if (!frame.surface_emission_motion.empty()) {
             put(sink_, static_cast<uint32_t>(frame.surface_emission_motion.size()));
             put_many(sink_, std::span(frame.surface_emission_motion));
@@ -295,7 +302,7 @@ public:
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
                        has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
                        has_park_facade_controls | has_particle_material_motion | has_indoor_lighting | has_indoor_surface |
-                       has_room_probe)) ||
+                       has_room_probe | has_room_shade)) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -354,6 +361,9 @@ public:
             take_many(source_, probe.placements, count);
             if (!valid_room_probe_frame(probe)) throw std::invalid_argument("invalid room probe in typed frame");
         }
+        frame.room_shade = flags & has_room_shade ? std::optional{take<RoomShadeProjection>(source_)} : std::nullopt;
+        if (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade)))
+            throw std::invalid_argument("invalid room shade projection in typed frame");
         frame.surface_emission_motion.clear();
         if (flags & has_surface_emission_motion) {
             const auto count = take<uint32_t>(source_);

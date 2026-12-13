@@ -100,11 +100,19 @@ void check_indoor_lighting_stream() {
     frame.room_probe->placements[0].id = RoomProbeProxyId::fish2_wall;
     require_rejection([&] { writer.append(frame); });
     frame.room_probe = probe;
+    auto shade_rows = room_shade_identity;
+    shade_rows[0][3] = .45f;
+    const RoomShadeProjection shade{shade_rows, .8f};
+    frame.room_shade = shade;
+    frame.room_shade->rows[0][3] = std::numeric_limits<float>::infinity();
+    require_rejection([&] { writer.append(frame); });
+    frame.room_shade = shade;
     writer.append(frame);
     ++frame.id;
     frame.indoor_lighting.reset();
     frame.indoor_surface.reset();
     frame.room_probe.reset();
+    frame.room_shade.reset();
     frame.lighting = outdoor;
     writer.append(frame);
     writer.finish();
@@ -114,8 +122,9 @@ void check_indoor_lighting_stream() {
     if (!reader.next(decoded) || !decoded.indoor_lighting || decoded.lighting ||
         std::memcmp(&*decoded.indoor_lighting, &indoor, sizeof(indoor)) != 0 ||
         !decoded.indoor_surface || std::memcmp(&*decoded.indoor_surface, &surface, sizeof(surface)) != 0 ||
-        decoded.room_probe != probe || !reader.next(decoded) || decoded.indoor_lighting ||
-        decoded.indoor_surface || decoded.room_probe || !decoded.lighting || reader.next(decoded))
+        decoded.room_probe != probe || !decoded.room_shade || decoded.room_shade->rows != shade.rows ||
+        decoded.room_shade->strength != shade.strength || !reader.next(decoded) || decoded.indoor_lighting ||
+        decoded.indoor_surface || decoded.room_probe || decoded.room_shade || !decoded.lighting || reader.next(decoded))
         throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
 }
 

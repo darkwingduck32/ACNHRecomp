@@ -1088,6 +1088,80 @@ void check_room_finish_sampling(const std::filesystem::path& romfs) {
         throw std::runtime_error("Room material admission changed the curtain fallback");
 }
 
+void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* model;
+        const char* finish;
+        uint32_t shape, indices;
+        bool floor;
+    };
+    constexpr Fixture fixtures[]{
+        {"RoomMdlFloor6x6", "RoomTexFloorCommon00", 0, 6, true},
+        {"RoomMdlWall", "RoomTexWallCountry03", 0, 6, false},
+        {"RoomMdlWindowWallSquare2m", "RoomTexWallCountry03", 1, 24, false},
+        {"RoomMdlEntranceNml2m", "RoomTexWallCountry03", 4, 42, false},
+        {"RoomMdlWall", "RoomTexWallCountry00", 0, 6, false},
+    };
+    const GameAssetArchive shared(romfs, "RoomTexShareTexture");
+    const auto check_blocks = [](const HomeRoomProbeBlockMap& map, uint32_t width, uint32_t height, bool clamp_v,
+                                 std::array<uint8_t, 8> base_block, std::array<uint8_t, 8> last_block) {
+        if (map.width != width || map.height != height || map.clamp_v != clamp_v ||
+            map.mips.size() != std::bit_width(std::max(width, height)))
+            throw std::runtime_error("Home probe lost an authored BC4 texture or its sampler");
+        for (const auto& mip : map.mips) {
+            if (mip.size() != uint64_t{(width + 3) / 4} * ((height + 3) / 4) * 8)
+                throw std::runtime_error("Home probe lost original BC4 blocks in a mip");
+            width = std::max(1u, width / 2);
+            height = std::max(1u, height / 2);
+        }
+        if (!std::ranges::equal(std::span(map.mips.front()).first(8), base_block) ||
+            !std::ranges::equal(map.mips.back(), last_block))
+            throw std::runtime_error("Home probe read the wrong BC4 texture from the original archive");
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive shell(romfs, fixture.model), finish(romfs, fixture.finish);
+        const HomeRoomProbeSurfaceKey key{fixture.model, fixture.finish, fixture.shape, {6, 6}};
+        const auto probe = shell.home_room_probe_surface(key, finish, shared);
+        const auto color = shell.room_surface(fixture.model, 1, fixture.shape, fixture.finish, true);
+        if (!probe || !color || color->scene.textures.size() != 4 || color->scene.meshes.size() != 1)
+            throw std::runtime_error("Missing verified home probe section for " + key.model);
+        const auto& mesh = probe->mesh;
+        const auto& draw = color->scene.meshes.front();
+        if (!mesh.park_surface || mesh.texture != 0 || mesh.park_surface->albedo != 0 || mesh.park_surface->normal != 1 ||
+            mesh.park_surface->mix != 2 || !mesh.front_faces_only || mesh.indices.size() != fixture.indices ||
+            mesh.positions != draw.positions || mesh.indices != draw.indices || mesh.texcoords != draw.texcoords ||
+            mesh.surface_normals != draw.surface_normals || mesh.surface_tangents != draw.surface_tangents ||
+            !std::ranges::equal(probe->maps, std::span(color->scene.textures).subspan(1)))
+            throw std::runtime_error("Home probe changed original geometry or shared finish maps for " + key.model);
+        if (probe->material.inside_ao_multiply_intensity != (fixture.floor ? 1.f : .5f) ||
+            probe->material.ibl_const_albedo_brightness != .22f || probe->material.material_indirect_scale != .3f ||
+            probe->material.const_float0 != (fixture.floor ? .5f : 0.f) || probe->material.const_float1 != 0.f ||
+            probe->material.indirect_scale != (fixture.floor ? std::array{1.f, 1.f} : std::array{.05f, .04f}) ||
+            probe->material.const_color0 != (fixture.floor ? std::array{.7f, .5f, 1.f, 1.f} : std::array{1.f, 1.f, 1.f, 1.f}) ||
+            probe->material.const_color1 != (fixture.floor ? std::array{245.f / 255.f, 245.f / 255.f, 245.f / 255.f, 1.f} :
+                                                            std::array{1.f, 1.f, 1.f, 1.f}) ||
+            axis_aligned_texture_transform(probe->material.tex_srt2) != std::array{1.f, 1.f, 0.f, 0.f} ||
+            probe->floor_gradation.has_value() != fixture.floor || probe->wall_height.has_value() == fixture.floor)
+            throw std::runtime_error("Home probe lost the original floor or wall material for " + key.model);
+        if (fixture.floor) {
+            check_blocks(probe->occlusion, 768, 768, false, {0x28, 0x26, 0x05}, {0xdb, 0xdb});
+            check_blocks(*probe->floor_gradation, 512, 512, false, {0xff, 0, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24}, {0x33, 0x33});
+        } else {
+            check_blocks(probe->occlusion, 2048, 1024, true, {0x0a, 0x06, 0xb6, 0xdd, 0xb6, 0xdb, 0x06}, {0xbd, 0xbd});
+            constexpr std::array<uint8_t, 8> height_block{0xff, 0, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24};
+            check_blocks(*probe->wall_height, 256, 512, true, height_block, height_block);
+        }
+    }
+
+    const GameAssetArchive wall(romfs, "RoomMdlWall"), finish(romfs, "RoomTexWallCountry03");
+    if (wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {8, 8}}, finish, shared) ||
+        wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry00", 0, {6, 6}}, finish, shared) ||
+        wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 1, {6, 6}}, finish, shared) ||
+        wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {6, 6}}, finish, wall))
+        throw std::runtime_error("Home probe accepted an unwitnessed layout, finish, section or shared archive");
+}
+
 void check_furniture_view_glass(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Pane {
@@ -2769,6 +2843,7 @@ int main(int argc, char** argv) {
             check_furnishing_admission(argv[1]);
             check_directional_caster_assets(argv[1]);
             check_room_finish_sampling(argv[1]);
+            check_home_room_probe_surfaces(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

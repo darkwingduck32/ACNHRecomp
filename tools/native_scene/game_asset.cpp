@@ -3254,6 +3254,41 @@ public:
                                    .indoor_roughness_scale = roughness, .indoor_probe_required = !floor};
     }
 
+    std::optional<HomeRoomProbeMaterial> park_room_probe_material(uint64_t model, const ModelSection& section) const {
+        const auto material = material_record(model, section.shape);
+        if (!material || render_string(*material, "gsys_cube_map_only") != "0") return {};
+        const auto assignment = file_.u64(*material + 32);
+        const bool floor = section.color == "mDummyFloor_Alb";
+        const auto address_v = floor ? SamplerAddress::repeat : SamplerAddress::clamp;
+        const auto sampler = [&](std::string_view role, std::string_view texture) {
+            return linear_anisotropic_sampler(*material, assignment, role, texture, SamplerAddress::repeat, true, address_v);
+        };
+        if (floor ? !sampler("_ex0", "mDummyFloor_OclMlp") || !sampler("_ex1", "mDummyFloor_FlrGrd") :
+                    !sampler("_ex0", "mDummyWall_OclMlp") || !sampler("_ind", "mDummyWall_Hgt"))
+            return {};
+
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+        const auto color = [&](std::string_view key) {
+            const auto offset = material_parameter(*material, key, 15, 16);
+            return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8), file_.f32(offset + 12)};
+        };
+        const auto indirect = material_parameter(*material, "indirect_scale", 13, 8);
+        const auto srt = material_parameter(*material, "tex_srt2", 30, sizeof(TextureSrt));
+        const HomeRoomProbeMaterial response{
+            scalar("inside_ao_multiply_intensity"), scalar("ibl_const_albedo_brightness"), scalar("material_indirect_scale"),
+            scalar("const_float0"), scalar("const_float1"), {file_.f32(indirect), file_.f32(indirect + 4)},
+            color("const_color0"), color("const_color1"),
+            {file_.u32(srt), file_.f32(srt + 4), file_.f32(srt + 8), file_.f32(srt + 12), file_.f32(srt + 16), file_.f32(srt + 20)},
+        };
+        const auto finite = [](float value) { return std::isfinite(value); };
+        if (!std::ranges::all_of(std::array{response.inside_ao_multiply_intensity, response.ibl_const_albedo_brightness,
+                                           response.material_indirect_scale, response.const_float0, response.const_float1}, finite) ||
+            !std::ranges::all_of(response.indirect_scale, finite) || !std::ranges::all_of(response.const_color0, finite) ||
+            !std::ranges::all_of(response.const_color1, finite) || !axis_aligned_texture_transform(response.tex_srt2))
+            return {};
+        return response;
+    }
+
     ProbeTerrainAsset probe_terrain_geometry() const {
         const auto model = model_record("FldEnvMap");
         if (file_.u16(model + 106) != 2) throw std::invalid_argument("unexpected FldEnvMap sections");
@@ -5750,35 +5785,57 @@ std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& fil
                              source.flip_backface_normal};
 }
 
+bool complete_park_room_texture(const TextureRecord* source, uint32_t format, uint32_t components) {
+    if (!source || source->file.u32(source->info + 0x1c) != format ||
+        source->file.u32(source->info + 0x58) != components || source->file.u16(source->info + 0x18) != 1)
+        return false;
+    const auto width = source->file.u32(source->info + 0x24), height = source->file.u32(source->info + 0x28);
+    return width && height && source->file.u16(source->info + 0x16) == std::bit_width(std::max(width, height));
+}
+
+std::optional<std::array<Texture, 3>> decode_park_room_maps(const TextureRecord* color, const TextureRecord* normal,
+                                                          const TextureRecord* mix, bool clamp_v) {
+    // The original mix view repeats blue in alpha. The room programs read RGB.
+    if (!complete_park_room_texture(color, 0x1a06, 0x05040302) || !complete_park_room_texture(normal, 0x1e02, 0x01000302) ||
+        !complete_park_room_texture(mix, 0x1a01, 0x04040302))
+        return {};
+    auto normals = decode_surface_normal(*normal, true);
+    if (!normals) return {};
+    std::array maps{decode_park_color_blocks(*color), std::move(*normals), decode_park_color_blocks(*mix)};
+    if (!std::ranges::all_of(maps, valid_texture_mips)) return {};
+    for (auto& map : maps) {
+        map.anisotropic_4x = true;
+        map.clamp_v = clamp_v;
+    }
+    return maps;
+}
+
+std::optional<HomeRoomProbeBlockMap> decode_park_room_bc4(const TextureRecord* source, uint32_t width, uint32_t height,
+                                                         bool clamp_v) {
+    if (!complete_park_room_texture(source, 0x1d01, 0x02020202)) return {};
+    const auto& [file, info, name] = *source;
+    if (file.u32(info + 0x24) != width || file.u32(info + 0x28) != height || file.u16(info + 0x12) != 0 ||
+        file.u32(info + 0x2c) != 1 || file.u32(info + 0x30) != 1)
+        return {};
+    HomeRoomProbeBlockMap result{width, height, {}, clamp_v};
+    const auto levels = file.u16(info + 0x16);
+    result.mips.reserve(levels);
+    for (uint32_t level = 0; level < levels; ++level)
+        result.mips.push_back(untile_level(*source, 4, 8, 0, level).bytes);
+    return result;
+}
+
 void attach_park_room_maps(Scene& scene, Mesh& mesh, const ModelFile& file, const ModelSection& section,
                            ParkSurfaceMaterial material, const TextureRecord* color, const TextureRecord* normal,
                            const TextureRecord* mix) {
-    const auto complete_texture = [](const TextureRecord* source, uint32_t format, uint32_t components) {
-        if (!source || source->file.u32(source->info + 0x1c) != format ||
-            source->file.u32(source->info + 0x58) != components || source->file.u16(source->info + 0x18) != 1)
-            return false;
-        const auto width = source->file.u32(source->info + 0x24), height = source->file.u32(source->info + 0x28);
-        return width && height && source->file.u16(source->info + 0x16) == std::bit_width(std::max(width, height));
-    };
-    // The original mix view repeats blue in alpha. The room programs read RGB.
-    if (!complete_texture(color, 0x1a06, 0x05040302) || !complete_texture(normal, 0x1e02, 0x01000302) ||
-        !complete_texture(mix, 0x1a01, 0x04040302))
-        return;
-    auto normals = decode_surface_normal(*normal, true);
-    if (!normals) return;
-    std::array maps{decode_park_color_blocks(*color), std::move(*normals), decode_park_color_blocks(*mix)};
-    if (!std::ranges::all_of(maps, valid_texture_mips)) return;
-    const bool wall = section.color == "mDummyWall_Alb";
-    for (auto& map : maps) {
-        map.anisotropic_4x = true;
-        map.clamp_v = wall;
-    }
+    auto maps = decode_park_room_maps(color, normal, mix, section.color == "mDummyWall_Alb");
+    if (!maps) return;
     file.attach_surface_basis(mesh, section.shape, true);
-    scene.textures.reserve(scene.textures.size() + maps.size());
+    scene.textures.reserve(scene.textures.size() + maps->size());
     material.albedo = static_cast<uint32_t>(scene.textures.size());
     material.normal = material.albedo + 1;
     material.mix = material.albedo + 2;
-    for (auto& map : maps) scene.textures.push_back(std::move(map));
+    for (auto& map : *maps) scene.textures.push_back(std::move(map));
     mesh.park_surface = material;
 }
 
@@ -7195,6 +7252,56 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     }
     result.scene.meshes.push_back(std::move(mesh));
     return result;
+}
+
+std::optional<HomeRoomProbeSurface> GameAssetArchive::home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
+                                                                            const GameAssetArchive& finish,
+                                                                            const GameAssetArchive& shared_textures) const {
+    const bool floor = key.model == "RoomMdlFloor6x6" && key.shape == 0;
+    const bool wall = (key.model == "RoomMdlWall" && key.shape == 0) ||
+                      (key.model == "RoomMdlWindowWallSquare2m" && key.shape == 1) ||
+                      (key.model == "RoomMdlEntranceNml2m" && key.shape == 4);
+    if ((!floor && !wall) || key.room_size != std::array<uint16_t, 2>{6, 6} || key.model != archive_->name ||
+        key.finish != finish.archive_->name || !key.finish.starts_with(floor ? "RoomTexFloor" : "RoomTexWall") ||
+        shared_textures.archive_->name != "RoomTexShareTexture" || finish.archive_->romfs != archive_->romfs ||
+        shared_textures.archive_->romfs != archive_->romfs)
+        return {};
+
+    try {
+        const ModelFile file(model_member(archive_->members));
+        const auto model = file.model_record(key.model);
+        const auto section = file.room_section(model, key.shape, false);
+        if (!section || section->color != (floor ? "mDummyFloor_Alb" : "mDummyWall_Alb")) return {};
+        auto surface = file.park_room_surface(model, *section);
+        const auto material = file.park_room_probe_material(model, *section);
+        if (!surface || !material) return {};
+
+        const auto texture = [&](std::string_view suffix) {
+            return finish.archive_->texture(std::string(key.finish).append(suffix));
+        };
+        auto maps = decode_park_room_maps(texture("_Alb"), texture("_Nrm"), texture("_Mix"), wall);
+        if (!maps) return {};
+        const auto shared_map = [&](std::string_view name) { return shared_textures.archive_->texture(name); };
+        auto occlusion = floor ? decode_park_room_bc4(shared_map("RoomTexShareTextureFloorAO6x6_OclMlp"), 768, 768, false) :
+                                 decode_park_room_bc4(shared_map("RoomTexShareTextureWallAO_OclMlp"), 2048, 1024, true);
+        if (!occlusion) return {};
+        auto detail = floor ? decode_park_room_bc4(shared_map("RoomTexShareTextureFloor_FlrGrd"), 512, 512, false) :
+                              decode_park_room_bc4(texture("_Hgt"), (*maps)[0].width, (*maps)[0].height, true);
+        if (!detail) return {};
+
+        auto mesh = file.geometry(model, section->shape, true);
+        file.attach_surface_basis(mesh, section->shape, true);
+        mesh.front_faces_only = true;
+        mesh.texture = 0;
+        surface->albedo = 0;
+        surface->normal = 1;
+        surface->mix = 2;
+        mesh.park_surface = *surface;
+        return HomeRoomProbeSurface{std::move(mesh), std::move(*maps), *material, std::move(*occlusion),
+                                    floor ? std::move(detail) : std::nullopt, wall ? std::move(detail) : std::nullopt};
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,

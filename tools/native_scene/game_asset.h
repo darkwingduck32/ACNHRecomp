@@ -3,10 +3,12 @@
 #include "animated_texture_binding.h"
 #include "snapshot.h"
 #include "room_probe.h"
+#include "texture_srt.h"
 #include "sky_capture/park_cloud_asset.h"
 #include "sky_capture/probe_terrain_asset.h"
 #include "sky_capture/vr_moon_asset.h"
 
+#include <compare>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -39,6 +41,40 @@ struct ParkSurfaceInputs {
     Texture normal, mix;
     uint32_t roughness_channel;
     bool flip_backface_normal;
+};
+
+struct HomeRoomProbeSurfaceKey {
+    std::string model, finish;
+    uint32_t shape{};
+    std::array<uint16_t, 2> room_size{};
+
+    auto operator<=>(const HomeRoomProbeSurfaceKey&) const = default;
+};
+
+struct HomeRoomProbeBlockMap {
+    uint32_t width, height;
+    // Untiled BC4 UNORM blocks, including the base level. The original view broadcasts red.
+    std::vector<std::vector<uint8_t>> mips;
+    bool clamp_v;  // U repeats and filtering uses the authored 4x anisotropy.
+};
+
+struct HomeRoomProbeMaterial {
+    float inside_ao_multiply_intensity;
+    float ibl_const_albedo_brightness;
+    float material_indirect_scale;
+    float const_float0, const_float1;
+    std::array<float, 2> indirect_scale;
+    std::array<float, 4> const_color0, const_color1;
+    TextureSrt tex_srt2;
+};
+
+struct HomeRoomProbeSurface {
+    Mesh mesh;
+    std::array<Texture, 3> maps;  // Albedo, signed normal, RGB mix.
+    HomeRoomProbeMaterial material;
+    // Raw UV0 is shared by the base and occlusion lanes. Each needs evaluated Mat rows from the room pass.
+    HomeRoomProbeBlockMap occlusion;
+    std::optional<HomeRoomProbeBlockMap> floor_gradation, wall_height;
 };
 
 class GameItemResources {
@@ -165,6 +201,9 @@ public:
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;
+    std::optional<HomeRoomProbeSurface> home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
+                                                               const GameAssetArchive& finish,
+                                                               const GameAssetArchive& shared_textures) const;
     ParkCloudAsset park_clouds() const;
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;

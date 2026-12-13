@@ -3146,8 +3146,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             (offsets.park_surface->indoor_roughness_scale ?
                 indoor_surface_ready_ && (!offsets.park_surface->indoor_probe_required || indoor_surface_probe_ready_) :
                 park_surface_slot_.has_value())) {
-            // Both admitted Park exterior variants use Drum without the field Wave.
-            draw_park_surface(rigid, offsets, end - first, first_instance + first, report);
+            // Equipment shares its field deformation with the fallback color and shadow draws.
+            const auto& draw = offsets.park_surface->equipment && !offsets.rigid_wave ? constants : rigid;
+            draw_park_surface(draw, offsets, end - first, first_instance + first, report);
             vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
                                sizeof(lighting), &lighting);
             active = nullptr;

@@ -26,7 +26,7 @@ struct ParkSurfaceGrazing {
     vec4 second_color_gain;
 };
 
-const uint park_surface_grazing_capacity = 504u;
+const uint park_surface_grazing_capacity = 503u;
 
 layout(set = 2, binding = 1, std140) uniform ParkSurfaceScene {
     vec4 camera_position;
@@ -45,6 +45,7 @@ layout(set = 2, binding = 1, std140) uniform ParkSurfaceScene {
     vec4 tone;
     vec4 scatter_color;
     vec4 scatter_range;
+    vec4 ground_bounce;
     ParkSurfaceGrazing grazing[park_surface_grazing_capacity];
 } scene;
 layout(push_constant) uniform ParkSurfacePush {
@@ -120,8 +121,7 @@ void main() {
 #endif
 
     // This opt-in draw has no projected World AO, stock shadow or clustered lights.
-    // Authored AO and the independent feature AO still apply. Until the vertex
-    // ground lookup is bound, negative-facing normals retain the diffuse probe.
+    // Authored AO and the independent feature AO still apply.
     const float spatial_occlusion = 0.0;
     const float shadow_strength = 0.0;
     float world_occlusion = park_world_occlusion(feature, 0.95, scene.feature_targets.w, spatial_occlusion);
@@ -135,7 +135,8 @@ void main() {
 #ifdef NATIVE_SCENE_PARK_WEARABLE
     // The rim uses the ambient light before AO. Apply the same AO to the diffuse and reflection outputs.
     ParkOcclusion environment_without_ao = ParkOcclusion(occlusion.direct_color, vec3(1.0), occlusion.direct_visibility);
-    vec3 ambient = park_diffuse_environment(light_normal, probe_diffuse, probe_diffuse, hemisphere,
+    vec3 ground = scene.ground_bounce.w != 0.0 ? scene.ground_bounce.rgb : probe_diffuse;
+    vec3 ambient = park_diffuse_environment(light_normal, probe_diffuse, ground, hemisphere,
         fresnel0, primary.diffuse_weight, environment_without_ao, scene.probe_controls.z, scene.probe_controls.x,
         scene.surface_controls.x, scene.probe_controls.y);
     vec3 environment_diffuse = ambient * occlusion.environment_color;

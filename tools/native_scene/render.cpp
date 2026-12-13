@@ -925,7 +925,8 @@ public:
                          const std::optional<RoomProbeFrame>& room_probe,
                          const std::optional<IndoorLighting>& indoor_lighting,
                          const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
-                         const HomeRoomProbeScene* home_room_probe);
+                         const HomeRoomProbeScene* home_room_probe,
+                         const std::optional<ParkGroundLight>& ground_light);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
@@ -4877,7 +4878,10 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<RoomProbeFrame>& room_probe,
                                               const std::optional<IndoorLighting>& indoor_lighting,
                                               const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
-                                              const HomeRoomProbeScene* home_room_probe) {
+                                              const HomeRoomProbeScene* home_room_probe,
+                                              const std::optional<ParkGroundLight>& ground_light) {
+    if (ground_light && (!lighting || !probe_surface || !valid_park_ground_light(*ground_light)))
+        throw std::invalid_argument("invalid native outdoor ground light");
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
     if (home_room_probe && (room_probe || !valid_home_room_probe_scene(*home_room_probe)))
@@ -5311,7 +5315,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             }
         }
     }
-    const ParkProbeTerrainInputs probe_inputs{park_sky, probe, probe_surface, lighting, grass, drum, entrance};
+    const ParkProbeTerrainInputs probe_inputs{park_sky, probe, probe_surface, lighting, grass, drum, entrance, ground_light};
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
@@ -5452,10 +5456,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<RoomProbeFrame>& room_probe,
                                         const std::optional<IndoorLighting>& indoor_lighting,
                                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
-                                        const HomeRoomProbeScene* home_room_probe) {
+                                        const HomeRoomProbeScene* home_room_probe,
+                                        const std::optional<ParkGroundLight>& ground_light) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
-                         park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface, home_room_probe);
+                         park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
+                         home_room_probe, ground_light);
 }
 
 }  // namespace native_scene

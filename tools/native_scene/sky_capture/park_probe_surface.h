@@ -35,6 +35,17 @@ struct ParkProbeSurfaceState {
 };
 static_assert(sizeof(ParkProbeSurfaceState) == 136);
 
+struct ParkGroundLight {
+    std::array<float, 3> color;
+
+    bool operator==(const ParkGroundLight&) const = default;
+};
+static_assert(sizeof(ParkGroundLight) == 12);
+
+inline bool valid_park_ground_light(const ParkGroundLight& state) {
+    return std::ranges::all_of(state.color, [](float value) { return std::isfinite(value) && value >= 0.f; });
+}
+
 struct ParkFacadeControls {
     float direct_compensation;
     float feature_albedo;

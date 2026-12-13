@@ -278,6 +278,67 @@ void check_home_room_probe_stream() {
         throw std::runtime_error("a different floor owner borrowed an earlier room probe generation");
 }
 
+void check_park_ground_light(TypedSceneFrame frame) {
+    constexpr uint64_t scene = 0x1000;
+    constexpr auto flags_offset = 88 + sizeof(uint64_t);
+    const ParkGroundLight ground{{.452729046f, .42f, .38f}};
+    const auto read = [&](void* output, uint64_t address, size_t size) {
+        if (address != scene + 0x6a4 || size != sizeof(ground.color)) return false;
+        std::memcpy(output, ground.color.data(), size);
+        return true;
+    };
+    if (native_sky_source::read_park_ground_light(scene, read) != ground ||
+        native_sky_source::read_park_ground_light(scene + 4, read))
+        throw std::runtime_error("Park ground light did not read the authored Common RGB source");
+
+    const auto encode = [&](const TypedSceneFrame& input) {
+        std::ostringstream data(std::ios::binary);
+        FrameStreamWriter writer(data, {input.width, input.height, input.id, 1}, digest);
+        writer.append(input);
+        writer.finish();
+        return data.str();
+    };
+    const auto legacy = encode(frame);
+    frame.park_ground_light = ground;
+    const auto expanded = encode(frame);
+    const std::string_view payload(reinterpret_cast<const char*>(ground.color.data()), sizeof(ground.color));
+    const auto payload_offset = expanded.find(payload);
+    uint32_t flags = 0;
+    std::memcpy(&flags, expanded.data() + flags_offset, sizeof(flags));
+    if (expanded.size() != legacy.size() + sizeof(ground) || payload_offset == std::string::npos ||
+        !(flags & frame_stream::has_park_ground_light))
+        throw std::runtime_error("Park ground light did not use its 12-byte wire extension");
+    auto stripped = expanded;
+    stripped.erase(payload_offset, sizeof(ground));
+    const uint32_t legacy_flags = flags & ~frame_stream::has_park_ground_light;
+    std::memcpy(stripped.data() + flags_offset, &legacy_flags, sizeof(legacy_flags));
+    if (stripped != legacy) throw std::runtime_error("Park ground light changed the legacy frame layout");
+
+    std::istringstream source(expanded);
+    FrameStreamReader reader(source, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || decoded.park_ground_light != ground || reader.next(decoded))
+        throw std::runtime_error("Park ground light did not round-trip");
+    std::istringstream old_source(legacy);
+    FrameStreamReader old_reader(old_source, digest);
+    if (!old_reader.next(decoded) || decoded.park_ground_light || old_reader.next(decoded))
+        throw std::runtime_error("Legacy frame retained a previous ground color");
+
+    auto malformed = expanded;
+    const uint32_t orphan_flags = flags & ~frame_stream::has_lighting;
+    std::memcpy(malformed.data() + flags_offset, &orphan_flags, sizeof(orphan_flags));
+    require_rejection([&] {
+        std::istringstream orphan(malformed);
+        FrameStreamReader orphan_reader(orphan, digest);
+        orphan_reader.next(decoded);
+    });
+    frame.park_ground_light->color[0] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { encode(frame); });
+    frame.park_ground_light = ground;
+    frame.park_probe_surface.reset();
+    require_rejection([&] { encode(frame); });
+}
+
 void check_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1380, 2}, digest);
@@ -371,6 +432,7 @@ void check_stream() {
     frame.park_facade_controls->edge_curve[2] = std::numeric_limits<float>::quiet_NaN();
     require_rejection([&] { writer.append(frame); });
     frame.park_facade_controls = facade;
+    check_park_ground_light(frame);
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);

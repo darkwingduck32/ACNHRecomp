@@ -515,7 +515,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.park_probe_surface, input.park_facade_controls, input.particle_material_motion,
                                         input.room_probe,
                                         input.indoor_lighting, input.indoor_surface,
-                                        input.home_room_probe ? &*input.home_room_probe : nullptr).report;
+                                        input.home_room_probe ? &*input.home_room_probe : nullptr,
+                                        input.park_ground_light).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn

@@ -65,6 +65,7 @@ struct TypedSceneFrame {
     std::optional<RoomShadeProjection> room_shade{};
     std::optional<RoomShadowCamera> room_shadow_camera{};
     std::optional<HomeRoomProbeScene> home_room_probe{};
+    std::optional<ParkGroundLight> park_ground_light{};
 };
 
 struct FrameStreamInfo {
@@ -112,6 +113,7 @@ inline constexpr uint32_t has_room_probe_illuminance = 1u << 24;
 inline constexpr uint32_t has_home_room_probe = 1u << 25;
 inline constexpr uint32_t has_extended_home_room_probe = 1u << 26;
 inline constexpr uint32_t has_home_room_probe_material_state = 1u << 27;
+inline constexpr uint32_t has_park_ground_light = 1u << 28;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -348,6 +350,8 @@ public:
             (frame.moon && (!frame.park_sky || !valid_vr_moon(*frame.moon))) ||
             (frame.park_probe_sky && (!frame.park_sky || !valid_park_probe_sky(*frame.park_probe_sky))) ||
             (frame.park_probe_surface && (!frame.park_probe_sky || !valid_park_probe_surface(*frame.park_probe_surface))) ||
+            (frame.park_ground_light && (!frame.lighting || !frame.park_probe_surface ||
+                                         !valid_park_ground_light(*frame.park_ground_light))) ||
             (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls))))
             throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
         const auto* illuminance = room_probe_illuminance(frame);
@@ -375,6 +379,7 @@ public:
                                (frame.room_shadow_camera ? has_room_shadow_camera : 0) |
                                (has_illuminance ? has_room_probe_illuminance : 0) |
                                (home_material_state ? has_home_room_probe_material_state : 0) |
+                               (frame.park_ground_light ? has_park_ground_light : 0) |
                                (frame.home_room_probe ? (extended_home_probe ? has_extended_home_room_probe : has_home_room_probe) : 0);
         put(sink_, frame.id);
         put(sink_, flags);
@@ -394,6 +399,7 @@ public:
         if (frame.moon) put(sink_, *frame.moon);
         if (frame.park_probe_sky) put(sink_, *frame.park_probe_sky);
         if (frame.park_probe_surface) put(sink_, *frame.park_probe_surface);
+        if (frame.park_ground_light) put(sink_, *frame.park_ground_light);
         if (frame.park_facade_controls) put(sink_, *frame.park_facade_controls);
         if (frame.indoor_lighting) put(sink_, *frame.indoor_lighting);
         if (frame.indoor_surface) put(sink_, *frame.indoor_surface);
@@ -468,9 +474,11 @@ public:
                        has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
                        has_park_facade_controls | has_particle_material_motion | has_indoor_lighting | has_indoor_surface |
                        has_room_probe | has_room_shade | has_room_shadow_camera | has_room_probe_illuminance |
-                       has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state)) ||
+                       has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state |
+                       has_park_ground_light)) ||
             ((flags & (has_home_room_probe | has_extended_home_room_probe)) == (has_home_room_probe | has_extended_home_room_probe)) ||
             ((flags & has_home_room_probe_material_state) && !(flags & has_extended_home_room_probe)) ||
+            ((flags & has_park_ground_light) && (!(flags & has_lighting) || !(flags & has_park_probe_surface))) ||
             instances > NATIVE_SCENE_LIVE_MAX_INSTANCES || bones > max_bones || overlays > max_overlays ||
             (bones && !(flags & has_palette_offsets)) || ((flags & has_grass_edge) && !(flags & has_grass)) ||
             (!instances && (flags & (has_palette_offsets | has_foliage))))
@@ -508,6 +516,9 @@ public:
                                                                  : std::nullopt;
         if (frame.park_probe_surface && (!frame.park_probe_sky || !valid_park_probe_surface(*frame.park_probe_surface)))
             throw std::invalid_argument("invalid outdoor probe surface controls in typed frame");
+        frame.park_ground_light = flags & has_park_ground_light ? std::optional{take<ParkGroundLight>(source_)} : std::nullopt;
+        if (frame.park_ground_light && !valid_park_ground_light(*frame.park_ground_light))
+            throw std::invalid_argument("invalid outdoor Park ground light in typed frame");
         frame.park_facade_controls = flags & has_park_facade_controls ? std::optional{take<ParkFacadeControls>(source_)}
                                                                      : std::nullopt;
         if (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls)))

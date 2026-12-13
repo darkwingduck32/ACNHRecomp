@@ -24,6 +24,7 @@ struct alignas(16) ParkSurfaceScene {
     std::array<float, 4> tone{};               // Log exposure, saturation, enabled, unused
     std::array<float, 4> scatter_color{};      // RGB tint and Rayleigh weight
     std::array<float, 4> scatter_range{};      // Range, start distance, Mie weight, strength
+    std::array<float, 4> ground_bounce{};       // Authored RGB irradiance and availability
 };
 
 struct alignas(16) ParkSurfaceGrazing {
@@ -47,11 +48,12 @@ struct alignas(16) ParkSurfacePush {
     float probe_roughness_floor = -1.f;  // Material[19].z when the profile uses independent atlas roughness.
 };
 
-static_assert(sizeof(ParkSurfaceScene) == 256 && alignof(ParkSurfaceScene) == 16);
-static_assert(sizeof(ParkSurfaceGrazing) == 32 && park_surface_grazing_capacity == 504);
+static_assert(sizeof(ParkSurfaceScene) == 272 && alignof(ParkSurfaceScene) == 16);
+static_assert(sizeof(ParkSurfaceGrazing) == 32 && park_surface_grazing_capacity == 503);
 static_assert(offsetof(ParkSurfaceScene, edge_curve) == 192);
 static_assert(offsetof(ParkSurfaceScene, tone) == 208);
 static_assert(offsetof(ParkSurfaceScene, scatter_range) == 240);
+static_assert(offsetof(ParkSurfaceScene, ground_bounce) == 256);
 static_assert(offsetof(ParkSurfacePush, feature) == 4 && offsetof(ParkSurfacePush, probe_roughness_floor) == 12);
 static_assert(park_surface_material_offset + sizeof(ParkSurfacePush) == 128);
 

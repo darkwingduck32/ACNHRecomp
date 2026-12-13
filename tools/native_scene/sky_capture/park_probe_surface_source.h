@@ -37,6 +37,17 @@ inline std::optional<native_scene::ParkProbeSurfaceState> read_park_probe_surfac
     return native_scene::valid_park_probe_surface(state) ? std::optional{state} : std::nullopt;
 }
 
+// The case-D Common packer copies the ground color at main+0x1531624 into Common[73].
+// Wearable vertex variants consume RGB, leaving the fourth source lane out of the wire payload.
+template<class Reader>
+inline std::optional<native_scene::ParkGroundLight> read_park_ground_light(uint64_t scene, const Reader& read) {
+    native_scene::ParkGroundLight state{};
+    if (!scene || !read(state.color.data(), scene + 0x6a4, sizeof(state.color)) ||
+        !native_scene::valid_park_ground_light(state))
+        return std::nullopt;
+    return state;
+}
+
 // The same Common packer supplies the facade inputs at rows 10, 17, 65, 72, 75, 76 and 77.
 template<class Reader>
 inline std::optional<native_scene::ParkFacadeControls> read_park_facade_controls(uint64_t scene, const Reader& read) {

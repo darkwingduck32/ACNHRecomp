@@ -171,7 +171,8 @@ public:
                          const std::optional<RoomProbeFrame>& room_probe = std::nullopt,
                          const std::optional<IndoorLighting>& indoor_lighting = std::nullopt,
                          const std::optional<IndoorSurfaceEnvironment>& indoor_surface = std::nullopt,
-                         const HomeRoomProbeScene* home_room_probe = nullptr);
+                         const HomeRoomProbeScene* home_room_probe = nullptr,
+                         const std::optional<ParkGroundLight>& ground_light = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

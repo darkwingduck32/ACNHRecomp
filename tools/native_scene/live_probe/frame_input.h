@@ -50,6 +50,7 @@ struct RenderFrameInput {
     std::optional<RoomShadeProjection> room_shade{};
     std::optional<RoomShadowCamera> room_shadow_camera{};
     std::optional<HomeRoomProbeScene> home_room_probe{};
+    std::optional<ParkGroundLight> park_ground_light{};
 };
 
 template<size_t N>

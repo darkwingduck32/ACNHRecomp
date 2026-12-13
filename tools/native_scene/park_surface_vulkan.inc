@@ -55,10 +55,18 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     const auto direction = [](const std::array<float, 3>& value) {
         return std::array{value[0], value[1], value[2], 0.f};
     };
+    const auto direct = rgb(light.direct_color, light.direct_intensity);
+    std::array<float, 4> ground_bounce{};
+    if (inputs.ground_light) {
+        const auto& color = inputs.ground_light->color;
+        // The original wearable vertex stages emit the same ground light for every vertex.
+        const float gain = std::clamp(-light.direction[1], 0.f, 1.f) * state.radiance_gain / std::numbers::pi_v<float>;
+        ground_bounce = {color[0] * direct[0] * gain, color[1] * direct[1] * gain, color[2] * direct[2] * gain, 1.f};
+    }
     const ParkSurfaceScene uniform{
         .camera_position = eye,
         .light_travel = direction(light.direction),
-        .light_rgb = rgb(light.direct_color, light.direct_intensity),
+        .light_rgb = direct,
         // The matched stock Env rows are zero. The display terrain palette is a separate source.
         .hemisphere_top = {},
         .hemisphere_bottom = {},
@@ -76,6 +84,7 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
         .scatter_range = inputs.entrance ? std::array{inputs.entrance->scatter_range[0],
             inputs.entrance->scatter_range[1], sky->parameters.exposure[0], sky->parameters.exposure[1]} :
             std::array<float, 4>{},
+        .ground_bounce = ground_bounce,
     };
     if (!park_surface_scene_layout_) create_park_surface_scene();
     ensure_pipeline(park_surface_, MaterialPass::park_surface);

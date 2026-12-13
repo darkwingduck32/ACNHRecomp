@@ -157,6 +157,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.moon = frame.moon;
     input.park_probe_sky = frame.park_probe_sky;
     input.park_probe_surface = frame.park_probe_surface;
+    input.park_ground_light = frame.park_ground_light;
     input.park_facade_controls = frame.park_facade_controls;
     input.id = frame.id;
 }

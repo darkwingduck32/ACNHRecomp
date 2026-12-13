@@ -316,7 +316,9 @@ void main() {
         float alpha = reaction_wind_opacity() * vertex_coverage * instance_color.a * intersection_fade();
         if (alpha <= material.alpha_reference) discard;
         vec3 density = -log(vec3(0.15, 0.05, 0.05));
-        color = vec4(linear_to_display(density), alpha);
+        vec3 display_density = linear_to_display(density);
+        float peak = max(1.0, max(display_density.r, max(display_density.g, display_density.b)));
+        color = vec4(display_density / peak, alpha);
         return;
     }
     if (material.color_mode == 14u) {

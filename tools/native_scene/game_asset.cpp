@@ -1664,7 +1664,10 @@ struct HomeProbeShellSection {
     float dielectric_f0, roughness;
 };
 
-enum class ParkOpaqueProfile { facade, exterior, plaza, furniture };
+enum class ParkOpaqueProfile { facade, exterior, plaza, furniture, equipment };
+constexpr uint64_t park_opaque_tool = 0x479a9cf462534b5dull;
+constexpr uint64_t park_opaque_wearable = 0x85d047a106469680ull;
+constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
     Mesh mesh;
@@ -3190,7 +3193,8 @@ public:
     }
 
     std::optional<ParkSurfaceSource> park_surface_source(uint64_t model, uint64_t shape,
-                                                        std::string_view diffuse_mode = "0") const {
+                                                        std::string_view diffuse_mode = "0",
+                                                        SamplerAddress address = SamplerAddress::repeat) const {
         const auto material = material_record(model, shape);
         if (!material) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
@@ -3213,11 +3217,11 @@ public:
         const auto two_sided = shader_option(assignment, "enable_normal_both");
         if ((roughness != "2" && roughness != "3") || (two_sided != "0" && two_sided != "1"))
             return std::nullopt;
-        const auto normal = sampler_texture(*material, assignment, "_n0", SamplerAddress::repeat);
-        const auto mix = sampler_texture(*material, assignment, "_s0", SamplerAddress::repeat);
+        const auto normal = sampler_texture(*material, assignment, "_n0", address);
+        const auto mix = sampler_texture(*material, assignment, "_s0", address);
         if (normal.empty() || mix.empty() || sampler_texture(*material, assignment, "_a0").empty() ||
-            !repeat_anisotropic_sampler(*material, assignment, "_n0", normal) ||
-            !repeat_anisotropic_sampler(*material, assignment, "_s0", mix))
+            !linear_anisotropic_sampler(*material, assignment, "_n0", normal, address) ||
+            !linear_anisotropic_sampler(*material, assignment, "_s0", mix, address))
             return std::nullopt;
         return ParkSurfaceSource{normal, mix, roughness == "2" ? 2u : 3u, two_sided == "1"};
     }
@@ -3229,12 +3233,19 @@ public:
         const bool facade = profile == ParkOpaqueProfile::facade;
         const bool plaza = profile == ParkOpaqueProfile::plaza;
         const bool furniture = profile == ParkOpaqueProfile::furniture;
-        if (!material || file_.u8(shape + 91) != 1 || influences > 1 || ((plaza || furniture) && influences))
+        const bool equipment = profile == ParkOpaqueProfile::equipment;
+        if (!material || file_.u8(shape + 91) != 1 || influences > (equipment ? 4u : 1u) ||
+            ((plaza || furniture) && influences))
             return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
-        const auto surface = park_surface_source(model, shape, plaza ? "200" : "0");
-        if (!surface || surface->roughness_channel != (furniture ? 3u : 2u) || surface->flip_backface_normal ||
-            !park_opaque_shader_options(assignment, profile))
+        if (!assignment) return std::nullopt;
+        const auto address = equipment ? SamplerAddress::clamp : SamplerAddress::repeat;
+        const auto surface = park_surface_source(model, shape, plaza ? "200" : "0", address);
+        if (!surface || surface->flip_backface_normal) return std::nullopt;
+        const auto fingerprint = park_shader_fingerprint(assignment);
+        const bool wearable = equipment && fingerprint == park_opaque_wearable;
+        if (surface->roughness_channel != (furniture || wearable ? 3u : 2u) ||
+            !park_opaque_shader_options(fingerprint, profile))
             return std::nullopt;
 
         constexpr std::pair<std::string_view, std::string_view> render_states[]{
@@ -3246,9 +3257,9 @@ public:
         if (!std::ranges::all_of(render_states, [&](const auto& entry) {
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
-        if (!linear_anisotropic_sampler(*material, assignment, "_a0", albedo, SamplerAddress::repeat, true) ||
-            !linear_anisotropic_sampler(*material, assignment, "_n0", surface->normal, SamplerAddress::repeat, true) ||
-            !linear_anisotropic_sampler(*material, assignment, "_s0", surface->mix, SamplerAddress::repeat, true))
+        if (!linear_anisotropic_sampler(*material, assignment, "_a0", albedo, address, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_n0", surface->normal, address, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_s0", surface->mix, address, true))
             return std::nullopt;
 
         if (facade) {
@@ -3282,7 +3293,12 @@ public:
             return std::nullopt;
         // The furniture's authored BC1 view copies blue into alpha. The packed
         // texture still exposes the same roughness value through blue.
-        ParkSurfaceMaterial result{.roughness_channel = 2, .dielectric_f0 = f0, .ambient = ambient};
+        ParkSurfaceMaterial result{.roughness_channel = wearable ? 3u : 2u, .dielectric_f0 = f0, .ambient = ambient};
+        if (equipment) {
+            result.equipment = park_equipment_controls(*material, wearable ? ParkEquipmentProfile::opaque_wearable :
+                                                                                 ParkEquipmentProfile::opaque_tool);
+            if (!result.equipment) return std::nullopt;
+        }
         if (furniture) {
             const auto floor = scalar("const_float6");
             if (!(floor >= 0.f && floor <= 1.f)) return std::nullopt;
@@ -3299,6 +3315,41 @@ public:
             result.grazing_diffuse = grazing;
         }
         return ParkOpaqueSurface{*surface, result};
+    }
+
+    std::optional<ParkOpaqueSurface> park_masked_garment_surface(uint64_t model, const ModelSection& part) const {
+        const auto material = material_record(model, part.shape);
+        if (!material || file_.u8(part.shape + 90) > 4 || !masked_garment_material(*material, part, false))
+            return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || park_shader_fingerprint(assignment) != park_masked_wearable ||
+            !sampler_texture(*material, assignment, "_e0").empty())
+            return std::nullopt;
+
+        constexpr auto address = SamplerAddress::clamp;
+        const auto maps = park_surface_source(model, part.shape, "0", address);
+        if (!maps || !maps->flip_backface_normal || maps->roughness_channel != 3 ||
+            !linear_anisotropic_sampler(*material, assignment, "_a0", part.color, address, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_n0", maps->normal, address, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_s0", maps->mix, address, true) ||
+            !linear_anisotropic_sampler(*material, assignment, "_op0", part.opacity, address, true, std::nullopt, 3.f))
+            return std::nullopt;
+
+        const auto transform = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(transform), file_.f32(transform + 4), file_.f32(transform + 8),
+                             file_.f32(transform + 12), file_.f32(transform + 16), file_.f32(transform + 20)};
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+        const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
+        const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
+        if (axis_aligned_texture_transform(srt) != std::array{1.f, 1.f, 0.f, 0.f} ||
+            !(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
+            scalar("material_game_fill_ratio") != 0.f || scalar("model_env_instance_intensity") != 1.f ||
+            scalar("material_force_alpha") != 1.f || file_.f32(output_alpha) != 1.f)
+            return std::nullopt;
+        ParkSurfaceMaterial result{.roughness_channel = maps->roughness_channel, .dielectric_f0 = f0, .ambient = ambient,
+                                   .equipment = park_equipment_controls(*material, ParkEquipmentProfile::masked_wearable)};
+        if (!result.equipment) return std::nullopt;
+        return ParkOpaqueSurface{*maps, result};
     }
 
     std::optional<ParkSurfaceMaterial> park_room_surface(uint64_t model, const ModelSection& section) const {
@@ -3971,18 +4022,36 @@ private:
         return texture_fingerprint(options);
     }
 
-    bool park_opaque_shader_options(uint64_t assignment, ParkOpaqueProfile profile) const {
+    bool park_opaque_shader_options(uint64_t fingerprint, ParkOpaqueProfile profile) const {
         // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
         // (Resident Services wall), a30679e7f8e12246 (opaque exterior) and
         // 364a1f65925a1ce3 (plaza paving) and 9a9f1ce023c5b9cd (opaque furniture).
-        const auto fingerprint = park_shader_fingerprint(assignment);
         switch (profile) {
         case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
         case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
         case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
+        case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;
         }
         return false;
+    }
+
+    std::optional<ParkEquipmentMaterial> park_equipment_controls(uint64_t material, ParkEquipmentProfile profile) const {
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(material, key, 12, 4)); };
+        if (scalar("const_float7") != 1.f) return std::nullopt;
+        ParkEquipmentMaterial controls{profile};
+        if (profile == ParkEquipmentProfile::opaque_tool) return controls;
+
+        controls.edge_width = scalar("material_edge_width");
+        controls.edge_coordinate_brightness = scalar("material_edge_lgiht_coordinate_color_brightness");
+        controls.edge_specular_width = scalar("material_edge_light_specular_width");
+        controls.edge_specular_intensity = scalar("material_edge_light_specular_instensity");
+        if (!(controls.edge_width > 0.f) || !(controls.edge_specular_width > 0.f) ||
+            !std::ranges::all_of(std::array{controls.edge_width, controls.edge_coordinate_brightness,
+                                           controls.edge_specular_width, controls.edge_specular_intensity},
+                                 [](float value) { return std::isfinite(value) && value >= 0.f; }))
+            return std::nullopt;
+        return controls;
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
@@ -4014,7 +4083,7 @@ private:
 
     bool linear_anisotropic_sampler(uint64_t material, uint64_t assignment, std::string_view role,
                                     std::string_view texture, SamplerAddress address, bool strict = false,
-                                    std::optional<SamplerAddress> address_v = std::nullopt) const {
+                                    std::optional<SamplerAddress> address_v = std::nullopt, float max_lod = 13.f) const {
         if (sampler_texture(material, assignment, role, address, address_v) != texture) return false;
         const auto samplers = file_.u64(material + 64);
         const auto index = dictionary_index(file_.u64(material + 72), shader_alias(assignment, role));
@@ -4022,9 +4091,9 @@ private:
         const auto sampler = samplers + *index * 32;
         // The packed filter state selects linear magnification, minification and mip interpolation.
         if (strict && (file_.u8(sampler + 2) != 2 || file_.u8(sampler + 3) || file_.u8(sampler + 4) ||
-                       file_.f32(sampler + 12) != 13.f)) return false;
+                       file_.f32(sampler + 12) != max_lod)) return false;
         return file_.u8(sampler + 5) == 4 && file_.u16(sampler + 6) == 0x6a &&
-               file_.f32(sampler + 8) == 0.0f && file_.f32(sampler + 12) >= 13.0f &&
+               file_.f32(sampler + 8) == 0.0f && file_.f32(sampler + 12) >= max_lod &&
                file_.f32(sampler + 16) == 0.0f;
     }
 
@@ -5940,7 +6009,8 @@ Texture decode_park_color_blocks(const TextureRecord& source, bool bc7 = false) 
     auto [width, height, blocks] = untile_base_level(source, 4, block_bytes);
     const auto levels = source.file.u16(source.info + 0x16);
     Texture result{.width = width, .height = height, .rgba = std::move(blocks),
-        .srgb = source.file.u32(source.info + 0x1c) == 0x1a06, .anisotropic_4x = true, .bc1 = !bc7, .bc7 = bc7};
+        .srgb = source.file.u32(source.info + 0x1c) == (bc7 ? 0x2006u : 0x1a06u),
+        .anisotropic_4x = true, .bc1 = !bc7, .bc7 = bc7};
     result.lower_mips.reserve(levels - 1);
     for (uint32_t level = 1; level < levels; ++level)
         result.lower_mips.push_back(untile_level(source, 4, block_bytes, 0, level).bytes);
@@ -6044,6 +6114,66 @@ std::optional<HomeRoomProbeBlockMap> decode_park_room_bc4(const TextureRecord* s
     for (uint32_t level = 0; level < levels; ++level)
         result.mips.push_back(untile_level(*source, 4, 8, 0, level).bytes);
     return result;
+}
+
+template<class ReadTexture>
+void attach_park_equipment_maps(Scene& scene, Mesh& mesh, const ModelFile& file, uint64_t model,
+                               const ModelSection& section, const ReadTexture& texture) {
+    if (mesh.alpha_blend || section.color.empty()) return;
+    try {
+        const bool masked = mesh.alpha_cutoff.has_value();
+        auto surface = masked ? file.park_masked_garment_surface(model, section) :
+            file.park_opaque_surface(model, section.shape, section.color, ParkOpaqueProfile::equipment, !mesh.skin.empty());
+        if (!surface) return;
+        const auto* albedo = texture(section.color);
+        const auto* normal = texture(surface->maps.normal);
+        const auto* mix = texture(surface->maps.mix);
+        if (!albedo || !normal || !mix) return;
+        const auto color_format = albedo->file.u32(albedo->info + 0x1c);
+        const auto mix_format = mix->file.u32(mix->info + 0x1c);
+        const auto mix_components = mix->file.u32(mix->info + 0x58);
+        const bool two_edge_channels = surface->material.equipment->profile != ParkEquipmentProfile::opaque_tool;
+        if ((color_format != 0x1a06 && color_format != 0x2006) ||
+            (mix_format != 0x1a01 && mix_format != 0x2001) ||
+            (two_edge_channels && (mix_format != 0x2001 || mix_components != 0x05040302)) ||
+            (mix_components != 0x05040302 && mix_components != 0x04040302 && mix_components != 0x01040302) ||
+            !complete_park_room_texture(albedo, color_format, 0x05040302) ||
+            !complete_park_room_texture(normal, 0x1e02, 0x01000302) ||
+            !complete_park_room_texture(mix, mix_format, mix_components))
+            return;
+
+        std::optional<Texture> opacity;
+        if (masked) {
+            const auto* source = texture(section.opacity);
+            if (!complete_park_room_texture(source, 0x1d01, 0x02020202)) return;
+            opacity = decode_color(*source, true);
+            attach_authored_mips(*opacity, source);
+            if (opacity->lower_mips.size() + 1 != source->file.u16(source->info + 0x16) ||
+                !valid_texture_mips(*opacity))
+                return;
+            opacity->clamp = opacity->anisotropic_4x = true;
+        }
+        auto decoded_normal = decode_surface_normal(*normal, true);
+        if (!decoded_normal) return;
+        std::array maps{decode_park_color_blocks(*albedo, color_format == 0x2006), std::move(*decoded_normal),
+                        decode_park_color_blocks(*mix, mix_format == 0x2001)};
+        if (!std::ranges::all_of(maps, valid_texture_mips)) return;
+        for (auto& map : maps) map.clamp = map.anisotropic_4x = true;
+        file.attach_surface_basis(mesh, section.shape, true);
+        scene.textures.reserve(scene.textures.size() + maps.size() + opacity.has_value());
+        auto& material = surface->material;
+        material.albedo = static_cast<uint32_t>(scene.textures.size());
+        material.normal = material.albedo + 1;
+        material.mix = material.albedo + 2;
+        for (auto& map : maps) scene.textures.push_back(std::move(map));
+        if (opacity) {
+            material.opacity = static_cast<uint32_t>(scene.textures.size());
+            scene.textures.push_back(std::move(*opacity));
+        }
+        mesh.park_surface = material;
+    } catch (const std::invalid_argument&) {
+        // An unsupported optional surface keeps the original equipped-material draw.
+    }
 }
 
 void attach_park_room_maps(Scene& scene, Mesh& mesh, const ModelFile& file, const ModelSection& section,
@@ -8003,23 +8133,25 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,
-                                                           uint16_t shape_mask, uint64_t body, uint64_t fabric) const {
+                                                           uint16_t shape_mask, uint64_t body, uint64_t fabric,
+                                                           bool park_surfaces) const {
     if (!archive_->name.starts_with("Tool") || !bones || bones > 46 || (!shape_mask && (body || fabric)))
         return std::nullopt;
-    return assemble_model(model, bones, {ModelUse::tool, shape_mask, {{}, body}, {{}, fabric}});
+    return assemble_model(model, bones, {.use = ModelUse::tool, .mask = shape_mask, .body = {{}, body},
+                                         .fabric = {{}, fabric}, .park_surfaces = park_surfaces});
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::wearable(std::string_view model, uint32_t bones,
-                                                          std::string_view hair_color) const {
+                                                          std::string_view hair_color, bool park_surfaces) const {
     if (model != archive_->name || !bones || bones > 46 ||
         !(model.starts_with("Cap") || model.starts_with("Shoes") || model.starts_with("Bag") ||
           (model.starts_with("Accessory") && bones == 1))) return std::nullopt;
-    return assemble_model(model, bones, {.use = ModelUse::wearable, .hair_color = hair_color});
+    return assemble_model(model, bones, {.use = ModelUse::wearable, .hair_color = hair_color, .park_surfaces = park_surfaces});
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model, uint32_t bones,
                                                          std::string_view material, std::string_view texture_archive,
-                                                         std::span<const uint8_t> design) const {
+                                                         std::span<const uint8_t> design, bool park_surfaces) const {
     constexpr uint32_t design_side = 32;
     const bool custom = !design.empty();
     if (model != archive_->name || (material != "mTops" && material != "mBottoms") || !bones || bones > 46 ||
@@ -8049,8 +8181,11 @@ std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model
     mesh.texture = 0;
     mesh.alpha_cutoff = section->alpha_cutoff;
     result.attachment = -1;
-    result.scene.meshes.push_back(std::move(mesh));
     result.scene.textures.push_back(pack_garment_opacity(std::move(*color), decode_color(*mask, true)));
+    if (park_surfaces && !custom)
+        attach_park_equipment_maps(result.scene, mesh, file, record, *section,
+                                  [&](std::string_view name) { return maps.archive_->texture(name); });
+    result.scene.meshes.push_back(std::move(mesh));
     return result;
 }
 
@@ -8125,17 +8260,17 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto body_archive = select_variant(body, "ReBody", is_tool);
     const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool);
     bool used_body = false, used_fabric = false;
-    const auto texture_archive = [&](std::string_view name) -> const GameAssetArchive& {
-        if (body_archive && name.starts_with("mReBody_") && body_archive->archive_->texture(name)) {
-            used_body = true;
-            return *body_archive;
-        }
-        if (fabric_archive && name.starts_with("mReFabric_") && fabric_archive->archive_->texture(name)) {
-            used_fabric = true;
-            return *fabric_archive;
-        }
+    const auto texture_owner = [&](std::string_view name) -> const GameAssetArchive& {
+        if (body_archive && name.starts_with("mReBody_") && body_archive->archive_->texture(name)) return *body_archive;
+        if (fabric_archive && name.starts_with("mReFabric_") && fabric_archive->archive_->texture(name)) return *fabric_archive;
         // Some remakes replace only the albedo. The opacity and other maps can stay in the model archive.
         return *this;
+    };
+    const auto texture_archive = [&](std::string_view name) -> const GameAssetArchive& {
+        const auto& source = texture_owner(name);
+        used_body |= body_archive && &source == &*body_archive;
+        used_fabric |= fabric_archive && &source == &*fabric_archive;
+        return source;
     };
     const auto resolve = [&](std::string_view name, bool mask) {
         return texture_archive(name).texture(name, mask);
@@ -8373,9 +8508,15 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
         if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section, animated_emission);
         if (animated_albedo || (animated_emission && mesh.surface_emission)) mesh.animated_texture_shape = animated->shape;
-        if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty())
-            attach_park_surface(result.scene, mesh, model, section->name, section->color,
-                                body_archive ? &*body_archive : nullptr, fabric_archive ? &*fabric_archive : nullptr);
+        if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty()) {
+            if (is_tool || is_wearable)
+                attach_park_equipment_maps(result.scene, mesh, file, record, *section, [&](std::string_view name) {
+                    return texture_owner(name).archive_->texture(name);
+                });
+            else
+                attach_park_surface(result.scene, mesh, model, section->name, section->color,
+                                    body_archive ? &*body_archive : nullptr, fabric_archive ? &*fabric_archive : nullptr);
+        }
         result.scene.meshes.push_back(std::move(mesh));
     }
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||

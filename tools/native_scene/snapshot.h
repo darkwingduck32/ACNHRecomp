@@ -179,6 +179,13 @@ struct ParkGrazingDiffuse {
     }
 };
 
+enum class ParkEquipmentProfile : uint8_t { opaque_tool, opaque_wearable, masked_wearable };
+
+struct ParkEquipmentMaterial {
+    ParkEquipmentProfile profile;
+    float edge_width{}, edge_coordinate_brightness{}, edge_specular_width{}, edge_specular_intensity{};
+};
+
 // Authored Park material maps use scene-local texture IDs until upload.
 struct ParkSurfaceMaterial {
     uint32_t albedo, normal, mix, roughness_channel;
@@ -187,6 +194,8 @@ struct ParkSurfaceMaterial {
     std::optional<float> probe_roughness_floor;
     std::optional<float> indoor_roughness_scale;
     bool indoor_probe_required{};
+    std::optional<ParkEquipmentMaterial> equipment;
+    std::optional<uint32_t> opacity;
 };
 
 struct ResidentFaceMaterial {

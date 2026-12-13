@@ -563,6 +563,164 @@ void check_common_park_furniture(const std::filesystem::path& romfs) {
         throw std::runtime_error("Park furniture did not preserve the animated cacao fallback");
 }
 
+void check_park_equipment_admission(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* archive;
+        uint32_t bones;
+        uint16_t tool_mask;
+        uint64_t remake;
+        std::string_view variant;
+        ParkEquipmentProfile profile;
+    };
+    using Profile = ParkEquipmentProfile;
+    constexpr Fixture fixtures[] {
+        {"CapHatBaseball0", 1, 0, 0, {}, Profile::opaque_wearable},
+        {"ShoesHighcutCute0", 15, 0, 0, {}, Profile::opaque_wearable},
+        {"BagShoulderYumekawaUnicorn0", 10, 0, 0, {}, Profile::opaque_wearable},
+        {"ToolStoneaxeWood", 2, 1, 0, {}, Profile::opaque_tool},
+        {"ToolMagnifyingGlass", 2, 1, 0, {}, Profile::opaque_tool},
+        {"ToolScoopFirst", 2, 1, 0x094c26d7ff807a1eull, "ToolScoopFirstReBody0", Profile::opaque_tool},
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.archive);
+        const auto decode = [&](bool enabled) {
+            if (fixture.tool_mask)
+                return archive.held_tool(fixture.archive, fixture.bones, fixture.tool_mask, fixture.remake, 0, enabled);
+            return archive.wearable(fixture.archive, fixture.bones, {}, enabled);
+        };
+        const auto original = decode(false);
+        const auto mapped = decode(true);
+        if (!original || !mapped || original->scene.meshes.size() != mapped->scene.meshes.size() ||
+            original->attachment != mapped->attachment || original->variants != mapped->variants ||
+            mapped->variants[0] != fixture.variant ||
+            !std::ranges::equal(original->bindings, mapped->bindings, [](const auto& a, const auto& b) {
+                return a.bone == b.bone && a.inverse == b.inverse;
+            }))
+            throw std::runtime_error(std::string("Park equipment changed the assembly for ") + fixture.archive);
+
+        size_t admitted = 0;
+        for (size_t i = 0; i < mapped->scene.meshes.size(); ++i) {
+            const auto& base = original->scene.meshes[i];
+            const auto& mesh = mapped->scene.meshes[i];
+            if (base.park_surface || mesh.positions != base.positions || mesh.indices != base.indices ||
+                mesh.texcoords != base.texcoords || mesh.skin != base.skin || mesh.joint_count != base.joint_count ||
+                mesh.alpha_cutoff != base.alpha_cutoff || mesh.alpha_blend != base.alpha_blend ||
+                mesh.front_faces_only != base.front_faces_only || !mesh.texture || !base.texture ||
+                mapped->scene.textures.at(*mesh.texture) != original->scene.textures.at(*base.texture))
+                throw std::runtime_error("Park equipment changed its fallback draw");
+            if (!mesh.park_surface) continue;
+            ++admitted;
+            const auto& park = *mesh.park_surface;
+            const auto& albedo = mapped->scene.textures.at(park.albedo);
+            const auto& normal = mapped->scene.textures.at(park.normal);
+            const auto& mix = mapped->scene.textures.at(park.mix);
+            const bool wearable = fixture.profile == Profile::opaque_wearable;
+            if (!park.equipment || park.equipment->profile != fixture.profile ||
+                mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+                park.roughness_channel != (wearable ? 3u : 2u) || park.dielectric_f0 != (wearable ? .01f : .04f) ||
+                !albedo.srgb || !normal.bc5_signed || normal.srgb || mix.srgb ||
+                (wearable ? (!albedo.bc7 || !mix.bc7) : (!albedo.bc1 || !mix.bc1)))
+                throw std::runtime_error(std::string("Park equipment lost authored maps for ") + fixture.archive);
+            if (wearable && (park.equipment->edge_width != 1.f || park.equipment->edge_coordinate_brightness != 1.f ||
+                             park.equipment->edge_specular_width != 5.f || park.equipment->edge_specular_intensity != .1f))
+                throw std::runtime_error("Park wearables lost the authored edge response");
+            for (const auto* map : {&albedo, &normal, &mix}) {
+                if (!map->clamp || !map->anisotropic_4x || map->clamp_v || map->repeat_v ||
+                    map->lower_mips.size() + 1 != std::bit_width(std::max(map->width, map->height)) ||
+                    !valid_texture_mips(*map))
+                    throw std::runtime_error("Park equipment lost original clamp sampling or mips");
+            }
+        }
+        if (!admitted) throw std::runtime_error(std::string("Park equipment profile rejected ") + fixture.archive);
+    }
+
+    const GameAssetArchive mask(romfs, "CapHatLuminousbandana1");
+    const auto plain = mask.wearable("CapHatLuminousbandana1", 6, {});
+    const auto opted_in = mask.wearable("CapHatLuminousbandana1", 6, {}, true);
+    if (!plain || !opted_in || opted_in->scene.meshes.size() != 1 || plain->scene.meshes.size() != 1 ||
+        !opted_in->scene.meshes.front().alpha_cutoff || opted_in->scene.meshes.front().park_surface ||
+        opted_in->scene.meshes.front().alpha_cutoff != plain->scene.meshes.front().alpha_cutoff ||
+        opted_in->scene.meshes.front().skin != plain->scene.meshes.front().skin ||
+        opted_in->scene.textures != plain->scene.textures)
+        throw std::runtime_error("Opaque Park equipment changed the masked headwear path");
+}
+
+void check_park_masked_garments(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* model;
+        uint32_t bones;
+        const char* material;
+        const char* maps;
+    };
+    constexpr Fixture fixtures[]{
+        {"PlayerTopsTopTshirtsH", 20, "mTops", "TopsTexTopTshirtsHHellofr0"},
+        {"PlayerTopsTopYshirtsH", 20, "mTops", "TopsTexTopYshirtsHChina0"},
+        {"PlayerTopsTopYshirtsH", 20, "mTops", "TopsTexTopYshirtsHChina1"},
+        {"PlayerBottomsPantsNormal", 15, "mBottoms", "BottomsTexPantsNormalDenim1"},
+    };
+    std::vector<uint8_t> first_top_albedo;
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.model);
+        const auto original = archive.garment(fixture.model, fixture.bones, fixture.material, fixture.maps);
+        const auto mapped = archive.garment(fixture.model, fixture.bones, fixture.material, fixture.maps, {}, true);
+        if (!original || !mapped || original->scene.meshes.size() != 1 || mapped->scene.meshes.size() != 1 ||
+            mapped->attachment != original->attachment || !std::ranges::equal(original->bindings, mapped->bindings,
+                [](const auto& a, const auto& b) { return a.bone == b.bone && a.inverse == b.inverse; }))
+            throw std::runtime_error(std::string("Park garment changed the assembly for ") + fixture.model);
+        const auto& base = original->scene.meshes.front();
+        const auto& mesh = mapped->scene.meshes.front();
+        if (base.park_surface || !mesh.texture || !base.texture || mesh.positions != base.positions ||
+            mesh.texcoords != base.texcoords || mesh.indices != base.indices || mesh.skin != base.skin ||
+            mesh.joint_count != base.joint_count || mesh.front_faces_only || mesh.alpha_blend ||
+            mesh.alpha_cutoff != .5f || mesh.alpha_cutoff != base.alpha_cutoff ||
+            mapped->scene.textures.at(*mesh.texture) != original->scene.textures.at(*base.texture))
+            throw std::runtime_error(std::string("Park garment changed the original cutout for ") + fixture.model);
+        if (!mesh.park_surface || !mesh.park_surface->equipment || !mesh.park_surface->opacity)
+            throw std::runtime_error(std::string("Park garment profile rejected ") + fixture.model);
+
+        const auto& park = *mesh.park_surface;
+        const auto& textures = mapped->scene.textures;
+        const auto& albedo = textures.at(park.albedo);
+        const auto& normal = textures.at(park.normal);
+        const auto& mix = textures.at(park.mix);
+        const auto& opacity = textures.at(*park.opacity);
+        const auto& controls = *park.equipment;
+        if (controls.profile != ParkEquipmentProfile::masked_wearable || controls.edge_width != 1.f ||
+            controls.edge_coordinate_brightness != 1.f || controls.edge_specular_width != 5.f ||
+            controls.edge_specular_intensity != .1f || park.roughness_channel != 3 || park.dielectric_f0 != .01f ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+            !albedo.bc7 || !albedo.srgb || !mix.bc7 || mix.srgb || !normal.bc5_signed ||
+            opacity.srgb || texture_block_bytes(opacity) || opacity.width == albedo.width)
+            throw std::runtime_error(std::string("Park garment lost the original map layout for ") + fixture.model);
+        const auto& fallback = original->scene.textures.at(*base.texture);
+        if (pack_garment_opacity(fallback, opacity) != fallback)
+            throw std::runtime_error("Park garment changed the original opacity samples");
+        for (const auto* map : {&albedo, &normal, &mix, &opacity}) {
+            if (!map->clamp || !map->anisotropic_4x || map->clamp_v || map->repeat_v ||
+                map->lower_mips.size() + 1 != std::bit_width(std::max(map->width, map->height)) ||
+                !valid_texture_mips(*map))
+                throw std::runtime_error("Park garment lost original clamp sampling or mips");
+        }
+        if (std::string_view(fixture.maps) == "TopsTexTopYshirtsHChina0")
+            first_top_albedo = albedo.rgba;
+        if (std::string_view(fixture.maps) == "TopsTexTopYshirtsHChina1" && albedo.rgba == first_top_albedo)
+            throw std::runtime_error("Park garment lost the selected recolor");
+    }
+
+    constexpr std::string_view shirt = "PlayerTopsTopYshirtsmydesignN";
+    constexpr std::string_view maps = "TopsTexTopYshirtsmydesignNNormal";
+    const GameAssetArchive archive(romfs, shirt);
+    std::array<uint8_t, 32 * 32 * 4> design;
+    design.fill(255);
+    const auto original = archive.garment(shirt, 18, "mTops", maps, design);
+    const auto mapped = archive.garment(shirt, 18, "mTops", maps, design, true);
+    if (!original || !mapped || mapped->scene.meshes.size() != 1 || mapped->scene.meshes.front().park_surface ||
+        mapped->scene.textures != original->scene.textures)
+        throw std::runtime_error("Park masked garments changed the custom design path");
+}
+
 void check_park_plaza_admission(const std::filesystem::path& romfs) {
     using namespace native_scene;
     constexpr auto plaza = "PlazaA01";
@@ -2952,6 +3110,8 @@ int main(int argc, char** argv) {
             check_common_park_exteriors(argv[1]);
             check_museum_room_color_pass(argv[1]);
             check_common_park_furniture(argv[1]);
+            check_park_equipment_admission(argv[1]);
+            check_park_masked_garments(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);

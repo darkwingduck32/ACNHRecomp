@@ -531,6 +531,11 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live indoor Park surface draws=" << report.indoor_surface_draws << " source=" << input.id << '\n';
     if (report.park_surface_draws)
         std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
+    if (report.park_wearable_draws[0] || report.park_wearable_draws[1] || report.park_masked_wearable_draws || report.park_tool_draws)
+        std::cout << "live Park equipment rigid=" << report.park_wearable_draws[0]
+                  << " skinned=" << report.park_wearable_draws[1] << " masked=" << report.park_masked_wearable_draws
+                  << " tools=" << report.park_tool_draws
+                  << " source=" << input.id << '\n';
     if (stages && report.mapped_particle_draws)
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
     if (report.reflection_atlas_updated)

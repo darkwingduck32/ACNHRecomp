@@ -362,6 +362,15 @@ foreach(variant IN ITEMS vert skinned_vert frag)
     list(APPEND shader_headers "${header}")
 endforeach()
 
+compile_native_scene_shader(park_surface.frag park_surface_wearable_frag
+    DEFINES NATIVE_SCENE_PARK_WEARABLE=1
+    INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
+             park_wearable_edge.glsl)
+compile_native_scene_shader(park_surface.frag park_surface_masked_wearable_frag
+    DEFINES NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_WEARABLE=1
+    INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
+             park_wearable_edge.glsl)
+
 foreach(stage vert frag)
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/room_probe_proxy.${stage}")
     set(header "${CMAKE_CURRENT_BINARY_DIR}/room_probe_proxy_${stage}_spv.h")

@@ -80,6 +80,12 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     if (!park_surface_scene_layout_) create_park_surface_scene();
     ensure_pipeline(park_surface_, MaterialPass::park_surface);
     if (palette_layout_) ensure_pipeline(skinned_park_surface_, MaterialPass::park_surface, true);
+    for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
+        auto& material = park_wearables_[masked];
+        const auto pass = masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
+        for (size_t skinned = 0; skinned < material.pipeline.size(); ++skinned)
+            if (material.used[skinned]) ensure_pipeline(material.pipeline[skinned], pass, skinned != 0);
+    }
 
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
@@ -144,8 +150,11 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                                                uint32_t count, uint32_t first, RenderReport& report) {
     const auto& surface = *mesh.park_surface;
     const bool indoors = surface.indoor_roughness_scale.has_value();
-    const auto& program = indoors ? (mesh.joint_count ? skinned_indoor_surface_ : indoor_surface_) :
-                                    (mesh.joint_count ? skinned_park_surface_ : park_surface_);
+    const bool skinned = mesh.joint_count != 0;
+    const bool wearable = surface.wearable();
+    const bool masked = surface.opacity.has_value();
+    const auto& program = indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
+                          wearable ? park_wearables_[masked].pipeline[skinned] : (skinned ? skinned_park_surface_ : park_surface_);
     const ParkSurfacePush material{surface.dielectric_f0, surface.indoor_roughness_scale.value_or(1.f),
                                    surface.grazing_profile, surface.probe_roughness_floor};
     static_assert(park_surface_material_offset == light_offset);
@@ -153,13 +162,19 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const std::array sets{texture_sets_[surface.albedo], surface.maps, environment, palette_set_};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
-                            mesh.joint_count ? 4u : 3u, sets.data(), 0, nullptr);
+                            skinned ? 4u : 3u, sets.data(), 0, nullptr);
     vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
+    const auto& camera = constants.camera;
+    const std::array wearable_material{surface.dielectric_f0, camera[12], camera[13], camera[14]};
+    static_assert(sizeof(wearable_material) == sizeof(material));
     vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
-                       sizeof(material), &material);
+                       sizeof(material), wearable ? static_cast<const void*>(wearable_material.data()) : &material);
     vkCmdDrawIndexed(commands_, mesh.index_count, count, mesh.first_index, mesh.first_vertex, first);
     ++report.draws;
     if (indoors) ++report.indoor_surface_draws;
     else ++report.park_surface_draws;
+    if (masked) ++report.park_masked_wearable_draws;
+    else if (wearable) ++report.park_wearable_draws[skinned];
+    else if (surface.equipment) ++report.park_tool_draws;
     report.triangles += uint64_t{mesh.index_count / 3} * count;
 }

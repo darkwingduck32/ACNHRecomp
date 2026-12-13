@@ -325,13 +325,15 @@ private:
         if (std::ranges::none_of(scene.textures, unavailable)) return;
         std::vector<bool> remove(scene.textures.size());
         for (size_t i = 0; i < scene.textures.size(); ++i) remove[i] = unavailable(scene.textures[i]);
-        // Park map slots belong to this material's optional three-image bundle.
+        // Park map slots belong to this material's optional lighting bundle.
         for (const auto& mesh : scene.meshes) {
             if (const auto& park = mesh.park_surface;
-                park && (remove.at(park->albedo) || remove.at(park->normal) || remove.at(park->mix))) {
+                park && (remove.at(park->albedo) || remove.at(park->normal) || remove.at(park->mix) ||
+                         (park->opacity && remove.at(*park->opacity)))) {
                 remove.at(park->albedo) = true;
                 remove.at(park->normal) = true;
                 remove.at(park->mix) = true;
+                if (park->opacity) remove.at(*park->opacity) = true;
             }
         }
         std::vector<uint32_t> remap(scene.textures.size(), UINT32_MAX);
@@ -390,6 +392,7 @@ private:
                 else {
                     park->albedo = remap.at(park->albedo);
                     park->mix = remap.at(park->mix);
+                    if (park->opacity) *park->opacity = remap.at(*park->opacity);
                 }
             }
             if (mesh.soft_depth && mesh.soft_depth->particle_surface) {
@@ -666,14 +669,14 @@ private:
         if (category == "tops" || category == "bottoms") {
             const auto material = category == "tops" ? "mTops" : "mBottoms";
             decoded = open_archive(model).garment(model, asset.bone_count, material, resource,
-                design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{});
+                design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{}, park_surfaces_);
         } else {
             const auto category_entry = std::ranges::find_if(wearables, [&](const auto& entry) {
                 return entry.first == category;
             });
             if (category_entry == std::end(wearables) || resource != model || !model.starts_with(category_entry->second))
                 throw std::invalid_argument("invalid wardrobe resource");
-            decoded = open_archive(model).wearable(model, asset.bone_count, Asset::name(asset.body));
+            decoded = open_archive(model).wearable(model, asset.bone_count, Asset::name(asset.body), park_surfaces_);
         }
         if (!decoded) throw std::runtime_error("unsupported authored wardrobe sections");
         std::ostringstream trace;
@@ -965,7 +968,7 @@ private:
             if (!item_resources_) item_resources_.emplace(romfs_);
             const auto resource = item_resources_->name(asset.item_id);
             auto decoded = open_archive(resource).held_tool(model, asset.bone_count, mask, asset.body_digest,
-                                                            asset.fabric_digest);
+                                                            asset.fabric_digest, park_surfaces_);
             if (!decoded) throw std::runtime_error("unsupported authored held-tool sections");
             const auto& [body, fabric] = decoded->variants;
             std::ostringstream trace;

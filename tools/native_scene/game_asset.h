@@ -276,13 +276,14 @@ public:
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
                                                   GameMaterialVariant locale) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
-                                             uint64_t body, uint64_t fabric) const;
+                                             uint64_t body, uint64_t fabric, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> wearable(std::string_view model, uint32_t bones,
-                                             std::string_view hair_color) const;
+                                             std::string_view hair_color, bool park_surfaces = false) const;
     DecodedGameModel resident_hair(uint32_t bones, uint32_t coverage, std::string_view hair_color,
                                    std::string_view scalp_colors) const;
     std::optional<DecodedGameModel> garment(std::string_view model, uint32_t bones, std::string_view material,
-                                            std::string_view texture_archive, std::span<const uint8_t> design = {}) const;
+                                            std::string_view texture_archive, std::span<const uint8_t> design = {},
+                                            bool park_surfaces = false) const;
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
                                                           std::string_view observed_archive, uint64_t albedo_binding,
                                                           uint64_t mix_binding, uint64_t normal_binding = 0) const;

@@ -33,6 +33,8 @@
 #include "park_surface_vert_spv.h"
 #include "park_surface_skinned_vert_spv.h"
 #include "park_surface_frag_spv.h"
+#include "park_surface_wearable_frag_spv.h"
+#include "park_surface_masked_wearable_frag_spv.h"
 #include "park_indoor_surface_frag_spv.h"
 #include "room_probe_proxy_vert_spv.h"
 #include "room_probe_proxy_frag_spv.h"
@@ -478,6 +480,13 @@ struct ParkSurfaceBinding {
     VkDescriptorSet maps{};
     std::optional<float> indoor_roughness_scale;
     bool indoor_probe_required;
+    std::optional<ParkEquipmentMaterial> equipment;
+    std::optional<uint32_t> opacity;
+
+    bool wearable() const {
+        return equipment && (equipment->profile == ParkEquipmentProfile::opaque_wearable ||
+                             equipment->profile == ParkEquipmentProfile::masked_wearable);
+    }
 };
 
 struct alignas(16) IndoorSurfaceScene {
@@ -558,7 +567,8 @@ enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
-    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface, park_indoor_surface,
+    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
+    park_wearable, park_masked_wearable, park_indoor_surface,
     mapped_particle, depth_biased_particle
 };
 
@@ -962,7 +972,9 @@ private:
     VkSampler sampler_for(const Texture& texture) const;
     void create_descriptor(std::span<const VkDescriptorSetLayoutBinding> bindings, VkDescriptorSetLayout& layout,
                            VkDescriptorPool& pool, VkDescriptorSet& set);
-    void write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer, VkDeviceSize size);
+    void write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer, VkDeviceSize size,
+                                 uint32_t binding = 0);
+    const Buffer& wearable_edge_uniform(const ParkEquipmentMaterial& material);
     void write_texture_descriptor(VkDescriptorSet set, std::uint32_t binding, std::uint32_t texture, VkSampler sampler);
     void create_targets();
     void create_sampled_depth_target(Image& image, VkRenderPass& pass, VkFramebuffer& framebuffer, VkExtent2D size);
@@ -1230,6 +1242,13 @@ private:
     std::vector<ParkSurfaceGrazing> park_surface_grazing_;
     size_t uploaded_park_surface_grazing_{};
     Pipeline park_surface_, skinned_park_surface_;
+    struct ParkWearablePipelines {
+        std::array<Pipeline, 2> pipeline;
+        std::array<bool, 2> used{};
+    };
+    std::array<ParkWearablePipelines, 2> park_wearables_;
+    VkDescriptorSetLayout park_wearable_map_layout_{};
+    std::vector<std::pair<std::array<float, 4>, Buffer>> wearable_edge_uniforms_;
     Pipeline indoor_surface_, skinned_indoor_surface_;
     VkDescriptorSetLayout indoor_surface_layout_{};
     VkDescriptorPool indoor_surface_pool_{};
@@ -1296,6 +1315,7 @@ private:
     VkSampler texture_sampler_{};
     VkSampler repeat_anisotropic_sampler_{};
     VkSampler clamp_anisotropic_sampler_{};
+    VkSampler wearable_opacity_sampler_{};
     VkSampler clamp_sampler_{};
     VkSampler clamp_u_sampler_{};
     VkSampler clamp_v_sampler_{};
@@ -1436,6 +1456,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(indoor_surface_uniform_);
         destroy_pipeline(skinned_park_surface_);
         destroy_pipeline(park_surface_);
+        for (auto& material : park_wearables_)
+            for (auto& pipeline : material.pipeline) destroy_pipeline(pipeline);
         vkDestroyDescriptorPool(device_, park_surface_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, park_surface_scene_layout_, nullptr);
         destroy_buffer(park_surface_uniform_);
@@ -1529,6 +1551,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_image(shadow_depth_);
         for (auto pool : asset_descriptor_pools_)
             vkDestroyDescriptorPool(device_, pool, nullptr);
+        for (auto& entry : wearable_edge_uniforms_) destroy_buffer(entry.second);
+        vkDestroyDescriptorSetLayout(device_, park_wearable_map_layout_, nullptr);
         vkDestroyDescriptorPool(device_, texture_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, texture_layout_, nullptr);
         vkDestroyDescriptorPool(device_, palette_pool_, nullptr);
@@ -1549,6 +1573,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroySampler(device_, texture_sampler_, nullptr);
         vkDestroySampler(device_, repeat_anisotropic_sampler_, nullptr);
         vkDestroySampler(device_, clamp_anisotropic_sampler_, nullptr);
+        vkDestroySampler(device_, wearable_opacity_sampler_, nullptr);
         vkDestroySampler(device_, clamp_sampler_, nullptr);
         vkDestroySampler(device_, clamp_u_sampler_, nullptr);
         vkDestroySampler(device_, clamp_v_sampler_, nullptr);
@@ -2197,6 +2222,14 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
         check(vkCreateSampler(device_, &anisotropic, nullptr, &clamp_anisotropic_sampler_),
               "vkCreateSampler (anisotropic clamp)");
     }
+    if (options_.park_surfaces) {
+        auto opacity = sampler;
+        opacity.maxLod = 3.0f;
+        opacity.anisotropyEnable = sampler_anisotropy_;
+        opacity.maxAnisotropy = sampler_anisotropy_ ? std::min(4.0f, properties_.limits.maxSamplerAnisotropy) : 1.f;
+        check(vkCreateSampler(device_, &opacity, nullptr, &wearable_opacity_sampler_),
+              "vkCreateSampler (Park garment opacity)");
+    }
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
     sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -2243,7 +2276,7 @@ VkSampler OffscreenRenderer::Impl::sampler_for(const Texture& texture) const {
         return texture.anisotropic_4x && clamp_v_anisotropic_sampler_ ? clamp_v_anisotropic_sampler_ : clamp_v_sampler_;
     if (texture.anisotropic_4x && sampler_anisotropy_) {
         if (!texture.clamp && !texture.repeat_v) return repeat_anisotropic_sampler_;
-        if (texture.bc7 && texture.clamp && !texture.repeat_v) return clamp_anisotropic_sampler_;
+        if (texture.clamp && !texture.repeat_v) return clamp_anisotropic_sampler_;
     }
     return texture.repeat_v ? clamp_u_sampler_ : texture.clamp ? clamp_sampler_ : texture_sampler_;
 }
@@ -2278,11 +2311,12 @@ void OffscreenRenderer::Impl::create_descriptor(std::span<const VkDescriptorSetL
 }
 
 void OffscreenRenderer::Impl::write_buffer_descriptor(VkDescriptorSet set, VkDescriptorType type, const Buffer& buffer,
-                                                       VkDeviceSize size) {
+                                                       VkDeviceSize size, uint32_t binding) {
     const VkDescriptorBufferInfo info{buffer.handle, 0, size};
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = set;
+    write.dstBinding = binding;
     write.descriptorCount = 1;
     write.descriptorType = type;
     write.pBufferInfo = &info;
@@ -2682,7 +2716,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool indoor_surface = material == MaterialPass::park_indoor_surface;
-    const bool park_surface = material == MaterialPass::park_surface || indoor_surface;
+    const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
+    const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
+    const bool park_surface = material == MaterialPass::park_surface || park_wearable || indoor_surface;
     const bool view_glass = material == MaterialPass::view_glass;
     const bool furnishing_gradient = material == MaterialPass::furnishing_gradient;
     const bool surface_basis = furnishing_gradient || view_glass || surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
@@ -2719,6 +2755,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
     auto fragment_code = indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
+                         park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
+                         park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
                                      ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
@@ -2854,6 +2892,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = alpha_blend || surface_basis || house_window || room_environment ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    if (park_masked_wearable) raster.cullMode = VK_CULL_MODE_NONE;
     if (furnishing_flow || furnishing_ring || furnishing_splash) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     raster.lineWidth = 1.0f;
@@ -2924,7 +2963,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     const std::array ocean_layouts{water_fish ? fish_layout_ : furnishing_layout_,
                                    furnishing_layout_, furnishing_layout_};
-    const std::array park_layouts{texture_layout_, surface_map_layout_,
+    const std::array park_layouts{texture_layout_, park_wearable ? park_wearable_map_layout_ : surface_map_layout_,
         indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, palette_layout_};
     if (park_surface) {
         layout.setLayoutCount = skinned ? 4 : 3;
@@ -4253,16 +4292,30 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         }
         offsets.back().seabed = mesh.seabed;
         if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
-            !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
+            !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
             !mesh.water_mask && !mesh.soft_depth && !mesh.seabed && !mesh.wisp && !mesh.room_environment &&
             (!mesh.surface_emission || (!mesh.surface_emission->edge && mesh.surface_emission->intensity == 0.f)) &&
             !mesh.house_window && !mesh.resident_face && !mesh.emissive &&
             !mesh.furnishing_water && valid_surface_basis(mesh)) {
             const auto& surface = *mesh.park_surface;
             const auto& textures = asset.textures;
-            if (surface.albedo < textures.size() && surface.normal < textures.size() && surface.mix < textures.size() &&
+            const bool masked_wearable = surface.equipment && surface.equipment->profile == ParkEquipmentProfile::masked_wearable;
+            const bool wearable = masked_wearable ||
+                (surface.equipment && surface.equipment->profile == ParkEquipmentProfile::opaque_wearable);
+            const bool valid_opacity = masked_wearable ?
+                mesh.alpha_cutoff == .5f && !mesh.front_faces_only && mesh.vertex_coverage.empty() &&
+                    surface.opacity && *surface.opacity < textures.size() && !textures[*surface.opacity].srgb &&
+                    !textures[*surface.opacity].bc5_signed : !mesh.alpha_cutoff && !surface.opacity;
+            const bool valid_equipment = !surface.equipment || ((wearable || surface.equipment->profile == ParkEquipmentProfile::opaque_tool) &&
+                !surface.indoor_roughness_scale && !surface.grazing_diffuse &&
+                !surface.probe_roughness_floor && (!wearable ||
+                    std::ranges::all_of(std::array{surface.equipment->edge_width, surface.equipment->edge_coordinate_brightness,
+                        surface.equipment->edge_specular_width, surface.equipment->edge_specular_intensity},
+                        [](float value) { return std::isfinite(value) && value >= 0.f; })));
+            if (valid_equipment && valid_opacity && surface.albedo < textures.size() && surface.normal < textures.size() && surface.mix < textures.size() &&
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
-                !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == 2 &&
+                !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == (wearable ? 3u : 2u) &&
+                (!wearable || (textures[surface.albedo].bc7 && textures[surface.mix].bc7)) &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
                 (!surface.indoor_roughness_scale || (!surface.grazing_diffuse && !surface.probe_roughness_floor &&
                     *surface.indoor_roughness_scale >= 0.f && *surface.indoor_roughness_scale <= 1.f)) &&
@@ -4272,7 +4325,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                     offsets.back().park_surface = ParkSurfaceBinding{surface.albedo + first_texture,
                         surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0, *profile,
                         surface.probe_roughness_floor.value_or(-1.f), {}, surface.indoor_roughness_scale,
-                        surface.indoor_probe_required};
+                        surface.indoor_probe_required, surface.equipment,
+                        surface.opacity ? std::optional{*surface.opacity + first_texture} : std::nullopt};
                     ++surface_map_count;
                 }
             }
@@ -4544,6 +4598,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     has_park_surfaces_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
         return mesh.park_surface && !mesh.park_surface->indoor_roughness_scale;
     });
+    for (const auto& mesh : offsets)
+        if (mesh.park_surface && mesh.park_surface->wearable())
+            park_wearables_[mesh.park_surface->opacity.has_value()].used[mesh.joint_count != 0] = true;
     if (!surface_emission_materials.empty()) {
         upload_surface_emission(surface_emission_materials);
         surface_emission_materials_.insert(surface_emission_materials_.end(),
@@ -4612,27 +4669,79 @@ void OffscreenRenderer::Impl::append_texture_descriptors(std::span<const Texture
     edge_atlases_.resize(texture_sets_.size(), false);
 }
 
+const Buffer& OffscreenRenderer::Impl::wearable_edge_uniform(const ParkEquipmentMaterial& material) {
+    const std::array edge{material.edge_width, material.edge_coordinate_brightness,
+                          material.edge_specular_width, material.edge_specular_intensity};
+    const auto found = std::ranges::find(wearable_edge_uniforms_, edge,
+                                         &std::pair<std::array<float, 4>, Buffer>::first);
+    if (found != wearable_edge_uniforms_.end()) return found->second;
+    auto& allocation = wearable_edge_uniforms_.emplace_back(edge, Buffer{});
+    try {
+        create_buffer(allocation.second, sizeof(edge), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        void* data{};
+        check(vkMapMemory(device_, allocation.second.memory, 0, sizeof(edge), 0, &data), "map Park wearable edge uniform");
+        std::memcpy(data, edge.data(), sizeof(edge));
+        vkUnmapMemory(device_, allocation.second.memory);
+    } catch (...) {
+        destroy_buffer(allocation.second);
+        wearable_edge_uniforms_.pop_back();
+        throw;
+    }
+    return allocation.second;
+}
+
 void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes, std::span<const Texture> textures,
                                                  uint32_t first_texture, uint32_t count) {
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * 2};
+    const auto wearable_count = static_cast<uint32_t>(std::ranges::count_if(meshes, [](const auto& mesh) {
+        return mesh.park_surface && mesh.park_surface->wearable();
+    }));
+    if (wearable_count && !park_wearable_map_layout_) {
+        const std::array bindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        };
+        const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            nullptr, 0, static_cast<uint32_t>(bindings.size()), bindings.data()};
+        check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_wearable_map_layout_),
+              "create Park wearable material layout");
+    }
+    const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * 2 + wearable_count},
+                           VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wearable_count}};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool.maxSets = count;
-    pool.poolSizeCount = 1;
-    pool.pPoolSizes = &size;
+    pool.poolSizeCount = wearable_count ? 2 : 1;
+    pool.pPoolSizes = sizes.data();
     auto& descriptor_pool = asset_descriptor_pools_.emplace_back();
     check(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptor_pool), "vkCreateDescriptorPool (mapped surface textures)");
 
-    const std::vector layouts(count, surface_map_layout_);
-    std::vector<VkDescriptorSet> sets(count);
+    const std::vector layouts(count - wearable_count, surface_map_layout_);
+    std::vector<VkDescriptorSet> sets(layouts.size());
     VkDescriptorSetAllocateInfo allocation{};
     allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     allocation.descriptorPool = descriptor_pool;
-    allocation.descriptorSetCount = count;
+    allocation.descriptorSetCount = static_cast<uint32_t>(layouts.size());
     allocation.pSetLayouts = layouts.data();
-    check(vkAllocateDescriptorSets(device_, &allocation, sets.data()), "vkAllocateDescriptorSets (mapped surface textures)");
+    if (!sets.empty())
+        check(vkAllocateDescriptorSets(device_, &allocation, sets.data()), "vkAllocateDescriptorSets (mapped surface textures)");
     uint32_t index = 0;
     for (auto& mesh : meshes) {
+        if (auto& surface = mesh.park_surface; surface && surface->wearable()) {
+            allocation.descriptorSetCount = 1;
+            allocation.pSetLayouts = &park_wearable_map_layout_;
+            check(vkAllocateDescriptorSets(device_, &allocation, &surface->maps), "allocate Park wearable material set");
+            write_texture_descriptor(surface->maps, 0, surface->normal, sampler_for(textures[surface->normal - first_texture]));
+            write_texture_descriptor(surface->maps, 1, surface->mix, sampler_for(textures[surface->mix - first_texture]));
+            if (surface->opacity) {
+                const auto id = *surface->opacity;
+                write_texture_descriptor(surface->maps, 3, id, wearable_opacity_sampler_);
+            }
+            const auto& uniform = wearable_edge_uniform(*surface->equipment);
+            write_buffer_descriptor(surface->maps, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform, sizeof(std::array<float, 4>), 2);
+            continue;
+        }
         auto& emission = mesh.surface_emission;
         auto& face = mesh.resident_face;
         std::array<uint32_t, 2> slots;

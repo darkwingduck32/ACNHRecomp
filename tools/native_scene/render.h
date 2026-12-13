@@ -77,6 +77,9 @@ struct RenderReport {
     bool reflection_clouds_drawn{};
     bool reflection_atlas_updated{};
     uint32_t park_surface_draws{};
+    std::array<uint32_t, 2> park_wearable_draws{};
+    uint32_t park_masked_wearable_draws{};
+    uint32_t park_tool_draws{};
     uint32_t indoor_surface_draws{};
     std::optional<uint32_t> home_room_probe_face;
     bool home_room_probe_atlas_updated{};

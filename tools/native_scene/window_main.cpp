@@ -897,8 +897,8 @@ int wmain(int argc, wchar_t** argv) {
                     if (furniture && !live_title) {
                         const bool scene_indoors = furniture->indoors(live_frame);
                         preparing_view |= indoors.has_value() && *indoors != scene_indoors;
+                        const auto waiting = furniture->prioritize_view(live_frame);
                         if (preparing_view) {
-                            const auto waiting = furniture->prepare_first_view(live_frame);
                             if (waiting) {
                                 if (!held_first_view)
                                     std::cout << "live first view waiting frame=" << live_frame.id

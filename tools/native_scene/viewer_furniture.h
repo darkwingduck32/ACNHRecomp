@@ -36,11 +36,7 @@ public:
         {
             std::lock_guard lock(mutex_);
             if (ready_.empty()) return;
-            auto next = std::ranges::find_if(ready_, [&](const Result& asset) {
-                return !asset.warm && first_view_.contains(asset.index);
-            });
-            if (next == ready_.end()) next = std::ranges::find_if(ready_, [](const Result& asset) { return !asset.warm; });
-            if (next == ready_.end()) next = ready_.begin();
+            const auto next = view_demand_.next_ready(ready_);
             result = std::move(*next);
             ready_.erase(next);
             changed_.notify_one();
@@ -95,21 +91,23 @@ public:
         });
     }
 
-    size_t prepare_first_view(const TypedSceneFrame& frame) {
-        std::set<uint32_t> required;
+    size_t prioritize_view(const TypedSceneFrame& frame) {
+        LiveAssetViewDemand demand;
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
             const auto id = instance.mesh & ~asset_channel::dynamic_bit;
             if (id >= entries_.size() || entries_[id].range.finished) continue;
             const auto role = entries_[id].role;
-            if (role == ViewRole::room_shell || role == ViewRole::resident ||
-                (role == ViewRole::furnishing && near_view(frame.camera, instance))) {
-                required.insert(id);
-            }
+            const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
+                (role == ViewRole::furnishing && near_view(frame.camera, instance));
+            // A large mesh can be visible even when its origin is outside the view.
+            demand.add(id, required);
         }
-        std::lock_guard lock(mutex_);
-        const auto waiting = required.size();
-        first_view_.swap(required);
+        const auto waiting = demand.required_count();
+        {
+            std::lock_guard lock(mutex_);
+            std::swap(view_demand_, demand);
+        }
         return waiting;
     }
 
@@ -894,15 +892,8 @@ private:
                 if (!changed_.wait(lock, stop, [&] {
                         return !scene_queue_.empty() || !queue_.empty() || !face_warm_queue_.empty();
                     })) return;
-                const auto urgent = [&](const Result& asset) { return first_view_.contains(asset.index); };
-                const auto scene_next = std::ranges::find_if(scene_queue_, urgent);
-                const auto background_next = std::ranges::find_if(queue_, urgent);
-                if (scene_next != scene_queue_.end()) {
-                    result = std::move(*scene_next);
-                    scene_queue_.erase(scene_next);
-                } else if (background_next != queue_.end()) {
-                    result = std::move(*background_next);
-                    queue_.erase(background_next);
+                if (auto requested = view_demand_.take(scene_queue_, queue_)) {
+                    result = std::move(*requested);
                 } else {
                     auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ : queue_;
                     result = std::move(pending.front());
@@ -941,7 +932,7 @@ private:
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
-    std::set<uint32_t> first_view_;
+    LiveAssetViewDemand view_demand_;
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
     std::map<std::pair<std::array<char, 64>, uint32_t>, uint32_t> villager_sections_;

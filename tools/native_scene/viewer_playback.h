@@ -4,6 +4,7 @@
 #include "live_probe/frame_input.h"
 
 #include <cmath>
+#include <set>
 #include <string>
 
 namespace native_scene {
@@ -19,6 +20,46 @@ inline bool near_view(const std::array<float, 16>& camera, const NativeSceneLive
     return w > 0 && std::abs(project(0)) <= 1.25f * w && std::abs(project(1)) <= 1.25f * w &&
            project(2) >= -.25f * w && project(2) <= 1.25f * w;
 }
+
+class LiveAssetViewDemand {
+public:
+    void add(uint32_t id, bool required) {
+        if (required) required_.insert(id);
+        else referenced_.insert(id);
+    }
+
+    size_t required_count() const { return required_.size(); }
+
+    int priority(uint32_t id) const {
+        if (required_.contains(id)) return 2;
+        return referenced_.contains(id) ? 1 : 0;
+    }
+
+    template<class Queue>
+    auto next_ready(Queue& completed) const {
+        return std::ranges::max_element(completed, {}, [&](const auto& item) {
+            return item.warm ? 0 : 1 + priority(item.index);
+        });
+    }
+
+    template<class Queue>
+    std::optional<typename Queue::value_type> take(Queue& scene, Queue& other) const {
+        for (const auto* wanted : {&required_, &referenced_}) {
+            if (wanted->empty()) continue;
+            for (auto* queue : {&scene, &other}) {
+                const auto request = std::ranges::find_if(*queue, [&](const auto& item) { return wanted->contains(item.index); });
+                if (request == queue->end()) continue;
+                auto result = std::move(*request);
+                queue->erase(request);
+                return std::optional{std::move(result)};
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::set<uint32_t> required_, referenced_;
+};
 
 // Consume records in the same forward order as instance compaction or expansion.
 class SurfaceEmissionMotionCursor {

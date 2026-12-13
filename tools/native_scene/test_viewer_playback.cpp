@@ -1,5 +1,6 @@
 #include "viewer_playback.h"
 
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -141,12 +142,44 @@ void check_surface_emission_remapping() {
     require(expanded == std::vector<SurfaceEmissionMotion>{{11, 3, bulb.uv_transform, bulb.intensity}},
             "one scene update changed the whole stall instead of its light mesh");
 }
+
+void check_live_asset_view_demand() {
+    struct Request { uint32_t index; bool warm{}; };
+    std::deque<Request> scene{{270}, {269}, {348}};
+    std::deque<Request> other{{15}, {298}, {321}, {335}};
+    LiveAssetViewDemand initial;
+    initial.add(348, true);
+    initial.add(298, false);
+    initial.add(321, false);
+    require(initial.required_count() == 1 && initial.priority(270) == 0 && initial.priority(298) == 1,
+            "referenced exterior assets must not extend the startup wait");
+    const auto resident = initial.take(scene, other);
+    require(resident && resident->index == 348, "startup residency lost priority over preloads");
+    const auto paving = initial.take(scene, other);
+    require(paving && paving->index == 298, "active exterior was starved by the preloaded scene queue");
+
+    LiveAssetViewDemand next;
+    next.add(335, false);
+    const auto flag = next.take(scene, other);
+    require(flag && flag->index == 335 && !next.take(scene, other), "pending priority did not follow the latest live frame");
+    require(scene.size() == 2 && scene.front().index == 270 && other.size() == 2 && other.front().index == 15,
+            "visible asset promotion changed the preload order");
+
+    std::deque<Request> completed{{298, true}, {270}, {298}, {348}};
+    auto upload = initial.next_ready(completed);
+    require(upload->index == 348, "asset upload dropped the first-view priority");
+    completed.erase(upload);
+    upload = initial.next_ready(completed);
+    require(upload->index == 298 && !upload->warm, "a speculative result delayed a ready exterior asset");
+    require(next.next_ready(completed)->index == 270, "unreferenced ready assets lost their usual upload order");
+}
 }
 
 int main() {
     try {
         check_playback();
         check_surface_emission_remapping();
+        check_live_asset_view_demand();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

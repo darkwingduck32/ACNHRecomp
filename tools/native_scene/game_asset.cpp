@@ -3096,7 +3096,7 @@ public:
 
     uint16_t attachment_bone(uint64_t shape) const { return file_.u16(shape + 84); }
 
-    std::optional<ActorPart> actor_part(uint64_t model, uint32_t ordinal, bool special) const {
+    std::optional<ActorPart> actor_part(uint64_t model, uint32_t ordinal, ActorAssetKind kind, bool special) const {
         const auto count = file_.u16(model + 106);
         const auto shapes = file_.u64(model + 40);
         file_.bytes(shapes, uint64_t{count} * 96);
@@ -3107,7 +3107,8 @@ public:
         if (!material_record_id) return std::nullopt;
         const auto material = *material_record_id;
         const auto name = file_.name(file_.u64(material + 8));
-        if (name == "mCapVis" || name == "mOutside" || name == "mShadow" || name == "mWinterSnow")
+        if (name == "mOutside" || name == "mShadow" || name == "mWinterSnow" ||
+            (name == "mCapVis" && kind != ActorAssetKind::body))
             return std::nullopt;
         const auto mode = render_string(material, "gsys_render_state_mode");
         const auto blend = mode == "translucent" ? alpha_faces(material) : BlendFaces::none;
@@ -3124,6 +3125,23 @@ public:
             if (opacity.empty() && numbered_texture(ref, "_OP")) opacity = ref;
         }
         if (color.empty()) return std::nullopt;
+        if (name == "mCapVis") {
+            const auto assignment = file_.u64(material + 32);
+            if (mode != "opaque" || !opacity.empty() || !file_.u8(shape + 90) || !assignment ||
+                file_.name(file_.u64(assignment)) != "Park_UBER" ||
+                file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+                sampler_texture(material, assignment, "_a0") != color) return std::nullopt;
+            constexpr std::pair<std::string_view, std::string_view> state[]{
+                {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "none"},
+                {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"},
+                {"gsys_depth_test_func", "lequal"}, {"gsys_alpha_test_enable", "false"},
+            };
+            if (!std::ranges::all_of(state, [&](const auto& entry) {
+                    return render_string(material, entry.first) == entry.second;
+                }) || shader_option(assignment, "material_alpha") != "0" ||
+                shader_option(assignment, "enable_skin") != "1" ||
+                shader_option(assignment, "albed_texcoord") != "0") return std::nullopt;
+        }
         std::optional<SoftDepthMaterial> soft_depth;
         if (blend != BlendFaces::none && opacity.empty()) {
             const auto assignment = file_.u64(material + 32);
@@ -6391,7 +6409,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     const auto model = file.model_record(name);
     const auto skeleton = file.skeleton(model, request.bones, false);
     if (!skeleton) return std::nullopt;
-    const auto part = file.actor_part(model, request.shape, special);
+    const auto part = file.actor_part(model, request.shape, request.kind, special);
     if (!part || file.attachment_bone(part->shape) >= request.bones) return std::nullopt;
 
     if (!outfit && (part->mix_alpha ? bool(request.color_binding) != bool(request.opacity_binding)

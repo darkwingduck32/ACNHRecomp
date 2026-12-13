@@ -1162,7 +1162,9 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
             !read(label, header + 8) || !read(length, label) || !length || length >= name.size() ||
             !native_capture::read_metadata(name.data(), label + 2, length)) continue;
         const std::string_view mat(name.data(), length);
-        if (mat == "mCapVis" || mat == "mOutside" || mat == "mShadow" || mat == "mWinterSnow") continue;
+        // The evaluated shape list controls whether covered NPC hair and ears are visible.
+        if (mat == "mOutside" || mat == "mShadow" || mat == "mWinterSnow" ||
+            (mat == "mCapVis" && (outfit || attachment))) continue;
         if (attachment) {
             uint64_t remake = 0;
             if (mat == "mReBody" || mat == "mReFabric") {

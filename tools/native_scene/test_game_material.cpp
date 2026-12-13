@@ -1304,6 +1304,60 @@ void check_bells_art(const std::filesystem::path& romfs) {
         throw std::runtime_error("missing original scalable Bells digit font");
 }
 
+void check_actor_cap_visibility(const std::filesystem::path& romfs) {
+    using native_scene::ActorAssetKind;
+    struct Fixture {
+        const char* archive;
+        const char* shape;
+        const char* albedo;
+        uint32_t bones, ordinal, joints;
+    };
+    constexpr Fixture fixtures[]{
+        {"NpcSpSza", "Hair_High__mCapVis", "mBody_Alb", 49, 4, 35},
+        {"NpcSpTkk", "model__mCapVis", "mBody_Alb", 49, 1, 37},
+        {"NpcSpTtlB", "Cap__mCapVis", "mCap_Alb", 38, 3, 30},
+        {"NpcNmlAnt00", "Body__mCapVis", "mBody_Alb", 44, 1, 31},
+        {"NpcNmlBrd20", "Body__mCapVis", "mCapVis_Alb", 46, 1, 27},
+    };
+    for (const auto& fixture : fixtures) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.archive);
+        const auto part = archive.actor_section({ActorAssetKind::body, fixture.bones, fixture.ordinal});
+        if (!part || part->material != "mCapVis" || part->albedo != fixture.albedo ||
+            part->texture_archive != fixture.archive || part->model.attachment != -1 ||
+            part->model.scene.meshes.size() != 1 || part->model.scene.textures.size() != 1 ||
+            part->model.bindings.size() != fixture.joints)
+            throw std::runtime_error("Missing authored visible head section for " + std::string(fixture.archive));
+        const auto authored = archive.mesh(fixture.archive, fixture.shape, true);
+        const auto& mesh = part->model.scene.meshes.front();
+        if (mesh.positions != authored.positions || mesh.indices != authored.indices || mesh.texcoords != authored.texcoords ||
+            mesh.joint_count != fixture.joints || mesh.skin.size() != mesh.positions.size() ||
+            mesh.alpha_cutoff || mesh.alpha_blend || mesh.soft_depth || mesh.texture != 0u)
+            throw std::runtime_error("Visible head section lost its opaque geometry or skin for " + std::string(fixture.archive));
+        if (std::string_view(fixture.archive) != "NpcSpSza") continue;
+        std::array<bool, 49> used{};
+        for (const auto& influence : mesh.skin)
+            for (size_t joint = 0; joint < influence.joints.size(); ++joint)
+                if (influence.weights[joint])
+                    used.at(part->model.bindings.at(influence.joints[joint]).bone) = true;
+        if (mesh.positions.size() != 430 || mesh.indices.size() != 2316 ||
+            std::ranges::count(used, true) != 4 || !used[19] || !used[27] || !used[28] || !used[30])
+            throw std::runtime_error("Isabelle's bun lost its Head and three authored Hair joint bindings");
+    }
+
+    const native_scene::GameAssetArchive isabelle(romfs, "NpcSpSza");
+    const auto tie = isabelle.actor_section({ActorAssetKind::body, 49, 3});
+    const auto eyes = isabelle.actor_section({ActorAssetKind::body, 49, 1, 0x481a0});
+    if (!tie || tie->material != "mCap" || tie->albedo != "mCap_Alb" ||
+        !eyes || eyes->material != "mEye" || eyes->albedo == "mEye_Alb.0")
+        throw std::runtime_error("Visible NPC hair changed the cap accessory or live expression");
+    if (isabelle.actor_section({ActorAssetKind::outfit, 49, 4, 0x481a0}) ||
+        isabelle.actor_section({ActorAssetKind::attachment, 49, 4}) ||
+        isabelle.actor_section({ActorAssetKind::body, 49, 4, 0x481a0}) ||
+        isabelle.actor_section({ActorAssetKind::body, 48, 4}) ||
+        isabelle.actor_section({ActorAssetKind::body, 49, 5}))
+        throw std::runtime_error("Visible NPC hair admitted a wrong role, expression, skeleton or shape");
+}
+
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     const native_scene::GameAssetArchive archive(romfs, "NpcSpGstB");
@@ -2411,6 +2465,7 @@ int main(int argc, char** argv) {
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);
+            check_actor_cap_visibility(argv[1]);
             check_actor_mix_alpha(argv[1]);
             check_joy_materials(argv[1]);
             check_soft_depth_materials(argv[1]);

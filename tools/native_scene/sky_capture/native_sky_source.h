@@ -3,6 +3,7 @@
 #include "../sky_parameters.h"
 #include "outdoor_sky_environment.h"
 #include "park_probe_sky.h"
+#include "park_probe_surface_source.h"
 #include "park_sky_atmosphere.h"
 
 #include <array>

@@ -1,0 +1,40 @@
+#pragma once
+
+#include "park_probe_surface.h"
+
+#include <cstdint>
+#include <optional>
+
+namespace native_sky_source {
+
+// ACNH 3.0.3 builds the Common layout at main+0x152a2ec. Its case-D packer
+// (main+0x152d700) copies these values from the evaluated outdoor scene.
+template<class Reader>
+inline std::optional<native_scene::ParkProbeSurfaceState> read_park_probe_surface(uint64_t scene, const Reader& read) {
+    struct LightingFields {
+        float radiance_gain, directional_shadow_weight, atlas_color_weight;
+        float other_common_control;
+        float ambient_occlusion_weight;
+    };
+    static_assert(sizeof(LightingFields) == 20);
+    static_assert(sizeof(native_scene::ParkProbeLightGrid) == 60);
+
+    native_scene::ParkProbeSurfaceState state{};
+    LightingFields lighting{};
+    if (!scene || !read(&state.light_grid, scene + 0x324, sizeof(state.light_grid)) ||
+        !read(&lighting, scene + 0x378, sizeof(lighting)) ||
+        !read(&state.grass_edge_blend, scene + 0x39c, sizeof(state.grass_edge_blend)) ||
+        !read(&state.material_response, scene + 0x49c, sizeof(state.material_response)) ||
+        !read(state.material_response_controls.data(), scene + 0x4b0, sizeof(state.material_response_controls)) ||
+        !read(&state.environment_override, scene + 0x594, sizeof(state.environment_override)) ||
+        !read(state.ground_projection.data(), scene + 0x59c, sizeof(state.ground_projection)))
+        return std::nullopt;
+
+    state.radiance_gain = lighting.radiance_gain;
+    state.directional_shadow_weight = lighting.directional_shadow_weight;
+    state.atlas_color_weight = lighting.atlas_color_weight;
+    state.ambient_occlusion_weight = lighting.ambient_occlusion_weight;
+    return native_scene::valid_park_probe_surface(state) ? std::optional{state} : std::nullopt;
+}
+
+}  // namespace native_sky_source

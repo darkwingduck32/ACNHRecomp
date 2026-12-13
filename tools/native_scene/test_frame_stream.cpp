@@ -102,6 +102,26 @@ void check_stream() {
     frame.park_probe_sky->scatter_origin[0] = std::numeric_limits<float>::quiet_NaN();
     require_rejection([&] { writer.append(frame); });
     frame.park_probe_sky = probe;
+    const ParkProbeSurfaceState surface{
+        .light_grid = {{645, -23.6f, -104.8f}, {805, 76.4f, 55.2f}, {725, -23.6f, -24.8f},
+                       {10, 100, 10}, {16, 1, 16}},
+        .ground_projection = {{{1.f / 1440.f, 0, 0, 0}, {0, 0, 1.f / 1280.f, 0}}},
+        .radiance_gain = .6f,
+        .directional_shadow_weight = .858f,
+        .atlas_color_weight = .339f,
+        .ambient_occlusion_weight = .5f,
+        .grass_edge_blend = .25f,
+        .material_response = .1f,
+        .material_response_controls = {.1f, .02f, .3f, .4f},
+        .environment_override = 1.f,
+    };
+    frame.park_probe_surface = surface;
+    frame.park_probe_surface->ground_projection[1][2] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
+    frame.park_probe_surface = surface;
+    frame.park_probe_sky.reset();
+    require_rejection([&] { writer.append(frame); });
+    frame.park_probe_sky = probe;
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);
@@ -144,6 +164,8 @@ void check_stream() {
     frame.scene_tone.reset();
     require_rejection([&] { writer.append(frame); });  // The probe also requires ParkVR.
     frame.park_probe_sky.reset();
+    require_rejection([&] { writer.append(frame); });  // The surface requires the probe context.
+    frame.park_probe_surface.reset();
     writer.append(frame);
     writer.finish();
 
@@ -164,12 +186,12 @@ void check_stream() {
         decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
         decoded.park_clouds != park_clouds || decoded.scene_tone != tone || decoded.moon != moon ||
-        decoded.park_probe_sky != probe ||
+        decoded.park_probe_sky != probe || decoded.park_probe_surface != surface ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
         decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds || decoded.moon ||
-        decoded.scene_tone || decoded.park_probe_sky || !decoded.surface_emission_motion.empty() ||
+        decoded.scene_tone || decoded.park_probe_sky || decoded.park_probe_surface || !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
         !decoded.sprites.empty() || decoded.instances.capacity() != capacity || reader.next(decoded))
@@ -195,6 +217,49 @@ void check_stream() {
         FrameStreamReader corrupt_reader(nonfinite, digest);
         corrupt_reader.next(decoded);
     });
+    const auto surface_offset = probe_offset + sizeof(probe);
+    if (surface_offset + sizeof(surface) > bytes.size() ||
+        std::memcmp(bytes.data() + surface_offset, &surface, sizeof(surface)) != 0)
+        throw std::runtime_error("surface controls did not follow the probe sky controls");
+    corrupted = bytes;
+    std::memcpy(corrupted.data() + surface_offset + offsetof(ParkProbeSurfaceState, radiance_gain),
+                &invalid_gain, sizeof(invalid_gain));
+    require_rejection([&] {
+        std::istringstream nonfinite(corrupted);
+        FrameStreamReader corrupt_reader(nonfinite, digest);
+        corrupt_reader.next(decoded);
+    });
+    require_rejection([&] {
+        std::istringstream truncated(bytes.substr(0, surface_offset + sizeof(surface) - 1));
+        FrameStreamReader short_stream(truncated, digest);
+        short_stream.next(decoded);
+    });
+
+    constexpr size_t first_frame_flags = 4 + 3 * sizeof(uint32_t) + 2 * sizeof(uint64_t) + digest.size();
+    uint32_t flags;
+    std::memcpy(&flags, bytes.data() + first_frame_flags, sizeof(flags));
+    auto orphan = bytes;
+    const uint32_t orphan_flags = flags & ~frame_stream::has_park_probe_sky;
+    std::memcpy(orphan.data() + first_frame_flags, &orphan_flags, sizeof(orphan_flags));
+    orphan.erase(probe_offset, sizeof(probe));
+    require_rejection([&] {
+        std::istringstream missing_probe(orphan);
+        FrameStreamReader orphan_reader(missing_probe, digest);
+        orphan_reader.next(decoded);
+    });
+
+    auto legacy = bytes;
+    const uint32_t legacy_flags = flags & ~frame_stream::has_park_probe_surface;
+    std::memcpy(legacy.data() + first_frame_flags, &legacy_flags, sizeof(legacy_flags));
+    legacy.erase(surface_offset, sizeof(surface));
+    std::istringstream older(legacy);
+    FrameStreamReader older_reader(older, digest);
+    decoded.park_probe_surface = surface;
+    if (!older_reader.next(decoded) || decoded.park_probe_sky != probe || decoded.park_probe_surface ||
+        decoded.surface_emission_motion != std::vector{motion} || decoded.instances.at(0).mesh != 3 ||
+        !older_reader.next(decoded) || older_reader.next(decoded))
+        throw std::runtime_error("legacy frame with probe sky controls did not decode");
+
     require_rejection([&] {
         std::istringstream padded(bytes + '!');
         FrameStreamReader extra(padded, digest);

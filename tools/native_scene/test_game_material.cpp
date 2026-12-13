@@ -1283,6 +1283,19 @@ void check_park_clouds(const std::filesystem::path& romfs) {
         throw std::runtime_error("CloudVR lost its seasonal second UV stream");
 }
 
+void check_vr_moon(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const auto moon = GameAssetArchive(romfs, vr_moon_model).vr_moon();
+    if (moon.mesh.positions.size() != 4 || moon.mesh.indices.size() != 6 || moon.mesh.texcoords.size() != 4 ||
+        moon.texture_keys[0] != 0xcdfb94009f692713ull || moon.texture_keys[1] != 0x52e934d13bccb702ull ||
+        moon.texture_keys[2] != 0xaab6d53fabf0b8d4ull || moon.texture_keys[3] != 0x85dc4bdb594b6d27ull ||
+        moon.texture_keys[18] != 0xa9131159f62ea7dbull || moon.texture_keys.back() != 0x9449bb5caf5026c8ull ||
+        !std::ranges::all_of(moon.textures, [](const auto& texture) {
+            return valid_texture_mips(texture) && texture.lower_mips.size() == 8;
+        }))
+        throw std::runtime_error("VRMoon lost its authored mesh, texture bindings or phase mip levels");
+}
+
 void check_door_ornaments(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
     constexpr std::string_view festive = "FtrDoorOrnamentXmasWreath";
@@ -1953,6 +1966,7 @@ int main(int argc, char** argv) {
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
             check_park_clouds(argv[1]);
+            check_vr_moon(argv[1]);
             check_door_ornaments(argv[1]);
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

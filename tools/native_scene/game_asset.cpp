@@ -2478,6 +2478,11 @@ public:
         return skeleton;
     }
 
+    bool vr_moon_screen_billboard() const {
+        const auto root = skeleton(model_record(vr_moon_model), 1);
+        return root && (file_.u32(file_.u64(*root + 16) + 52) & 0x00070000u) == 0x00020000u;
+    }
+
     std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint32_t mask,
                                                        std::string_view embedded_alpha = {},
                                                        SectionUse use = SectionUse::standard) const {
@@ -4421,6 +4426,36 @@ ParkCloudAsset GameAssetArchive::park_clouds() const {
             texture.lower_mips.push_back(decode(level).rgba);
     }
     return cloud;
+}
+
+VrMoonAsset GameAssetArchive::vr_moon() const {
+    if (archive_->name != vr_moon_model)
+        throw std::invalid_argument("VRMoon requires its authored archive");
+    const ModelFile file(model_member(archive_->members));
+    if (!file.vr_moon_screen_billboard())
+        throw std::invalid_argument("unexpected VRMoon root billboard mode");
+    VrMoonAsset moon{};
+    moon.mesh = file.mesh(vr_moon_model, vr_moon_shape, true);
+    if (moon.mesh.positions.size() != 4 || moon.mesh.indices.size() != 6)
+        throw std::invalid_argument("unexpected VRMoon geometry");
+    for (size_t index = 0; index < moon.textures.size(); ++index) {
+        const auto name = index < vr_moon_fixed.size() ? std::string(vr_moon_fixed[index]) :
+            "mVRMoon_Emm." + std::to_string(index - vr_moon_fixed.size());
+        const auto* source = archive_->texture(name);
+        const bool color = index == 0 || index == 2;
+        if (!source || source->file.u32(source->info + 0x1c) != (color ? 0x1a06u : 0x1d01u) ||
+            source->file.u32(source->info + 0x58) != (color ? 0x05040302u : 0x02020202u))
+            throw std::invalid_argument("missing authored VRMoon texture");
+        moon.texture_keys[index] = texture_fingerprint(texture_payload(*source));
+        auto& texture = moon.textures[index];
+        texture = decode_color(*source, false);
+        texture.srgb = color;
+        texture.clamp = true;
+        attach_authored_mips(texture, source);
+        if (texture.width != 256 || texture.height != 256 || texture.lower_mips.size() != 8)
+            throw std::invalid_argument("incomplete authored VRMoon mip chain");
+    }
+    return moon;
 }
 
 Scene GameAssetArchive::fence_snow(std::string_view model) const {

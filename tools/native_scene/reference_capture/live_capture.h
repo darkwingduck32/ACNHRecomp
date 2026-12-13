@@ -23,6 +23,11 @@
 #else
 #include "../sky_capture/park_clouds.h"
 #endif
+#if __has_include("vr_moon.h")
+#include "vr_moon.h"
+#else
+#include "../sky_capture/vr_moon.h"
+#endif
 
 #if __has_include("native_house_entrance.h")
 #include "native_house_entrance.h"
@@ -299,14 +304,15 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::HouseEntranceEnvironment>& entrance = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkSkyAtmosphere>& park_sky = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkCloudState>& park_clouds = std::nullopt,
-                    [[maybe_unused]] const std::optional<native_scene::SceneTone>& scene_tone = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::SceneTone>& scene_tone = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::VrMoonState>& moon = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
                                                          std::move(palette_offsets), std::move(bones), grass, 0,
                                                          std::move(sprites), std::move(foliage_v), grass_edge, lighting, sky,
                                                          std::move(emission_motion), entrance, park_sky, park_clouds,
-                                                         scene_tone}, digest);
+                                                         scene_tone, moon}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty()) return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
         const auto count = static_cast<uint32_t>(instances.size());
@@ -1427,6 +1433,7 @@ struct FramePublication {
         std::optional<native_scene::ParkSkyAtmosphere> park_sky;
         std::optional<native_scene::ParkCloudState> park_clouds;
         std::optional<native_scene::SceneTone> scene_tone;
+        std::optional<native_scene::VrMoonState> moon;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
@@ -1439,8 +1446,10 @@ struct FramePublication {
                 sky = input->scatter;
             }
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_LIVE_FURNITURE)
-            if (park_sky && live_mode() == LiveMode::terrain)
+            if (park_sky && live_mode() == LiveMode::terrain) {
                 park_clouds = native_room_live::park_clouds(frame_id, scene);
+                moon = native_room_live::vr_moon(frame_id, scene);
+            }
 #endif
             entrance = native_house_entrance::read_environment(module_base, scene, read_metadata);
             if (entrance && window_emission) {
@@ -1451,7 +1460,7 @@ struct FramePublication {
 #endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
-                                              std::move(emission_motion), entrance, park_sky, park_clouds, scene_tone);
+                                              std::move(emission_motion), entrance, park_sky, park_clouds, scene_tone, moon);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

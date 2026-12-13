@@ -70,6 +70,8 @@
 #include "sky_atmosphere_frag_spv.h"
 #include "park_cloud_vert_spv.h"
 #include "park_cloud_frag_spv.h"
+#include "vr_moon_vert_spv.h"
+#include "vr_moon_frag_spv.h"
 #include "sky_tone_frag_spv.h"
 #include "sky_tone_vert_spv.h"
 
@@ -139,6 +141,15 @@ struct ParkCloudDraw {
     ParkCloudState::Row light, light_direction, scatter_color, scatter_exposure;
 };
 static_assert(sizeof(ParkCloudDraw) == 29 * 16);
+
+struct VrMoonDraw {
+    std::array<float, 16> camera;
+    VrMoonState::Transform model;
+    VrMoonState::Row eye;
+    VrMoonState::Uv uv;
+    VrMoonState::Row material, fill_color, light, light_direction, lobes, scatter;
+};
+static_assert(sizeof(VrMoonDraw) == 16 * 16);
 
 struct Bounds {
     std::array<float, 3> lo, hi;
@@ -798,8 +809,10 @@ public:
                          std::span<const SurfaceEmissionMotion> surface_emission_motion,
                          std::optional<HouseEntranceEnvironment> entrance,
                          std::optional<ParkSkyAtmosphere> park_sky,
-                         const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone);
+                         const std::optional<ParkCloudState>& park_clouds, std::optional<SceneTone> scene_tone,
+                         const std::optional<VrMoonState>& moon);
     void register_park_clouds(const ParkCloudAsset& asset);
+    void register_vr_moon(const VrMoonAsset& asset);
 
 private:
     void create_device(std::span<const Texture> textures);
@@ -855,6 +868,9 @@ private:
     void create_park_cloud_pipeline();
     void draw_park_clouds(ParkCloudModel model, bool linear);
     void destroy_park_clouds();
+    void create_vr_moon_pipeline();
+    void draw_vr_moon(size_t phase, bool linear);
+    void destroy_vr_moon();
     bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
     void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
     void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
@@ -868,7 +884,7 @@ private:
                   uint32_t refraction_count,
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
                   const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
-                  const std::optional<SceneTone>& scene_tone,
+                  const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                   RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -998,6 +1014,18 @@ private:
         Pipeline pipeline;
         VkPipeline linear{};
     } park_cloud_;
+    struct VrMoonResources {
+        Buffer vertices, indices, uniform;
+        std::array<Image, vr_moon_fixed.size() + vr_moon_phase_count> textures;
+        std::array<uint64_t, vr_moon_fixed.size() + vr_moon_phase_count> texture_keys{};
+        void* mapping{};
+        VkSampler sampler{};
+        VkDescriptorSetLayout layout{};
+        VkDescriptorPool pool{};
+        std::array<VkDescriptorSet, vr_moon_phase_count> sets{};
+        Pipeline pipeline;
+        VkPipeline linear{};
+    } vr_moon_;
     Pipeline shadow_flat_;
     Pipeline shadow_masked_;
     Pipeline shadow_skinned_;
@@ -1125,6 +1153,7 @@ constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(lin
 
 #include "sky_capture/atmosphere_vulkan.inc"
 #include "sky_capture/park_cloud_vulkan.inc"
+#include "sky_capture/vr_moon_vulkan.inc"
 #include "sky_capture/sky_tone_vulkan.inc"
 
 OffscreenRenderer::Impl::~Impl() {
@@ -1137,6 +1166,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyFence(device_, finished_, nullptr);
         vkDestroyQueryPool(device_, timestamps_, nullptr);
         destroy_park_clouds();
+        destroy_vr_moon();
         destroy_sky_tone();
         destroy_sky_resources();
         destroy_pipeline(grass_);
@@ -3159,7 +3189,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const std::optional<VertexConstants>& shadow,
                                        std::span<const SurfaceEmissionDraw> surface_emission,
                                        const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
-                                       const std::optional<SceneTone>& scene_tone,
+                                       const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                                        RenderReport& report) {
     const auto begin = Clock::now();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
@@ -3192,6 +3222,10 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         if (sky) {
             draw_sky(linear_sky);
             report.sky_drawn = true;
+        }
+        if (moon_phase) {
+            draw_vr_moon(*moon_phase, linear_sky);
+            report.moon_drawn = true;
         }
         if (clouds) {
             draw_park_clouds(*clouds, linear_sky);
@@ -4029,7 +4063,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               std::optional<HouseEntranceEnvironment> entrance,
                                               std::optional<ParkSkyAtmosphere> park_sky,
                                               const std::optional<ParkCloudState>& park_clouds,
-                                              std::optional<SceneTone> scene_tone) {
+                                              std::optional<SceneTone> scene_tone,
+                                              const std::optional<VrMoonState>& moon) {
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
         throw std::invalid_argument("invalid native outdoor scene tone");
     const auto light = light_constants(lighting);
@@ -4355,6 +4390,9 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     timed_shadows_ = shadow.has_value();
     std::optional<SkyAtmosphereDraw> sky;
     std::optional<ParkCloudModel> clouds;
+    std::optional<size_t> moon_phase;
+    if (moon && (!park_sky || !valid_vr_moon(*moon)))
+        throw std::invalid_argument("invalid native VRMoon");
     if (park_clouds && (!park_sky || !valid_park_clouds(*park_clouds)))
         throw std::invalid_argument("invalid native ParkVR clouds");
     if (park_sky) {
@@ -4364,6 +4402,24 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (!sky_graphics_.handle) create_sky_resources();
             sky = SkyAtmosphereDraw{*clip_to_world, *park_sky};
             std::memcpy(sky_mapping_, &*sky, sizeof(*sky));
+            if (moon && vr_moon_.pipeline.handle) {
+                const auto& keys = vr_moon_.texture_keys;
+                const auto phases = std::span(keys).subspan(vr_moon_fixed.size());
+                const auto phase = std::ranges::find(phases, moon->texture_keys.back());
+                const auto model = vr_moon_billboard(moon->transform, camera);
+                const auto& view = *clip_to_world;
+                const VrMoonState::Row eye{view[2] / view[14], view[6] / view[14], view[10] / view[14], 1.f};
+                if (phase != phases.end() && model && finite(eye) &&
+                    std::ranges::equal(std::span(moon->texture_keys).first(vr_moon_fixed.size()),
+                                       std::span(keys).first(vr_moon_fixed.size()))) {
+                    const VrMoonDraw draw{camera, *model, eye, moon->uv,
+                        {moon->emission, moon->force_alpha, moon->prepass_alpha, moon->fill_ratio},
+                        moon->fill_color, park_sky->light, park_sky->light_direction, park_sky->lobes,
+                        {park_sky->exposure[0], park_sky->exposure[1], moon->scatter_start, moon->scatter_range}};
+                    std::memcpy(vr_moon_.mapping, &draw, sizeof draw);
+                    moon_phase = static_cast<size_t>(phase - phases.begin());
+                }
+            }
             if (park_clouds && park_cloud_.pipeline.handle && park_cloud_.fingerprints == park_clouds->fingerprints) {
                 const auto& view = *clip_to_world;
                 const ParkCloudState::Row eye{view[2] / view[14], view[6] / view[14], view[10] / view[14], 1.f};
@@ -4380,7 +4436,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     }
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
-                                            scene_tone, frame.report);
+                                            scene_tone, moon_phase, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -4444,6 +4500,10 @@ void OffscreenRenderer::register_park_clouds(const ParkCloudAsset& asset) {
     impl_->register_park_clouds(asset);
 }
 
+void OffscreenRenderer::register_vr_moon(const VrMoonAsset& asset) {
+    impl_->register_vr_moon(asset);
+}
+
 std::string_view OffscreenRenderer::device_name() const noexcept {
     return impl_->device_name();
 }
@@ -4469,9 +4529,10 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         std::optional<HouseEntranceEnvironment> entrance,
                                         std::optional<ParkSkyAtmosphere> park_sky,
                                         const std::optional<ParkCloudState>& park_clouds,
-                                        std::optional<SceneTone> scene_tone) {
+                                        std::optional<SceneTone> scene_tone,
+                                        const std::optional<VrMoonState>& moon) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
-                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone);
+                         surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon);
 }
 
 }  // namespace native_scene

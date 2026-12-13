@@ -509,7 +509,7 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
-                                        input.park_clouds, input.scene_tone).report;
+                                        input.park_clouds, input.scene_tone, input.moon).report;
     if (report.sky_tone_applied && !reported_sky_tone) {
         std::cout << "live sky tone frame=" << input.id << " exposure=" << input.scene_tone->log_exposure
                   << " saturation=" << input.scene_tone->saturation << " clouds=" << report.clouds_drawn << '\n';
@@ -759,6 +759,11 @@ int wmain(int argc, wchar_t** argv) {
             clouds = std::async(std::launch::async, [romfs = *game_assets] {
                 return GameAssetArchive(romfs, "CloudVR").park_clouds();
             });
+        std::future<VrMoonAsset> moon;
+        if (game_assets)
+            moon = std::async(std::launch::async, [romfs = *game_assets] {
+                return GameAssetArchive(romfs, vr_moon_model).vr_moon();
+            });
         std::cout << "device=" << renderer.device_name() << std::endl;
         std::uint64_t frames = 0;
         std::uint64_t recovered_scene_frames = 0;
@@ -821,6 +826,14 @@ int wmain(int argc, wchar_t** argv) {
                         if (result) {
                             renderer.register_park_clouds(*result);
                             std::cout << "live CloudVR assets uploaded\n";
+                        }
+                    }
+                    if (moon.valid() && moon.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
+                        try {
+                            renderer.register_vr_moon(moon.get());
+                            std::cout << "live VRMoon assets uploaded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "live VRMoon unavailable " << error.what() << '\n';
                         }
                     }
                     for (auto& atlas : hud_atlases)

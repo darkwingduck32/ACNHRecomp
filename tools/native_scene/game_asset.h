@@ -2,6 +2,7 @@
 
 #include "snapshot.h"
 #include "sky_capture/park_cloud_asset.h"
+#include "sky_capture/vr_moon_asset.h"
 
 #include <filesystem>
 #include <memory>
@@ -150,6 +151,7 @@ public:
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
     ParkCloudAsset park_clouds() const;
+    VrMoonAsset vr_moon() const;
     std::optional<ParkSurfaceInputs> park_surface_inputs(std::string_view model, std::string_view shape) const;
     Scene house_exterior(std::string_view model, uint32_t bones, uint32_t attachment) const;
     Scene house_snow(std::string_view model) const;

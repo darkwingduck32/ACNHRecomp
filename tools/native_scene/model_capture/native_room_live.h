@@ -11,6 +11,11 @@
 #else
 #include "../sky_capture/park_clouds.h"
 #endif
+#if __has_include("vr_moon.h")
+#include "vr_moon.h"
+#else
+#include "../sky_capture/vr_moon.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -270,6 +275,94 @@ inline std::optional<MaterialParameters> material_parameters(U material) {
         !read(parameters.count, parameters.resource + 158) || parameters.count > 256 ||
         !read(parameters.values, material + 0x48) || !parameters.values) return {};
     return parameters;
+}
+
+struct VrMoonObservation {
+    U id = UINT64_MAX, wrapper{};
+    std::optional<native_scene::VrMoonState> state;
+    bool conflict{};
+};
+inline std::array<VrMoonObservation, frames.size()> vr_moon_observations;
+
+inline void observe_vr_moon(const native_models::EvaluatedModel& evaluated, U wrapper, U id) {
+    using namespace native_scene;
+    U materials{}, label{};
+    uint16_t shape_count{}, material_count{};
+    if (evaluated.bone_count != 1 || !read(shape_count, evaluated.resource + 106) || shape_count != 1 ||
+        !read(material_count, evaluated.resource + 108) || material_count != 1 ||
+        !read(materials, wrapper + 0x120) || !materials) return;
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, shape_count);
+    if (visibility && !visibility->visible(0)) return;
+    const auto params = material_parameters(materials);
+    uint8_t textures{};
+    if (!params || params->count != 66 || !read(label, params->resource + 8) ||
+        !material_name(label, "mVRMoon") || !read(textures, params->resource + 157) || textures != 4) return;
+
+    VrMoonState moon{};
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    if (!read_asset_world(evaluated, transform, unused, false)) return;
+    for (size_t row = 0; row < moon.transform.size(); ++row)
+        std::copy_n(transform.begin() + row * 4, 4, moon.transform[row].begin());
+    const auto parameter = [&](auto& value, uint32_t index, std::string_view name, uint8_t type, uint16_t offset) {
+        return read_material_parameter(value, params->records + 32 * index, params->values, name, type, offset);
+    };
+    TextureSrt srt{};
+    VrMoonState::Row prepass_alpha{};
+    if (!parameter(moon.emission, 13, "material_emission_intensity", 12, 52) ||
+        !parameter(moon.force_alpha, 28, "material_force_alpha", 12, 112) ||
+        !parameter(moon.fill_ratio, 32, "material_game_fill_ratio", 12, 128) ||
+        !parameter(moon.fill_color, 59, "material_game_fill_color", 15, 324) ||
+        !parameter(prepass_alpha, 61, "gsys_xlu_zprepass_alpha", 15, 356) ||
+        !parameter(srt, 63, "tex_srt0", 30, 388))
+        return;
+    const auto uv = vr_moon_texture_transform(srt);
+    if (!uv) return;
+    moon.uv = *uv;
+    moon.prepass_alpha = prepass_alpha[0];
+
+    struct Bindings {
+        U material{};
+        std::array<U, 4> objects{};
+        std::array<uint64_t, 4> keys{};
+    };
+    static thread_local Bindings bindings;
+    std::array<U, 4> objects{};
+    for (size_t slot = 0; slot < objects.size(); ++slot) {
+        objects[slot] = native_furniture_source::active_texture(materials, slot);
+        if (!objects[slot]) return;
+    }
+    if (bindings.material != materials || bindings.objects != objects) {
+        Bindings updated{.material = materials, .objects = objects};
+        for (size_t slot = 0; slot < objects.size(); ++slot) {
+            updated.keys[slot] = native_furniture_source::texture_fingerprint(objects[slot]);
+            if (!updated.keys[slot]) return;
+        }
+        bindings = updated;
+    }
+    moon.texture_keys = bindings.keys;
+    std::lock_guard guard(lock);
+    auto& frame = vr_moon_observations[id % vr_moon_observations.size()];
+    if (frame.id != UINT64_MAX && frame.id > id) return;
+    if (frame.id == id && frame.wrapper != wrapper) frame.conflict = true;
+    if (frame.id != id || !frame.conflict) frame = {id, wrapper, moon, false};
+}
+
+inline std::optional<native_scene::VrMoonState> vr_moon(U id, U scene) {
+    if (!scene) return {};
+    std::optional<native_scene::VrMoonState> state;
+    {
+        std::lock_guard guard(lock);
+        const auto& frame = vr_moon_observations[id % vr_moon_observations.size()];
+        if (frame.id != id || frame.conflict) return {};
+        state = frame.state;
+    }
+    // The scene packer puts these evaluated controls in User0 row 20 yz.
+    std::array<float, 2> fade{};
+    if (!state || !read(fade, scene + 0x3a0)) return {};
+    state->scatter_range = fade[0];
+    state->scatter_start = fade[1];
+    return native_scene::valid_vr_moon(*state) ? state : std::nullopt;
 }
 
 struct ParkCloudObservation {
@@ -1150,6 +1243,10 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto evaluated = native_models::read(wrapper);
     if (!evaluated) return;
 #ifdef NX_LIVE_FURNITURE
+    if (evaluated->name() == native_scene::vr_moon_model) {
+        observe_vr_moon(*evaluated, wrapper, id);
+        return;
+    }
     if (evaluated->name() == native_scene::park_cloud_names[0] || evaluated->name() == native_scene::park_cloud_names[1]) {
         const auto kind = evaluated->name() == native_scene::park_cloud_names[0]
             ? native_scene::ParkCloudModel::standard : native_scene::ParkCloudModel::summer;

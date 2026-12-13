@@ -97,7 +97,7 @@ void render_stream_frame(const std::filesystem::path& catalog, const std::filesy
             const auto rendered = renderer.render(frame.camera, frame.instances, frame.deformation, frame.bone_palette,
                                                   frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.id,
                                                   frame.surface_emission_motion, frame.entrance, frame.park_sky,
-                                                  frame.park_clouds, frame.scene_tone);
+                                                  frame.park_clouds, frame.scene_tone, frame.moon);
             write_ppm(output, rendered);
             std::cout << "stream_frame=" << id << " device=" << renderer.device_name();
             if (shadows) std::cout << " shadow_draws=" << rendered.report.shadow_draws;
@@ -126,7 +126,7 @@ void profile_stream(const std::filesystem::path& catalog, const std::filesystem:
         const auto report = renderer.render(frame.camera, frame.instances, frame.deformation, frame.bone_palette,
                                             frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.id,
                                             frame.surface_emission_motion, frame.entrance, frame.park_sky,
-                                            frame.park_clouds, frame.scene_tone).report;
+                                            frame.park_clouds, frame.scene_tone, frame.moon).report;
         std::cout << frame.id << ',' << report.draws << ',' << report.culled_instances << ',' << report.triangles << ','
                   << report.sprite_draws << ',' << report.cpu_submission_ms << ',' << report.instance_upload_ms;
         for (const auto& timing : {report.palette_upload_ms, report.culling_ms, report.gpu_render_ms}) {

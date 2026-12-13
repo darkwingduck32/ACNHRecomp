@@ -203,6 +203,9 @@ compile_native_scene_shader(sky_capture/park_cloud.vert park_cloud_vert
     INCLUDES sky_capture/park_cloud_uniform.glsl)
 compile_native_scene_shader(sky_capture/park_cloud.frag park_cloud_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl sky_capture/park_cloud.glsl sky_capture/park_cloud_uniform.glsl)
+compile_native_scene_shader(sky_capture/vr_moon.vert vr_moon_vert INCLUDES sky_capture/vr_moon_uniform.glsl)
+compile_native_scene_shader(sky_capture/vr_moon.frag vr_moon_frag
+    INCLUDES display_color.glsl sky_capture/park_sky.glsl sky_capture/vr_moon_uniform.glsl)
 
 
 set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")

@@ -7,6 +7,7 @@
 #include "scene_tone.h"
 #include "sky_capture/park_sky_atmosphere.h"
 #include "sky_capture/park_cloud_asset.h"
+#include "sky_capture/vr_moon_asset.h"
 #include "surface_emission_motion.h"
 
 #include <array>
@@ -51,6 +52,7 @@ struct RenderReport {
     double shadow_prepare_ms{};
     bool sky_drawn{};
     bool clouds_drawn{};
+    bool moon_drawn{};
     bool sky_tone_applied{};
 };
 
@@ -98,6 +100,7 @@ public:
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
+    void register_vr_moon(const VrMoonAsset& asset);
     std::uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     // The matrix is row-major and produces Vulkan clip coordinates. Drum deforms world positions first.
     // Meshes with joints take a slice of the supplied palette before the model transform.
@@ -113,7 +116,8 @@ public:
                          std::optional<HouseEntranceEnvironment> entrance = std::nullopt,
                          std::optional<ParkSkyAtmosphere> park_sky = std::nullopt,
                          const std::optional<ParkCloudState>& park_clouds = std::nullopt,
-                         std::optional<SceneTone> scene_tone = std::nullopt);
+                         std::optional<SceneTone> scene_tone = std::nullopt,
+                         const std::optional<VrMoonState>& moon = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

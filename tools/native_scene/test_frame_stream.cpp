@@ -81,6 +81,21 @@ void check_stream() {
     frame.park_clouds = park_clouds;
     const SceneTone tone{.75f, .625f};
     frame.scene_tone = tone;
+    const auto moon_uv = vr_moon_texture_transform(TextureSrt{0, 1.f, 1.f, 0.1620659f, 0.f, 0.f});
+    if (!moon_uv || std::abs((*moon_uv)[0][1] - 0.16135745f) > 5e-5f ||
+        std::abs((*moon_uv)[0][2] + 0.07410932f) > 5e-5f || std::abs((*moon_uv)[1][2] - 0.08724815f) > 5e-5f)
+        throw std::runtime_error("VRMoon lost the centered texture rotation");
+    const VrMoonState::Transform moon_root{{{50, 0, 0, 689.1385f},
+                                           {0, 50, 0, -156.7956f}, {0, 0, 50, -658.8199f}}};
+    const std::array<float, 16> moon_camera{2.8938117f, 0, 0, -1868.5048f, 0, -4.9271803f, 1.4796381f, 123.1795f,
+        0, -.2876183f, -.9577659f, 145.1854f, 0, -.2876125f, -.9577468f, 147.1825f};
+    const auto moon_billboard = vr_moon_billboard(moon_root, moon_camera);
+    if (!moon_billboard || std::abs((*moon_billboard)[2][1] + 14.380627f) > 1e-4f ||
+        std::abs((*moon_billboard)[1][2] - 14.380627f) > 1e-4f || (*moon_billboard)[2][3] != moon_root[2][3])
+        throw std::runtime_error("VRMoon lost its evaluated view-facing billboard pose");
+    const VrMoonState moon{.texture_keys = {1, 2, 3, 4}, .uv = *moon_uv, .emission = 15.f,
+        .force_alpha = 1.f, .prepass_alpha = 1.f, .scatter_start = 20.f, .scatter_range = 45.f};
+    frame.moon = moon;
     const SurfaceEmissionMotion motion{0, 3, {1, 1, .625f, 0}, 13.9f};
     frame.surface_emission_motion = {motion};
     frame.surface_emission_motion.push_back(motion);
@@ -116,6 +131,7 @@ void check_stream() {
     frame.park_sky.reset();
     require_rejection([&] { writer.append(frame); });
     frame.park_clouds.reset();
+    frame.moon.reset();
     frame.scene_tone.reset();
     frame.scene_tone = tone;
     require_rejection([&] { writer.append(frame); });
@@ -139,11 +155,11 @@ void check_stream() {
         decoded.entrance->fog_controls != std::array{.04f, .5f} ||
         decoded.entrance->window_emission != 6.f || decoded.entrance->has_window_emission != 1 ||
         decoded.entrance->scatter_controls != std::array{.1f, .2f, .8f, 0.f} || decoded.park_sky != park_sky ||
-        decoded.park_clouds != park_clouds || decoded.scene_tone != tone ||
+        decoded.park_clouds != park_clouds || decoded.scene_tone != tone || decoded.moon != moon ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
-        decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds ||
+        decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds || decoded.moon ||
         decoded.scene_tone || !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||

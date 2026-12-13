@@ -1,12 +1,16 @@
 #pragma once
 
-#include "live_assets_channel.h"
+#include "windows_channel.h"
 
+#include <array>
+#include <cstdint>
 #include <map>
+#include <optional>
 
 namespace native_scene::design_channel {
 
 inline constexpr size_t side = 32;
+inline constexpr size_t retained_designs = 512;
 using Pixels = std::array<uint8_t, side * side * 4>;
 
 inline uint64_t hash(const Pixels& pixels) {
@@ -43,7 +47,7 @@ public:
             const auto existing = read(channel_, digest);
             return existing && *existing == pixels ? digest : 0;
         }
-        if (mappings_.size() >= asset_channel::capacity) return 0;
+        if (mappings_.size() >= retained_designs) return 0;
         const auto name = mapping_key(channel_, digest);
         win32_channel::Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                                        0, sizeof(Pixels), name.c_str()));

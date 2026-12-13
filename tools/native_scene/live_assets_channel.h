@@ -10,14 +10,17 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <unordered_map>
 
 namespace native_scene::asset_channel {
 
 // High-bit references describe an object in the optional live registry. The
 // low IDs and their catalog digest retain their existing wire format.
 inline constexpr uint32_t dynamic_bit = 0x80000000u;
-inline constexpr uint32_t capacity = 512;
+inline constexpr uint32_t page_capacity = 512;
 inline constexpr std::string_view custom_shirt = "PlayerTopsTopYshirtsmydesignN";
 inline constexpr std::string_view island_flag_shape = "FlagMain__mMyDesign";
 inline constexpr std::string_view design_easel = "FtrMydesignEasel";
@@ -367,25 +370,21 @@ inline void assign_face_normal(Asset& asset, uint64_t digest) {
     }
 }
 
+using AssetPage = std::array<Asset, page_capacity>;
+
+// The first mapping also carries the committed count. Its layout matches the
+// old single-page transport so current viewers can still read v2 producers.
 struct Shared {
     alignas(4) volatile LONG count;
-    std::array<Asset, capacity> assets;
+    AssetPage assets;
 };
 
 class Registry {
 public:
     Registry(std::wstring_view channel, bool publisher)
-        : key_(win32_channel::prefix(channel) + L".assets-v2"), publisher_(publisher) {
-        if (publisher_) {
-            win32_channel::Handle map(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                                                        0, sizeof(Shared), key_.c_str()));
-            if (!map.get() || GetLastError() == ERROR_ALREADY_EXISTS)
-                throw std::runtime_error("could not reserve live asset registry");
-            connect(map.get());
-            mapping_.swap(map);
-        }
+        : prefix_(win32_channel::prefix(channel)), publisher_(publisher) {
+        if (publisher_) first_ = map<Shared>(key(), true);
     }
-    ~Registry() { if (shared_) UnmapViewOfFile(shared_); }
     Registry(const Registry&) = delete;
     Registry& operator=(const Registry&) = delete;
 
@@ -393,44 +392,107 @@ public:
     // once committed. Retaining them makes late viewer attachment safe.
     std::optional<uint32_t> enroll(const Asset& asset) {
         if (!publisher_ || !asset.valid()) return {};
+        const auto hash = registration_hash(asset);
+        const auto [first, last] = registrations_.equal_range(hash);
+        for (auto it = first; it != last; ++it)
+            if (entry(it->second).same_registration(asset)) return dynamic_bit | it->second;
         const auto count = size();
-        for (uint32_t i = 0; i < count; ++i)
-            if (shared_->assets[i].same_registration(asset)) return dynamic_bit | i;
-        if (count == capacity) return {};
-        shared_->assets[count] = asset;
-        InterlockedExchange(&shared_->count, static_cast<LONG>(count + 1));
+        if (count == dynamic_bit - 1) return {};
+        auto& slot = entry(count);
+        registrations_.emplace(hash, count);
+        slot = asset;
+        InterlockedExchange(&first_->view->count, static_cast<LONG>(count + 1));
         return dynamic_bit | count;
     }
 
     uint32_t size() {
-        if (!shared_) {
-            win32_channel::Handle map(OpenFileMappingW(FILE_MAP_WRITE, FALSE, key_.c_str()));
-            if (!map.get() && GetLastError() == ERROR_FILE_NOT_FOUND) return 0;
-            if (!map.get()) throw std::runtime_error("could not open live asset registry");
-            connect(map.get());
-            mapping_.swap(map);
+        if (!first_) {
+            first_ = map<Shared>(key(), false);
+            if (!first_) {
+                first_ = map<Shared>(prefix_ + L".assets-v2", false);
+                legacy_ = bool(first_);
+            }
+            if (!first_) return 0;
         }
-        const auto count = InterlockedCompareExchange(&shared_->count, 0, 0);
-        if (count < 0 || count > capacity) throw std::invalid_argument("invalid live asset registry length");
+        const auto count = InterlockedCompareExchange(&first_->view->count, 0, 0);
+        if (count < 0 || (legacy_ && static_cast<uint32_t>(count) > page_capacity))
+            throw std::invalid_argument("invalid live asset registry length");
         return static_cast<uint32_t>(count);
     }
 
     Asset at(uint32_t index) {
         if (index >= size()) throw std::out_of_range("missing live asset registration");
-        const auto asset = shared_->assets[index];
+        const auto asset = entry(index);
         if (!asset.valid()) throw std::invalid_argument("invalid live asset registration");
         return asset;
     }
 
 private:
-    void connect(HANDLE map) {
-        shared_ = static_cast<Shared*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(Shared)));
-        if (!shared_) throw std::runtime_error("could not map live asset registry");
+    template<class Data>
+    struct Mapping {
+        win32_channel::Handle handle;
+        Data* view{};
+        ~Mapping() { if (view) UnmapViewOfFile(view); }
+    };
+
+    template<class Data>
+    static std::unique_ptr<Mapping<Data>> map(const std::wstring& name, bool create) {
+        win32_channel::Handle handle(create
+            ? CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Data), name.c_str())
+            : OpenFileMappingW(FILE_MAP_WRITE, FALSE, name.c_str()));
+        const auto error = GetLastError();
+        if (!create && !handle.get() && error == ERROR_FILE_NOT_FOUND) return {};
+        if (!handle.get() || (create && error == ERROR_ALREADY_EXISTS))
+            throw std::runtime_error(create ? "could not reserve live asset registry page" : "could not open live asset registry page");
+        auto mapping = std::make_unique<Mapping<Data>>();
+        mapping->view = static_cast<Data*>(MapViewOfFile(handle.get(), FILE_MAP_WRITE, 0, 0, sizeof(Data)));
+        if (!mapping->view) throw std::runtime_error("could not map live asset registry page");
+        mapping->handle.swap(handle);
+        return mapping;
     }
-    std::wstring key_;
+
+    std::wstring key() const { return prefix_ + L".assets-v3"; }
+
+    Asset& entry(uint32_t index) {
+        if (index < page_capacity) return first_->view->assets[index];
+        const auto number = index / page_capacity;
+        const auto found = pages_.find(number);
+        if (found != pages_.end()) return (*found->second->view)[index % page_capacity];
+        auto next = map<AssetPage>(key() + L"." + std::to_wstring(number), publisher_);
+        if (!next) throw std::invalid_argument("missing published live asset page");
+        const auto page = pages_.emplace(number, std::move(next)).first;
+        return (*page->second->view)[index % page_capacity];
+    }
+
+    static uint64_t registration_hash(const Asset& asset) {
+        uint64_t hash = static_cast<uint32_t>(asset.kind);
+        const auto combine = [&](uint64_t value) {
+            hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+        };
+        const auto name = [&](const auto& field) {
+            combine(std::hash<std::string_view>{}(Asset::name(field)));
+        };
+        name(asset.model);
+        combine(asset.item_id);
+        combine(asset.body_digest);
+        combine(asset.fabric_digest);
+        if (asset.kind == Kind::face) {
+            combine(face_normal_digest(asset));
+        } else {
+            name(asset.archive);
+            name(asset.body);
+            name(asset.fabric);
+            combine(asset.bone_count);
+        }
+        return hash;
+    }
+
+    std::wstring prefix_;
     bool publisher_;
-    win32_channel::Handle mapping_;
-    Shared* shared_{};
+    bool legacy_{};
+    std::unique_ptr<Mapping<Shared>> first_;
+    std::unordered_map<uint32_t, std::unique_ptr<Mapping<AssetPage>>> pages_;
+    std::unordered_multimap<uint64_t, uint32_t> registrations_;
 };
 
 }  // namespace native_scene::asset_channel

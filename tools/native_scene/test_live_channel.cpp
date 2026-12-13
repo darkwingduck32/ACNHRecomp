@@ -1,5 +1,6 @@
 #include "design_channel.h"
 #include "island_layout_channel.h"
+#include "live_assets_channel.h"
 #include "live_channel.h"
 #include "reference_capture/live_window.h"
 #include "scene_status.h"
@@ -116,6 +117,66 @@ void check_face_archive_hint(const std::wstring& name) {
             "an empty normal digest failed to resolve the older expression");
 }
 
+void check_paged_asset_registry(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto key = name + L"-asset-pages";
+    Registry reader(key, false);
+    require(reader.size() == 0, "an unconnected registry exposed assets");
+    Registry writer(key, true);
+    rejects([&] { Registry second(key, true); }, "a second live registry publisher attached");
+    Asset furniture;
+    furniture.bone_count = 1;
+    require(Asset::assign(furniture.archive, "FtrFixture") && Asset::assign(furniture.model, "FtrFixture"),
+            "fixture name was rejected");
+    for (uint32_t i = 0; i < 2 * page_capacity + 17; ++i) {
+        furniture.body_digest = i + 1;
+        require(writer.enroll(furniture) == (dynamic_bit | i), "asset registration failed at a page boundary");
+        if (i >= page_capacity - 1 && i % page_capacity < 2) {
+            require(reader.size() == i + 1 && reader.at(i) == furniture,
+                    "the published count exposed an incomplete asset page");
+        }
+    }
+    Registry late_reader(key, false);
+    require(late_reader.at(2 * page_capacity + 16) == furniture && late_reader.at(0).body_digest == 1,
+            "a late viewer failed to read paged and original assets");
+    furniture.body_digest = page_capacity + 1;
+    require(writer.enroll(furniture) == (dynamic_bit | page_capacity), "an asset on a later page lost its original ID");
+    require(reader.size() == 2 * page_capacity + 17, "a repeated asset consumed a new ID");
+
+    Asset face;
+    face.kind = Kind::face;
+    face.bone_count = 30;
+    face.body_digest = 0x1234;
+    face.fabric_digest = 0x5678;
+    require(Asset::assign(face.archive, "PlayerBody") && Asset::assign(face.model, "mEye_5") &&
+            Asset::assign(face.body, "PlayerEye16"), "fixture face name was rejected");
+    const auto id = writer.enroll(face);
+    require(id == (dynamic_bit | (2 * page_capacity + 17)), "a late expression failed to register");
+    require(Asset::assign(face.body, "PlayerEyeBite00") && writer.enroll(face) == id,
+            "a different search hint duplicated an expression on a later page");
+    rejects([&] { (void)reader.at(reader.size()); }, "an unpublished asset resolved to a valid entry");
+}
+
+void check_legacy_asset_registry(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto key = name + L"-asset-legacy";
+    const auto mapping_key = win32_channel::prefix(key) + L".assets-v2";
+    const win32_channel::Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                                           sizeof(Shared), mapping_key.c_str()));
+    require(mapping.get() != nullptr, "could not create a v2 registry fixture");
+    auto* shared = static_cast<Shared*>(MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(Shared)));
+    require(shared != nullptr, "could not map a v2 registry fixture");
+    Asset legacy;
+    legacy.bone_count = 1;
+    Asset::assign(legacy.archive, "FtrLegacy");
+    Asset::assign(legacy.model, "FtrLegacy");
+    shared->assets[0] = legacy;
+    InterlockedExchange(&shared->count, 1);
+    UnmapViewOfFile(shared);
+    Registry reader(key, false);
+    require(reader.size() == 1 && reader.at(0) == legacy, "the current viewer could not read a v2 producer");
+}
+
 void check_npc_face_mask(const std::wstring& name) {
     using namespace asset_channel;
     Registry registry(name, true);
@@ -203,6 +264,8 @@ int main() try {
     check_island_layout(name);
     check_design(name);
     check_face_archive_hint(name);
+    check_paged_asset_registry(name);
+    check_legacy_asset_registry(name);
     check_npc_face_mask(name);
     check_input(name);
     check_status(name);

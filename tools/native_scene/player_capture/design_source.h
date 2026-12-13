@@ -47,7 +47,7 @@ inline void save_design(uint64_t job, uint64_t resource, bool scaled) {
     if (!texture[0] || (!scaled && !texture[1])) return;
 
     std::lock_guard guard(designs_lock);
-    if (completed.size() >= native_scene::asset_channel::capacity && !completed.contains(texture)) {
+    if (completed.size() >= native_scene::design_channel::retained_designs && !completed.contains(texture)) {
         const auto oldest = std::ranges::min_element(completed, {}, [](const auto& entry) { return entry.second.order; });
         completed.erase(oldest);
     }

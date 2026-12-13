@@ -736,6 +736,14 @@ void test_directional_shadows() {
                 pixel(visible, 54, 48)[0] < pixel(flat, 54, 48)[0],
             "caster culling removed a shadow entering the viewport");
 
+    auto behind_receiver = place(1, red, 1.2f, 0);
+    behind_receiver.model[7] = -1.5f;
+    const std::array hidden{instances[0], reaching_caster, behind_receiver};
+    const auto depth_culled = cropped.render(top_down, hidden, {}, {}, {}, {}, {}, light);
+    require(depth_culled.report.culled_shadow_casters == 1 && depth_culled.report.shadow_draws == 2 &&
+                depth_culled.rgba == visible.rgba,
+            "a caster behind all receivers survived depth culling or changed the shadow image");
+
     const native_scene::DrumParameters far_drum{{}, {1, 18000, .01f, 0}};
     const auto bent = cropped.render(top_down, instances, far_drum, {}, {}, {}, {}, light);
     require(bent.report.shadow_draws == 2 && pixel(bent, 77, 48)[0] < pixel(flat, 77, 48)[0],

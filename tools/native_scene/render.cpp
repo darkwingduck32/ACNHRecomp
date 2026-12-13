@@ -594,7 +594,6 @@ struct VertexConstants {
 
 using Matrix = std::array<float, 16>;
 using Point = std::array<double, 3>;
-using ShadowFootprint = std::array<Interval, 2>;
 
 constexpr double shadow_roundoff = 16.0 * std::numeric_limits<float>::epsilon();
 
@@ -1311,7 +1310,7 @@ private:
     void* shadow_instance_mapping_{};
     std::uint32_t shadow_instance_capacity_{};
     std::vector<Instance> shadow_casters_;
-    std::vector<ShadowFootprint> shadow_footprints_;
+    std::vector<std::array<Interval, 3>> shadow_caster_regions_;
     std::array<Interval, 3> shadow_light_region_{};
     std::vector<Instance> ordered_instances_;
     struct BlendedPlacement { const Instance* instance; double depth; };
@@ -3498,8 +3497,8 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     shadow_casters_.clear();
     shadow_casters_.reserve(instances.size());
     if (receiver_error) {
-        shadow_footprints_.clear();
-        shadow_footprints_.reserve(instances.size());
+        shadow_caster_regions_.clear();
+        shadow_caster_regions_.reserve(instances.size());
     }
     // Consider the full scene roster: an offscreen caster can still reach the view.
     for (size_t index = 0; index < instances.size(); ++index) {
@@ -3517,19 +3516,19 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
             world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation);
         }
         if (!world.bounded) continue;
-        ShadowFootprint footprint{};
+        std::array<Interval, 3> region{};
         for (size_t row = 0; row < axes.size(); ++row) {
             Interval range{};
             for (size_t axis = 0; axis < lo.size(); ++axis)
                 range = sum(range, scaled({world.lo[axis], world.hi[axis]}, axes[row][axis]));
             lo[row] = std::min(lo[row], range.lo);
             hi[row] = std::max(hi[row], range.hi);
-            if (row < footprint.size()) footprint[row] = range;
+            region[row] = range;
         }
         if (receiver_error) {
             for (size_t axis = 0; axis < caster_magnitude.size(); ++axis)
                 caster_magnitude[axis] = std::max(caster_magnitude[axis], world.magnitude[axis]);
-            shadow_footprints_.push_back(footprint);
+            shadow_caster_regions_.push_back(region);
         }
         shadow_casters_.push_back(instance);
     }
@@ -3578,15 +3577,16 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     std::memcpy(shadow_mapping_, &uniform, sizeof(uniform));
 
     if (receiver_error) {
-        ShadowFootprint footprint{};
-        for (size_t row = 0; row < footprint.size(); ++row) {
-            const double scale = 2.0 / (hi[row] - lo[row]);
-            const double translate = -lo[row] * scale - 1;
+        std::array<Interval, 3> region{};
+        for (size_t row = 0; row < region.size(); ++row) {
+            const bool depth = row == 2;
+            const double scale = (depth ? 1.0 : 2.0) / (hi[row] - lo[row]);
+            const double translate = -lo[row] * scale - (depth ? 0.0 : 1.0);
             const double offset = projection[row * 4 + 3];
             const double texels = row == 0 ? shadow_extent.width : shadow_extent.height;
-            // Leave two texels for the receiver filter and roundoff in both projections.
-            double margin = (4 / texels + 2 * (std::abs(offset - translate) + std::abs(offset) * shadow_roundoff)) /
-                            scale;
+            // The filter reaches two texels in XY and compares the same depth at each tap.
+            const double filter = depth ? 0.0 : 4 / texels;
+            double margin = (filter + 2 * (std::abs(offset - translate) + std::abs(offset) * shadow_roundoff)) / scale;
             for (size_t axis = 0; axis < axes.size(); ++axis) {
                 const double coefficient = projection[row * 4 + axis];
                 const double coefficient_error = std::abs(coefficient - axes[row][axis] * scale) +
@@ -3594,13 +3594,14 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
                 margin += ((caster_magnitude[axis] + receivers.magnitude[axis]) * coefficient_error +
                            (*receiver_error)[axis] * std::abs(coefficient) * (1 + shadow_roundoff)) / scale;
             }
-            footprint[row] = sum(receiver_region[row], {-margin, margin});
+            region[row] = sum(receiver_region[row], {-margin, margin});
         }
         size_t visible_count = 0;
         for (size_t i = 0; i < shadow_casters_.size(); ++i) {
-            const auto& a = shadow_footprints_[i];
-            if (a[0].hi < footprint[0].lo || a[0].lo > footprint[0].hi ||
-                a[1].hi < footprint[1].lo || a[1].lo > footprint[1].hi)
+            const auto& caster = shadow_caster_regions_[i];
+            // A caster beyond the farthest receiver in the light's direction cannot occlude it.
+            if (caster[0].hi < region[0].lo || caster[0].lo > region[0].hi ||
+                caster[1].hi < region[1].lo || caster[1].lo > region[1].hi || caster[2].lo > region[2].hi)
                 continue;
             shadow_casters_[visible_count++] = shadow_casters_[i];
         }

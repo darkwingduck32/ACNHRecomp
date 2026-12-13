@@ -427,6 +427,7 @@ struct ResidentFaceBinding {
 struct ParkSurfaceBinding {
     uint32_t albedo, normal, mix;
     float dielectric_f0;
+    uint32_t grazing_profile;
     VkDescriptorSet maps{};
 };
 
@@ -1042,6 +1043,8 @@ private:
     VkDescriptorPool park_surface_pool_{};
     std::array<VkDescriptorSet, 2> park_surface_sets_{};
     Buffer park_surface_uniform_;
+    std::vector<ParkSurfaceGrazing> park_surface_grazing_;
+    size_t uploaded_park_surface_grazing_{};
     Pipeline park_surface_, skinned_park_surface_;
     bool has_park_surfaces_{};
     struct ParkCloudResources {
@@ -3546,6 +3549,21 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     std::vector<SurfaceEmissionConstants> surface_emission_materials;
     std::vector<ResidentFaceConstants> resident_face_materials;
     std::vector<HouseWindowMaterial> house_window_materials;
+    std::vector<ParkSurfaceGrazing> park_grazing;
+    const auto grazing_profile = [&](const std::optional<ParkGrazingDiffuse>& material) -> std::optional<uint32_t> {
+        if (!material) return UINT32_MAX;
+        if (!material->valid()) return std::nullopt;
+        const auto& [first, second, exponent, gain] = *material;
+        const ParkSurfaceGrazing profile{{first[0], first[1], first[2], exponent}, {second[0], second[1], second[2], gain}};
+        const auto registered = std::ranges::find(park_surface_grazing_, profile);
+        if (registered != park_surface_grazing_.end())
+            return static_cast<uint32_t>(registered - park_surface_grazing_.begin());
+        const auto pending = std::ranges::find(park_grazing, profile);
+        const auto index = static_cast<uint32_t>(park_surface_grazing_.size() + (pending - park_grazing.begin()));
+        if (index >= park_surface_grazing_capacity) return std::nullopt;
+        if (pending == park_grazing.end()) park_grazing.push_back(profile);
+        return index;
+    };
     uint32_t vertices = 0, indices = 0;
     uint32_t surface_map_count = 0;
     bool skinned = false;
@@ -3780,9 +3798,11 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
                 !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == 2 &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f) {
-                offsets.back().park_surface = ParkSurfaceBinding{surface.albedo + first_texture,
-                    surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0};
-                ++surface_map_count;
+                if (const auto profile = grazing_profile(surface.grazing_diffuse)) {
+                    offsets.back().park_surface = ParkSurfaceBinding{surface.albedo + first_texture,
+                        surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0, *profile};
+                    ++surface_map_count;
+                }
             }
         }
         if (auto& depth = offsets.back().soft_depth; depth && depth->wisp_flame) {
@@ -4010,6 +4030,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         append_texture_descriptors(asset.textures);
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
+    park_surface_grazing_.insert(park_surface_grazing_.end(), park_grazing.begin(), park_grazing.end());
     has_park_surfaces_ |= std::ranges::any_of(offsets, [](const auto& mesh) { return mesh.park_surface.has_value(); });
     if (!surface_emission_materials.empty()) {
         upload_surface_emission(surface_emission_materials);

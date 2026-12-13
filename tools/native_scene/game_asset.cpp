@@ -1579,6 +1579,8 @@ struct ParkOpaqueSurface {
     ParkSurfaceMaterial material;
 };
 
+enum class ParkOpaqueProfile { facade, exterior, plaza };
+
 struct HairSection {
     Mesh mesh;
     std::string_view albedo;
@@ -2808,14 +2810,15 @@ public:
         return source;
     }
 
-    std::optional<ParkSurfaceSource> park_surface_source(uint64_t model, uint64_t shape) const {
+    std::optional<ParkSurfaceSource> park_surface_source(uint64_t model, uint64_t shape,
+                                                        std::string_view diffuse_mode = "0") const {
         const auto material = material_record(model, shape);
         if (!material) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
             file_.name(file_.u64(assignment + 8)) != "park_uber") return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> options[]{
-            {"material_diffuse_color", "0"}, {"albed_texcoord", "0"},
+            {"albed_texcoord", "0"},
             {"material_select_normal", "1"}, {"enable_normal_map", "1"}, {"normal_texcoord", "0"},
             {"enable_normal_map2", "0"}, {"enable_normal_scale", "0"}, {"enable_normal_scale_mask", "0"},
             {"enable_materialblend_normal", "0"}, {"material_select_roughness", "2"},
@@ -2824,6 +2827,7 @@ public:
             {"enable_ambient_occlusion", "1"}, {"enable_ibl", "1"}, {"enable_ibl_diffuse", "1"},
             {"enable_ibl_specular", "1"},
         };
+        if (shader_option(assignment, "material_diffuse_color") != diffuse_mode) return std::nullopt;
         for (const auto& [name, value] : options)
             if (shader_option(assignment, name) != value) return std::nullopt;
         const auto roughness = shader_option(assignment, "material_select_roughness_channel");
@@ -2840,14 +2844,16 @@ public:
     }
 
     std::optional<ParkOpaqueSurface> park_opaque_surface(uint64_t model, uint64_t shape, std::string_view albedo,
-                                                        bool facade, bool posed) const {
+                                                        ParkOpaqueProfile profile, bool posed) const {
         const auto material = material_record(model, shape);
         const auto influences = file_.u8(shape + 90);
-        if (!material || file_.u8(shape + 91) != 1 || influences > 1) return std::nullopt;
+        const bool facade = profile == ParkOpaqueProfile::facade;
+        const bool plaza = profile == ParkOpaqueProfile::plaza;
+        if (!material || file_.u8(shape + 91) != 1 || influences > 1 || (plaza && influences)) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
-        const auto surface = park_surface_source(model, shape);
+        const auto surface = park_surface_source(model, shape, plaza ? "200" : "0");
         if (!surface || surface->roughness_channel != 2 || surface->flip_backface_normal ||
-            !park_opaque_shader_options(assignment, facade))
+            !park_opaque_shader_options(assignment, profile))
             return std::nullopt;
 
         constexpr std::pair<std::string_view, std::string_view> render_states[]{
@@ -2893,7 +2899,18 @@ public:
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
-        return ParkOpaqueSurface{*surface, {.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient}};
+        ParkSurfaceMaterial result{.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient};
+        if (plaza) {
+            const auto rgb = [&](std::string_view name) {
+                const auto parameter = material_parameter(*material, name, 15, 16);
+                return std::array{file_.f32(parameter), file_.f32(parameter + 4), file_.f32(parameter + 8)};
+            };
+            const ParkGrazingDiffuse grazing{rgb("const_color0"), rgb("const_color1"),
+                                            scalar("const_float0"), scalar("const_float7")};
+            if (!grazing.valid()) return std::nullopt;
+            result.grazing_diffuse = grazing;
+        }
+        return ParkOpaqueSurface{*surface, result};
     }
 
     ProbeTerrainAsset probe_terrain_geometry() const {
@@ -3312,9 +3329,10 @@ private:
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
     }
 
-    bool park_opaque_shader_options(uint64_t assignment, bool facade) const {
+    bool park_opaque_shader_options(uint64_t assignment, ParkOpaqueProfile profile) const {
         // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
-        // (Resident Services wall) and a30679e7f8e12246 (opaque exterior).
+        // (Resident Services wall), a30679e7f8e12246 (opaque exterior) and
+        // 364a1f65925a1ce3 (plaza paving).
         const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
         if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return false;
         std::vector<uint8_t> options;
@@ -3325,8 +3343,13 @@ private:
                 options.push_back(0);
             }
         }
-        const auto fingerprint = facade ? 0xf9913864d9db7fc5ull : 0x5d229200df881600ull;
-        return texture_fingerprint(options) == fingerprint;
+        const auto fingerprint = texture_fingerprint(options);
+        switch (profile) {
+        case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
+        case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull;
+        case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
+        }
+        return false;
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
@@ -5045,15 +5068,12 @@ Scene GameAssetArchive::environment_backdrop(const GameAssetArchive& images, uin
     return textured_surface(file.environment_backdrop(archive_->name), std::move(atlas));
 }
 
-std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::string_view model_name,
-                                                                    std::string_view shape_name) const {
-    const ModelFile file(model_member(archive_->members));
-    const auto model = file.model_record(model_name);
-    const auto shape = file.shape_record(model, shape_name);
-    const auto source = file.park_surface_source(model, shape);
-    if (!source) return std::nullopt;
-    const auto* normal_record = archive_->texture(source->normal);
-    const auto* mix_record = archive_->texture(source->mix);
+namespace {
+
+std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& file, uint64_t shape,
+                                                           const ParkSurfaceSource& source,
+                                                           const TextureRecord* normal_record,
+                                                           const TextureRecord* mix_record) {
     if (!normal_record || !mix_record || mix_record->file.u32(mix_record->info + 0x1c) != 0x1a01 ||
         mix_record->file.u16(mix_record->info + 0x18) != 1)
         return std::nullopt;
@@ -5068,8 +5088,20 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
     if (!apply_park_texture_alpha(mix, mix_record->file.u32(mix_record->info + 0x58))) return std::nullopt;
     auto basis = file.geometry(shape, true);
     file.attach_surface_basis(basis, shape);
-    return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source->roughness_channel,
-                             source->flip_backface_normal};
+    return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source.roughness_channel,
+                             source.flip_backface_normal};
+}
+
+}  // namespace
+
+std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::string_view model_name,
+                                                                    std::string_view shape_name) const {
+    const ModelFile file(model_member(archive_->members));
+    const auto model = file.model_record(model_name);
+    const auto shape = file.shape_record(model, shape_name);
+    const auto source = file.park_surface_source(model, shape);
+    if (!source) return std::nullopt;
+    return decode_park_surface_inputs(file, shape, *source, archive_->texture(source->normal), archive_->texture(source->mix));
 }
 
 void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model_name,
@@ -5077,17 +5109,19 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     const bool facility = archive_->name.starts_with("Strc") && model_name.starts_with("Strc");
     const bool house_shell = archive_->name == model_name &&
         (model_name.starts_with("HouseWall") || model_name.starts_with("HouseRoof"));
-    if ((!facility && !house_shell) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
+    const bool plaza = archive_->name == "PlazaA01" && model_name == "PlazaA01";
+    if ((!facility && !house_shell && !plaza) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
         (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
         return;
     const bool facade = archive_->name == "StrcOfficeA01" && model_name == "StrcOfficeA01" &&
         shape_name == "EntranceParts01_low__mWall";
     if (facade && mesh.indices.size() != 5730) return;
+    const auto profile = plaza ? ParkOpaqueProfile::plaza : facade ? ParkOpaqueProfile::facade : ParkOpaqueProfile::exterior;
     try {
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
-        auto surface = file.park_opaque_surface(model, shape, albedo_name, facade, !mesh.skin.empty());
+        auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, !mesh.skin.empty());
         if (!surface) return;
 
         const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
@@ -5106,15 +5140,16 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
             return record;
         };
         const auto* color = original_texture(albedo_name, 0x1a06, 0x05040302, 1024, 11);
-        if (!color || !original_texture(surface->maps.normal, 0x1e02, 0x01000302, 1024, 11) ||
-            !original_texture(surface->maps.mix, 0x1a01, 0x01040302, 512, 10)) return;
+        const auto* normal = original_texture(surface->maps.normal, 0x1e02, 0x01000302, 1024, 11);
+        const auto* mix = original_texture(surface->maps.mix, 0x1a01, 0x01040302, 512, 10);
+        if (!color || !normal || !mix) return;
 
         // Start from the already decoded albedo and retain its fallback slot.
         auto albedo = scene.textures[*mesh.texture];
         attach_authored_mips(albedo, color);
         if (albedo.lower_mips.size() + 1 != color->file.u16(color->info + 0x16) || !valid_texture_mips(albedo)) return;
         albedo.srgb = albedo.anisotropic_4x = true;
-        auto inputs = park_surface_inputs(model_name, shape_name);
+        auto inputs = decode_park_surface_inputs(file, shape, surface->maps, normal, mix);
         if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
             inputs->basis.texcoords != mesh.texcoords || !valid_texture_mips(inputs->mix))
             return;

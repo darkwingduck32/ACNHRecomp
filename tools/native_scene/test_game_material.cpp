@@ -321,7 +321,7 @@ void check_park_surface_inputs(const std::filesystem::path& romfs) {
         throw std::runtime_error("Park_UBER surface maps were selected for a different shader contract");
     const GameAssetArchive plaza(romfs, "PlazaA01");
     if (plaza.park_surface_inputs("PlazaA01", "pPlane425__mPavement"))
-        throw std::runtime_error("Park_UBER surface maps were selected for the plaza material's alternate diffuse mode");
+        throw std::runtime_error("Park mode-zero input probe accepted the plaza's alternate diffuse mode");
 }
 
 void check_park_facade_admission(const std::filesystem::path& romfs) {
@@ -459,6 +459,54 @@ void check_common_park_exteriors(const std::filesystem::path& romfs) {
     if (roof == enabled->scene.meshes.end())
         throw std::runtime_error("Park field assembly lost the Resident Services roof");
     check(enabled->scene, fallback->scene, static_cast<size_t>(roof - enabled->scene.meshes.begin()), office);
+}
+
+void check_park_plaza_admission(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr auto plaza = "PlazaA01";
+    const GameAssetArchive archive(romfs, plaza);
+    const auto fallback = archive.field_model(plaza, 1, {}, {});
+    const auto enabled = archive.field_model(plaza, 1, {}, {}, 0, true);
+    if (!fallback || !enabled || fallback->scene.meshes.size() != 3 || enabled->scene.meshes.size() != 3 ||
+        fallback->scene.textures.size() != 3 || enabled->scene.textures.size() != 12)
+        throw std::runtime_error("Park paving admission changed the authored plaza assembly");
+    constexpr uint32_t counts[]{855, 450, 6147};
+    constexpr uint32_t widths[]{1536, 1024, 768};
+    constexpr uint32_t heights[]{512, 1024, 768};
+    for (size_t i = 0; i < enabled->scene.meshes.size(); ++i) {
+        const auto& original = fallback->scene.meshes[i];
+        const auto& mesh = enabled->scene.meshes[i];
+        if (!mesh.park_surface || original.park_surface || mesh.positions != original.positions ||
+            mesh.texcoords != original.texcoords || mesh.indices != original.indices || mesh.joint_count ||
+            mesh.indices.size() != counts[i] || mesh.surface_normals.size() != mesh.positions.size() ||
+            mesh.surface_tangents.size() != mesh.positions.size() || !mesh.texture || !original.texture ||
+            enabled->scene.textures.at(*mesh.texture) != fallback->scene.textures.at(*original.texture))
+            throw std::runtime_error("Park paving admission changed the fallback plaza draw");
+        const auto& material = *mesh.park_surface;
+        const auto& grazing = material.grazing_diffuse;
+        if (material.roughness_channel != 2 || material.dielectric_f0 != .04f || !grazing ||
+            grazing->first_color != std::array{.71f, .55f, .27f} ||
+            grazing->second_color != std::array{.25f, .35f, .45f} ||
+            grazing->exponent != 16.f || grazing->output_gain != 1.f)
+            throw std::runtime_error("Park paving lost its original material parameters");
+        const auto& color = enabled->scene.textures.at(material.albedo);
+        const auto& normal = enabled->scene.textures.at(material.normal);
+        const auto& mix = enabled->scene.textures.at(material.mix);
+        if (!color.srgb || !normal.bc5_signed || mix.srgb || mix.bc5_signed ||
+            color.width != widths[i] || color.height != heights[i] ||
+            normal.width != widths[i] || normal.height != heights[i] ||
+            mix.width != widths[i] / 2 || mix.height != heights[i] / 2)
+            throw std::runtime_error("Park paving lost an authored map or rectangular extent");
+        for (const auto* map : {&color, &normal, &mix}) {
+            if (!map->anisotropic_4x || map->lower_mips.size() + 1 != std::bit_width(std::max(map->width, map->height)) ||
+                !valid_texture_mips(*map))
+                throw std::runtime_error("Park paving lost an authored mip level");
+        }
+    }
+    constexpr auto dirt = "PlazaA00";
+    const auto other = GameAssetArchive(romfs, dirt).field_model(dirt, 1, {}, {}, 0, true);
+    if (!other || std::ranges::any_of(other->scene.meshes, [](const Mesh& mesh) { return mesh.park_surface.has_value(); }))
+        throw std::runtime_error("Park paving admission selected the alternate dirt plaza");
 }
 
 void check_surface_emission(const std::filesystem::path& romfs) {
@@ -2155,6 +2203,7 @@ int main(int argc, char** argv) {
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_common_park_exteriors(argv[1]);
+            check_park_plaza_admission(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);

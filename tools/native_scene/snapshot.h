@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -156,10 +157,22 @@ struct SurfaceEmission {
     std::optional<SurfaceEmissionEdge> edge;
 };
 
+struct ParkGrazingDiffuse {
+    std::array<float, 3> first_color, second_color;
+    float exponent, output_gain;
+
+    bool valid() const {
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        return std::ranges::all_of(first_color, unit) && std::ranges::all_of(second_color, unit) &&
+            std::isfinite(exponent) && exponent > 0.f && std::isfinite(output_gain * output_gain);
+    }
+};
+
 // Authored Park material maps use scene-local texture IDs until upload.
 struct ParkSurfaceMaterial {
     uint32_t albedo, normal, mix, roughness_channel;
     float dielectric_f0, ambient;
+    std::optional<ParkGrazingDiffuse> grazing_diffuse;
 };
 
 struct ResidentFaceMaterial {

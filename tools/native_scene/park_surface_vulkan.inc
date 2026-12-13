@@ -18,9 +18,9 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
     const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
         park_surface_pool_, static_cast<uint32_t>(layouts.size()), layouts.data()};
     check(vkAllocateDescriptorSets(device_, &allocate, park_surface_sets_.data()), "allocate Park surface atlas descriptors");
-    create_buffer(park_surface_uniform_, sizeof(ParkSurfaceScene),
+    create_buffer(park_surface_uniform_, park_surface_uniform_bytes,
                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    const VkDescriptorBufferInfo uniform{park_surface_uniform_.handle, 0, sizeof(ParkSurfaceScene)};
+    const VkDescriptorBufferInfo uniform{park_surface_uniform_.handle, 0, park_surface_uniform_bytes};
     for (uint32_t slot = 0; slot < park_surface_sets_.size(); ++slot) {
         const auto image = probe_atlas_->sampled(slot);
         const VkWriteDescriptorSet writes[]{
@@ -66,7 +66,7 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
         .probe_controls = {inputs.probe->material_probe_gain, facade->direct_compensation, state.atlas_color_weight,
                            state.ambient_occlusion_weight},
         .feature_targets = state.material_response_controls,
-        .surface_controls = {state.environment_override, facade->feature_albedo, facade->edge_grazing, 0.f},
+        .surface_controls = {state.environment_override, facade->feature_albedo, facade->edge_grazing, state.grass_edge_blend},
         .edge_direction = direction(facade->edge_direction),
         .edge_color = facade->edge_color,
         .edge_view_axis = direction(facade->edge_view_axis),
@@ -85,9 +85,15 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
         VK_ACCESS_UNIFORM_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        park_surface_uniform_.handle, 0, sizeof(uniform)};
+        park_surface_uniform_.handle, 0, park_surface_uniform_bytes};
     vkCmdPipelineBarrier(commands_, fragment, transfer, 0, 0, nullptr, 1, &barrier, 0, nullptr);
     vkCmdUpdateBuffer(commands_, park_surface_uniform_.handle, 0, sizeof(uniform), &uniform);
+    const auto pending = std::span(park_surface_grazing_).subspan(uploaded_park_surface_grazing_);
+    if (!pending.empty()) {
+        const auto offset = sizeof(uniform) + uploaded_park_surface_grazing_ * sizeof(ParkSurfaceGrazing);
+        vkCmdUpdateBuffer(commands_, park_surface_uniform_.handle, offset, pending.size_bytes(), pending.data());
+        uploaded_park_surface_grazing_ = park_surface_grazing_.size();
+    }
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
     vkCmdPipelineBarrier(commands_, transfer, fragment, 0, 0, nullptr, 1, &barrier, 0, nullptr);
@@ -98,7 +104,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                                                uint32_t count, uint32_t first, RenderReport& report) {
     const auto& surface = *mesh.park_surface;
     const auto& program = mesh.joint_count ? skinned_park_surface_ : park_surface_;
-    const ParkSurfacePush material{surface.dielectric_f0, 1.f};
+    const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile};
     static_assert(park_surface_material_offset == light_offset);
     const std::array sets{texture_sets_[surface.albedo], surface.maps, park_surface_sets_[*park_surface_slot_], palette_set_};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);

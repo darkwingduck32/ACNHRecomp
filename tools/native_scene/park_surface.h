@@ -16,7 +16,7 @@ struct alignas(16) ParkSurfaceScene {
     std::array<float, 4> drum_feature{};       // angle, offset, weight, Common[37].x
     std::array<float, 4> probe_controls{};     // gain, direct compensation, saturation, world-shadow mix
     std::array<float, 4> feature_targets{};    // Common[39]
-    std::array<float, 4> surface_controls{};   // ground rejection, feature albedo, edge grazing, unused
+    std::array<float, 4> surface_controls{};   // ground rejection, feature albedo, edge grazing, Common[20].x
     std::array<float, 4> edge_direction{};     // Common[10].xyz
     std::array<float, 4> edge_color{};         // Common[72].rgb
     std::array<float, 4> edge_view_axis{};     // Common[75].xyz
@@ -26,15 +26,29 @@ struct alignas(16) ParkSurfaceScene {
     std::array<float, 4> scatter_range{};      // Range, start distance, Mie weight, strength
 };
 
+struct alignas(16) ParkSurfaceGrazing {
+    std::array<float, 4> first_color_exponent;  // Material[13].rgb and Material[18].x
+    std::array<float, 4> second_color_gain;     // Material[14].rgb and Material[19].w
+
+    bool operator==(const ParkSurfaceGrazing&) const = default;
+};
+
+// Vulkan guarantees a uniform buffer range of at least 16 KiB.
+inline constexpr size_t park_surface_uniform_bytes = 16384;
+inline constexpr size_t park_surface_grazing_capacity =
+    (park_surface_uniform_bytes - sizeof(ParkSurfaceScene)) / sizeof(ParkSurfaceGrazing);
+
 // The fragment range follows the vertex constants in the same pipeline layout.
 inline constexpr uint32_t park_surface_material_offset = 112;
 struct alignas(16) ParkSurfacePush {
     float dielectric_f0{};  // Material[7].w
     float feature{};        // Material[23].w
-    std::array<float, 2> reserved{};
+    uint32_t grazing_profile = UINT32_MAX;
+    uint32_t reserved{};
 };
 
 static_assert(sizeof(ParkSurfaceScene) == 256 && alignof(ParkSurfaceScene) == 16);
+static_assert(sizeof(ParkSurfaceGrazing) == 32 && park_surface_grazing_capacity == 504);
 static_assert(offsetof(ParkSurfaceScene, edge_curve) == 192);
 static_assert(offsetof(ParkSurfaceScene, tone) == 208);
 static_assert(offsetof(ParkSurfaceScene, scatter_range) == 240);

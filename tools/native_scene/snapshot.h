@@ -183,6 +183,7 @@ struct ParkSurfaceMaterial {
     uint32_t albedo, normal, mix, roughness_channel;
     float dielectric_f0, ambient;
     std::optional<ParkGrazingDiffuse> grazing_diffuse;
+    std::optional<float> probe_roughness_floor;
 };
 
 struct ResidentFaceMaterial {

@@ -40,6 +40,7 @@ layout(push_constant) uniform ParkSurfacePush {
     layout(offset = 112) float dielectric_f0;
     float feature;
     uint grazing_profile;
+    float probe_roughness_floor;
 } material;
 
 layout(location = 0) in vec2 uv;
@@ -93,7 +94,9 @@ void main() {
     vec3 diffuse = park_diffuse_radiance(primary.diffuse_weight, environment_diffuse, albedo, metalness);
 
     vec3 reflection = park_reflected_probe_direction(mapped_normal, to_viewer, unshifted_world_z, scene.drum_feature.xyz);
-    vec3 probe_specular = park_sample_specular_probe(probe_atlas, reflection, 3.0 * roughness);
+    float probe_roughness = material.probe_roughness_floor >= 0.0
+        ? max(mix_sample.b, material.probe_roughness_floor) : roughness;
+    vec3 probe_specular = park_sample_specular_probe(probe_atlas, reflection, 3.0 * probe_roughness);
     vec3 edge = park_probe_edge_radiance(light_normal, to_viewer, ndotv, scene.edge_direction.xyz,
         scene.edge_view_axis.xyz, scene.edge_curve, scene.surface_controls.z, scene.edge_color.rgb);
     vec3 environment_specular = park_specular_environment(probe_specular, fresnel0, ndotv, roughness,

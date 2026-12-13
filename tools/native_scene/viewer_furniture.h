@@ -852,7 +852,8 @@ private:
             const auto fabric = Asset::name(asset.fabric);
             const auto archive = open_archive(Asset::name(asset.archive));
             auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body) :
-                archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest});
+                archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest},
+                                  park_surfaces_);
             if (!decoded) throw std::runtime_error("unsupported authored room or furniture sections");
             if (asset.bone_count > 1)
                 request.pose = Pose{asset.bone_count, decoded->bindings.empty() ? 0 : -1, std::move(decoded->bindings)};

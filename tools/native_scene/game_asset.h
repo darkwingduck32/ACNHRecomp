@@ -173,7 +173,7 @@ public:
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                 std::string_view finish) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
-                                              GameMaterialVariant fabric) const;
+                                              GameMaterialVariant fabric, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                                 GameMaterialVariant fabric, uint32_t shape_mask = 0,
                                                 bool park_surfaces = false) const;
@@ -213,6 +213,7 @@ private:
         uint16_t mask{};
         GameMaterialVariant body{}, fabric{};
         std::string_view hair_color{};
+        bool park_surfaces{};
     };
     struct FieldSign {
         uint32_t shape;

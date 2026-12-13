@@ -432,6 +432,7 @@ struct ParkSurfaceBinding {
     uint32_t albedo, normal, mix;
     float dielectric_f0;
     uint32_t grazing_profile;
+    float probe_roughness_floor;
     VkDescriptorSet maps{};
 };
 
@@ -3836,10 +3837,13 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             if (surface.albedo < textures.size() && surface.normal < textures.size() && surface.mix < textures.size() &&
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
                 !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == 2 &&
-                surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f) {
+                surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
+                (!surface.probe_roughness_floor || (!surface.grazing_diffuse && *surface.probe_roughness_floor >= 0.f &&
+                                                    *surface.probe_roughness_floor <= 1.f))) {
                 if (const auto profile = grazing_profile(surface.grazing_diffuse)) {
                     offsets.back().park_surface = ParkSurfaceBinding{surface.albedo + first_texture,
-                        surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0, *profile};
+                        surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0, *profile,
+                        surface.probe_roughness_floor.value_or(-1.f)};
                     ++surface_map_count;
                 }
             }

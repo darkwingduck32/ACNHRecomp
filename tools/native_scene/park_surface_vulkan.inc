@@ -104,7 +104,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                                                uint32_t count, uint32_t first, RenderReport& report) {
     const auto& surface = *mesh.park_surface;
     const auto& program = mesh.joint_count ? skinned_park_surface_ : park_surface_;
-    const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile};
+    const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile, surface.probe_roughness_floor};
     static_assert(park_surface_material_offset == light_offset);
     const std::array sets{texture_sets_[surface.albedo], surface.maps, park_surface_sets_[*park_surface_slot_], palette_set_};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);

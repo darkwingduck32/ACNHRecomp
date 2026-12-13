@@ -1584,7 +1584,7 @@ struct ParkOpaqueSurface {
     ParkSurfaceMaterial material;
 };
 
-enum class ParkOpaqueProfile { facade, exterior, plaza };
+enum class ParkOpaqueProfile { facade, exterior, plaza, furniture };
 
 struct HairSection {
     Mesh mesh;
@@ -2854,10 +2854,12 @@ public:
         const auto influences = file_.u8(shape + 90);
         const bool facade = profile == ParkOpaqueProfile::facade;
         const bool plaza = profile == ParkOpaqueProfile::plaza;
-        if (!material || file_.u8(shape + 91) != 1 || influences > 1 || (plaza && influences)) return std::nullopt;
+        const bool furniture = profile == ParkOpaqueProfile::furniture;
+        if (!material || file_.u8(shape + 91) != 1 || influences > 1 || ((plaza || furniture) && influences))
+            return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         const auto surface = park_surface_source(model, shape, plaza ? "200" : "0");
-        if (!surface || surface->roughness_channel != 2 || surface->flip_backface_normal ||
+        if (!surface || surface->roughness_channel != (furniture ? 3u : 2u) || surface->flip_backface_normal ||
             !park_opaque_shader_options(assignment, profile))
             return std::nullopt;
 
@@ -2904,7 +2906,14 @@ public:
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
-        ParkSurfaceMaterial result{.roughness_channel = surface->roughness_channel, .dielectric_f0 = f0, .ambient = ambient};
+        // The furniture's authored BC1 view copies blue into alpha. The packed
+        // texture still exposes the same roughness value through blue.
+        ParkSurfaceMaterial result{.roughness_channel = 2, .dielectric_f0 = f0, .ambient = ambient};
+        if (furniture) {
+            const auto floor = scalar("const_float6");
+            if (!(floor >= 0.f && floor <= 1.f)) return std::nullopt;
+            result.probe_roughness_floor = floor;
+        }
         if (plaza) {
             const auto rgb = [&](std::string_view name) {
                 const auto parameter = material_parameter(*material, name, 15, 16);
@@ -3337,7 +3346,7 @@ private:
     bool park_opaque_shader_options(uint64_t assignment, ParkOpaqueProfile profile) const {
         // Park_UBER_All maps these 3.0.3 FMAT choices to bc449fbb2be39f27
         // (Resident Services wall), a30679e7f8e12246 (opaque exterior) and
-        // 364a1f65925a1ce3 (plaza paving).
+        // 364a1f65925a1ce3 (plaza paving) and 9a9f1ce023c5b9cd (opaque furniture).
         const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
         if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return false;
         std::vector<uint8_t> options;
@@ -3353,6 +3362,7 @@ private:
         case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
         case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
+        case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
         }
         return false;
     }
@@ -5242,14 +5252,20 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         (model_name.starts_with("HouseWall") || model_name.starts_with("HouseRoof"));
     const bool plaza = archive_->name == "PlazaA01" && model_name == "PlazaA01";
     const bool board = archive_->name == model_name && bulletin_board(model_name);
-    if ((!facility && !house_shell && !plaza && !board) || !mesh.texture || *mesh.texture >= scene.textures.size() ||
+    const bool furniture = archive_->name == model_name && (model_name == "FtrRadioExercise" ||
+        model_name == "FtrBenchJapan" || model_name == "FtrGardenrock");
+    if ((!facility && !house_shell && !plaza && !board && !furniture) || !mesh.texture ||
+        *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
         (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
         return;
     const bool facade = archive_->name == "StrcOfficeA01" && model_name == "StrcOfficeA01" &&
         shape_name == "EntranceParts01_low__mWall";
     if (facade && mesh.indices.size() != 5730) return;
-    const auto profile = plaza ? ParkOpaqueProfile::plaza : facade ? ParkOpaqueProfile::facade : ParkOpaqueProfile::exterior;
+    auto profile = ParkOpaqueProfile::exterior;
+    if (plaza) profile = ParkOpaqueProfile::plaza;
+    else if (facade) profile = ParkOpaqueProfile::facade;
+    else if (furniture) profile = ParkOpaqueProfile::furniture;
     try {
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
@@ -5273,7 +5289,7 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         };
         const auto* color = original_texture(albedo_name, 0x1a06, 0x05040302, 1024, 11);
         const auto* normal = original_texture(surface->maps.normal, 0x1e02, 0x01000302, 1024, 11);
-        const auto* mix = original_texture(surface->maps.mix, 0x1a01, 0x01040302, 512, 10);
+        const auto* mix = original_texture(surface->maps.mix, 0x1a01, furniture ? 0x04040302 : 0x01040302, 512, 10);
         if (!color || !normal || !mix) return;
 
         // Park shades RGB for both maps. Keep the original blocks and the
@@ -6542,9 +6558,11 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,
-                                                           GameMaterialVariant body, GameMaterialVariant fabric) const {
+                                                           GameMaterialVariant body, GameMaterialVariant fabric,
+                                                           bool park_surfaces) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
-    return assemble_model(model, bones, {ModelUse::furniture, 0, body, fabric});
+    return assemble_model(model, bones, {.use = ModelUse::furniture, .body = body, .fabric = fabric,
+                                         .park_surfaces = park_surfaces});
 }
 
 uint64_t GameAssetArchive::television_program_signature(uint32_t frames) const {
@@ -7134,6 +7152,9 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         }
         if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.0f);
         if (assembly.use == ModelUse::furniture) attach_emission(mesh, *section);
+        if (assembly.park_surfaces && uv == "_u0" && !tint && section->opacity.empty() &&
+            &texture_archive(section->color) == this)
+            attach_park_surface(result.scene, mesh, model, section->name, section->color);
         result.scene.meshes.push_back(std::move(mesh));
     }
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||

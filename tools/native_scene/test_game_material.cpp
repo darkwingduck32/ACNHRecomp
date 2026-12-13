@@ -471,6 +471,62 @@ void check_common_park_exteriors(const std::filesystem::path& romfs) {
     check(enabled->scene, fallback->scene, static_cast<size_t>(roof - enabled->scene.meshes.begin()), office);
 }
 
+void check_common_park_furniture(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        const char* model;
+        const char* shape;
+        std::string_view fabric;
+        uint32_t width, height, mix_width, mix_height;
+        size_t indices;
+    };
+    constexpr Fixture fixtures[]{
+        {"FtrRadioExercise", "radiobase__mBody", {}, 768, 384, 512, 256, 3489},
+        {"FtrBenchJapan", "wood_low__mBody", "FtrBenchJapanReFabric0", 384, 384, 256, 256, 624},
+        {"FtrGardenrock", "rock__mBody", {}, 384, 384, 256, 256, 1800},
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.model);
+        const auto fallback = archive.furniture(fixture.model, 1, {}, {fixture.fabric});
+        const auto enabled = archive.furniture(fixture.model, 1, {}, {fixture.fabric}, true);
+        if (!enabled || !fallback || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
+            enabled->scene.textures.size() != fallback->scene.textures.size() + 3 ||
+            enabled->variants[1] != fixture.fabric || enabled->variants != fallback->variants)
+            throw std::runtime_error(std::string("Park furniture changed the assembly or recolor for ") + fixture.model);
+        const auto geometry = archive.mesh(fixture.model, fixture.shape, true);
+        size_t admitted = 0;
+        for (size_t i = 0; i < enabled->scene.meshes.size(); ++i) {
+            const auto& mesh = enabled->scene.meshes[i];
+            const auto& base = fallback->scene.meshes[i];
+            if (base.park_surface || !mesh.texture || !base.texture || mesh.positions != base.positions ||
+                mesh.indices != base.indices || mesh.texcoords != base.texcoords || mesh.skin != base.skin ||
+                enabled->scene.textures.at(*mesh.texture) != fallback->scene.textures.at(*base.texture))
+                throw std::runtime_error("Park furniture changed fallback geometry, texture, or skin");
+            if (!mesh.park_surface) continue;
+            ++admitted;
+            const auto& material = *mesh.park_surface;
+            const auto& albedo = enabled->scene.textures.at(material.albedo);
+            const auto& normal = enabled->scene.textures.at(material.normal);
+            const auto& mix = enabled->scene.textures.at(material.mix);
+            if (mesh.positions != geometry.positions || mesh.indices != geometry.indices || mesh.indices.size() != fixture.indices ||
+                mesh.texcoords != geometry.texcoords || !mesh.skin.empty() ||
+                mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+                material.roughness_channel != 2 || material.probe_roughness_floor != .55f || material.grazing_diffuse ||
+                material.dielectric_f0 != .04f || !albedo.bc1 || !albedo.srgb || !normal.bc5_signed ||
+                normal.srgb || !mix.bc1 || mix.srgb || albedo.width != fixture.width || albedo.height != fixture.height ||
+                normal.width != fixture.width || normal.height != fixture.height || mix.width != fixture.mix_width ||
+                mix.height != fixture.mix_height || !matches_park_color(albedo, fallback->scene.textures.at(*base.texture)))
+                throw std::runtime_error("Park furniture lost its authored geometry, maps or separate probe roughness floor");
+            for (const auto* map : {&albedo, &normal, &mix}) {
+                if (!map->anisotropic_4x || map->lower_mips.size() + 1 != std::bit_width(std::max(map->width, map->height)) ||
+                    !valid_texture_mips(*map))
+                    throw std::runtime_error("Park furniture lost the authored sampler or mip chain");
+            }
+        }
+        if (admitted != 1) throw std::runtime_error("Park furniture did not isolate the verified opaque body");
+    }
+}
+
 void check_park_plaza_admission(const std::filesystem::path& romfs) {
     using namespace native_scene;
     constexpr auto plaza = "PlazaA01";
@@ -2326,6 +2382,7 @@ int main(int argc, char** argv) {
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_common_park_exteriors(argv[1]);
+            check_common_park_furniture(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);

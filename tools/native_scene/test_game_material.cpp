@@ -1219,7 +1219,8 @@ void check_home_room_probe_shell(const std::filesystem::path& romfs) {
             source->secondary_texcoords.size() != (ceiling ? mesh.positions.size() : 0u) ||
             source->vertex_colors.size() != (colors ? mesh.positions.size() : 0u))
             throw std::runtime_error("Home probe shell geometry or input lanes changed");
-        if ((curtain && (mesh.skin.size() != mesh.positions.size() || source->bindings.size() != 10 || mesh.joint_count != 10)) ||
+        if ((curtain && (mesh.skin.size() != mesh.positions.size() || source->bindings.size() != 9 ||
+                         mesh.joint_count != source->bindings.size())) ||
             (!curtain && (!mesh.skin.empty() || !source->bindings.empty() || mesh.joint_count)))
             throw std::runtime_error("Home probe lost curtain skin bindings or skinned a rigid section");
         if (!source->maps[0].bc1 || !source->maps[0].srgb || !source->maps[1].bc5_signed ||

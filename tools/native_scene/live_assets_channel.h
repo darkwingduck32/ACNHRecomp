@@ -146,6 +146,21 @@ inline bool npc_face_mix_mask(std::string_view name, uint32_t shape) {
     return name == "NpcSpGstB" && (shape == 2 || shape == 3);
 }
 
+struct VillagerMouthBindings {
+    static constexpr uint32_t offset_bits = 27;
+    static constexpr uint32_t offset_limit = 1u << offset_bits;
+    static constexpr std::string_view tag = "mMouth";
+
+    uint32_t albedo{}, normal{}, mix{};
+
+    bool valid() const {
+        return albedo && normal && mix && albedo < offset_limit && normal < offset_limit && mix < offset_limit &&
+               albedo != normal && albedo != mix && normal != mix;
+    }
+
+    bool operator==(const VillagerMouthBindings&) const = default;
+};
+
 inline bool villager_outfit_model(std::string_view name) {
     constexpr std::string_view prefix = "NpcNmlTops";
     if (name.size() <= prefix.size() + 3 || !name.starts_with(prefix)) return false;
@@ -226,6 +241,29 @@ struct Asset {
         if (!valid_name(value)) return false;
         field = {};
         std::memcpy(field.data(), value.data(), value.size());
+        return true;
+    }
+
+    // Tagged ordinary mouth: item_id is the shape, body is "mMouth", fabric is empty.
+    // BRTI offsets relative to the model record are Alb in body_digest and Nrm
+    // (bits 0-26) plus Mix (bits 27-53) in fabric_digest. Bits 54-63 are zero.
+    // Untagged villager records still carry an optional Alb and the Wisp Mix mask.
+    std::optional<VillagerMouthBindings> villager_mouth_bindings() const {
+        constexpr auto bits = VillagerMouthBindings::offset_bits;
+        constexpr auto limit = VillagerMouthBindings::offset_limit;
+        if (kind != Kind::villager || !villager_model(name(model)) || name(body) != VillagerMouthBindings::tag ||
+            fabric.front() || body_digest >= limit || (fabric_digest >> (2 * bits))) return {};
+        const VillagerMouthBindings bindings{static_cast<uint32_t>(body_digest),
+            static_cast<uint32_t>(fabric_digest & (limit - 1)), static_cast<uint32_t>(fabric_digest >> bits)};
+        return bindings.valid() ? std::optional{bindings} : std::nullopt;
+    }
+
+    bool assign_villager_mouth_bindings(const VillagerMouthBindings& bindings) {
+        if (kind != Kind::villager || !villager_model(name(model)) || !bindings.valid()) return false;
+        assign(body, VillagerMouthBindings::tag);
+        fabric = {};
+        body_digest = bindings.albedo;
+        fabric_digest = bindings.normal | (uint64_t(bindings.mix) << VillagerMouthBindings::offset_bits);
         return true;
     }
 
@@ -319,9 +357,10 @@ struct Asset {
                                        name(body).size() == 24 && !fabric.front()))) ||
                                     (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_body_model(name(model)) &&
-                                     !body.front() && !fabric.front() && body_digest < (1u << 27) &&
-                                     (!fabric_digest || (body_digest && fabric_digest < (1u << 27) &&
-                                                         npc_face_mix_mask(name(model), item_id)))) ||
+                                     (villager_mouth_bindings() ||
+                                      (!body.front() && !fabric.front() && body_digest < VillagerMouthBindings::offset_limit &&
+                                       (!fabric_digest || (body_digest && fabric_digest < VillagerMouthBindings::offset_limit &&
+                                                           npc_face_mix_mask(name(model), item_id)))))) ||
                                     (kind == Kind::villager_outfit && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && !body.front() && !fabric.front() && body_digest &&
                                      ((villager_outfit_model(name(model)) && fabric_digest) || special_outfit_model(name(model)))) ||

@@ -13,6 +13,7 @@ namespace native_furniture_source {
 
 using native_scene::asset_channel::Asset;
 using native_scene::asset_channel::Registry;
+using native_scene::asset_channel::VillagerMouthBindings;
 
 inline bool enabled() {
     static const bool active = [] {
@@ -485,9 +486,8 @@ inline std::optional<uint32_t> resident_detail_reference(std::string_view shape,
     return enroll(request);
 }
 
-inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
-                                                  uint64_t color, uint64_t opacity = 0) {
-    Asset request;
+inline std::optional<uint32_t> enroll_villager_reference(Asset request, std::string_view name, uint16_t bones,
+                                                        uint16_t shape, const VillagerMouthBindings* mouth) {
     if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
     request.kind = native_scene::asset_channel::Kind::villager;
     if (native_scene::asset_channel::npc_outfit_model(name))
@@ -496,12 +496,24 @@ inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_
         request.kind = native_scene::asset_channel::Kind::npc_attachment;
     request.bone_count = bones;
     request.item_id = shape;
-    request.body_digest = color;
-    request.fabric_digest = opacity;
+    if (mouth && !request.assign_villager_mouth_bindings(*mouth)) return {};
     std::lock_guard guard(lock);
     const auto match = opened.find(name);
     if (match == opened.end() || !match->second.base) return {};
     return enroll(request);
+}
+
+inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
+                                                  uint64_t color, uint64_t opacity = 0) {
+    Asset request;
+    request.body_digest = color;
+    request.fabric_digest = opacity;
+    return enroll_villager_reference(request, name, bones, shape, nullptr);
+}
+
+inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
+                                                  const VillagerMouthBindings& mouth) {
+    return enroll_villager_reference({}, name, bones, shape, &mouth);
 }
 
 inline bool stream_roads() {

@@ -1159,21 +1159,59 @@ inline std::optional<RoomShellPose> find_surfaces(const native_models::Evaluated
     return pose;
 }
 
-inline U villager_expression(U resource, U material, std::string_view prefix, size_t slot = 0,
-                             bool include_neutral = false) {
-    const U info = native_furniture_source::active_texture(material, slot);
-    if (info <= resource || info - resource >= (1u << 27)) return 0;
+struct VillagerExpressionTexture { uint32_t offset{}; U directory{}; };
+
+inline VillagerExpressionTexture villager_expression_texture(U resource, U info, std::string_view prefix,
+                                                             bool include_neutral) {
+    constexpr auto limit = native_scene::asset_channel::VillagerMouthBindings::offset_limit;
+    if (info <= resource || info - resource >= limit) return {};
     U directory = 0, label = 0;
     uint16_t size = 0;
     std::array<char, 16> name{};
     if (!read(directory, info + 0x68) || directory <= resource ||
         !read(label, info + 0x60) || !read(size, label) || size <= prefix.size() || size >= name.size() ||
-        !native_capture::read_metadata(name.data(), label + 2, size)) return 0;
+        !native_capture::read_metadata(name.data(), label + 2, size)) return {};
     const std::string_view texture(name.data(), size);
-    if (!texture.starts_with(prefix)) return 0;
+    if (!texture.starts_with(prefix)) return {};
     const auto selector = texture.substr(prefix.size());
-    if ((!include_neutral && selector == "0") || selector.find_first_not_of("0123456789") != selector.npos) return 0;
-    return info - resource;
+    if ((!include_neutral && selector == "0") || selector.find_first_not_of("0123456789") != selector.npos) return {};
+    return {static_cast<uint32_t>(info - resource), directory};
+}
+
+inline U villager_expression(U resource, U material, std::string_view prefix, size_t slot = 0,
+                             bool include_neutral = false) {
+    return villager_expression_texture(resource, native_furniture_source::active_texture(material, slot),
+                                       prefix, include_neutral).offset;
+}
+
+inline bool stream_villager_mouth_bindings() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_VILLAGER_MOUTH_BINDINGS");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return requested;
+}
+
+inline std::optional<native_scene::asset_channel::VillagerMouthBindings> villager_mouth_bindings(
+    U resource, U material, U header) {
+    constexpr std::array<std::string_view, 3> roles{"mMouth_Alb.", "mMouth_Nrm.", "mMouth_Mix."};
+    uint8_t texture_count = 0;
+    if (!read(texture_count, header + 157) || texture_count < roles.size()) return {};
+
+    std::array<U, roles.size()> active{};
+    std::array<VillagerExpressionTexture, roles.size()> textures{};
+    for (size_t slot = 0; slot < roles.size(); ++slot) {
+        active[slot] = native_furniture_source::active_texture(material, slot);
+        textures[slot] = villager_expression_texture(resource, active[slot], roles[slot], true);
+        if (!textures[slot].offset || textures[slot].directory != textures[0].directory) return {};
+    }
+    // An evaluated change during the read must leave the legacy request available.
+    for (size_t slot = 0; slot < roles.size(); ++slot)
+        if (active[slot] != native_furniture_source::active_texture(material, slot)) return {};
+
+    const native_scene::asset_channel::VillagerMouthBindings bindings{
+        textures[0].offset, textures[1].offset, textures[2].offset};
+    return bindings.valid() ? std::optional{bindings} : std::nullopt;
 }
 
 inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper,
@@ -1239,6 +1277,16 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
         }
         const auto neutral = native_furniture_source::villager_reference(model.name(), model.bone_count, index, 0);
         if (!neutral) continue;
+        if (mat == "mMouth" && native_scene::asset_channel::villager_model(model.name()) &&
+            stream_villager_mouth_bindings()) {
+            if (const auto bindings = villager_mouth_bindings(resource, material, header)) {
+                if (const auto request = native_furniture_source::villager_reference(model.name(), model.bone_count,
+                                                                                     index, *bindings)) {
+                    pose.sections.push_back(*request);
+                    continue;
+                }
+            }
+        }
         U color = 0, mix = 0;
         const bool eyes = mat == "mEye";
         const bool mix_mask = native_scene::asset_channel::npc_face_mix_mask(model.name(), index);

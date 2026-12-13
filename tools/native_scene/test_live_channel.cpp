@@ -208,6 +208,52 @@ void check_npc_face_mask(const std::wstring& name) {
     require(!registry.enroll(face), "Wisp's body back accepted a facial Mix binding");
 }
 
+void check_villager_mouth_bindings(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto channel = name + L"-villager-mouth";
+    Registry writer(channel, true);
+    Registry reader(channel, false);
+    Asset legacy;
+    legacy.kind = Kind::villager;
+    legacy.bone_count = 45;
+    legacy.item_id = 3;
+    require(Asset::assign(legacy.archive, "NpcNmlCat05") && Asset::assign(legacy.model, "NpcNmlCat05"),
+            "ordinary villager identifier was rejected");
+    require(writer.enroll(legacy) == dynamic_bit, "old ordinary neutral registration was rejected");
+    legacy.body_digest = 0x1d500;
+    require(writer.enroll(legacy) == (dynamic_bit | 1u) && !reader.at(1).villager_mouth_bindings(),
+            "old ordinary albedo-only registration did not round trip");
+
+    auto mouth = legacy;
+    VillagerMouthBindings bindings{0x1d500, 0x20380, 0x26380};
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 2u) &&
+            reader.at(2).villager_mouth_bindings() == bindings,
+            "the three evaluated mouth bindings did not round trip");
+    require(writer.enroll(mouth) == (dynamic_bit | 2u), "the same mouth bindings changed registration");
+    bindings.normal += 8;
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 3u),
+            "a different mouth normal reused a registration");
+    bindings.mix += 8;
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 4u),
+            "a different mouth Mix reused a registration");
+    auto malformed = mouth;
+    malformed.fabric_digest |= uint64_t{1} << 54;
+    require(!writer.enroll(malformed), "reserved mouth binding bits were accepted");
+    malformed.fabric_digest = mouth.fabric_digest & (VillagerMouthBindings::offset_limit - 1);
+    require(!writer.enroll(malformed), "an incomplete mouth binding was accepted");
+    malformed = mouth;
+    malformed.body = {};
+    require(!writer.enroll(malformed), "packed mouth bindings were accepted without the tag");
+    malformed = mouth;
+    Asset::assign(malformed.archive, "NpcSpGstB");
+    Asset::assign(malformed.model, "NpcSpGstB");
+    require(!writer.enroll(malformed), "Wisp accepted the ordinary mouth bindings");
+    bindings.mix = VillagerMouthBindings::offset_limit;
+    require(!mouth.assign_villager_mouth_bindings(bindings), "out-of-range mouth offset was assigned");
+    bindings.mix = bindings.normal;
+    require(!mouth.assign_villager_mouth_bindings(bindings), "one BRTI was assigned to two mouth slots");
+}
+
 void check_input(const std::wstring& name) {
     namespace input = viewer_input;
     input::Reader reader(name);
@@ -278,6 +324,7 @@ int main() try {
     check_paged_asset_registry(name);
     check_legacy_asset_registry(name);
     check_npc_face_mask(name);
+    check_villager_mouth_bindings(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

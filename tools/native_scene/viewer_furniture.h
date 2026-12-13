@@ -719,8 +719,9 @@ private:
             opened = outfit_archives_;
         }
         const auto archive = open_archive(Asset::name(asset.archive));
+        const auto opacity = asset.villager_mouth_bindings() ? 0 : asset.fabric_digest;
         auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
-                                              asset.fabric_digest, opened, actor_block_albedo_, park_surfaces_});
+                                              opacity, opened, actor_block_albedo_, park_surfaces_});
         if (!decoded) throw std::runtime_error("unsupported authored actor section");
         const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
             kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";

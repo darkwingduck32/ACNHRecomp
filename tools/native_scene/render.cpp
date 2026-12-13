@@ -543,6 +543,7 @@ struct MeshOffsets {
     bool casts_directional_shadow{true};
     bool directional_shadow_only{};
     bool directional_shadow_fallback{};
+    VkDescriptorSet directional_shadow_opacity{};
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
@@ -3731,11 +3732,17 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
             rigid_wave = mesh.rigid_wave;
         }
         if (mesh.alpha_cutoff) {
-            const uint32_t texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
-            struct { float cutoff; uint32_t use_red, front_faces_only; }
-                mask{*mesh.alpha_cutoff, mesh.foliage ? 1u : 0u, mesh.front_faces_only ? 1u : 0u};
+            auto opacity = mesh.directional_shadow_opacity;
+            if (!opacity) {
+                const auto texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
+                opacity = texture_sets_[texture];
+            }
+            const bool authored_opacity = mesh.directional_shadow_opacity != VK_NULL_HANDLE;
+            struct { float cutoff; uint32_t use_red, front_faces_only, use_opacity_mips; }
+                mask{*mesh.alpha_cutoff, mesh.foliage || authored_opacity ? 1u : 0u,
+                     mesh.front_faces_only ? 1u : 0u, authored_opacity ? 1u : 0u};
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
-                                    &texture_sets_[texture], 0, nullptr);
+                                    &opacity, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(mask), &mask);
         }
@@ -4793,6 +4800,11 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
     const auto wearable_count = static_cast<uint32_t>(std::ranges::count_if(meshes, [](const auto& mesh) {
         return mesh.park_surface && mesh.park_surface->wearable();
     }));
+    const auto use_shadow_opacity = [this](const auto& mesh) {
+        return options_.shadows && mesh.alpha_cutoff && casts_shadow(mesh) && mesh.park_surface &&
+               mesh.park_surface->opacity;
+    };
+    const auto shadow_opacity_count = static_cast<uint32_t>(std::ranges::count_if(meshes, use_shadow_opacity));
     if (wearable_count && !park_wearable_map_layout_) {
         const std::array bindings{
             VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
@@ -4805,11 +4817,12 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
         check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_wearable_map_layout_),
               "create Park wearable material layout");
     }
-    const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count * 2 + wearable_count},
+    const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               count * 2 + wearable_count + shadow_opacity_count},
                            VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, wearable_count}};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool.maxSets = count;
+    pool.maxSets = count + shadow_opacity_count;
     pool.poolSizeCount = wearable_count ? 2 : 1;
     pool.pPoolSizes = sizes.data();
     auto& descriptor_pool = asset_descriptor_pools_.emplace_back();
@@ -4835,6 +4848,12 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             if (surface->opacity) {
                 const auto id = *surface->opacity;
                 write_texture_descriptor(surface->maps, 3, id, wearable_opacity_sampler_);
+                if (use_shadow_opacity(mesh)) {
+                    allocation.pSetLayouts = &texture_layout_;
+                    check(vkAllocateDescriptorSets(device_, &allocation, &mesh.directional_shadow_opacity),
+                          "allocate Park wearable shadow opacity set");
+                    write_texture_descriptor(mesh.directional_shadow_opacity, 0, id, wearable_opacity_sampler_);
+                }
             }
             const auto& uniform = wearable_edge_uniform(*surface->equipment);
             write_buffer_descriptor(surface->maps, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform, sizeof(std::array<float, 4>), 2);

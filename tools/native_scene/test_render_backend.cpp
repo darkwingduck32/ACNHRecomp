@@ -796,6 +796,61 @@ void test_directional_shadows() {
     }
 }
 
+void test_park_wearable_shadow_opacity() {
+    using namespace native_scene;
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -1, 0, .8f,
+        0, 0, 0, 1,
+    };
+    const Mesh receiver{{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}},
+                        {0, 1, 2, 1, 3, 2}};
+    const Texture fallback{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&receiver, 1), std::span(&fallback, 1),
+                               {.shadows = true, .park_surfaces = true});
+    const Texture albedo{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16, 0x40), .srgb = true, .bc7 = true};
+    const Texture mix{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16, 0x40), .bc7 = true};
+    const Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    if (!renderer.supports_streamed_block_texture(albedo) || !renderer.supports_streamed_block_texture(mix) ||
+        !renderer.supports_streamed_block_texture(normal)) return;
+
+    const Texture opacity{2, 1, {0, 0, 0, 255, 255, 255, 255, 255}};
+    Mesh garment{{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
+                 {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0, .5f};
+    garment.surface_normals.assign(4, {0, 1, 0});
+    garment.surface_tangents.assign(4, {1, 0, 0, 1});
+    garment.park_surface = ParkSurfaceMaterial{.albedo = 1, .normal = 2, .mix = 3, .roughness_channel = 3,
+        .dielectric_f0 = .04f, .ambient = 1.f,
+        .equipment = ParkEquipmentMaterial{ParkEquipmentProfile::masked_wearable}, .opacity = 4};
+    auto receiver_only = garment;
+    receiver_only.casts_directional_shadow = false;
+    const auto first = renderer.register_asset({.meshes = {garment, receiver_only},
+                                                .textures = {fallback, albedo, normal, mix, opacity}});
+    const OutdoorLighting light{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, 3, 1};
+    const auto ground = place(0, {180, 180, 180, 255}, 0, 0);
+    const auto baseline = renderer.render(top_down, std::array{ground, place(first + 1, red, 0, 0)},
+                                          {}, {}, {}, {}, {}, light);
+    const auto shadow = renderer.render(top_down, std::array{ground, place(first, red, 0, 0)},
+                                        {}, {}, {}, {}, {}, light);
+    require(shadow.report.shadow_draws == 2 && pixel(shadow, 63, 48) == pixel(baseline, 63, 48) &&
+            pixel(shadow, 77, 48)[0] < pixel(baseline, 77, 48)[0],
+            "Park wearable shadow did not use its independent opacity map's red channel");
+
+    // The base is opaque but authored lower levels are transparent. The UV span
+    // forces minification in both the color pass and the directional map.
+    Texture mip_opacity{8, 8, std::vector<uint8_t>(8 * 8 * 4, 255)};
+    for (const auto width : {4u, 2u, 1u})
+        mip_opacity.lower_mips.emplace_back(width * width * 4, 0);
+    garment.texcoords = {{0, 0}, {4096, 0}, {0, 4096}, {4096, 4096}};
+    const auto cutout = renderer.register_asset({.meshes = {garment},
+        .textures = {fallback, albedo, normal, mix, std::move(mip_opacity)}});
+    const auto minified = renderer.render(top_down, std::array{ground, place(cutout, red, 0, 0)},
+                                          {}, {}, {}, {}, {}, light);
+    require(minified.report.shadow_draws == 2 && pixel(minified, 77, 48) == pixel(baseline, 77, 48),
+            "Park wearable shadow ignored the authored opacity mip levels");
+}
+
 #ifdef _WIN32
 void test_streamed_rigid_geometry() {
     const Mesh triangle{{{-.35f, -.4f, 0}, {.35f, -.4f, 0}, {0, .4f, 0}},
@@ -1737,6 +1792,7 @@ int main() {
         test_swimming_fish_water_mask();
         test_ocean_refraction_uses_opaque_scene_depth();
         test_directional_shadows();
+        test_park_wearable_shadow_opacity();
 #ifdef _WIN32
         test_streamed_rigid_geometry();
         test_streamed_emissive_atlas();

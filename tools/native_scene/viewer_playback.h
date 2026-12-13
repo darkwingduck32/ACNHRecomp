@@ -142,6 +142,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
         input.grass_edge = GrassEdgeParameters{edge.texture, eye, edge.ratio};
     }
     input.lighting = frame.lighting;
+    input.indoor_lighting = frame.indoor_lighting;
     input.surface_emission_motion = frame.surface_emission_motion;
     input.particle_material_motion = frame.particle_material_motion;
     input.entrance = frame.entrance;

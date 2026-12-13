@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 namespace native_scene {
@@ -12,7 +13,7 @@ struct OutdoorLighting {
     float direct_intensity, hemisphere_intensity;
 };
 
-inline bool valid_outdoor_lighting(const OutdoorLighting& light) {
+inline bool valid_environment_lighting(const OutdoorLighting& light) {
     const auto valid_color = [](const auto& color) {
         for (float component : color)
             if (!(component >= 0 && component <= 16)) return false;
@@ -21,16 +22,20 @@ inline bool valid_outdoor_lighting(const OutdoorLighting& light) {
     float direction_length_squared = 0;
     for (float component : light.direction) direction_length_squared += component * component;
     return valid_color(light.direct_color) && valid_color(light.sky_color) && valid_color(light.ground_color) &&
-           light.direct_intensity >= 0 && light.direct_intensity <= 16 &&
-           light.hemisphere_intensity >= 0 && light.hemisphere_intensity <= 16 &&
+           light.direct_intensity >= 0 && light.direct_intensity <= std::numeric_limits<float>::max() / 16.f &&
+           light.hemisphere_intensity >= 0 && light.hemisphere_intensity <= std::numeric_limits<float>::max() / 16.f &&
            direction_length_squared > 0.95f && direction_length_squared < 1.05f;
+}
+
+inline bool valid_outdoor_lighting(const OutdoorLighting& light) {
+    return valid_environment_lighting(light) && light.direct_intensity <= 16 && light.hemisphere_intensity <= 16;
 }
 
 // ACNH 3.0.3 SceneEnvMgr resolves these two lights in the first environment
 // bank at main+0x153d944 and main+0x153daf8. The light objects hold the
 // evaluated palette, after clock, weather and override blending.
 template<class Reader>
-std::optional<OutdoorLighting> read_outdoor_lighting(uint64_t base, const Reader& read) {
+std::optional<OutdoorLighting> read_environment_lighting(uint64_t base, const Reader& read) {
     if (!base) return std::nullopt;
     const auto value = [&read]<class T>(uint64_t address) -> T {
         T result{};
@@ -73,7 +78,14 @@ std::optional<OutdoorLighting> read_outdoor_lighting(uint64_t base, const Reader
         !read(&result.hemisphere_intensity, hemisphere + 0x178, sizeof(float)))
         return std::nullopt;
 
-    return valid_outdoor_lighting(result) ? std::optional{result} : std::nullopt;
+    return valid_environment_lighting(result) ? std::optional{result} : std::nullopt;
+}
+
+template<class Reader>
+std::optional<OutdoorLighting> read_outdoor_lighting(uint64_t base, const Reader& read) {
+    auto light = read_environment_lighting(base, read);
+    if (light && !valid_outdoor_lighting(*light)) light.reset();
+    return light;
 }
 
 }  // namespace native_scene

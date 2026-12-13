@@ -2,6 +2,7 @@
 
 #include "live_render.h"
 #include "../house_capture/entrance_environment.h"
+#include "../indoor_lighting.h"
 #include "../outdoor_lighting.h"
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
@@ -38,6 +39,7 @@ struct RenderFrameInput {
     std::optional<ParkProbeSurfaceState> park_probe_surface{};
     std::optional<ParkFacadeControls> park_facade_controls{};
     std::vector<ParticleMaterialMotion> particle_material_motion;
+    std::optional<IndoorLighting> indoor_lighting{};
 };
 
 template<size_t N>

@@ -73,6 +73,36 @@ void check_particle_material_stream() {
         throw std::runtime_error("particle material wire records did not round-trip and clear");
 }
 
+void check_indoor_lighting_stream() {
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    const IndoorLighting indoor{{{.95f, .85f, .75f, 1}, {.65f, .55f, .45f, 1}, {.35f, .25f, .15f, 1},
+                                 {0, -1, 0}, 21.8007f, 2.f}};
+    auto outdoor = indoor.lights;
+    outdoor.direct_intensity = 4.f;
+    TypedSceneFrame frame{.id = 1, .width = 1280, .height = 720};
+    frame.indoor_lighting = indoor;
+    frame.indoor_lighting->lights.direction[0] = std::numeric_limits<float>::infinity();
+    require_rejection([&] { writer.append(frame); });
+    frame.indoor_lighting = indoor;
+    frame.lighting = outdoor;
+    require_rejection([&] { writer.append(frame); });
+    frame.lighting.reset();
+    writer.append(frame);
+    ++frame.id;
+    frame.indoor_lighting.reset();
+    frame.lighting = outdoor;
+    writer.append(frame);
+    writer.finish();
+
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || !decoded.indoor_lighting || decoded.lighting ||
+        std::memcmp(&*decoded.indoor_lighting, &indoor, sizeof(indoor)) != 0 ||
+        !reader.next(decoded) || decoded.indoor_lighting || !decoded.lighting || reader.next(decoded))
+        throw std::runtime_error("indoor light did not round-trip independently of outdoor lights");
+}
+
 void check_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1380, 2}, digest);
@@ -360,6 +390,7 @@ int main() {
         check_sky_source();
         check_stream();
         check_particle_material_stream();
+        check_indoor_lighting_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

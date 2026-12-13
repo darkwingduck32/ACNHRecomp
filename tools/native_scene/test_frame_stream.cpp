@@ -1,4 +1,5 @@
 #include "frame_stream.h"
+#include "model_capture/home_room_probe_source.h"
 #include "sky_capture/native_sky_source.h"
 
 #include <cstddef>
@@ -220,6 +221,26 @@ void check_home_room_probe_stream() {
         decoded.home_room_probe->placements != extended.placements || decoded.home_room_probe->bone_palette != extended.bone_palette ||
         !reader.next(decoded) || decoded.home_room_probe || reader.next(decoded))
         throw std::runtime_error("the home cube scene did not round-trip and clear");
+
+    HomeRoomProbePublisher publisher;
+    RoomProbeIlluminanceLatch latch;
+    latch.observe({7, 19, 20, illuminance});
+    EvaluatedHomeProbeLayout layout{19, extended.room_size, extended.assets, extended.placements, extended.bone_palette};
+    constexpr RoomCubeCamera camera{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}, {1, 1000}};
+    for (uint64_t source = 1; source <= home_room_probe_face_count; ++source) {
+        publisher.face(source, 19, uint32_t(source - 1), camera);
+        layout.bone_palette.back()[3] = static_cast<float>(source);
+        if (publisher.publish(source, layout, light, IndoorSurfaceEnvironment{}, latch))
+            throw std::runtime_error("the home cube published before its complete lobe bank");
+    }
+    layout.bone_palette.back()[3] = 7.f;
+    const auto generation = publisher.publish(7, layout, light, IndoorSurfaceEnvironment{}, latch);
+    if (!generation || generation->revision != 7 || generation->bone_palette != layout.bone_palette)
+        throw std::runtime_error("animated curtain pose changes restarted or disappeared from the home cube generation");
+    layout.bone_palette.back()[3] = 8.f;
+    const auto held = publisher.publish(8, layout, light, IndoorSurfaceEnvironment{}, latch);
+    if (!held || held->bone_palette != generation->bone_palette)
+        throw std::runtime_error("the published home cube generation lost its immutable curtain pose");
 }
 
 void check_stream() {

@@ -43,10 +43,14 @@ struct ParkSurfaceInputs {
     bool flip_backface_normal;
 };
 
+enum class HomeRoomProbeFloorAo : uint8_t { unspecified, floor_6x6, floor_8x8, floor_10x6 };
+
 struct HomeRoomProbeSurfaceKey {
     std::string model, finish;
     uint32_t shape{};
     std::array<uint16_t, 2> room_size{};
+    // The selected map for floor and ceiling surfaces is independent of the layout dimensions.
+    HomeRoomProbeFloorAo floor_ao{};
 
     auto operator<=>(const HomeRoomProbeSurfaceKey&) const = default;
 };

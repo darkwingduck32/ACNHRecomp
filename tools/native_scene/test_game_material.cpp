@@ -1103,18 +1103,25 @@ void check_room_probe_black_vr(const std::filesystem::path& romfs) {
 
 void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
     using namespace native_scene;
+    using Ao = HomeRoomProbeFloorAo;
     struct Fixture {
         const char* model;
         const char* finish;
         uint32_t shape, indices;
         bool floor;
+        std::array<uint16_t, 2> size{6, 6};
+        Ao floor_ao{};
     };
     constexpr Fixture fixtures[]{
         {"RoomMdlFloor6x6", "RoomTexFloorCommon00", 0, 6, true},
+        {"RoomMdlFloor4x4", "RoomTexFloorCommon00", 0, 6, true, {4, 4}, Ao::floor_8x8},
+        {"RoomMdlFloor6x8", "RoomTexFloorCommon00", 1, 6, true, {6, 8}, Ao::floor_8x8},
+        {"RoomMdlFloor8x8", "RoomTexFloorCommon00", 1, 6, true, {8, 8}, Ao::floor_8x8},
         {"RoomMdlWall", "RoomTexWallCountry03", 0, 6, false},
         {"RoomMdlWindowWallSquare2m", "RoomTexWallCountry03", 1, 24, false},
         {"RoomMdlEntranceNml2m", "RoomTexWallCountry03", 4, 42, false},
         {"RoomMdlWall", "RoomTexWallCountry00", 0, 6, false},
+        {"RoomMdlWall", "RoomTexWallCountry03", 0, 6, false, {6, 8}},
     };
     const GameAssetArchive shared(romfs, "RoomTexShareTexture");
     const auto check_blocks = [](const HomeRoomProbeBlockMap& map, uint32_t width, uint32_t height, bool clamp_v,
@@ -1134,7 +1141,7 @@ void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
     };
     for (const auto& fixture : fixtures) {
         const GameAssetArchive shell(romfs, fixture.model), finish(romfs, fixture.finish);
-        const HomeRoomProbeSurfaceKey key{fixture.model, fixture.finish, fixture.shape, {6, 6}};
+        const HomeRoomProbeSurfaceKey key{fixture.model, fixture.finish, fixture.shape, fixture.size, fixture.floor_ao};
         const auto probe = shell.home_room_probe_surface(key, finish, shared);
         const auto color = shell.room_surface(fixture.model, 1, fixture.shape, fixture.finish, true);
         if (!probe || !color || color->scene.textures.size() != 4 || color->scene.meshes.size() != 1)
@@ -1158,7 +1165,10 @@ void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
             probe->floor_gradation.has_value() != fixture.floor || probe->wall_height.has_value() == fixture.floor)
             throw std::runtime_error("Home probe lost the original floor or wall material for " + key.model);
         if (fixture.floor) {
-            check_blocks(probe->occlusion, 768, 768, false, {0x28, 0x26, 0x05}, {0xdb, 0xdb});
+            if (fixture.floor_ao == Ao::floor_8x8)
+                check_blocks(probe->occlusion, 1024, 1024, false, {0x35, 0x33, 0x00, 0x09, 0x80}, {0xd6, 0xd6});
+            else
+                check_blocks(probe->occlusion, 768, 768, false, {0x28, 0x26, 0x05}, {0xdb, 0xdb});
             check_blocks(*probe->floor_gradation, 512, 512, false, {0xff, 0, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24}, {0x33, 0x33});
         } else {
             check_blocks(probe->occlusion, 2048, 1024, true, {0x0a, 0x06, 0xb6, 0xdd, 0xb6, 0xdb, 0x06}, {0xbd, 0xbd});
@@ -1168,16 +1178,27 @@ void check_home_room_probe_surfaces(const std::filesystem::path& romfs) {
     }
 
     const GameAssetArchive wall(romfs, "RoomMdlWall"), finish(romfs, "RoomTexWallCountry03");
-    if (wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {8, 8}}, finish, shared) ||
+    if (wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {5, 8}}, finish, shared) ||
+        wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {6, 6}, Ao::floor_8x8}, finish, shared) ||
         wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry00", 0, {6, 6}}, finish, shared) ||
         wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 1, {6, 6}}, finish, shared) ||
         wall.home_room_probe_surface({"RoomMdlWall", "RoomTexWallCountry03", 0, {6, 6}}, finish, wall))
         throw std::runtime_error("Home probe accepted an unwitnessed layout, finish, section or shared archive");
+
+    const GameAssetArchive large(romfs, "RoomMdlFloor8x8"), split(romfs, "RoomMdlFloor10x6");
+    const GameAssetArchive floor_finish(romfs, "RoomTexFloorCommon00");
+    if (large.home_room_probe_surface({"RoomMdlFloor8x8", "RoomTexFloorCommon00", 1, {8, 8}}, floor_finish, shared) ||
+        large.home_room_probe_surface({"RoomMdlFloor8x8", "RoomTexFloorCommon00", 1, {6, 8}, Ao::floor_8x8}, floor_finish, shared) ||
+        large.home_room_probe_surface({"RoomMdlFloor8x8", "RoomTexFloorCommon00", 0, {8, 8}, Ao::floor_8x8}, floor_finish, shared) ||
+        split.home_room_probe_surface({"RoomMdlFloor10x6", "RoomTexFloorCommon00", 0, {10, 6}, Ao::floor_10x6}, floor_finish, shared) ||
+        split.home_room_probe_surface({"RoomMdlFloor10x6", "RoomTexFloorCommon00", 2, {10, 6}, Ao::floor_10x6}, floor_finish, shared))
+        throw std::runtime_error("Home probe admitted an unselected AO, mismatched floor, or split floor");
 }
 
 void check_home_room_probe_shell(const std::filesystem::path& romfs) {
     using namespace native_scene;
     using Profile = HomeRoomProbeShellProfile;
+    using Ao = HomeRoomProbeFloorAo;
     struct Fixture {
         const char* model;
         const char* shape_name;
@@ -1185,9 +1206,20 @@ void check_home_room_probe_shell(const std::filesystem::path& romfs) {
         uint32_t shape, indices;
         Profile profile;
         bool mix_clamp;
+        std::array<uint16_t, 2> size{6, 6};
+        Ao floor_ao{};
+        uint32_t ao_width{768}, ao_height{768};
     };
     constexpr Fixture fixtures[]{
         {"RoomMdlCeling6x6", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false},
+        {"RoomMdlCeling4x4", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false,
+            {4, 4}, Ao::floor_8x8, 1024, 1024},
+        {"RoomMdlCeling6x8", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false,
+            {6, 8}, Ao::floor_8x8, 1024, 1024},
+        {"RoomMdlCeling8x8", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false,
+            {8, 8}, Ao::floor_8x8, 1024, 1024},
+        {"RoomMdlCeling10x6", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 6, Profile::ceiling, false,
+            {10, 6}, Ao::floor_10x6, 1280, 768},
         {"RoomMdlEntranceNml2m", "Celing__mDummyCeling", "RoomTexWallCountry03", 0, 12, Profile::entrance_ceiling, false},
         {"RoomMdlEntranceNml2m", "Landing__mDummyLanding", "RoomTexWallCountry03", 1, 60, Profile::landing, true},
         {"RoomMdlEntranceBothCover", "polySurface2__mDummyLanding", nullptr, 0, 84, Profile::landing, true},
@@ -1205,7 +1237,8 @@ void check_home_room_probe_shell(const std::filesystem::path& romfs) {
         const bool colors = fixture.profile == Profile::entrance_ceiling || landing;
         const bool curtain = fixture.profile == Profile::curtain;
         const bool glass = fixture.profile == Profile::window_glass;
-        const HomeRoomProbeShellKey key{{fixture.model, fixture.finish ? fixture.finish : "", fixture.shape, {6, 6}},
+        const HomeRoomProbeShellKey key{{fixture.model, fixture.finish ? fixture.finish : "", fixture.shape,
+                                         fixture.size, fixture.floor_ao},
                                          ceiling ? "RoomTexCelingWood00" : ""};
         const auto source = shell.home_room_probe_shell(key, ceiling || landing ? &shared : nullptr,
                                                       finish ? &*finish : nullptr, ceiling ? &ceiling_finish : nullptr);
@@ -1235,9 +1268,19 @@ void check_home_room_probe_shell(const std::filesystem::path& romfs) {
             throw std::runtime_error("Ceiling did not join wall albedo with its own finish maps");
         if (source->occlusion.has_value() != (ceiling || landing) || source->opacity.has_value() != glass)
             throw std::runtime_error("Home probe did not bind its exact BC4 auxiliary map");
-        if (source->occlusion && (source->occlusion->width != (ceiling ? 768u : 2048u) ||
-                                  source->occlusion->mips.size() != (ceiling ? 10u : 12u)))
+        if (source->occlusion && (source->occlusion->width != (ceiling ? fixture.ao_width : 2048u) ||
+                                  source->occlusion->height != (ceiling ? fixture.ao_height : 1024u) ||
+                                  source->occlusion->mips.size() != std::bit_width(
+                                      std::max(source->occlusion->width, source->occlusion->height))))
             throw std::runtime_error("Home probe shell read the wrong shared AO mip chain");
+        if (fixture.floor_ao == Ao::floor_10x6) {
+            const auto u = [](const auto& uv) { return uv[0]; };
+            const auto corners = std::ranges::minmax_element(source->secondary_texcoords, {}, u);
+            constexpr std::array<uint8_t, 8> first_block{0x3f, 0x3d, 0x01, 0x49, 0x32, 0x20, 0x08, 0x80};
+            if (u(*corners.min) != -.125f || u(*corners.max) != 1.125f ||
+                !std::ranges::equal(std::span(source->occlusion->mips.front()).first(8), first_block))
+                throw std::runtime_error("Home probe widened ceiling lost original half-precision UVs or rectangular AO");
+        }
         if (source->opacity && (source->opacity->width != 256 || source->opacity->height != 256 ||
                                 source->opacity->mips.size() != 9 || source->tex_srt0_and_1[1].angle == 0.f))
             throw std::runtime_error("Home probe glass lost original opacity or texture rotation");
@@ -1248,6 +1291,13 @@ void check_home_room_probe_shell(const std::filesystem::path& romfs) {
         ceiling.home_room_probe_shell(key, &shared, &wall_finish, &wall_finish) ||
         ceiling.home_room_probe_shell(key, nullptr, &wall_finish, &ceiling_finish))
         throw std::runtime_error("Home probe substituted a missing or wrong ceiling finish");
+    const GameAssetArchive large(romfs, "RoomMdlCeling8x8");
+    const HomeRoomProbeShellKey missing_ao{{"RoomMdlCeling8x8", "RoomTexWallCountry03", 0, {8, 8}}, "RoomTexCelingWood00"};
+    const HomeRoomProbeShellKey wrong_size{{"RoomMdlCeling8x8", "RoomTexWallCountry03", 0, {8, 6}, Ao::floor_8x8},
+                                          "RoomTexCelingWood00"};
+    if (large.home_room_probe_shell(missing_ao, &shared, &wall_finish, &ceiling_finish) ||
+        large.home_room_probe_shell(wrong_size, &shared, &wall_finish, &ceiling_finish))
+        throw std::runtime_error("Home probe admitted an unselected ceiling AO or mismatched ceiling layout");
 }
 
 void check_furniture_view_glass(const std::filesystem::path& romfs) {

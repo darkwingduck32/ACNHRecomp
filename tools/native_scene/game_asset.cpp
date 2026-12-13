@@ -1632,7 +1632,7 @@ struct HomeProbeShellSpec {
 };
 
 constexpr HomeProbeShellSpec home_probe_shells[]{
-    {"RoomMdlCeling6x6", "Celing__mDummyCeling", "mDummyCeling", 0, 1, 0x6cc4fa93a292522eull,
+    {"RoomMdlCeling", "Celing__mDummyCeling", "mDummyCeling", 0, 1, 0x6cc4fa93a292522eull,
      HomeRoomProbeShellProfile::ceiling, HomeProbeFinish::ceiling_and_wall},
     {"RoomMdlEntranceNml2m", "Celing__mDummyCeling", "mDummyCeling", 0, 1, 0x0b4e96e25e3a48dcull,
      HomeRoomProbeShellProfile::entrance_ceiling, HomeProbeFinish::ceiling_and_wall},
@@ -3423,7 +3423,8 @@ public:
 
     std::vector<std::array<float, 2>> home_probe_shell_uv1(uint64_t shape, size_t positions) const {
         const auto uv = vertex_stream(file_.u64(shape + 16), "_u1");
-        if (uv.count != positions || (uv.format != VertexFormat::unorm8x2 && uv.format != VertexFormat::float2))
+        if (uv.count != positions || (uv.format != VertexFormat::unorm8x2 && uv.format != VertexFormat::float2 &&
+                                      uv.format != VertexFormat::half2))
             throw std::invalid_argument("unsupported room probe secondary coordinates");
         return attributes<2>(uv);
     }
@@ -5965,6 +5966,41 @@ std::optional<std::array<Texture, 3>> decode_park_room_maps(const TextureRecord*
     return maps;
 }
 
+bool valid_home_room_probe_size(const std::array<uint16_t, 2>& size) {
+    return std::ranges::all_of(size, [](uint16_t side) { return side >= 4 && side <= 10 && side % 2 == 0; });
+}
+
+bool home_room_probe_sized_model(const HomeRoomProbeSurfaceKey& key, std::string_view prefix) {
+    const std::string_view model = key.model;
+    return model.starts_with(prefix) &&
+        model.substr(prefix.size()) == std::to_string(key.room_size[0]) + 'x' + std::to_string(key.room_size[1]);
+}
+
+struct HomeRoomProbeOcclusionSpec {
+    std::string_view texture;
+    uint32_t width, height;
+};
+
+std::optional<HomeRoomProbeOcclusionSpec> home_room_probe_occlusion(const HomeRoomProbeSurfaceKey& key, bool floor) {
+    using Ao = HomeRoomProbeFloorAo;
+    if (!floor) {
+        if (key.floor_ao != Ao::unspecified) return {};
+        return HomeRoomProbeOcclusionSpec{"RoomTexShareTextureWallAO_OclMlp", 2048, 1024};
+    }
+
+    auto selected = key.floor_ao;
+    // The original room-class selector is separate from layout width and depth.
+    // Preserve the verified legacy call for the established 6x6 home route.
+    if (selected == Ao::unspecified && key.room_size == std::array<uint16_t, 2>{6, 6}) selected = Ao::floor_6x6;
+    switch (selected) {
+    case Ao::floor_6x6: return HomeRoomProbeOcclusionSpec{"RoomTexShareTextureFloorAO6x6_OclMlp", 768, 768};
+    case Ao::floor_8x8: return HomeRoomProbeOcclusionSpec{"RoomTexShareTextureFloorAO8x8_OclMlp", 1024, 1024};
+    case Ao::floor_10x6: return HomeRoomProbeOcclusionSpec{"RoomTexShareTextureFloorAO10x6_OclMlp", 1280, 768};
+    case Ao::unspecified: return {};
+    }
+    return {};
+}
+
 std::optional<HomeRoomProbeBlockMap> decode_park_room_bc4(const TextureRecord* source, uint32_t width, uint32_t height,
                                                          bool clamp_v) {
     if (!complete_park_room_texture(source, 0x1d01, 0x02020202)) return {};
@@ -7412,15 +7448,19 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
 std::optional<HomeRoomProbeSurface> GameAssetArchive::home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                                             const GameAssetArchive& finish,
                                                                             const GameAssetArchive& shared_textures) const {
-    const bool floor = key.model == "RoomMdlFloor6x6" && key.shape == 0;
+    if (!valid_home_room_probe_size(key.room_size)) return {};
+    // Floors with a 10-unit side have separate Main and Sub materials.
+    const bool floor = std::ranges::max(key.room_size) <= 8 && home_room_probe_sized_model(key, "RoomMdlFloor");
     const bool wall = (key.model == "RoomMdlWall" && key.shape == 0) ||
                       (key.model == "RoomMdlWindowWallSquare2m" && key.shape == 1) ||
                       (key.model == "RoomMdlEntranceNml2m" && key.shape == 4);
-    if ((!floor && !wall) || key.room_size != std::array<uint16_t, 2>{6, 6} || key.model != archive_->name ||
+    if ((!floor && !wall) || key.model != archive_->name ||
         key.finish != finish.archive_->name || !key.finish.starts_with(floor ? "RoomTexFloor" : "RoomTexWall") ||
         shared_textures.archive_->name != "RoomTexShareTexture" || finish.archive_->romfs != archive_->romfs ||
         shared_textures.archive_->romfs != archive_->romfs)
         return {};
+    const auto room_ao = home_room_probe_occlusion(key, floor);
+    if (!room_ao) return {};
 
     try {
         const ModelFile file(model_member(archive_->members));
@@ -7437,8 +7477,7 @@ std::optional<HomeRoomProbeSurface> GameAssetArchive::home_room_probe_surface(co
         auto maps = decode_park_room_maps(texture("_Alb"), texture("_Nrm"), texture("_Mix"), wall);
         if (!maps) return {};
         const auto shared_map = [&](std::string_view name) { return shared_textures.archive_->texture(name); };
-        auto occlusion = floor ? decode_park_room_bc4(shared_map("RoomTexShareTextureFloorAO6x6_OclMlp"), 768, 768, false) :
-                                 decode_park_room_bc4(shared_map("RoomTexShareTextureWallAO_OclMlp"), 2048, 1024, true);
+        auto occlusion = decode_park_room_bc4(shared_map(room_ao->texture), room_ao->width, room_ao->height, wall);
         if (!occlusion) return {};
         auto detail = floor ? decode_park_room_bc4(shared_map("RoomTexShareTextureFloor_FlrGrd"), 512, 512, false) :
                               decode_park_room_bc4(texture("_Hgt"), (*maps)[0].width, (*maps)[0].height, true);
@@ -7464,13 +7503,16 @@ std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(
                                                                               const GameAssetArchive* finish,
                                                                               const GameAssetArchive* ceiling_finish) const {
     const auto& section = key.section;
+    if (!valid_home_room_probe_size(section.room_size) || section.model != archive_->name) return {};
     const auto spec = std::ranges::find_if(home_probe_shells, [&](const HomeProbeShellSpec& candidate) {
-        return candidate.model == section.model && candidate.ordinal == section.shape;
+        return candidate.ordinal == section.shape && (candidate.profile == HomeRoomProbeShellProfile::ceiling ?
+            home_room_probe_sized_model(section, candidate.model) : candidate.model == section.model);
     });
-    if (spec == std::end(home_probe_shells) || section.room_size != std::array<uint16_t, 2>{6, 6} ||
-        section.model != archive_->name) return {};
+    if (spec == std::end(home_probe_shells)) return {};
 
     const bool ceiling = spec->finish == HomeProbeFinish::ceiling_and_wall;
+    const auto room_ao = home_room_probe_occlusion(section, ceiling);
+    if (!room_ao) return {};
     const bool curtain = spec->finish == HomeProbeFinish::curtain;
     const bool glass = spec->profile == HomeRoomProbeShellProfile::window_glass;
     const auto match = [&](const GameAssetArchive* source, std::string_view name, std::string_view prefix) {
@@ -7503,11 +7545,10 @@ std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(
             .material = decoded->material, .tex_srt0_and_1 = decoded->tex_srt0_and_1,
             .dielectric_f0 = decoded->dielectric_f0, .roughness = decoded->roughness};
         if (const auto auxiliary = decoded->auxiliary) {
-            const auto* original = glass ? archive_->texture(auxiliary->texture) :
-                shared_textures->archive_->texture(ceiling ? "RoomTexShareTextureFloorAO6x6_OclMlp" : "RoomTexShareTextureWallAO_OclMlp");
-            const auto width = glass ? result.maps[0].width : ceiling ? 768u : 2048u;
-            const auto height = glass ? result.maps[0].height : ceiling ? 768u : 1024u;
-            auto blocks = decode_park_room_bc4(original, width, height, auxiliary->clamp_v);
+            auto blocks = glass ? decode_park_room_bc4(archive_->texture(auxiliary->texture),
+                                                       result.maps[0].width, result.maps[0].height, auxiliary->clamp_v) :
+                decode_park_room_bc4(shared_textures->archive_->texture(room_ao->texture),
+                                     room_ao->width, room_ao->height, auxiliary->clamp_v);
             if (!blocks) return {};
             (glass ? result.opacity : result.occlusion) = std::move(blocks);
         }

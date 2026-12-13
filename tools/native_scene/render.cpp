@@ -39,6 +39,7 @@
 #include "surface_emission_edge_vert_spv.h"
 #include "resident_face_frag_spv.h"
 #include "soft_depth_frag_spv.h"
+#include "view_glass_frag_spv.h"
 #include "depth_biased_particle_vert_spv.h"
 #include "house_entrance_frag_spv.h"
 #include "house_entrance_vert_spv.h"
@@ -514,7 +515,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
+    soft_depth_multiply, view_glass, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     mapped_particle, depth_biased_particle
 };
@@ -1024,6 +1025,7 @@ private:
     Pipeline skinned_resident_face_;
     Pipeline soft_depth_;
     Pipeline skinned_soft_depth_;
+    Pipeline view_glass_, skinned_view_glass_;
     Pipeline depth_biased_particle_;
     Pipeline wisp_outer_, wisp_inner_;
     Pipeline wisp_flame_;
@@ -1305,6 +1307,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(resident_face_);
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
+        destroy_pipeline(skinned_view_glass_);
+        destroy_pipeline(view_glass_);
         destroy_pipeline(skinned_soft_depth_);
         destroy_pipeline(depth_biased_particle_);
         destroy_pipeline(wisp_outer_);
@@ -2474,14 +2478,15 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool park_surface = material == MaterialPass::park_surface;
-    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
+    const bool view_glass = material == MaterialPass::view_glass;
+    const bool surface_basis = view_glass || surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
     const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow ||
                             furnishing_ring || furnishing_splash || wisp_flame || mapped_particle || depth_biased_particle;
-    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner;
+    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner || view_glass;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
@@ -2525,6 +2530,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      room_environment ? Bytecode(room_environment_frag_spv) :
                                      wisp_flame ? Bytecode(wisp_flame_frag_spv) :
                                      mapped_particle ? Bytecode(mapped_particle_frag_spv) :
+                                     view_glass ? Bytecode(view_glass_frag_spv) :
                                      soft_depth ? Bytecode(soft_depth_frag_spv) :
                                      wisp ? (wisp_inner && reads_opaque_depth() ? Bytecode(wisp_depth_frag_spv) :
                                                                                  Bytecode(wisp_material_frag_spv)) :
@@ -2697,6 +2703,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
     const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
+    const std::array view_glass_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
+                                         soft_depth_layout_, texture_layout_};
     const std::array wisp_layouts{texture_layout_, texture_layout_, soft_depth_layout_, surface_map_layout_};
     const std::array house_window_layouts{texture_layout_, house_window_layout_};
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
@@ -2740,6 +2748,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (surface_emission || resident_face) {
         layout.setLayoutCount = static_cast<uint32_t>(surface_layouts.size());
         layout.pSetLayouts = surface_layouts.data();
+    } else if (view_glass) {
+        layout.setLayoutCount = static_cast<uint32_t>(view_glass_layouts.size());
+        layout.pSetLayouts = view_glass_layouts.data();
     } else if (wisp || wisp_flame || mapped_particle) {
         layout.setLayoutCount = static_cast<uint32_t>(wisp_layouts.size());
         layout.pSetLayouts = wisp_layouts.data();
@@ -2899,6 +2910,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.joint_count ? &skinned_furnishing_water_ : &furnishing_water_;
         else if (offsets.wisp)
             selected = offsets.alpha_blend ? &wisp_inner_ : &wisp_outer_;
+        else if (offsets.soft_depth && offsets.soft_depth->view_glass)
+            selected = offsets.joint_count ? &skinned_view_glass_ : &view_glass_;
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->wisp_flame ? &wisp_flame_ :
@@ -3056,7 +3069,15 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                sizeof(material), &material);
             active_house_window = material;
         }
-        if (offsets.soft_depth && (mapped || &*offsets.soft_depth != active_soft_depth)) {
+        if (offsets.soft_depth && offsets.soft_depth->view_glass && &*offsets.soft_depth != active_soft_depth) {
+            active_soft_depth = &*offsets.soft_depth;
+            const auto& glass = *active_soft_depth->view_glass;
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                    &texture_sets_[glass.normal], 0, nullptr);
+            const std::array controls{glass.exponent, glass.gain, glass.alpha_scale};
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(controls), controls.data());
+        } else if (offsets.soft_depth && (mapped || &*offsets.soft_depth != active_soft_depth)) {
             active_soft_depth = &*offsets.soft_depth;
             SoftDepthConstants parameters{active_soft_depth->fade_range, active_soft_depth->alpha_reference, 0u, 0.f};
             if (mapped) {
@@ -3802,7 +3823,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment &&
-                                 !mesh.soft_depth->optical_density) ||
+                                !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -3935,6 +3956,15 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                            mesh.room_environment, mesh.water_mask, furnishing_water});
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
+        if (const auto& soft_depth = mesh.soft_depth; soft_depth && soft_depth->view_glass) {
+            const auto& glass = *soft_depth->view_glass;
+            if (!texture || !mesh.alpha_blend || mesh.alpha_cutoff || !valid_surface_basis(mesh) ||
+                glass.normal >= asset.textures.size() || !asset.textures[glass.normal].bc5_signed ||
+                !std::isfinite(glass.exponent) || glass.exponent < 0.f || !std::isfinite(glass.gain) ||
+                !(glass.alpha_scale >= 0.f && glass.alpha_scale <= 1.f))
+                throw std::invalid_argument("invalid streamed view-dependent glass material");
+            if (options_.soft_depth) offsets.back().soft_depth->view_glass->normal += first_texture;
+        }
         offsets.back().seabed = mesh.seabed;
         if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
             !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
@@ -4052,7 +4082,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
     const bool surface_basis = surface_map_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
-        return mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
+        return mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
+                                   mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     });
     const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
     const auto vertex_bytes = position_bytes + uv_bytes + skin_bytes + surface_bytes;
@@ -4137,6 +4168,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             if (!soft_depth_layout_) create_soft_depth_resources();
             if (mesh.soft_depth->house_entrance)
                 ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
+            else if (mesh.soft_depth->view_glass)
+                ensure_pipeline(skin ? skinned_view_glass_ : view_glass_, MaterialPass::view_glass, skin);
             else if (mesh.soft_depth->wisp_flame)
                 ensure_pipeline(wisp_flame_, MaterialPass::wisp_flame);
             else if (mesh.soft_depth->particle_surface)
@@ -4195,7 +4228,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                         mesh.skin.size() * sizeof(SkinInfluence));
         if (offset.park_surface || mesh.resident_face || mesh.furnishing_water || mesh.wisp ||
             (mesh.surface_emission && mesh.surface_emission->edge) ||
-            (mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
+            (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
+                                 mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
             auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
             for (size_t j = 0; j < mesh.positions.size(); ++j)
                 basis[j] = {mesh.surface_normals[j], mesh.surface_tangents[j]};

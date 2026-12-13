@@ -732,12 +732,22 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
             throw std::runtime_error("Lamp emission lost the original signed normal blocks for " + selected);
 
         for (const auto& sibling : std::span(scene.meshes).subspan(1)) {
-            if (sibling.surface_emission || !sibling.surface_normals.empty() || !sibling.surface_tangents.empty() ||
+            const auto glass = sibling.soft_depth ? sibling.soft_depth->view_glass : std::nullopt;
+            if (sibling.surface_emission ||
+                (!glass && (!sibling.surface_normals.empty() || !sibling.surface_tangents.empty())) ||
                 !sibling.texture || *sibling.texture >= scene.textures.size() ||
                 *sibling.texture == emission->texture || *sibling.texture == emission->edge->normal)
                 throw std::runtime_error("Lamp emission leaked into an unrelated surface for " + selected);
+            if (glass && (!sibling.alpha_blend || glass->normal >= scene.textures.size() ||
+                          glass->normal == emission->edge->normal || !scene.textures[glass->normal].bc5_signed ||
+                          sibling.surface_normals.size() != sibling.positions.size() ||
+                          sibling.surface_tangents.size() != sibling.positions.size()))
+                throw std::runtime_error("Streetlamp glass lost its independent normal map for " + selected);
         }
-        if (fixture.meshes > 1 && std::ranges::count_if(scene.meshes, &native_scene::Mesh::alpha_blend) != 1)
+        if (fixture.meshes > 1 && (std::ranges::count_if(scene.meshes, &native_scene::Mesh::alpha_blend) != 1 ||
+            std::ranges::count_if(scene.meshes, [](const auto& part) {
+                return part.soft_depth && part.soft_depth->view_glass;
+            }) != 1))
             throw std::runtime_error("Streetlamp lost its separate glass pass for " + selected);
     }
 }
@@ -906,6 +916,55 @@ void check_insect_cages(const std::filesystem::path& romfs) {
         if (!std::ranges::equal(std::array<uint8_t, 4>{188, 188, 188, 1}, std::span(glass.rgba).first<4>()))
             throw std::runtime_error("Missing neutral glass tint or authored opacity mask for " + name);
     }
+}
+
+void check_furniture_view_glass(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Pane {
+        const char* model;
+        uint32_t bones, indices, normal_size, levels;
+        float exponent, gain;
+        bool remake;
+    };
+    constexpr Pane panes[]{
+        {"FtrServer", 1, 6, 6, 3, 1.f, .002f, false},
+        {"FtrAfternoonteaset", 1, 288, 96, 7, 2.f, .75f, true},
+        {"FtrDisplayClothesGlass", 1, 186, 192, 8, 10.f, 2.f, true},
+        {"FtrCuteClockW", 3, 54, 128, 8, 2.f, -1.f, true},
+        {"FtrArtTableM", 1, 1752, 240, 8, 0.f, 0.f, true},
+    };
+    for (const auto& pane : panes) {
+        const GameAssetArchive archive(romfs, pane.model);
+        const std::string name = pane.model;
+        const std::string remake = pane.remake ? name + "ReBody0" : std::string{};
+        const auto result = archive.furniture(pane.model, pane.bones, {remake}, {});
+        if (!result) throw std::runtime_error("Missing furniture glass model for " + name);
+        const auto& meshes = result->scene.meshes;
+        const auto is_glass = [](const Mesh& mesh) { return mesh.soft_depth && mesh.soft_depth->view_glass; };
+        const auto mesh = std::ranges::find_if(meshes, is_glass);
+        if (mesh == meshes.end() || std::ranges::count_if(meshes, is_glass) != 1 ||
+            mesh->indices.size() != pane.indices || !mesh->alpha_blend || mesh->alpha_cutoff || !mesh->texture ||
+            mesh->surface_normals.size() != mesh->positions.size() ||
+            mesh->surface_tangents.size() != mesh->positions.size())
+            throw std::runtime_error("Missing authored translucent geometry or basis for " + name);
+        const auto& material = *mesh->soft_depth->view_glass;
+        const auto& normal = result->scene.textures.at(material.normal);
+        if (material.exponent != pane.exponent || material.gain != pane.gain || material.alpha_scale != 1.f ||
+            !normal.bc5_signed || normal.width != pane.normal_size || normal.height != pane.normal_size ||
+            normal.lower_mips.size() + 1 != pane.levels)
+            throw std::runtime_error("Missing authored opacity response or signed normal mips for " + name);
+        if (name == "FtrServer") {
+            const auto& base = result->scene.textures.at(*mesh->texture);
+            for (size_t alpha = 3; alpha < base.rgba.size(); alpha += 4)
+                if (base.rgba[alpha] != 0) throw std::runtime_error("Server glass lost its clear authored mask");
+        }
+    }
+    const GameAssetArchive arcade(romfs, "FtrArcadegameFight");
+    const auto result = arcade.furniture("FtrArcadegameFight", 2, {}, {});
+    if (!result || std::ranges::any_of(result->scene.meshes, [](const Mesh& mesh) {
+            return mesh.soft_depth && mesh.soft_depth->view_glass;
+        }))
+        throw std::runtime_error("Mode-16 arcade glass was incorrectly admitted to the mode-13 material");
 }
 
 void check_resident_services_decorations(const std::filesystem::path& romfs) {
@@ -2536,6 +2595,7 @@ int main(int argc, char** argv) {
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);
             check_insect_cages(argv[1]);
+            check_furniture_view_glass(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

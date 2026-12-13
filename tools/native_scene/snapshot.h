@@ -237,6 +237,11 @@ struct ParticleSurfaceMaterial {
     std::optional<uint32_t> mask_texture;
 };
 
+struct ViewGlassMaterial {
+    uint32_t normal;
+    float exponent, gain, alpha_scale;
+};
+
 struct SoftDepthMaterial {
     float fade_range;
     float alpha_reference;
@@ -264,6 +269,7 @@ struct SoftDepthMaterial {
     std::optional<float> sleep_bubble_warp;
     std::optional<WispFlameMaterial> wisp_flame;
     std::optional<ParticleSurfaceMaterial> particle_surface;
+    std::optional<ViewGlassMaterial> view_glass;
 };
 
 struct Mesh {

@@ -9,6 +9,10 @@ layout(push_constant) uniform Material {
     uint wisp_subtract;
     float wisp_rim_power;
     float wisp_intensity;
+#elif defined(NATIVE_SCENE_VIEW_GLASS)
+    layout(offset = 96) float glass_exponent;
+    float glass_gain;
+    float glass_alpha_scale;
 #elif defined(NATIVE_SCENE_SOFT_DEPTH)
     layout(offset = 96) float fade_range;
     float alpha_reference;

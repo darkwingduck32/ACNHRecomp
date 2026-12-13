@@ -1592,6 +1592,11 @@ struct EnclosureGlass {
     float fresnel_alpha_bias;
 };
 
+struct ViewGlassSource {
+    std::string_view normal;
+    ViewGlassMaterial material;
+};
+
 struct SurfaceEmissionSource {
     std::string_view name, normal;
     SurfaceEmission material;
@@ -2757,6 +2762,33 @@ public:
             file_.f32(color1 + 12) != 1.f || file_.f32(material_parameter(*material, "material_force_alpha", 12, 4)) != 1.f)
             return {};
         return result;
+    }
+
+    std::optional<ViewGlassSource> view_glass(uint64_t model, const ModelSection& section) const {
+        if (!section.alpha_blend || section.color.empty() || section.opacity.empty()) return {};
+        const auto material = material_record(model, section.shape);
+        if (!material) return {};
+        const auto assignment = file_.u64(*material + 32);
+        // This Park UBER mode adds view-dependent opacity to the UV0 mask.
+        // section.alpha_blend has already checked the authored front-face blend and depth state.
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            park_shader_fingerprint(assignment) != 0x579df864850496a4ull ||
+            !repeat_anisotropic_sampler(*material, assignment, "_a0", section.color) ||
+            !repeat_anisotropic_sampler(*material, assignment, "_op0", section.opacity))
+            return {};
+        const auto normal = sampler_texture(*material, assignment, "_n0");
+        if (normal.empty() || !repeat_anisotropic_sampler(*material, assignment, "_n0", normal)) return {};
+        const auto scalar = [&](std::string_view name) {
+            return file_.f32(material_parameter(*material, name, 12, 4));
+        };
+        const float exponent = scalar("const_float2"), gain = scalar("const_float3");
+        const float force = scalar("material_force_alpha");
+        const float prepass = file_.f32(material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16));
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        if (!std::isfinite(exponent) || exponent < 0.f || !std::isfinite(gain) || !unit(force) || !unit(prepass))
+            return {};
+        return ViewGlassSource{normal, {.exponent = exponent, .gain = gain, .alpha_scale = force * prepass}};
     }
 
     std::string_view aquarium_back_mix(uint64_t model, const ModelSection& section) const {
@@ -7503,6 +7535,26 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};
+        if (use == SectionUse::furniture && uv == "_u0" && section->alpha_blend) {
+            try {
+                if (auto view = file.view_glass(record, *section)) {
+                    const auto* source = texture_archive(view->normal).archive_->texture(view->normal);
+                    const auto* opacity = texture_archive(section->opacity).archive_->texture(section->opacity);
+                    if (source && opacity && opacity->file.u32(opacity->info + 0x1c) == 0x1d01 &&
+                        opacity->file.u32(opacity->info + 0x58) == 0x02020202) {
+                        if (auto normal = decode_surface_normal(*source, true)) {
+                            file.attach_surface_basis(mesh, section->shape);
+                            normal->anisotropic_4x = true;
+                            view->material.normal = static_cast<uint32_t>(result.scene.textures.size());
+                            result.scene.textures.push_back(std::move(*normal));
+                            mesh.soft_depth = SoftDepthMaterial{.view_glass = view->material};
+                        }
+                    }
+                }
+            } catch (const std::invalid_argument&) {
+                // Unsupported material inputs keep the original straight-alpha surface.
+            }
+        }
         const auto back_mix = aquarium ? file.aquarium_back_mix(record, *section) : std::string_view{};
         if (!back_mix.empty()) {
             const auto mix = resolve(back_mix, false);

@@ -360,6 +360,11 @@ private:
                 mesh.foliage->gradient = remap.at(mesh.foliage->gradient);
                 if (mesh.foliage->opacity) *mesh.foliage->opacity = remap.at(*mesh.foliage->opacity);
             }
+            if (mesh.soft_depth && mesh.soft_depth->view_glass) {
+                auto& glass = mesh.soft_depth->view_glass;
+                glass->normal = remap.at(glass->normal);
+                if (glass->normal == UINT32_MAX) mesh.soft_depth.reset();
+            }
             if (mesh.resident_face) {
                 auto& face = *mesh.resident_face;
                 face.normal = remap.at(face.normal);

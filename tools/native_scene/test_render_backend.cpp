@@ -1173,6 +1173,40 @@ void test_streamed_soft_depth() {
             "authored particle depth did not reach both the hardware test and soft intersection");
 }
 
+void test_furniture_view_glass() {
+    const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1), {.soft_depth = true});
+    auto pane = triangle;
+    pane.alpha_blend = true;
+    pane.texture = 0;
+    pane.texcoords.assign(3, {.5f, .5f});
+    pane.surface_normals.assign(3, {0, 0, -1});
+    pane.surface_tangents.assign(3, {1, 0, 0, 1});
+    pane.soft_depth = native_scene::SoftDepthMaterial{
+        .view_glass = native_scene::ViewGlassMaterial{1, 2.f, .5f, 1.f}};
+    auto ridged = pane;
+    ridged.soft_depth->view_glass->normal = 2;
+    Texture flat{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    auto sideways = flat;
+    sideways.rgba[0] = 127;
+    sideways.rgba[1] = 127;
+    native_scene::Scene asset;
+    asset.meshes = {pane, ridged};
+    asset.textures = {Texture{1, 1, {255, 255, 255, 64}}, flat, sideways};
+    const auto first = renderer.register_asset(asset);
+    const auto background = place(0, blue, 0, .6f);
+    const auto shade = [&](uint32_t mesh, float depth) {
+        return pixel(renderer.render(identity, std::array{background, place(mesh, red, 0, depth)}), 64, 48);
+    };
+    const auto front = shade(first, .2f);
+    const auto grazing = shade(first + 1, .2f);
+    require(front[0] == 64 && front[2] == 191 &&
+                grazing[0] >= 191 && grazing[0] <= 192 && grazing[2] >= 63 && grazing[2] <= 64,
+            "view-dependent glass did not combine the authored mask and signed normal");
+    require(shade(first + 1, .8f) == blue, "view-dependent glass ignored opaque scene depth");
+}
+
 void test_mapped_particle_material() {
     using native_scene::ParticleMaterialMotion;
     using native_scene::ParticleMaterialParameters;
@@ -1461,6 +1495,7 @@ int main() {
         test_normal_mapped_surface_emission();
         test_resident_face_material();
         test_streamed_soft_depth();
+        test_furniture_view_glass();
         test_mapped_particle_material();
         test_streamed_house_entrance();
         test_streamed_house_window();

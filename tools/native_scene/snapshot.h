@@ -312,6 +312,7 @@ struct Mesh {
     uint32_t animated_texture_shape = UINT32_MAX;
     bool animated_texture_unbound{};
     std::optional<FurnishingGradientMaterial> furnishing_gradient;
+    bool casts_directional_shadow{true};
 };
 
 inline void discard_park_surface(Mesh& mesh) {

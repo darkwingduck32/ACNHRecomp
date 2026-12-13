@@ -667,12 +667,14 @@ void test_directional_shadows() {
         0, -1, 0, .8f,
         0, 0, 0, 1,
     };
-    const std::array<Mesh, 2> meshes{{
+    std::array<Mesh, 3> meshes{{
         {{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}},
             {0, 1, 2, 1, 3, 2}},
         {{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
             {0, 1, 2, 1, 3, 2}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0, .5f},
     }};
+    meshes[2] = meshes[1];
+    meshes[2].casts_directional_shadow = false;
     const std::array textures{Texture{2, 1, {255, 255, 255, 0, 255, 255, 255, 255}}};
     const std::array instances{place(0, {180, 180, 180, 255}, 0, 0), place(1, red, 0, 0)};
     const native_scene::OutdoorLighting light{
@@ -737,6 +739,25 @@ void test_directional_shadows() {
     const auto bent = cropped.render(top_down, instances, far_drum, {}, {}, {}, {}, light);
     require(bent.report.shadow_draws == 2 && pixel(bent, 77, 48)[0] < pixel(flat, 77, 48)[0],
             "visible geometry beyond the monotonic Drum interval stopped casting shadows");
+
+    auto receiver_only = instances;
+    receiver_only[1].mesh = 2;
+    const auto authored = shadowed.render(top_down, receiver_only, {}, {}, {}, {}, {}, light);
+    require(authored.report.shadow_draws == 1 && authored.rgba == flat.rgba,
+            "an authored non-caster changed visible geometry or cast a shadow");
+
+    const native_scene::Scene asset{.meshes = {meshes[2]}, .textures = {textures.front()}};
+    receiver_only[1].mesh = shadowed.register_asset(asset);
+    const auto streamed = shadowed.render(top_down, receiver_only, {}, {}, {}, {}, {}, light);
+    require(streamed.report.shadow_draws == 1 && streamed.rgba == flat.rgba,
+            "streamed registration lost authored caster eligibility");
+
+    auto terrain_geometry = meshes[2];
+    const std::array<uint32_t, 1> terrain_material{1};
+    receiver_only[1].mesh = shadowed.register_terrain(std::span(&terrain_geometry, 1), terrain_material);
+    const auto terrain = shadowed.render(top_down, receiver_only, {}, {}, {}, {}, {}, light);
+    require(terrain.report.shadow_draws == 1 && terrain.rgba == flat.rgba,
+            "resident terrain material changed the streamed geometry's caster eligibility");
 }
 
 #ifdef _WIN32

@@ -1770,7 +1770,7 @@ public:
               bool opacity_stream = false) const {
         const auto model = model_record(model_name);
         const auto shape = shape_record(model, shape_name);
-        auto mesh = geometry(shape, texcoords);
+        auto mesh = geometry(model, shape, texcoords);
         if (opacity_stream) {
             const auto color = vertex_stream(file_.u64(shape + 16), "_c0");
             if (color.format != VertexFormat::unorm8x4)
@@ -1806,7 +1806,7 @@ public:
             file_.f32(material_parameter(*material, "material_game_fill_ratio", 12, 4)) != 0.f ||
             file_.f32(material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16)) != 1.f) return {};
         const auto rgba = material_parameter(*material, "const_color0", 15, 16);
-        auto mesh = geometry(shape, false);
+        auto mesh = geometry(model, shape, false);
         RoomProbeProxySource source{std::move(mesh.positions), std::move(mesh.indices),
                                    {file_.f32(rgba), file_.f32(rgba + 4), file_.f32(rgba + 8), file_.f32(rgba + 12)}};
         return valid_room_probe_source(source) ? std::optional{std::move(source)} : std::nullopt;
@@ -1815,7 +1815,7 @@ public:
     ParkCloudGeometry park_cloud_geometry(std::string_view model_name) const {
         const auto model = model_record(model_name);
         const auto shape = shape_record(model, "cloud_vr__ParkVR_m");
-        auto base = geometry(shape, true);
+        auto base = geometry(model, shape, true);
         const auto vertex = file_.u64(shape + 16);
         const auto uv1 = attributes<2>(vertex, "_u1");
         const auto color = vertex_stream(vertex, "_c0");
@@ -1865,7 +1865,7 @@ public:
         if (model != model_record(name) || file_.u16(model + 106) != 1)
             throw std::invalid_argument("unexpected particle model layout");
         const auto shape = shape_record(model, shape_name);
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         const auto vertex = file_.u64(shape + 16);
         const auto color = vertex_stream(vertex, "_c0");
         const auto normal = vertex_stream(vertex, "_n0");
@@ -1881,7 +1881,7 @@ public:
         return mesh;
     }
 
-    Mesh geometry(uint64_t shape, bool texcoords, std::string_view uv_attribute = "_u0") const {
+    Mesh geometry(uint64_t model, uint64_t shape, bool texcoords, std::string_view uv_attribute = "_u0") const {
         const auto mesh_record = file_.u64(shape + 24);
         const auto mesh_count = file_.u8(shape + 91);
         if (!mesh_count) throw std::invalid_argument("empty BFRES shape");
@@ -1891,6 +1891,8 @@ public:
         result.positions = attributes<3>(vertex_record, "_p0");
         result.indices = triangles(mesh_record, result.positions.size());
         if (texcoords) result.texcoords = attributes<2>(vertex_record, uv_attribute);
+        if (const auto material = material_record(model, shape))
+            result.casts_directional_shadow = casts_directional_shadow(model, *material);
         return result;
     }
 
@@ -1956,7 +1958,7 @@ public:
             !std::ranges::all_of(options, [&](auto entry) { return shader_option(assignment, entry.first) == entry.second; }))
             return std::nullopt;
 
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         const auto binds = matrix_bindings(skeleton, 2);
         const auto weights = vertex_influences(file_.u64(shape + 16), 1, binds.size());
         // The source mesh uses one full-weight slot bound directly to the animated feather bone.
@@ -1998,7 +2000,7 @@ public:
         };
         if (inner && (scalar("soft_mesh_far_range") != 1.f || scalar("material_force_alpha") != 1.f))
             return std::nullopt;
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         const auto bindings = matrix_bindings(skeleton, 2);
         const auto weights = vertex_influences(file_.u64(shape + 16), 1, bindings.size());
         // Both shells use the same evaluated bone at full weight. Publish that affine directly.
@@ -2021,7 +2023,7 @@ public:
         const auto material = material_record(model, shape);
         if (!material || !drum_without_wave(model, shape) || file_.name(file_.u64(*material + 8)) != "mFishShadow" ||
             shader_option(file_.u64(*material + 32), "enable_water_mask_pass") != "1") return std::nullopt;
-        auto mesh = geometry(shape, false);
+        auto mesh = geometry(model, shape, false);
         DecodedGameModel result{};
         size_t authored_bindings = 0;
         attach_skin(mesh, shape, skeleton, result.bindings, authored_bindings);
@@ -2066,7 +2068,7 @@ public:
         const auto tint = material_parameter(*material, "const_color0", 15, 16);
         if (file_.f32(tint + 12) != 1.0f) throw std::invalid_argument("unsupported countdown emission alpha");
         const std::array glow{file_.f32(tint), file_.f32(tint + 4), file_.f32(tint + 8)};
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         mesh.alpha_blend = true;
         mesh.emissive = EmissiveMaterial{1, *static_uv, glow, animated_mask};
         mesh.rigid_wave = true;
@@ -2090,7 +2092,7 @@ public:
         const auto entry = table + uint64_t{index} * 168;
         if (index >= count || !file_.is(entry, "FMAT") || file_.name(file_.u64(entry + 8)) != material)
             throw std::invalid_argument("unexpected resident material");
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         mesh.skin = vertex_influences(file_.u64(shape + 16), 4, 30, true);
         mesh.joint_count = 30;
         mesh.texture = 0;
@@ -2110,7 +2112,7 @@ public:
             file_.u16(shape + 84) != bone || file_.u8(shape + 90) != 1 || file_.u8(shape + 91) != 1)
             throw std::invalid_argument("unexpected authored resident head attachment");
         const auto bindings = matrix_bindings(*head, 46);
-        auto mesh = geometry(shape, true);
+        auto mesh = geometry(model, shape, true);
         const auto influences = vertex_influences(file_.u64(shape + 16), 1, bindings.size());
         if (bindings.size() != 31 || bindings.back().bone != 31 || bindings.back().inverse != identity_bind ||
             influences.size() != mesh.positions.size() || !std::ranges::all_of(influences, [](const auto& vertex) {
@@ -2148,7 +2150,7 @@ public:
                 throw std::invalid_argument("unsupported authored hair coverage or attachment");
 
             const auto albedo = scalp ? scalp_albedo(*material) : "mHair_AlbGry";
-            auto mesh = geometry(shape, true);
+            auto mesh = geometry(model, shape, true);
             mesh.alpha_cutoff = vertex_alpha_cutoff(*material);
             mesh.front_faces_only = true;
             mesh.vertex_coverage = hair_coverage(file_.u64(shape + 16), mask, mesh.positions.size());
@@ -2294,7 +2296,7 @@ public:
     }
 
     Mesh rigid_house_shell(uint64_t model, const SurfaceSection& surface) const {
-        auto mesh = geometry(surface.shape, true);
+        auto mesh = geometry(model, surface.shape, true);
         if (!house_root_attached(model, surface.shape, mesh.positions.size()))
             throw std::invalid_argument("expected a rigid house surface on the identity root");
         return mesh;
@@ -2348,7 +2350,7 @@ public:
                 throw std::invalid_argument("unexpected fence snow root transform");
         if (file_.u16(bone + 48) != 0xffffu || file_.u16(surface.shape + 84) || file_.u8(surface.shape + 90))
             throw std::invalid_argument("unexpected authored fence snow attachment");
-        auto mesh = geometry(surface.shape, true);
+        auto mesh = geometry(model, surface.shape, true);
         mesh.rigid_wave = drum_without_wave(model, surface.shape);
         return textured_surface(std::move(mesh), winter_snow_color(surface, "200"));
     }
@@ -2430,7 +2432,7 @@ public:
                 return shader_option(assignment, option.first) == option.second;
             })) return std::nullopt;
 
-        auto mesh = geometry(panel->shape, false);
+        auto mesh = geometry(model, panel->shape, false);
         if (!house_root_attached(model, panel->shape, mesh.positions.size())) return std::nullopt;
         const auto stream = vertex_stream(file_.u64(panel->shape + 16), "_c0");
         if (stream.format != VertexFormat::unorm8x4 || stream.count != mesh.positions.size())
@@ -2500,7 +2502,7 @@ public:
             !std::ranges::all_of(options, [&](const auto& opt) { return shader_option(assignment, opt.first) == opt.second; }) ||
             file_.u8(pane->shape + 90) != 1) return std::nullopt;
 
-        auto mesh = geometry(pane->shape, true);
+        auto mesh = geometry(model, pane->shape, true);
         const auto binds = matrix_bindings(file_.u64(model + 24), bones);
         const auto weights = vertex_influences(file_.u64(pane->shape + 16), 1, binds.size());
         if (weights.size() != mesh.positions.size() || !std::ranges::all_of(weights, [&](const auto& weight) {
@@ -2553,7 +2555,7 @@ public:
             })) throw std::invalid_argument("unsupported room environment texture blend");
 
         const bool studio = name == room_environment::studio;
-        auto mesh = geometry(shape, !studio);
+        auto mesh = geometry(model, shape, !studio);
         if (studio) {
             // The studio's projected picture has no vertex UV stream. Recover
             // planar coordinates from its four authored window-backdrop vertices.
@@ -2595,12 +2597,13 @@ public:
                 (i > 0 && bindings[i - 1].bone != i))
                 throw std::invalid_argument("unexpected door bone remap");
         }
-        const auto shape = geometry(surface.shape, true);
+        const auto shape = geometry(model, surface.shape, true);
         const auto influences = vertex_influences(file_.u64(surface.shape + 16), 1, bindings.size());
         if (influences.size() != shape.positions.size() || shape.texcoords.size() != shape.positions.size())
             throw std::invalid_argument("door vertex streams have different lengths");
         // Live instances already carry each attachment's world transform.
         Mesh selected;
+        selected.casts_directional_shadow = shape.casts_directional_shadow;
         std::vector<uint32_t> remap(shape.positions.size(), UINT32_MAX);
         std::array<bool, 3> seen{};
         for (size_t i = 0; i < shape.indices.size(); i += 3) {
@@ -3211,8 +3214,8 @@ public:
             return *uv;
         };
         ProbeTerrainAsset proxy{};
-        proxy.cliff.mesh = geometry(cliff_shape, true);
-        proxy.grass.mesh = geometry(grass_shape, true);
+        proxy.cliff.mesh = geometry(model, cliff_shape, true);
+        proxy.grass.mesh = geometry(model, grass_shape, true);
         attach_surface_basis(proxy.cliff.mesh, cliff_shape);
         attach_surface_basis(proxy.grass.mesh, grass_shape);
         if (proxy.cliff.mesh.indices.size() != 96 || proxy.grass.mesh.indices.size() != 432 ||
@@ -3432,6 +3435,29 @@ public:
     }
 
 private:
+    bool casts_directional_shadow(uint64_t model, uint64_t material) const {
+        try {
+            // A single native map contains both authored caster modes. Missing
+            // render info leaves a mesh eligible as in earlier imports.
+            if (render_string(material, "gsys_dynamic_depth_shadow") != "0" ||
+                render_string(material, "gsys_static_depth_shadow") != "0") return true;
+
+            // Continue using display geometry for models that supply a separate
+            // shadow shape until the native scene can submit that shape.
+            const auto shapes = file_.u64(model + 40);
+            const auto count = file_.u16(model + 106);
+            file_.bytes(shapes, uint64_t{count} * 96);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto sibling = material_record(model, shapes + i * 96);
+                if (sibling && (render_string(*sibling, "gsys_dynamic_depth_shadow_only") == "1" ||
+                                render_string(*sibling, "gsys_static_depth_shadow_only") == "1")) return true;
+            }
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    }
+
     std::optional<uint64_t> material_record(uint64_t model, uint64_t shape) const {
         const auto id = file_.u16(shape + 82), count = file_.u16(model + 108);
         const auto table = file_.u64(model + 56);
@@ -5286,7 +5312,7 @@ Scene GameAssetArchive::house_exterior(std::string_view model, uint32_t bones, u
     if (wall) {
         for (const auto& part : file.house_wall_fixtures(record)) {
             try {
-                auto mesh = file.geometry(part.shape, true);
+                auto mesh = file.geometry(record, part.shape, true);
                 if (!file.house_root_attached(record, part.shape, mesh.positions.size())) continue;
                 mesh.rigid_wave = file.drum_without_wave(record, part.shape);
                 auto base = texture(part.color);
@@ -5391,7 +5417,7 @@ Scene GameAssetArchive::winter_plant(std::string_view model) const {
             if (!mask) throw std::invalid_argument("missing winter plant cutout");
             color = apply_opacity(std::move(*color), *mask);
         }
-        auto mesh = file.geometry(section.shape, true);
+        auto mesh = file.geometry(record, section.shape, true);
         mesh.rigid_wave = file.drum_without_wave(record, section.shape);
         mesh.alpha_cutoff = section.alpha_cutoff;
         mesh.front_faces_only = section.front_faces_only;
@@ -5402,7 +5428,7 @@ Scene GameAssetArchive::winter_plant(std::string_view model) const {
     for (const auto& surface : file.single_mesh_surfaces(record)) {
         if (surface.material_name != "mWinterSnow") continue;
         if (!file.root_surface(surface.shape)) throw std::invalid_argument("expected a rigid winter plant cover");
-        auto mesh = file.geometry(surface.shape, true);
+        auto mesh = file.geometry(record, surface.shape, true);
         mesh.rigid_wave = file.drum_without_wave(record, surface.shape);
         add(std::move(mesh), file.winter_snow_color(surface, "100"));
     }
@@ -5423,7 +5449,7 @@ std::optional<DecodedGameModel> GameAssetArchive::house_curtain(std::string_view
     if (!color) return std::nullopt;
 
     DecodedGameModel result{};
-    auto curtain = file.geometry(part->shape, true);
+    auto curtain = file.geometry(record, part->shape, true);
     size_t authored_bindings = 0;
     file.attach_skin(curtain, part->shape, *skeleton, result.bindings, authored_bindings);
     curtain.joint_count = static_cast<uint32_t>(result.bindings.size());
@@ -5438,7 +5464,8 @@ Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetA
         throw std::invalid_argument("invalid live road archives");
     const auto material = "mRoad" + std::string(road.family);
     const ModelFile file(model_member(archive_->members));
-    const auto surface = file.material_surface(file.model_record(road.name), std::array<std::string_view, 1>{material});
+    const auto record = file.model_record(road.name);
+    const auto surface = file.material_surface(record, std::array<std::string_view, 1>{material});
     const auto refs = file.surface_textures(surface);
     const auto require_ref = [&](std::string_view name) {
         if (std::ranges::find(refs, name) == refs.end()) throw std::invalid_argument("missing authored road material map");
@@ -5456,18 +5483,18 @@ Scene GameAssetArchive::road_surface(const GameRoadModel& road, const GameAssetA
         if (!values || !ramp || ramp->width > 256) throw std::invalid_argument("missing or invalid authored road gradient");
         color = apply_road_gradient(std::move(*values), *ramp);
     }
-    return textured_surface(file.geometry(surface.shape, true), std::move(*color));
+    return textured_surface(file.geometry(record, surface.shape, true), std::move(*color));
 }
 
 Scene GameAssetArchive::ground_design(std::span<const uint8_t> pixels) const {
     if (archive_->name != "FldUnitRoadMyDesign")
         throw std::invalid_argument("invalid live ground design");
     const ModelFile file(model_member(archive_->members));
-    const auto surface = file.material_surface(file.model_record("RoadMyDesign0A_0"),
-                                               std::array<std::string_view, 1>{"mRoadMyDesign"}, true);
+    const auto record = file.model_record("RoadMyDesign0A_0");
+    const auto surface = file.material_surface(record, std::array<std::string_view, 1>{"mRoadMyDesign"}, true);
     if (!std::ranges::equal(file.surface_textures(surface), std::array<std::string_view, 1>{"Dummy_MyDesign"}))
         throw std::invalid_argument("missing authored ground design slot");
-    auto mesh = file.geometry(surface.shape, true);
+    auto mesh = file.geometry(record, surface.shape, true);
     mesh.alpha_cutoff = 0.5f;
     return textured_surface(std::move(mesh), design_texture(pixels));
 }
@@ -5481,7 +5508,7 @@ DecodedGameModel GameAssetArchive::island_flag(uint32_t bones, std::span<const u
     const auto skeleton = file.skeleton(model, bones, false);
     if (!skeleton) throw std::invalid_argument("invalid island flag skeleton");
     const auto shape = file.design_section(model, "FlagMain__mMyDesign", "mMyDesign", "mMyDesign_Alb", true);
-    auto mesh = file.geometry(shape, true);
+    auto mesh = file.geometry(model, shape, true);
     DecodedGameModel result{};
     size_t authored_bindings = 0;
     file.attach_skin(mesh, shape, *skeleton, result.bindings, authored_bindings);
@@ -5500,13 +5527,13 @@ Scene GameAssetArchive::design_easel(uint32_t shapes, std::span<const uint8_t> p
     const auto model = file.model_record(name);
     if (!file.skeleton(model, 1)) throw std::invalid_argument("invalid design easel skeleton");
     const auto design = file.design_section(model, "FtrMydesignEasel__mReFabric", "mReFabric", "mReFabric_Alb", false);
-    auto canvas = file.geometry(design, true);
+    auto canvas = file.geometry(model, design, true);
     if (shapes == 2) return textured_surface(std::move(canvas), design_texture(pixels));
 
     const auto body = file.design_section(model, "FtrMydesignEasel__mBody", "mBody", "mBody_Alb", false);
     auto color = texture("mBody_Alb");
     if (!color) throw std::invalid_argument("missing authored easel body albedo");
-    auto result = textured_surface(file.geometry(body, true), std::move(*color));
+    auto result = textured_surface(file.geometry(model, body, true), std::move(*color));
     canvas.texture = 1;
     result.meshes.push_back(std::move(canvas));
     result.textures.push_back(design_texture(pixels));
@@ -5568,7 +5595,7 @@ Texture decode_park_color_blocks(const TextureRecord& source) {
     return result;
 }
 
-std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& file, uint64_t shape,
+std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& file, uint64_t model, uint64_t shape,
                                                            const ParkSurfaceSource& source,
                                                            const TextureRecord* normal_record,
                                                            const TextureRecord* mix_record, bool pack_rgb_mix = false) {
@@ -5586,7 +5613,7 @@ std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& fil
         mix.lower_mips.size() + 1 != mix_record->file.u16(mix_record->info + 0x16)) return std::nullopt;
     normal->anisotropic_4x = true;
     mix.anisotropic_4x = true;
-    auto basis = file.geometry(shape, true);
+    auto basis = file.geometry(model, shape, true);
     file.attach_surface_basis(basis, shape);
     return ParkSurfaceInputs{std::move(basis), std::move(*normal), std::move(mix), source.roughness_channel,
                              source.flip_backface_normal};
@@ -5601,7 +5628,7 @@ std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::stri
     const auto shape = file.shape_record(model, shape_name);
     const auto source = file.park_surface_source(model, shape);
     if (!source) return std::nullopt;
-    return decode_park_surface_inputs(file, shape, *source, archive_->texture(source->normal), archive_->texture(source->mix));
+    return decode_park_surface_inputs(file, model, shape, *source, archive_->texture(source->normal), archive_->texture(source->mix));
 }
 
 void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string_view model_name,
@@ -5661,7 +5688,7 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         // Park shades RGB for both maps. Keep the original blocks and the
         // already decoded fallback in its original slot.
         auto albedo = decode_park_color_blocks(*color);
-        auto inputs = decode_park_surface_inputs(file, shape, surface->maps, normal, mix, true);
+        auto inputs = decode_park_surface_inputs(file, model, shape, surface->maps, normal, mix, true);
         if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
             inputs->basis.texcoords != mesh.texcoords || !valid_texture_mips(inputs->mix))
             return;
@@ -5743,7 +5770,7 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     if (material == materials_.end()) material = materials_.emplace(recipe.material, textures(recipe.material)).first;
     Scene scene{};
     scene.textures = material->second;
-    auto mesh = file.geometry(shape, !scene.textures.empty());
+    auto mesh = file.geometry(model, shape, !scene.textures.empty());
     if (recipe.material.gradient) mesh.foliage = FoliageTextures{0, 1, recipe.material.opacity ? std::optional{2u} : std::nullopt};
     else if (!scene.textures.empty()) mesh.texture = 0;
     file.world_skin(mesh, model, shape, recipe.bindings);
@@ -6367,7 +6394,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             try {
                 const GameAssetArchive asset(field_.archive_->romfs, part.archive);
                 const ModelFile file(model_member(asset.archive_->members));
-                for (const auto& section : file.single_mesh_surfaces(file.model_record(part.archive))) {
+                const auto model = file.model_record(part.archive);
+                for (const auto& section : file.single_mesh_surfaces(model)) {
                     const auto material = std::ranges::find(materials, section.material_name, &Material::name);
                     if (material == std::end(materials) || (map && !material->map_shade[3])) continue;
                     const bool textured = !map && !material->texture.empty();
@@ -6376,7 +6404,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                         if (std::ranges::find(refs, material->texture) == refs.end())
                             throw std::invalid_argument("missing authored shoreline texture reference");
                     }
-                    auto mesh = file.geometry(section.shape, textured);
+                    auto mesh = file.geometry(model, section.shape, textured);
                     mesh.water = material->water;
                     if (section.material_name == seabed) {
                         // SeaBack faces down from the surface. SeaFloor faces up beneath it.
@@ -6731,7 +6759,7 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
             }
             result.scene.textures.push_back(std::move(*color));
         }
-        auto mesh = file.geometry(part->shape, true);
+        auto mesh = file.geometry(model, part->shape, true);
         mesh.texture = entry->second;
         mesh.alpha_cutoff = part->alpha_cutoff;
         mesh.alpha_blend = part->alpha_blend;
@@ -6890,7 +6918,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
         for (size_t i = 3; i < color->rgba.size(); i += 4) color->rgba[i] = 255;
 
     DecodedActorSection result{{}, std::string(part->material), std::string(albedo), source.archive_->name};
-    auto mesh = file.geometry(part->shape, true);
+    auto mesh = file.geometry(model, part->shape, true);
     if (const auto rigid = file.rigid_attachment(part->shape)) {
         result.model.attachment = *rigid;
     } else {
@@ -6952,7 +6980,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         color = section->tint ? tint_opacity(*opacity, *section->tint) : apply_opacity(std::move(*color), *opacity);
     }
     DecodedGameModel result{};
-    auto mesh = file.geometry(section->shape, true);
+    auto mesh = file.geometry(record, section->shape, true);
     size_t authored_bindings = 0;
     file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
     mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
@@ -7298,7 +7326,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                     attach_authored_mips(*pixels, archive_->texture(section.color));
                 }
             }
-            auto mesh = file.geometry(section.shape, true);
+            auto mesh = file.geometry(record, section.shape, true);
             auto bindings = result.bindings;
             auto source_count = authored_bindings;
             file.attach_skin(mesh, section.shape, *skeleton, bindings, source_count);
@@ -7376,7 +7404,7 @@ std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model
     if (!color) return std::nullopt;
 
     DecodedGameModel result{};
-    auto mesh = file.geometry(section->shape, true);
+    auto mesh = file.geometry(record, section->shape, true);
     size_t authored_bindings = 0;
     file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
     if (mesh.skin.empty() || result.bindings.size() > 30) return std::nullopt;
@@ -7523,7 +7551,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             auto first = decode_surface_normal(*first_source);
             auto second = decode_surface_normal(*second_source);
             if (!first || !second) return {};
-            auto mesh = file.geometry(section->shape, true);
+            auto mesh = file.geometry(record, section->shape, true);
             file.attach_surface_basis(mesh, section->shape);
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
             mesh.texture = static_cast<uint32_t>(result.scene.textures.size());
@@ -7567,7 +7595,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             grade.srgb = grade.clamp = grade.anisotropic_4x = normal->anisotropic_4x = true;
             for (size_t i = 3; i < grade.rgba.size(); i += 4) grade.rgba[i] = 255;
 
-            auto mesh = file.geometry(section->shape, true);
+            auto mesh = file.geometry(record, section->shape, true);
             file.attach_surface_basis(mesh, section->shape);
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
             const auto texture = static_cast<uint32_t>(result.scene.textures.size());
@@ -7584,7 +7612,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         if (aquarium && section->material == "mWater") {
             const auto water = file.aquarium_water(record, section->shape);
             if (!water) return {};
-            auto mesh = file.geometry(section->shape, true);
+            auto mesh = file.geometry(record, section->shape, true);
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
             const auto byte = [](float value) { return static_cast<uint8_t>(std::lround(value * 255.f)); };
             mesh.alpha_blend = true;
@@ -7609,7 +7637,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         const bool animated_emission = animated_section && animated->emission();
         if (animated_albedo && !archive_->texture(section->color)) {
             // Retain the authored geometry and UVs even when the FMAT has no default image.
-            auto mesh = file.geometry(section->shape, true);
+            auto mesh = file.geometry(record, section->shape, true);
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
             mesh.animated_texture_shape = animated->shape;
             mesh.animated_texture_unbound = true;
@@ -7661,7 +7689,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             result.scene.textures.push_back(std::move(*color));
         }
         const auto uv = assembly.use == ModelUse::furniture ? file.furniture_uv(record, *section) : "_u0";
-        auto mesh = file.geometry(section->shape, true, uv);
+        auto mesh = file.geometry(record, section->shape, true, uv);
         const auto rigid = legacy_tool ? file.rigid_attachment(section->shape) : std::nullopt;
         if (rigid) {
             if (*rigid >= bones) return std::nullopt;

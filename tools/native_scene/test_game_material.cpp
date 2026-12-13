@@ -927,10 +927,11 @@ void check_furnishing_admission(const std::filesystem::path& romfs) {
         size_t indices;
         uint32_t grade_width, grade_height, mix_width, normal_width;
         float emission_scale, emission_exponent;
+        int shadow_casters;
     };
     constexpr Fixture fixtures[]{
-        {"FtrIceCounter", 1, {}, 2952, 128, 9, 512, 768, .82f, 3.04f},
-        {"FtrPsychicset", 2, "FtrPsychicsetReBody0", 1212, 64, 64, 64, 48, .56f, 1.8f},
+        {"FtrIceCounter", 1, {}, 2952, 128, 9, 512, 768, .82f, 3.04f, 2},
+        {"FtrPsychicset", 2, "FtrPsychicsetReBody0", 1212, 64, 64, 64, 48, .56f, 1.8f, 3},
     };
     const auto is_glass = [](const Mesh& mesh) { return mesh.soft_depth && mesh.soft_depth->view_glass; };
     for (const auto& fixture : fixtures) {
@@ -939,6 +940,8 @@ void check_furnishing_admission(const std::filesystem::path& romfs) {
         const std::string name = fixture.model;
         if (!result) throw std::runtime_error("Missing gradation furniture " + name);
         const auto& scene = result->scene;
+        if (std::ranges::count_if(scene.meshes, &Mesh::casts_directional_shadow) != fixture.shadow_casters)
+            throw std::runtime_error("Missing authored directional caster selection for " + name);
         const auto mesh = std::ranges::find_if(scene.meshes, [](const Mesh& part) { return part.furnishing_gradient.has_value(); });
         if (mesh == scene.meshes.end() || mesh->indices.size() != fixture.indices || mesh->alpha_blend ||
             !mesh->texture || mesh->surface_normals.size() != mesh->positions.size() ||
@@ -972,6 +975,18 @@ void check_furnishing_admission(const std::filesystem::path& romfs) {
     // The original BC1 base level selects only solid alpha, even though the shapes use the mask program.
     for (size_t alpha = 3; alpha < albedo.rgba.size(); alpha += 4)
         if (albedo.rgba[alpha] != 255) throw std::runtime_error("Gold-ikura changed the original base opacity");
+}
+
+void check_directional_caster_assets(const std::filesystem::path& romfs) {
+    using native_scene::GameAssetArchive;
+    const GameAssetArchive road(romfs, "FldUnitRoadBrick");
+    const GameAssetArchive cliff(romfs, "FldUnitCliff");
+    const GameAssetArchive oak(romfs, "PltTreeOak");
+    if (road.mesh("RoadBrick0A_0", "Road__mRoadBrick", false).casts_directional_shadow ||
+        !cliff.mesh("Cliff0A_0", "Cliff__mCliff", false).casts_directional_shadow ||
+        cliff.mesh("Cliff0A_0", "PGrassBA__mProcGrass", false).casts_directional_shadow ||
+        !oak.mesh("PltTreeOak4", "TrunkBottom__mPltTreeOakTrunk", false).casts_directional_shadow)
+        throw std::runtime_error("Directional caster selection lost terrain flags or the tree proxy fallback");
 }
 
 void check_furniture_view_glass(const std::filesystem::path& romfs) {
@@ -2653,6 +2668,7 @@ int main(int argc, char** argv) {
             check_insect_cages(argv[1]);
             check_furniture_view_glass(argv[1]);
             check_furnishing_admission(argv[1]);
+            check_directional_caster_assets(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

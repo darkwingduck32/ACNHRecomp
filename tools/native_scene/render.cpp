@@ -502,10 +502,11 @@ struct MeshOffsets {
     std::optional<ParkSurfaceBinding> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;
     std::optional<FurnishingGradientBinding> furnishing_gradient;
+    bool casts_directional_shadow{true};
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
-    return mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water &&
+    return mesh.casts_directional_shadow && mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water &&
            !mesh.alpha_blend && !mesh.room_environment;
 }
 
@@ -1780,6 +1781,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
                             mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend, 0,
                             mesh.front_faces_only, {}, mesh.rigid_wave});
         offsets_.back().seabed = mesh.seabed;
+        offsets_.back().casts_directional_shadow = mesh.casts_directional_shadow;
         vertex_count += mesh.positions.size();
         index_count += mesh.indices.size();
         if (needs_bounds) {
@@ -4039,6 +4041,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
+        offsets.back().casts_directional_shadow = mesh.casts_directional_shadow;
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
         if (const auto& soft_depth = mesh.soft_depth; soft_depth && soft_depth->view_glass) {

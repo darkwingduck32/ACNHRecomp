@@ -44,8 +44,9 @@ public:
         const auto kind = result.asset.kind;
         if (!result.warm) {
             entries_[result.index].range.finished = true;
-            if (kind == asset_channel::Kind::face && reuse_face(result.index, result.asset)) return;
-        } else if (prepared_faces_.contains(face_key(result.asset))) {
+            if (reuse_expression(result.index, result.asset)) return;
+        } else if (kind == asset_channel::Kind::face ? prepared_faces_.contains(face_key(result.asset)) :
+                   prepared_actor_expressions_.contains(actor_expression_key(result.asset))) {
             return;
         }
         if (!result.scene) return;
@@ -66,18 +67,26 @@ public:
             std::cout << "live face signed material " << asset_channel::Asset::name(result.asset.model)
                       << " archive=" << asset_channel::Asset::name(result.asset.body)
                       << " normal=" << asset_channel::Asset::name(result.asset.fabric) << '\n';
+        Range range{first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
+                    kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
+                    kind == asset_channel::Kind::resident_skin ||
+                    (kind == asset_channel::Kind::resident_detail && result.asset.bone_count == 30), true};
+        if (kind == asset_channel::Kind::villager && result.asset.body_digest)
+            prepared_actor_expressions_.try_emplace(actor_expression_key(result.asset), range);
         if (result.warm) {
-            if (face_trace_) std::cout << "live face warmed " << asset_channel::Asset::name(result.asset.model)
-                                       << " archive=" << asset_channel::Asset::name(result.asset.body) << '\n';
+            if (face_trace_) {
+                if (kind == asset_channel::Kind::face)
+                    std::cout << "live face warmed " << asset_channel::Asset::name(result.asset.model)
+                              << " archive=" << asset_channel::Asset::name(result.asset.body) << '\n';
+                else
+                    std::cout << "live actor expression warmed " << asset_channel::Asset::name(result.asset.model)
+                              << " shape=" << result.asset.item_id << " variant=" << result.asset.body_digest << '\n';
+            }
             return;
         }
-        auto& range = entries_[result.index].range;
-        range = {first, static_cast<uint32_t>(uses.size()), std::move(result.pose),
-                                   kind == asset_channel::Kind::face || kind == asset_channel::Kind::socks ||
-                                   kind == asset_channel::Kind::resident_skin ||
-                                   (kind == asset_channel::Kind::resident_detail && result.asset.bone_count == 30), true};
         range.aquarium = kind == asset_channel::Kind::furniture &&
             asset_channel::Asset::name(result.asset.model).starts_with("FtrFish");
+        entries_[result.index].range = std::move(range);
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
     }
@@ -383,16 +392,36 @@ private:
     }
 
     using FaceKey = std::tuple<std::array<char, 64>, uint32_t, uint64_t, uint64_t, uint64_t>;
+    using ActorSectionKey = std::tuple<std::array<char, 64>, std::array<char, 64>, uint32_t, uint32_t>;
+    using ActorExpressionKey = std::tuple<ActorSectionKey, uint64_t, uint64_t>;
 
     static FaceKey face_key(const asset_channel::Asset& asset) {
         return {asset.model, asset.item_id, asset.body_digest, asset.fabric_digest, asset_channel::face_normal_digest(asset)};
     }
 
-    bool reuse_face(uint32_t index, const asset_channel::Asset& asset) {
-        const auto found = prepared_faces_.find(face_key(asset));
-        if (found == prepared_faces_.end()) return false;
-        entries_[index].range = {found->second, 1, {}, true, true};
-        std::cout << "live face ready " << asset_channel::Asset::name(asset.model) << " id=" << index << " from cache\n";
+    static ActorSectionKey actor_section_key(const asset_channel::Asset& asset) {
+        return {asset.archive, asset.model, asset.item_id, asset.bone_count};
+    }
+
+    static ActorExpressionKey actor_expression_key(const asset_channel::Asset& asset) {
+        return {actor_section_key(asset), asset.body_digest, asset.fabric_digest};
+    }
+
+    bool reuse_expression(uint32_t index, const asset_channel::Asset& asset) {
+        if (asset.kind == asset_channel::Kind::face) {
+            const auto found = prepared_faces_.find(face_key(asset));
+            if (found == prepared_faces_.end()) return false;
+            entries_[index].range = {found->second, 1, {}, true, true};
+            std::cout << "live face ready " << asset_channel::Asset::name(asset.model) << " id=" << index << " from cache\n";
+            return true;
+        }
+        if (asset.kind != asset_channel::Kind::villager || !asset.body_digest) return false;
+        const auto found = prepared_actor_expressions_.find(actor_expression_key(asset));
+        if (found == prepared_actor_expressions_.end()) return false;
+        entries_[index].range = found->second;
+        if (face_trace_)
+            std::cout << "live actor expression ready " << asset_channel::Asset::name(asset.model)
+                      << " shape=" << asset.item_id << " id=" << index << " from cache\n";
         return true;
     }
 
@@ -410,13 +439,15 @@ private:
             }
             entry.slot = resident_slot(asset);
             entry.role = view_role(asset, entry.slot);
-            if (asset.kind == asset_channel::Kind::face && reuse_face(index, asset)) continue;
             if (asset.kind == asset_channel::Kind::villager) {
-                const auto key = std::tuple{asset.archive, asset.model, asset.item_id, asset.bone_count};
+                const auto key = actor_section_key(asset);
                 if (!asset.body_digest) villager_sections_.insert_or_assign(key, index);
                 else if (const auto neutral = villager_sections_.find(key); neutral != villager_sections_.end())
                     entry.villager_neutral = neutral->second;
             }
+            if (reuse_expression(index, asset)) continue;
+            if (asset.kind == asset_channel::Kind::villager && asset.body_digest)
+                std::erase_if(actor_warm_queue_, [&](const auto& pending) { return pending.asset.same_registration(asset); });
             if (television_program::model(asset_channel::Asset::name(asset.model))) {
                 const auto key = std::tuple{asset.model, asset.body, asset.body_digest, asset.bone_count};
                 if (asset.kind == asset_channel::Kind::furniture) televisions_.insert_or_assign(key, index);
@@ -573,6 +604,14 @@ private:
         if (!decoded) throw std::runtime_error("unsupported authored actor section");
         const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
             kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";
+        if (kind == ActorAssetKind::body && !asset.body_digest &&
+            (decoded->material == "mEye" || decoded->material == "mMouth")) {
+            try {
+                queue_actor_expressions(asset, archive);
+            } catch (const std::exception& error) {
+                std::cerr << "live actor expression preload unavailable " << name << ' ' << error.what() << '\n';
+            }
+        }
         std::ostringstream trace;
         trace << "live " << label << " decoded " << name << " shape=" << asset.item_id
               << " material=" << decoded->material << " albedo=" << decoded->albedo
@@ -580,6 +619,19 @@ private:
         request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->model.scene);
+    }
+
+    void queue_actor_expressions(const asset_channel::Asset& neutral, const GameAssetArchive& archive) {
+        constexpr size_t warm_limit = 48;
+        if (actor_warm_scheduled_ >= warm_limit || !actor_expression_families_.insert(actor_section_key(neutral)).second)
+            return;
+        for (const auto& [color, opacity] : archive.actor_expression_bindings(neutral.bone_count, neutral.item_id)) {
+            auto variant = neutral;
+            variant.body_digest = color;
+            variant.fabric_digest = opacity;
+            actor_warm_queue_.push_back({0, variant, {}, {}, true});
+            if (++actor_warm_scheduled_ == warm_limit) break;
+        }
     }
 
     void queue_expression_family(const asset_channel::Asset& active, const std::string& archive) {
@@ -921,12 +973,13 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] {
-                        return !scene_queue_.empty() || !queue_.empty() || !face_warm_queue_.empty();
+                        return !scene_queue_.empty() || !queue_.empty() || !face_warm_queue_.empty() || !actor_warm_queue_.empty();
                     })) return;
                 if (auto requested = view_demand_.take(scene_queue_, queue_)) {
                     result = std::move(*requested);
                 } else {
-                    auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ : queue_;
+                    auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ :
+                        !actor_warm_queue_.empty() ? actor_warm_queue_ : queue_;
                     result = std::move(pending.front());
                     pending.pop_front();
                 }
@@ -958,15 +1011,18 @@ private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::deque<Result> scene_queue_, queue_, ready_;
-    std::deque<Result> face_warm_queue_;
+    std::deque<Result> face_warm_queue_, actor_warm_queue_;
     std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;
+    std::set<ActorSectionKey> actor_expression_families_;
+    size_t actor_warm_scheduled_{};
+    std::map<ActorExpressionKey, Range> prepared_actor_expressions_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
     LiveAssetViewDemand view_demand_;
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
-    std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint32_t, uint32_t>, uint32_t> villager_sections_;
+    std::map<ActorSectionKey, uint32_t> villager_sections_;
     std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint64_t, uint32_t>, uint32_t> televisions_;
     ResidentParts previous_resident_ = empty_resident;
     std::vector<NativeSceneLiveInstance> instances_;

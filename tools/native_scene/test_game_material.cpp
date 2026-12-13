@@ -1356,6 +1356,14 @@ void check_actor_cap_visibility(const std::filesystem::path& romfs) {
         isabelle.actor_section({ActorAssetKind::body, 48, 4}) ||
         isabelle.actor_section({ActorAssetKind::body, 49, 5}))
         throw std::runtime_error("Visible NPC hair admitted a wrong role, expression, skeleton or shape");
+    const auto eye_variants = isabelle.actor_expression_bindings(49, 1);
+    if (eye_variants.size() != 15 ||
+        std::ranges::find(eye_variants, std::array<uint64_t, 2>{0x46490, 0}) == eye_variants.end() ||
+        !isabelle.actor_expression_bindings(48, 1).empty() || !isabelle.actor_expression_bindings(49, 4).empty())
+        throw std::runtime_error("NPC prefetch lost the exact expression or admitted a non-expression section");
+    for (const auto& [color, opacity] : eye_variants)
+        if (opacity || !isabelle.actor_section({ActorAssetKind::body, 49, 1, color, opacity}))
+            throw std::runtime_error("NPC prefetch produced an unresolvable eye registration");
 }
 
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
@@ -1409,6 +1417,12 @@ void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     if (archive.actor_section({ActorAssetKind::body, 34, 2, 0x1d7e8, 0}) ||
         archive.actor_section({ActorAssetKind::body, 34, 2, 0x1d7e8, 0x27d90}))
         throw std::runtime_error("Wisp admitted a missing or wrong-material Mix binding");
+    const auto eye_variants = archive.actor_expression_bindings(34, 2);
+    if (std::ranges::find(eye_variants, std::array<uint64_t, 2>{0x1d7e8, 0x20668}) == eye_variants.end())
+        throw std::runtime_error("NPC prefetch lost the authored expression opacity pairing");
+    for (const auto& [color, opacity] : eye_variants)
+        if (!opacity || !archive.actor_section({ActorAssetKind::body, 34, 2, color, opacity}))
+            throw std::runtime_error("NPC prefetch produced an unresolvable Mix-alpha registration");
 }
 
 void check_house_entrance(const std::filesystem::path& romfs) {

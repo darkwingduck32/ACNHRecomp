@@ -6394,6 +6394,40 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
     return result;
 }
 
+std::vector<std::array<uint64_t, 2>> GameAssetArchive::actor_expression_bindings(uint32_t bones, uint32_t shape) const {
+    std::vector<std::array<uint64_t, 2>> result;
+    const std::string_view name = archive_->name;
+    const bool special = name.starts_with("NpcSp");
+    if ((!special && !name.starts_with("NpcNml")) || shape > 255) return result;
+    const auto member = model_member(archive_->members);
+    const ModelFile file(member);
+    const auto model = file.model_record(name);
+    if (!file.skeleton(model, bones, false)) return result;
+    const auto part = file.actor_part(model, shape, ActorAssetKind::body, special);
+    if (!part || (part->material != "mEye" && part->material != "mMouth")) return result;
+
+    const auto begin = reinterpret_cast<std::uintptr_t>(member.data());
+    const auto binding = [&](const TextureRecord& record) -> uint64_t {
+        const auto info = reinterpret_cast<std::uintptr_t>(record.file.bytes(record.info, 1).data());
+        return info > begin + model && info - begin < member.size() ? info - begin - model : 0;
+    };
+    const auto material = std::string(part->material);
+    const auto prefix = material + "_Alb.";
+    for (const auto& albedo : archive_->texture_records()) {
+        if (!albedo.name.starts_with(prefix) || !numbered_texture(albedo.name, "_Alb")) continue;
+        if (!part->mix_alpha && albedo.name == part->color) continue;
+        const auto color = binding(albedo);
+        if (!color) continue;
+        uint64_t opacity = 0;
+        if (part->mix_alpha) {
+            const auto* mix = archive_->texture(material + "_Mix." + std::string(albedo.name.substr(prefix.size())));
+            if (!mix || !(opacity = binding(*mix))) continue;
+        }
+        result.push_back({color, opacity});
+    }
+    return result;
+}
+
 std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAssetRequest& request) const {
     const std::string_view name = archive_->name;
     const bool special = name.starts_with("NpcSp");

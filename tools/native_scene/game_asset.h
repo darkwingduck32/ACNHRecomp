@@ -203,6 +203,7 @@ public:
                                                      uint64_t color_binding, uint64_t opacity_binding,
                                                      std::span<const std::string> opened_outfits) const;
     std::optional<DecodedActorSection> actor_section(const ActorAssetRequest& request) const;
+    std::vector<std::array<uint64_t, 2>> actor_expression_bindings(uint32_t bones, uint32_t shape) const;
 
 private:
     friend class GameShoreline;

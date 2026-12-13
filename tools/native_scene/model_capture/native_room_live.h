@@ -144,6 +144,7 @@ struct Frame {
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
     std::multimap<U, AssetPose> countdown;
     std::map<U, RoomShellPose> room_shells, field_signs;
+    std::map<U, Affine> home_probe_extras;
     std::map<U, VillagerPose> villagers;
     U island_heap{};
     bool conflicting_island_heaps{};
@@ -1334,6 +1335,14 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool room_shell_model = !room && enabled() && native_furniture_source::stream_rooms() &&
                                   native_scene::asset_channel::room_shell_model(evaluated->name());
     auto room_shell = room_shell_model ? find_surfaces(*evaluated, wrapper) : std::nullopt;
+    std::optional<Affine> home_probe_extra;
+    const auto name = evaluated->name();
+    if (enabled() && native_furniture_source::stream_rooms() && evaluated->bone_count == 1 &&
+        (name == "RoomMdlCeling6x6" || name == "RoomMdlEntranceBothCover" || name == "black_vr")) {
+        Affine transform{};
+        std::vector<NativeSceneLiveBone> unused;
+        if (read_asset_world(*evaluated, transform, unused, false)) home_probe_extra = transform;
+    }
     auto signs = field_enabled() && evaluated->name().starts_with("Strc") &&
                  (!field || !field->model->visibility.empty()) &&
                  native_furniture_source::has_localized_sign(evaluated->name())
@@ -1406,7 +1415,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 aquarium_reflection(*furniture, base);
         }
     }
-    if (!furniture && !villager && !facility_asset && !museum_exhibit && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
+    if (!furniture && !villager && !facility_asset && !museum_exhibit && !room_shell && !home_probe_extra &&
+        !signs && !flag && !easel && !display && !countdown_model &&
         !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -1434,6 +1444,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.field_designs.clear();
         frame.placed_designs.clear();
         frame.room_shells.clear();
+        frame.home_probe_extras.clear();
         frame.field_signs.clear();
         frame.villagers.clear();
         frame.island_heap = 0;
@@ -1450,6 +1461,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.floor |= native_scene::asset_channel::room_floor(evaluated->name());
         frame.room_shells.insert_or_assign(wrapper, std::move(*room_shell));
     }
+    if (home_probe_extra) frame.home_probe_extras.insert_or_assign(wrapper, std::move(*home_probe_extra));
     if (signs) frame.field_signs.insert_or_assign(wrapper, std::move(*signs));
     if (island_heap) {
         frame.conflicting_island_heaps |= frame.island_heap && frame.island_heap != island_heap;

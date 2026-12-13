@@ -1,7 +1,7 @@
 #version 450
 
 layout(input_attachment_index = 0, set = 0, binding = 0) uniform subpassInput scene_depth;
-layout(set = 0, binding = 1) uniform sampler2D light_depth;
+layout(set = 0, binding = 1) uniform sampler2DShadow light_depth;
 layout(set = 0, binding = 2, std140) uniform Shadow {
     vec4 inverse_camera[4];
     vec4 light_camera[4];
@@ -9,6 +9,17 @@ layout(set = 0, binding = 2, std140) uniform Shadow {
 } shadow;
 
 layout(location = 0) out vec4 color;
+
+float shadow_coverage(vec2 uv, float receiver_depth) {
+    // Four bilinear depth comparisons give fractional coverage as the
+    // receiver moves between light texels.
+    vec2 step = 0.75 / vec2(textureSize(light_depth, 0));
+    return 0.25 * (
+        textureLod(light_depth, vec3(uv + vec2(-step.x, -step.y), receiver_depth), 0.0) +
+        textureLod(light_depth, vec3(uv + vec2( step.x, -step.y), receiver_depth), 0.0) +
+        textureLod(light_depth, vec3(uv + vec2(-step.x,  step.y), receiver_depth), 0.0) +
+        textureLod(light_depth, vec3(uv + vec2( step.x,  step.y), receiver_depth), 0.0));
+}
 
 void main() {
     float depth = subpassLoad(scene_depth).r;
@@ -27,17 +38,8 @@ void main() {
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || light.z < 0.0 || light.z > 1.0)
         discard;
 
-    // A small filter softens the edge and the receiver bias handles depth slope
-    // across neighboring texels of the same surface.
-    float occlusion = 0.0;
-    vec2 texel = 1.0 / vec2(textureSize(light_depth, 0));
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            float caster = textureLod(light_depth, uv + vec2(x, y) * texel, 0.0).r;
-            occlusion += light.z - shadow.parameters.w > caster ? 1.0 : 0.0;
-        }
-    }
+    float occlusion = shadow_coverage(uv, light.z - shadow.parameters.w);
     // The world shaders already encode the target's display color.
-    float multiplier = sqrt(1.0 - shadow.parameters.z * occlusion / 9.0);
+    float multiplier = sqrt(1.0 - shadow.parameters.z * occlusion);
     color = vec4(vec3(multiplier), 1.0);
 }

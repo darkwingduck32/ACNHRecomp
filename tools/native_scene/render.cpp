@@ -275,6 +275,18 @@ Interval fit_shadow_interval(Interval casters, Interval previous, uint32_t texel
     return {center - span * 0.5, center + span * 0.5};
 }
 
+Interval sine_range(Interval angle) {
+    constexpr double half_pi = std::numbers::pi / 2;
+    constexpr double period = 2 * std::numbers::pi;
+    const auto contains_extremum = [&](double phase) {
+        return std::ceil((angle.lo - phase) / period) <= std::floor((angle.hi - phase) / period);
+    };
+    auto [lo, hi] = std::minmax({std::sin(angle.lo), std::sin(angle.hi)});
+    if (contains_extremum(-half_pi)) lo = -1.0;
+    if (contains_extremum(half_pi)) hi = 1.0;
+    return {lo, hi};
+}
+
 bool bound_deformation(std::array<double, 3>& lo, std::array<double, 3>& hi,
                        std::array<double, 3>& world_magnitude, const DeformationBounds& parameters) {
     // Keep extreme transforms and wave arguments on the GPU. The bounded path uses
@@ -296,17 +308,28 @@ bool bound_deformation(std::array<double, 3>& lo, std::array<double, 3>& hi,
         constexpr double trig_margin = 2e-6;
         t = sum(t, {-trig_margin, trig_margin});
         const double farthest = magnitude(t);
-        if (farthest >= std::numbers::pi / 2)
-            return false;
-
-        const double closest = std::clamp(0.0, t.lo, t.hi);
-        const double far_square = farthest * farthest, near_square = closest * closest;
-        // The alternating Taylor series bound both functions on this monotonic interval.
-        const Interval cos_minus_one{-0.5 * far_square - trig_margin,
-                                      near_square * (-0.5 + near_square / 24.0) + trig_margin};
-        const auto cubic_sine = [](double angle) { return angle * (1.0 - angle * angle / 6.0); };
-        const double sine_margin = far_square * far_square * farthest / 120.0 + trig_margin;
-        const Interval sine{cubic_sine(t.lo) - sine_margin, cubic_sine(t.hi) + sine_margin};
+        if (farthest > bounds_magnitude_limit) return false;
+        Interval cos_minus_one, sine;
+        if (farthest < std::numbers::pi / 2) {
+            const double closest = std::clamp(0.0, t.lo, t.hi);
+            const double far_square = farthest * farthest, near_square = closest * closest;
+            // The alternating Taylor series bound both functions on this monotonic interval.
+            cos_minus_one = {-0.5 * far_square - trig_margin,
+                             near_square * (-0.5 + near_square / 24.0) + trig_margin};
+            const auto cubic_sine = [](double angle) { return angle * (1.0 - angle * angle / 6.0); };
+            const double sine_margin = far_square * far_square * farthest / 120.0 + trig_margin;
+            sine = {cubic_sine(t.lo) - sine_margin, cubic_sine(t.hi) + sine_margin};
+        } else {
+            // Keep casters on the far side of the drum. The padded angle also
+            // covers float error in the offset, multiplication and conversion.
+            const double argument_error = 1e-5 * (magnitude(z) + std::abs(parameters.offset)) *
+                                          std::abs(parameters.angle);
+            t = sum(t, {-argument_error, argument_error});
+            sine = sum(sine_range(t), {-trig_margin, trig_margin});
+            const double half_pi = std::numbers::pi / 2;
+            cos_minus_one = sum(sine_range(sum(t, {half_pi, half_pi})),
+                                {-1.0 - trig_margin, -1.0 + trig_margin});
+        }
         const Interval height = sum(y, {parameters.radius, parameters.radius});
         // These are the interval forms of the vertex shader's interpolation.
         y = sum(y, scaled(product(height, cos_minus_one), parameters.intensity));
@@ -2338,10 +2361,12 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
 
     VkSamplerCreateInfo sampler{};
     sampler.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    sampler.magFilter = VK_FILTER_NEAREST;
-    sampler.minFilter = VK_FILTER_NEAREST;
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
     sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.compareEnable = VK_TRUE;
+    sampler.compareOp = VK_COMPARE_OP_GREATER;
     check(vkCreateSampler(device_, &sampler, nullptr, &shadow_sampler_), "vkCreateSampler (shadow)");
     const std::array bindings{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -3154,7 +3179,11 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     const Point up = std::abs(forward[1]) > 0.95 ? Point{1, 0, 0} : Point{0, 1, 0};
     const Point right = normalized(cross(up, forward));
     const std::array axes{right, cross(forward, right), forward};
+    const auto receiver_region = receiver_error ?
+        shadow_receiver_region(receivers, axes, constants.camera, extent_) : std::array<Interval, 3>{};
     const auto deformation = prepare_deformation_bounds(constants.deformation);
+    const bool reuse_rigid_bounds = options_.frustum_culling &&
+        (deformation.displacement_x || deformation.displacement_z || constants.deformation.drum[2] != 0.0f);
     constexpr double infinity = std::numeric_limits<double>::infinity();
     Point lo{infinity, infinity, infinity};
     Point hi{-infinity, -infinity, -infinity};
@@ -3165,15 +3194,22 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
         shadow_footprints_.clear();
         shadow_footprints_.reserve(instances.size());
     }
-    // Fit the light to all casters. An offscreen object can still cast a visible shadow.
-    // Water receives shadows as part of the scene.
-    for (const Instance& instance : instances) {
+    // Consider the full scene roster: an offscreen caster can still reach the view.
+    for (size_t index = 0; index < instances.size(); ++index) {
+        const Instance& instance = instances[index];
         const MeshOffsets& mesh = offsets_[instance.mesh];
         if (mesh.water != WaterSurface::none || mesh.water_mask || mesh.furnishing_water || mesh.alpha_blend || mesh.room_environment) continue;
-        Bounds local = bounds_[instance.mesh];
-        if (mesh.joint_count) local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
-        WorldBounds world = affine_bounds(local, instance);
-        if (!bound_deformation(world.lo, world.hi, world.magnitude, deformation)) continue;
+        WorldBounds world;
+        if (reuse_rigid_bounds && !mesh.joint_count) {
+            world = world_bounds_[index].world;
+        } else {
+            Bounds local = bounds_[instance.mesh];
+            if (mesh.joint_count)
+                local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
+            world = affine_bounds(local, instance);
+            world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation);
+        }
+        if (!world.bounded) continue;
         ShadowFootprint footprint{};
         for (size_t row = 0; row < axes.size(); ++row) {
             Interval range{};
@@ -3191,6 +3227,25 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
         shadow_casters_.push_back(instance);
     }
     if (shadow_casters_.empty()) return std::nullopt;
+
+    // Spend the map's XY resolution on visible receivers. Keep the full caster
+    // depth range, including objects between the light and the camera frustum.
+    if (receiver_error) {
+        for (size_t row = 0; row < axes.size(); ++row) {
+            double guard = 0.0;
+            for (size_t axis = 0; axis < axes.size(); ++axis)
+                guard += std::abs(axes[row][axis]) * ((*receiver_error)[axis] +
+                                                      receivers.magnitude[axis] * shadow_roundoff);
+            const auto receiver = sum(receiver_region[row], {-guard, guard});
+            if (row < 2) {
+                lo[row] = receiver.lo;
+                hi[row] = receiver.hi;
+            } else {
+                lo[row] = std::min(lo[row], receiver.lo);
+                hi[row] = std::max(hi[row], receiver.hi);
+            }
+        }
+    }
 
     Matrix projection{};
     for (size_t row = 0; row < axes.size(); ++row) {
@@ -3216,7 +3271,6 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     std::memcpy(shadow_mapping_, &uniform, sizeof(uniform));
 
     if (receiver_error) {
-        const auto region = shadow_receiver_region(receivers, axes, constants.camera, extent_);
         ShadowFootprint footprint{};
         for (size_t row = 0; row < footprint.size(); ++row) {
             const double scale = 2.0 / (hi[row] - lo[row]);
@@ -3233,7 +3287,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
                 margin += ((caster_magnitude[axis] + receivers.magnitude[axis]) * coefficient_error +
                            (*receiver_error)[axis] * std::abs(coefficient) * (1 + shadow_roundoff)) / scale;
             }
-            footprint[row] = sum(region[row], {-margin, margin});
+            footprint[row] = sum(receiver_region[row], {-margin, margin});
         }
         size_t visible_count = 0;
         for (size_t i = 0; i < shadow_casters_.size(); ++i) {
@@ -4438,6 +4492,18 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.width = extent_.width;
     frame.height = extent_.height;
     const auto source_instances = instances;
+    const auto refracts = [](const MeshOffsets& mesh) {
+        return mesh.furnishing_water.has_value() || mesh.water == WaterSurface::ocean;
+    };
+    const auto draws_furnishing_ring = [](const MeshOffsets& mesh) {
+        return mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring;
+    };
+    const bool separate_translucency = has_alpha_blend_ || furnishing_layout_;
+    const auto receives_shadow = [&](const MeshOffsets& mesh) {
+        // Only the first color pass can write the depth used by the shadow composite.
+        return !mesh.water_mask && !mesh.alpha_blend &&
+            (!separate_translucency || (!refracts(mesh) && !draws_furnishing_ring(mesh)));
+    };
     particle_material_instances_.clear();
     std::vector<ParticleMaterialMotion> visible_particle_motion;
     if (!particle_material_motion.empty() && options_.frustum_culling)
@@ -4484,7 +4550,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 cached.visible = intersects_frustum(world, planes);
                 if (cached.visible) {
                     visible_.push_back(instance);
-                    if (receivers.bounded && !mesh.alpha_blend) include_receiver(world);
+                    if (receivers.bounded && receives_shadow(mesh)) include_receiver(world);
                 }
                 continue;
             }
@@ -4509,7 +4575,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                                        particle->shading});
                 }
                 visible_.push_back(instance);
-                if (receivers.bounded && !mesh.alpha_blend) include_receiver(deformed ? cached.world : cached.affine);
+                if (receivers.bounded && receives_shadow(mesh)) include_receiver(deformed ? cached.world : cached.affine);
             }
         }
         frame.report.culled_instances = static_cast<std::uint32_t>(instances.size() - visible_.size());
@@ -4526,10 +4592,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
     uint32_t ring_count = 0, refraction_count = 0;
-    const auto refracts = [](const MeshOffsets& mesh) {
-        return mesh.furnishing_water.has_value() || mesh.water == WaterSurface::ocean;
-    };
-    if (has_alpha_blend_ || furnishing_layout_) {
+    if (separate_translucency) {
         const auto rigid = constants.without_wave();
         ordered_instances_.clear();
         ordered_instances_.reserve(instances.size());
@@ -4542,7 +4605,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 refractive_placements_.push_back(instance);
                 continue;
             }
-            if (mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
+            if (draws_furnishing_ring(mesh)) {
                 furnishing_rings_.push_back(instance);
                 continue;
             }

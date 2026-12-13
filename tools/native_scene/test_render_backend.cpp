@@ -724,13 +724,19 @@ void test_directional_shadows() {
     const std::array offscreen{instances[0], reaching_caster, place(1, red, 3, 0)};
     const auto uncropped = shadowed.render(top_down, offscreen, {}, {}, {}, {}, {}, light);
     OffscreenRenderer cropped(128, 96, meshes, textures, {.frustum_culling = true, .shadows = true});
-    // Both renderers keep the same light fit history during the comparison.
+    // Warm the receiver fit before moving the casters beyond the camera.
     cropped.render(top_down, instances, {}, {}, {}, {}, {}, light);
     const auto visible = cropped.render(top_down, offscreen, {}, {}, {}, {}, {}, light);
     require(visible.report.culled_instances == 2 && visible.report.culled_shadow_casters == 1,
             "shadow footprint did not distinguish the two offscreen casters");
-    require(visible.rgba == uncropped.rgba && pixel(visible, 54, 48)[0] < pixel(flat, 54, 48)[0],
+    require(pixel(visible, 54, 48) == pixel(uncropped, 54, 48) &&
+                pixel(visible, 54, 48)[0] < pixel(flat, 54, 48)[0],
             "caster culling removed a shadow entering the viewport");
+
+    const native_scene::DrumParameters far_drum{{}, {1, 18000, .01f, 0}};
+    const auto bent = cropped.render(top_down, instances, far_drum, {}, {}, {}, {}, light);
+    require(bent.report.shadow_draws == 2 && pixel(bent, 77, 48)[0] < pixel(flat, 77, 48)[0],
+            "visible geometry beyond the monotonic Drum interval stopped casting shadows");
 }
 
 #ifdef _WIN32

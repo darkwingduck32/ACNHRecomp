@@ -25,6 +25,7 @@ struct Texture {
     bool bc5_signed{};  // rgba holds the original blocks in this format.
     // Authored levels below the base image, used by live ROMFS textures.
     std::vector<std::vector<uint8_t>> lower_mips;
+    bool anisotropic_4x{};  // Repeat sampler with authored 4x anisotropy.
     bool operator==(const Texture&) const = default;
 };
 

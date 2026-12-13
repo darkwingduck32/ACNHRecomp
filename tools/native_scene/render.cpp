@@ -862,6 +862,7 @@ private:
     VkDevice device_{};
     VkQueue queue_{};
     bool bc_compression_{};
+    bool sampler_anisotropy_{};
     std::uint32_t queue_family_{};
     std::uint32_t timestamp_bits_{};
     VkQueryPool timestamps_{};
@@ -962,6 +963,7 @@ private:
     VkDescriptorSetLayout texture_layout_{};
     VkDescriptorPool texture_pool_{};
     VkSampler texture_sampler_{};
+    VkSampler repeat_anisotropic_sampler_{};
     VkSampler clamp_sampler_{};
     VkSampler clamp_u_sampler_{};
     std::vector<Image> texture_images_;
@@ -1148,6 +1150,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorPool(device_, grass_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, grass_layout_, nullptr);
         vkDestroySampler(device_, texture_sampler_, nullptr);
+        vkDestroySampler(device_, repeat_anisotropic_sampler_, nullptr);
         vkDestroySampler(device_, clamp_sampler_, nullptr);
         vkDestroySampler(device_, clamp_u_sampler_, nullptr);
         for (const Image& image : texture_images_)
@@ -1272,6 +1275,7 @@ void OffscreenRenderer::Impl::use_existing_device(std::span<const Texture> textu
     device_ = context.device;
     queue_ = context.queue;
     bc_compression_ = context.bc_compression;
+    sampler_anisotropy_ = context.sampler_anisotropy;
     queue_family_ = context.queue_family;
     timestamp_bits_ = queues[queue_family_].timestampValidBits;
     vkGetPhysicalDeviceMemoryProperties(physical_, &memory_);
@@ -1343,7 +1347,9 @@ void OffscreenRenderer::Impl::create_device(std::span<const Texture> textures) {
     VkPhysicalDeviceFeatures available{}, features{};
     vkGetPhysicalDeviceFeatures(physical_, &available);
     features.textureCompressionBC = available.textureCompressionBC;
+    features.samplerAnisotropy = available.samplerAnisotropy;
     bc_compression_ = features.textureCompressionBC;
+    sampler_anisotropy_ = features.samplerAnisotropy;
     device_info.pEnabledFeatures = &features;
     check(vkCreateDevice(physical_, &device_info, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -1730,6 +1736,13 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device_, &sampler, nullptr, &texture_sampler_), "vkCreateSampler");
+    if (sampler_anisotropy_) {
+        auto anisotropic = sampler;
+        anisotropic.anisotropyEnable = VK_TRUE;
+        anisotropic.maxAnisotropy = std::min(4.0f, properties_.limits.maxSamplerAnisotropy);
+        check(vkCreateSampler(device_, &anisotropic, nullptr, &repeat_anisotropic_sampler_),
+              "vkCreateSampler (anisotropic repeat)");
+    }
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -1765,6 +1778,8 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
 }
 
 VkSampler OffscreenRenderer::Impl::sampler_for(const Texture& texture) const {
+    if (!texture.clamp && !texture.repeat_v && texture.anisotropic_4x && repeat_anisotropic_sampler_)
+        return repeat_anisotropic_sampler_;
     return texture.repeat_v ? clamp_u_sampler_ : texture.clamp ? clamp_sampler_ : texture_sampler_;
 }
 

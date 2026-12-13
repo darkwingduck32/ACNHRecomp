@@ -12,6 +12,7 @@ struct VulkanDeviceContext {
     VkQueue queue;
     std::uint32_t queue_family;
     bool bc_compression{};  // textureCompressionBC was enabled on this logical device.
+    bool sampler_anisotropy{};  // samplerAnisotropy was enabled on this logical device.
 };
 
 struct VulkanSceneImage {

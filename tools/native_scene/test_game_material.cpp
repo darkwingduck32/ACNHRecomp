@@ -505,6 +505,9 @@ void check_resident_services_decorations(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Resident Services surface lost its authored wave or opacity for " +
                                          std::string(shape.name));
             const auto& texture = model.scene.textures.at(mesh.texture.value());
+            if (texture.anisotropic_4x != !shape.opacity.empty())
+                throw std::runtime_error("Resident Services surface lost its authored cutout sampler for " +
+                                         std::string(shape.name));
             if (shape.name == "LineL__mEvtobjChristmasKazari") {
                 constexpr std::array<uint8_t, 4> ribbon_colors[]{
                     {165, 65, 57, 255}, {165, 60, 49, 255}, {165, 44, 33, 255}, {165, 36, 24, 255},
@@ -1140,9 +1143,10 @@ void check_door_ornaments(const std::filesystem::path& romfs) {
         0xdf7e3c6a26e79475ull, 0xf0f942bb8d1fb1b9ull, 0x656e44c4975fe318ull, 0xaf63da4c8601e926ull,
     };
     const auto& leaves = wreath->scene.textures.at(wreath->scene.meshes[1].texture.value());
-    if (!native_scene::valid_texture_mips(leaves) || opacity_hash(leaves.rgba) != wreath_opacity[0] ||
+    if (!leaves.anisotropic_4x || !native_scene::valid_texture_mips(leaves) ||
+        opacity_hash(leaves.rgba) != wreath_opacity[0] ||
         !std::ranges::equal(leaves.lower_mips, std::span(wreath_opacity).subspan<1>(), {}, opacity_hash))
-        throw std::runtime_error("Door wreath lost its authored opacity mip levels");
+        throw std::runtime_error("Door wreath lost its authored opacity mip levels or cutout sampler");
 }
 
 void check_furnishing_water(const std::filesystem::path& romfs) {

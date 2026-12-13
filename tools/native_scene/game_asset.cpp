@@ -1522,6 +1522,7 @@ struct ModelSection {
     bool front_faces_only{};
     bool alpha_blend{};
     uint32_t ordinal{};
+    bool anisotropic_cutout{};
 };
 
 struct AquariumWater {
@@ -2928,8 +2929,14 @@ private:
         } else if (!field && !opacity.empty() && !blend) {
             cutoff = 0.5f;
         }
-        return ModelSection{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
+        ModelSection result{shape, file_.name(file_.u64(shape + 8)), material_name, color, opacity,
                             cutoff, tint, front_only, blend};
+        const bool festive = model_name == "EvtobjChristmasDecorations" || model_name == "EvtobjChristmasGarland" ||
+                             model_name.starts_with("FtrDoorOrnament");
+        if (festive && mode == "mask" && !color.empty() && !opacity.empty())
+            result.anisotropic_cutout = repeat_anisotropic_sampler(material, assignment, "_a0", color) &&
+                                        repeat_anisotropic_sampler(material, assignment, "_op0", opacity);
+        return result;
     }
 
     BlendFaces alpha_faces(uint64_t material) const {
@@ -2993,6 +3000,19 @@ private:
         const auto textures = file_.u64(material + 48);
         file_.bytes(textures, uint64_t{count} * 8);
         return file_.name(file_.u64(textures + *index * 8));
+    }
+
+    bool repeat_anisotropic_sampler(uint64_t material, uint64_t assignment, std::string_view role,
+                                    std::string_view texture) const {
+        if (sampler_texture(material, assignment, role, SamplerAddress::repeat) != texture) return false;
+        const auto samplers = file_.u64(material + 64);
+        const auto index = dictionary_index(file_.u64(material + 72), shader_alias(assignment, role));
+        if (!index) return false;
+        const auto sampler = samplers + *index * 32;
+        // The packed filter state selects linear magnification, minification and mip interpolation.
+        return file_.u8(sampler + 5) == 4 && file_.u16(sampler + 6) == 0x6a &&
+               file_.f32(sampler + 8) == 0.0f && file_.f32(sampler + 12) >= 13.0f &&
+               file_.f32(sampler + 16) == 0.0f;
     }
 
     bool resident_face_surface(uint64_t material, std::string_view name) const {
@@ -5917,7 +5937,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         return sign ? external("RoomTexShareTexture", name, usage) : std::nullopt;
     };
 
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>, uint32_t> materials;
     std::map<std::string_view, uint32_t> emission_textures;
     DecodedGameModel result{};
     const auto load_emission = [&](const ModelSection& section) -> std::optional<SurfaceEmission> {
@@ -5945,7 +5965,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         if (section.alpha_blend && section.opacity.empty() && !sign) continue;
         try {
             const bool snow = section.material == "mWinterSnow";
-            const auto key = std::tuple{snow ? section.material : section.color, section.opacity, section.tint};
+            const auto key = std::tuple{snow ? section.material : section.color, section.opacity, section.tint,
+                                        section.anisotropic_cutout};
             auto material = materials.find(key);
             std::optional<Texture> pixels;
             if (material == materials.end()) {
@@ -5961,6 +5982,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                     if (masked_garland) {
                         if (const auto* source = archive_->texture(section.opacity))
                             attach_authored_mips(*pixels, archive_->texture(section.color), source);
+                        pixels->anisotropic_4x = section.anisotropic_cutout && !pixels->lower_mips.empty();
                     }
                 } else if (pixels && model == "EvtobjChristmasGarland" && section.material == "mEvtobjChristmasKazari") {
                     attach_authored_mips(*pixels, archive_->texture(section.color));
@@ -6141,7 +6163,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto resolve = [&](std::string_view name, bool mask) {
         return texture_archive(name).texture(name, mask);
     };
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>, uint32_t> materials;
     std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
     const auto attach_emission = [&](Mesh& mesh, const ModelSection& section) {
@@ -6230,7 +6252,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         const auto tint = glass ? std::optional{glass->diffuse} : section->tint;
         const auto pigment = insect_cage ? file.insect_cage_pigment(record, *section) : std::nullopt;
         const auto [material, added] = materials.try_emplace(
-            std::tuple{section->color, section->opacity, tint}, static_cast<uint32_t>(result.scene.textures.size()));
+            std::tuple{section->color, section->opacity, tint, section->anisotropic_cutout},
+            static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
             if (!color && !tint) return std::nullopt;
@@ -6252,6 +6275,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                 if (door_ornament && section->alpha_cutoff && !section->alpha_blend && !tint) {
                     if (const auto* source = texture_archive(section->opacity).archive_->texture(section->opacity))
                         attach_authored_mips(*color, texture_archive(section->color).archive_->texture(section->color), source);
+                    color->anisotropic_4x = section->anisotropic_cutout && !color->lower_mips.empty();
                 }
             }
             result.scene.textures.push_back(std::move(*color));

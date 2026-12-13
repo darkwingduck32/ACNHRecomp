@@ -295,6 +295,7 @@ void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool requires_
                          (normal.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         if (requires_bc5 && !bc5) continue;
         features.textureCompressionBC = bc5;
+        features.samplerAnisotropy = supported.samplerAnisotropy;
         VkFormatProperties source{};
         vkGetPhysicalDeviceFormatProperties(physical, scene_format, &source);
         if (!(source.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !query_surface(physical))
@@ -345,7 +346,7 @@ void Presenter::initialize(HWND handle, VkExtent2D render_extent, bool requires_
             const auto status = vkCreateDevice(physical, &info, nullptr, &device);
             if (status == VK_ERROR_EXTENSION_NOT_PRESENT) break;
             check(status, "vkCreateDevice");
-            context = {physical, device, {}, i, bc5};
+            context = {physical, device, {}, i, bc5, features.samplerAnisotropy != VK_FALSE};
             track_present = maintenance.swapchainMaintenance1;
             vkGetDeviceQueue(device, i, 0, &context.queue);
             if (source.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)

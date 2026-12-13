@@ -2952,6 +2952,19 @@ public:
         return section(model, shapes + uint64_t{ordinal} * 96, animated);
     }
 
+    std::optional<SamplerAddress> room_finish_address_v(uint64_t model, const ModelSection& section) const {
+        if (section.alpha_blend || section.alpha_cutoff || !section.opacity.empty()) return std::nullopt;
+        const auto material = material_record(model, section.shape);
+        if (!material) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment) return std::nullopt;
+        if (linear_anisotropic_sampler(*material, assignment, "_a0", section.color, SamplerAddress::repeat, true,
+                                       SamplerAddress::clamp)) return SamplerAddress::clamp;
+        if (linear_anisotropic_sampler(*material, assignment, "_a0", section.color, SamplerAddress::repeat, true))
+            return SamplerAddress::repeat;
+        return std::nullopt;
+    }
+
     std::vector<ModelSection> field_sections(uint64_t model, bool animated, bool facility,
                                              std::optional<uint32_t> ordinal, std::string_view albedo, uint32_t mask,
                                              bool include_snow = false) const {
@@ -3706,7 +3719,8 @@ private:
     }
 
     std::string_view sampler_texture(uint64_t material, uint64_t assignment, std::string_view role,
-                                     SamplerAddress address = SamplerAddress::unchecked) const {
+                                     SamplerAddress address = SamplerAddress::unchecked,
+                                     std::optional<SamplerAddress> address_v = std::nullopt) const {
         const auto alias = shader_alias(assignment, role);
         const auto dictionary = file_.u64(material + 72);
         if (alias.empty() || !dictionary) return {};
@@ -3717,7 +3731,8 @@ private:
         if (address != SamplerAddress::unchecked) {
             const auto samplers = file_.u64(material + 64);
             const auto mode = static_cast<uint8_t>(address);
-            if (!samplers || file_.u8(samplers + *index * 32) != mode || file_.u8(samplers + *index * 32 + 1) != mode)
+            const auto mode_v = static_cast<uint8_t>(address_v.value_or(address));
+            if (!samplers || file_.u8(samplers + *index * 32) != mode || file_.u8(samplers + *index * 32 + 1) != mode_v)
                 return {};
         }
         const auto textures = file_.u64(material + 48);
@@ -3731,8 +3746,9 @@ private:
     }
 
     bool linear_anisotropic_sampler(uint64_t material, uint64_t assignment, std::string_view role,
-                                    std::string_view texture, SamplerAddress address, bool strict = false) const {
-        if (sampler_texture(material, assignment, role, address) != texture) return false;
+                                    std::string_view texture, SamplerAddress address, bool strict = false,
+                                    std::optional<SamplerAddress> address_v = std::nullopt) const {
+        if (sampler_texture(material, assignment, role, address, address_v) != texture) return false;
         const auto samplers = file_.u64(material + 64);
         const auto index = dictionary_index(file_.u64(material + 72), shader_alias(assignment, role));
         if (!index) return false;
@@ -7048,7 +7064,15 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         if (!std::ranges::any_of(finishes, [&](const auto& entry) {
             return entry.first == section->color && finish.starts_with(entry.second);
         })) return std::nullopt;
-        color = GameAssetArchive(archive_->romfs, finish).texture(std::string(finish) + "_Alb");
+        const GameAssetArchive source(archive_->romfs, finish);
+        if (const auto* albedo = source.archive_->texture(std::string(finish) + "_Alb")) {
+            color = decode_color(*albedo, false);
+            if (const auto address_v = file.room_finish_address_v(record, *section)) {
+                attach_authored_mips(*color, albedo);
+                color->anisotropic_4x = true;
+                color->clamp_v = *address_v == SamplerAddress::clamp;
+            }
+        }
     }
     if (!color && finish.empty() && !section->color.empty()) color = room_texture(section->color, false);
     if (!color && !section->tint) return std::nullopt;

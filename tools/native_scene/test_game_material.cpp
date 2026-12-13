@@ -1025,6 +1025,40 @@ void check_directional_caster_assets(const std::filesystem::path& romfs) {
     }
 }
 
+void check_room_finish_sampling(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Finish {
+        const char* model;
+        const char* archive;
+        uint32_t section, width, height;
+        size_t mip_count;
+        bool clamp_v;
+        std::array<uint8_t, 8> final_block;
+    };
+    constexpr Finish fixtures[]{
+        {"RoomMdlFloor6x6", "RoomTexFloorCommon00", 0, 1024, 1024, 10, false, {0xc3, 0x51, 0xc3, 0x51}},
+        {"RoomMdlFloor10x10", "RoomTexFloorCommon00", 2, 1024, 1024, 10, false, {0xc3, 0x51, 0xc3, 0x51}},
+        {"RoomMdlWall", "RoomTexWallCountry03", 0, 256, 512, 9, true, {0x4c, 0x8c, 0x4c, 0x8c}},
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive shell(romfs, fixture.model);
+        const auto model = shell.room_surface(fixture.model, 1, fixture.section, fixture.archive);
+        if (!model || model->scene.meshes.size() != 1 || model->scene.textures.size() != 1 ||
+            model->scene.meshes.front().texture != 0)
+            throw std::runtime_error("Missing authored room finish " + std::string(fixture.archive));
+        const auto& color = model->scene.textures.front();
+        if (color.srgb ||
+            color.width != fixture.width || color.height != fixture.height ||
+            color.lower_mips.size() != fixture.mip_count || !valid_texture_mips(color) ||
+            !color.anisotropic_4x || color.clamp_v != fixture.clamp_v || color.clamp || color.repeat_v)
+            throw std::runtime_error("Room finish lost authored sampling for " + std::string(fixture.archive));
+        std::array<uint8_t, 4> final_texel{};
+        nx::nvn::bc_decode(0x42, fixture.final_block.data(), 1, 1, 1, final_texel.data());
+        if (!std::ranges::equal(color.lower_mips.back(), final_texel))
+            throw std::runtime_error("Room finish changed the original smallest mip for " + std::string(fixture.archive));
+    }
+}
+
 void check_furniture_view_glass(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Pane {
@@ -2705,6 +2739,7 @@ int main(int argc, char** argv) {
             check_furniture_view_glass(argv[1]);
             check_furnishing_admission(argv[1]);
             check_directional_caster_assets(argv[1]);
+            check_room_finish_sampling(argv[1]);
             check_furniture_cutouts(argv[1]);
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);

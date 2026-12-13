@@ -106,6 +106,7 @@ constexpr VkImageUsageFlags texture_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK
 constexpr VkFormat texture_format(const Texture& texture) {
     if (texture.bc5_signed) return VK_FORMAT_BC5_SNORM_BLOCK;
     if (texture.bc1) return texture.srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    if (texture.bc7) return texture.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     return texture.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 }
 VkDeviceSize texture_offset(VkDeviceSize bytes, const Texture& texture) {
@@ -1099,6 +1100,7 @@ private:
     VkDescriptorPool texture_pool_{};
     VkSampler texture_sampler_{};
     VkSampler repeat_anisotropic_sampler_{};
+    VkSampler clamp_anisotropic_sampler_{};
     VkSampler clamp_sampler_{};
     VkSampler clamp_u_sampler_{};
     VkSampler clamp_v_sampler_{};
@@ -1318,6 +1320,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, grass_layout_, nullptr);
         vkDestroySampler(device_, texture_sampler_, nullptr);
         vkDestroySampler(device_, repeat_anisotropic_sampler_, nullptr);
+        vkDestroySampler(device_, clamp_anisotropic_sampler_, nullptr);
         vkDestroySampler(device_, clamp_sampler_, nullptr);
         vkDestroySampler(device_, clamp_u_sampler_, nullptr);
         vkDestroySampler(device_, clamp_v_sampler_, nullptr);
@@ -1387,7 +1390,8 @@ bool OffscreenRenderer::Impl::supports_image(VkPhysicalDevice device, VkFormat f
 
 bool OffscreenRenderer::Impl::supports_textures(VkPhysicalDevice device, std::span<const Texture> textures) const {
     constexpr std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC5_SNORM_BLOCK,
-                                 VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK};
+                                 VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
+                                 VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK};
     std::array<VkExtent2D, formats.size()> extents{};
     bool uses_blocks = false;
     for (const auto& texture : textures) {
@@ -1926,6 +1930,13 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     }
     sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_sampler_), "vkCreateSampler (clamp)");
+    if (sampler_anisotropy_) {
+        auto anisotropic = sampler;
+        anisotropic.anisotropyEnable = VK_TRUE;
+        anisotropic.maxAnisotropy = std::min(4.0f, properties_.limits.maxSamplerAnisotropy);
+        check(vkCreateSampler(device_, &anisotropic, nullptr, &clamp_anisotropic_sampler_),
+              "vkCreateSampler (anisotropic clamp)");
+    }
     sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     check(vkCreateSampler(device_, &sampler, nullptr, &clamp_u_sampler_), "vkCreateSampler (clamp U)");
     sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -1970,8 +1981,10 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
 VkSampler OffscreenRenderer::Impl::sampler_for(const Texture& texture) const {
     if (texture.clamp_v)
         return texture.anisotropic_4x && clamp_v_anisotropic_sampler_ ? clamp_v_anisotropic_sampler_ : clamp_v_sampler_;
-    if (!texture.clamp && !texture.repeat_v && texture.anisotropic_4x && repeat_anisotropic_sampler_)
-        return repeat_anisotropic_sampler_;
+    if (texture.anisotropic_4x && sampler_anisotropy_) {
+        if (!texture.clamp && !texture.repeat_v) return repeat_anisotropic_sampler_;
+        if (texture.bc7 && texture.clamp && !texture.repeat_v) return clamp_anisotropic_sampler_;
+    }
     return texture.repeat_v ? clamp_u_sampler_ : texture.clamp ? clamp_sampler_ : texture_sampler_;
 }
 

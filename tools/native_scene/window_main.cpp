@@ -775,7 +775,11 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
-        if (game_assets) furniture.emplace(*channel_name, *game_assets, park_surfaces);
+        if (game_assets) {
+            const Texture actor_albedo{.width = 8192, .height = 8192, .bc7 = true};
+            furniture.emplace(*channel_name, *game_assets, park_surfaces,
+                              renderer.supports_streamed_block_texture(actor_albedo));
+        }
         std::future<ProbeTerrainAsset> probe_terrain;
         if (reflection_probe && game_assets)
             probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {

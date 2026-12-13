@@ -1380,6 +1380,25 @@ void check_actor_cap_visibility(const std::filesystem::path& romfs) {
     for (const auto& [color, opacity] : eye_variants)
         if (opacity || !isabelle.actor_section({ActorAssetKind::body, 49, 1, color, opacity}))
             throw std::runtime_error("NPC prefetch produced an unresolvable eye registration");
+    for (const auto& [shape, variant] : {std::pair{0u, uint64_t{0}}, std::pair{1u, uint64_t{0x46490}},
+                                        std::pair{4u, uint64_t{0}}}) {
+        const auto rgba = isabelle.actor_section({ActorAssetKind::body, 49, shape, variant});
+        const auto packed = isabelle.actor_section({.kind = ActorAssetKind::body, .bones = 49, .shape = shape,
+                                                    .color_binding = variant, .block_albedo = true});
+        if (!rgba || !packed || rgba->albedo != packed->albedo ||
+            !std::ranges::equal(rgba->model.bindings, packed->model.bindings,
+                               [](const auto& a, const auto& b) { return a.bone == b.bone && a.inverse == b.inverse; }) ||
+            rgba->model.scene.meshes[0].skin != packed->model.scene.meshes[0].skin)
+            throw std::runtime_error("Packed actor albedo changed the authored texture or skin selection");
+        const auto& original = rgba->model.scene.textures.at(0);
+        const auto& image = packed->model.scene.textures.at(0);
+        if (original.bc7 || !image.bc7 || image.srgb || !image.clamp || !image.anisotropic_4x ||
+            image.width != original.width || image.height != original.height ||
+            image.rgba.size() != native_scene::texture_payload_bytes(image) || !native_scene::valid_texture_mips(image) ||
+            image.lower_mips.size() + 1 != std::bit_width(std::max(image.width, image.height)) ||
+            native_scene::texture_storage_bytes(image) >= original.rgba.size())
+            throw std::runtime_error("Packed actor albedo lost the complete authored BC7 mip chain");
+    }
 }
 
 void check_actor_mix_alpha(const std::filesystem::path& romfs) {
@@ -1436,6 +1455,10 @@ void check_actor_mix_alpha(const std::filesystem::path& romfs) {
     const auto eye_variants = archive.actor_expression_bindings(34, 2);
     if (std::ranges::find(eye_variants, std::array<uint64_t, 2>{0x1d7e8, 0x20668}) == eye_variants.end())
         throw std::runtime_error("NPC prefetch lost the authored expression opacity pairing");
+    const auto composed = archive.actor_section({.kind = ActorAssetKind::body, .bones = 34, .shape = 2,
+        .color_binding = 0x1d7e8, .opacity_binding = 0x20668, .block_albedo = true});
+    if (!composed || composed->model.scene.textures.at(0).bc7)
+        throw std::runtime_error("Packed actor albedo skipped the authored Mix alpha composition");
     for (const auto& [color, opacity] : eye_variants)
         if (!opacity || !archive.actor_section({ActorAssetKind::body, 34, 2, color, opacity}))
             throw std::runtime_error("NPC prefetch produced an unresolvable Mix-alpha registration");

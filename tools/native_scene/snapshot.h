@@ -29,17 +29,18 @@ struct Texture {
     bool anisotropic_4x{};  // Authored 4x anisotropy.
     bool clamp_v{};  // Repeat U, clamp V and W.
     bool bc1{};  // rgba holds the original unsigned color blocks.
+    bool bc7{};
     bool operator==(const Texture&) const = default;
 };
 
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
 inline uint32_t texture_block_bytes(const Texture& texture) {
-    return texture.bc5_signed ? 16 : texture.bc1 ? 8 : 0;
+    return texture.bc5_signed || texture.bc7 ? 16 : texture.bc1 ? 8 : 0;
 }
 
 inline bool valid_texture_encoding(const Texture& texture) {
-    return !texture.bc5_signed || (!texture.srgb && !texture.bc1);
+    return texture.bc5_signed ? (!texture.srgb && !texture.bc1 && !texture.bc7) : !(texture.bc1 && texture.bc7);
 }
 
 inline uint64_t texture_payload_bytes(const Texture& texture, uint64_t width, uint64_t height) {

@@ -26,8 +26,10 @@ namespace native_scene {
 
 class LiveFurniture {
 public:
-    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false)
+    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false,
+                  bool actor_block_albedo = false)
         : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
+          actor_block_albedo_(actor_block_albedo),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
@@ -600,7 +602,7 @@ private:
         }
         const auto archive = open_archive(Asset::name(asset.archive));
         auto decoded = archive.actor_section({kind, asset.bone_count, asset.item_id, asset.body_digest,
-                                              asset.fabric_digest, opened});
+                                              asset.fabric_digest, opened, actor_block_albedo_});
         if (!decoded) throw std::runtime_error("unsupported authored actor section");
         const auto label = kind == ActorAssetKind::attachment ? "NPC attachment" :
             kind == ActorAssetKind::outfit && asset_channel::special_outfit_model(name) ? "NPC outfit" : "villager";
@@ -615,7 +617,10 @@ private:
         std::ostringstream trace;
         trace << "live " << label << " decoded " << name << " shape=" << asset.item_id
               << " material=" << decoded->material << " albedo=" << decoded->albedo
-              << " archive=" << decoded->texture_archive << " in C++\n";
+              << " archive=" << decoded->texture_archive;
+        const auto& albedo = decoded->model.scene.textures.front();
+        if (albedo.bc7) trace << " mip_levels=" << albedo.lower_mips.size() + 1 << " format=BC7";
+        trace << " in C++\n";
         request.pose = Pose{asset.bone_count, decoded->model.attachment, std::move(decoded->model.bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->model.scene);
@@ -1002,6 +1007,7 @@ private:
     std::wstring channel_;
     std::filesystem::path romfs_;
     const bool park_surfaces_;
+    const bool actor_block_albedo_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameRoadResources> roads_;
     std::list<std::pair<std::string, GameAssetArchive>> archives_;

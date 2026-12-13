@@ -440,6 +440,24 @@ Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0
     return result;
 }
 
+std::optional<Texture> actor_albedo_blocks(const TextureRecord& record) {
+    const auto& file = record.file;
+    const auto info = record.info;
+    if (file.u32(info + 0x1c) != 0x2006 || file.u32(info + 0x58) != 0x05040302 || file.u16(info + 0x18) != 1)
+        return std::nullopt;
+    const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
+    const auto levels = file.u16(info + 0x16);
+    if (!width || !height || levels != std::bit_width(std::max(width, height))) return std::nullopt;
+    // The albedo-only actor pass consumes display-encoded colors. Preserve that interpretation
+    // while sampling the original BC7 blocks and authored mip chain on the device.
+    Texture result{.width = width, .height = height, .rgba = untile_level(record, 4, 16).bytes,
+                   .clamp = true, .anisotropic_4x = true, .bc7 = true};
+    result.lower_mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level)
+        result.lower_mips.push_back(untile_level(record, 4, 16, 0, level).bytes);
+    return result;
+}
+
 void attach_authored_mips(Texture& base, const TextureRecord* color, const TextureRecord* opacity = nullptr) {
     if (!color) return;
     try {
@@ -3180,6 +3198,21 @@ public:
     }
 
     bool single_mesh(const ModelSection& part) const { return file_.u8(part.shape + 91) == 1; }
+
+    bool actor_albedo_sampler(uint64_t model, const ActorPart& part) const {
+        const auto material = material_record(model, part.shape);
+        if (!material || part.mode != "opaque" || !part.opacity.empty()) return false;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || shader_option(assignment, "albed_texcoord") != "0" ||
+            shader_option(assignment, "tex_coord0_uv") != "0" || shader_option(assignment, "tex_coord0_calc") != "0" ||
+            shader_option(assignment, "tex_coord0_mtx") != "0" ||
+            !linear_anisotropic_sampler(*material, assignment, "_a0", part.color, SamplerAddress::clamp, true))
+            return false;
+        const auto offset = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+        const TextureSrt srt{file_.u32(offset), file_.f32(offset + 4), file_.f32(offset + 8),
+                             file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)};
+        return axis_aligned_texture_transform(srt) == std::array{1.f, 1.f, 0.f, 0.f};
+    }
 
     bool tinted_headwear(uint64_t model, const ModelSection& part) const {
         const auto material = material_record(model, part.shape);
@@ -6525,7 +6558,16 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     }
 
     const auto& source = maps ? *maps : *this;
-    auto color = source.texture(albedo);
+    std::optional<Texture> color;
+    if (request.block_albedo && request.kind == ActorAssetKind::body) {
+        try {
+            const auto* authored = archive_->texture(albedo);
+            if (authored && file.actor_albedo_sampler(model, *part)) color = actor_albedo_blocks(*authored);
+        } catch (const std::invalid_argument&) {
+            // A missing or unsupported mip keeps the original decoded albedo available.
+        }
+    }
+    if (!color) color = source.texture(albedo);
     if (!color) return std::nullopt;
     if (!part->opacity.empty()) {
         auto opacity = source.texture(part->opacity, true);

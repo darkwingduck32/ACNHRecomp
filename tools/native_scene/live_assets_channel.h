@@ -1,5 +1,7 @@
 #pragma once
 
+#include "furnishing_flame.h"
+
 #include "animated_texture_binding.h"
 
 #include "windows_channel.h"
@@ -30,7 +32,6 @@ inline constexpr std::string_view design_easel = "FtrMydesignEasel";
 inline constexpr std::string_view ground_design_archive = "FldUnitRoadMyDesign";
 inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
 inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
-inline constexpr std::string_view fireplace_effect = "Ftr_Fireplace";
 inline constexpr uint32_t house_curtain_attachment = UINT32_MAX;
 inline constexpr uint32_t house_snow_attachment = UINT32_MAX - 1;
 inline constexpr uint32_t max_house_curtain_bones = 10;
@@ -317,7 +318,7 @@ struct Asset {
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&
-                                     name(model) == fireplace_effect && !body.front() && !fabric.front() &&
+                                     furnishing_flame::named(name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::fence_snow && !item_id && bone_count == 1 &&
                                      fence_snow_model(name(archive), name(model)) && !body.front() && !fabric.front() &&

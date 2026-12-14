@@ -215,7 +215,7 @@ class GameReactionArchive {
 public:
     explicit GameReactionArchive(const std::filesystem::path& romfs);
     Scene decode(std::string_view model, uint32_t item, uint64_t texture);
-    Scene fireplace();
+    Scene flame(std::string_view name);
 
 private:
     struct Archive;

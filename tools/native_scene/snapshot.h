@@ -1,5 +1,7 @@
 #pragma once
 
+#include "furnishing_flame.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -302,7 +304,7 @@ struct SoftDepthMaterial {
     float fade_start{};
     std::optional<float> fresnel_alpha_bias;
     bool square_depth_fade{};
-    bool fireplace{};
+    std::optional<furnishing_flame::Style> flame;
     bool chimney_smoke{};
     bool near_surface{};
     bool multiply_tint{};

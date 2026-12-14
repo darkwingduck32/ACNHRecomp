@@ -94,21 +94,25 @@ vec4 chimney_smoke_surface() {
     return vec4(rgb, opacity);
 }
 
-vec4 fireplace_silhouette(vec2 position, vec2 extent) {
+vec4 flame_silhouette(vec2 position, vec2 extent) {
     return texture(albedo, (vec2(1.0) + fract(position) * 128.0) / extent);
 }
 
-vec4 fireplace_surface() {
+vec4 flame_surface(bool outdoor, bool campfire) {
     vec2 extent = vec2(textureSize(albedo, 0));
-    vec2 scroll = vec2(uv.x, uv.y * 0.8 + instance_color.z);
+    vec2 scroll = uv * (campfire ? vec2(1.5, 1.25) : vec2(1.0, 0.8)) + vec2(0.0, instance_color.z);
     vec2 noise = texture(albedo, (vec2(131.0, 1.0) + fract(scroll) * 256.0) / extent).rg;
     vec2 warp = clamp((noise * 255.0 - 128.0) / 127.0, -1.0, 1.0) * 0.4424;
-    vec2 displaced = uv + warp * fireplace_silhouette(uv, extent).b;
-    vec4 shape = fireplace_silhouette(displaced, extent);
-    float mask = fireplace_silhouette((uv + warp + vec2(0.0, 12.0 * instance_color.y)) * vec2(1.5, 0.75), extent).g;
-    float alpha = clamp(shape.a * clamp(mask + mix(2.475, 2.47619, instance_color.y), 0.0, 1.0), 0.0, 1.0) * 3.0;
-    float ramp = shape.r - fireplace_silhouette(displaced + vec2(0.0, 3.0 * instance_color.x), extent).g * 0.183;
-    vec2 palette = vec2(389.0, 1.0) + clamp(vec2(abs(ramp), 0.44) * 5.0, 0.5, 4.5);
+    vec2 displaced = uv + warp * flame_silhouette(uv, extent).b;
+    vec4 shape = flame_silhouette(displaced, extent);
+    float mask_y = campfire ? 12.0 : 12.0 * instance_color.y;
+    float mask = flame_silhouette((uv + warp + vec2(0.0, mask_y)) * vec2(1.5, 0.75), extent).g;
+    float mask_bias = outdoor ? 0.225 : mix(2.475, 2.47619, instance_color.y);
+    float alpha = clamp(shape.a * clamp(mask + mask_bias, 0.0, 1.0), 0.0, 1.0) * 3.0;
+    float erosion = outdoor ? 0.1825397 : 0.183;
+    float ramp = shape.r - flame_silhouette(displaced + vec2(0.0, 3.0 * instance_color.x), extent).g * erosion;
+    float column = outdoor ? ramp : abs(ramp);
+    vec2 palette = vec2(389.0, 1.0) + clamp(vec2(column, outdoor ? 0.29 : 0.44) * 5.0, 0.5, 4.5);
     vec3 rgb = texture(albedo, palette / extent).rgb * 3.0;
     return vec4(rgb, alpha);
 }
@@ -347,10 +351,16 @@ void main() {
         color = vec4(linear_to_display(smoke.rgb), alpha);
         return;
     }
-    if (material.color_mode == 6u) {
-        vec4 flame = fireplace_surface();
-        float flicker = 1.0 - 0.05 * (1.0 + cos(instance_color.w * 6.2831855));
+    if (material.color_mode == 6u || material.color_mode == 25u || material.color_mode == 26u) {
+        bool outdoor = material.color_mode != 6u;
+        vec4 flame = flame_surface(outdoor, material.color_mode == 25u);
+        float flicker = outdoor ? instance_color.w : 1.0 - 0.05 * (1.0 + cos(instance_color.w * 6.2831855));
         float alpha = clamp(flame.a * intersection_fade(), 0.0, 1.0) * flicker;
+        if (outdoor) {
+            vec3 normal = normalize(cross(dFdx(light_position), dFdy(light_position)));
+            vec3 sight = normalize(depth_view.eye.xyz - depth_view.eye.w * light_position);
+            alpha *= smoothstep(0.5, 0.6, abs(dot(normal, sight)));
+        }
         if (alpha <= material.alpha_reference)
             discard;
         color = vec4(linear_to_display(flame.rgb), alpha);

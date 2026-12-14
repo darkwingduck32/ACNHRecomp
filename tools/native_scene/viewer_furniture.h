@@ -1107,8 +1107,9 @@ private:
         }
         if (asset.kind == Kind::fireplace) {
             if (!reactions_) reactions_.emplace(romfs_);
-            auto scene = reactions_->fireplace();
-            std::cout << "live fireplace decoded from original particle textures in C++\n" << std::flush;
+            const auto name = Asset::name(asset.model);
+            auto scene = reactions_->flame(name);
+            std::cout << "live flame decoded " << name << " from original particle textures in C++\n" << std::flush;
             return scene;
         }
         if (asset.kind == Kind::fence_snow) {

@@ -3564,8 +3564,12 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             } else if (active_soft_depth->near_surface) {
                 parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
                 parameters.effect_control = active_soft_depth->surface_cutoff;
-            } else if (active_soft_depth->fireplace) {
-                parameters.color_mode = 6u;
+            } else if (active_soft_depth->flame) {
+                switch (*active_soft_depth->flame) {
+                case furnishing_flame::Style::fireplace: parameters.color_mode = 6u; break;
+                case furnishing_flame::Style::campfire: parameters.color_mode = 25u; break;
+                case furnishing_flame::Style::bonfire: parameters.color_mode = 26u; break;
+                }
             } else if (active_soft_depth->chimney_smoke) {
                 parameters.color_mode = 9u;
                 parameters.effect_control = 1.f / (outdoor_light_exposure * std::numbers::pi_v<float>);
@@ -4554,21 +4558,21 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                (mesh.soft_depth->square_depth_fade &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
                                  mesh.soft_depth->house_entrance)) ||
-                               (mesh.soft_depth->fireplace &&
+                               (mesh.soft_depth->flame &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade)) ||
                                (mesh.soft_depth->near_surface &&
                                 (!(mesh.soft_depth->unlit_pigment || mesh.soft_depth->optical_density) ||
                                  mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->fade_start != 0.f ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade ||
-                                 mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->fireplace)) ||
+                                 mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->flame)) ||
                                (mesh.soft_depth->multiply_tint &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.joint_count || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade ||
-                                 mesh.soft_depth->fade_start != 0.f || mesh.soft_depth->fireplace)) ||
+                                 mesh.soft_depth->fade_start != 0.f || mesh.soft_depth->flame)) ||
                                (mesh.soft_depth->chimney_smoke &&
                                 (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
-                                 mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
+                                 mesh.soft_depth->flame || mesh.soft_depth->optical_density ||
                                  mesh.soft_depth->fresnel_alpha_bias)) ||
                                (mesh.soft_depth->furnishing_shutoff && !mesh.soft_depth->furnishing_flow) ||
                                (mesh.soft_depth->furnishing_flow &&

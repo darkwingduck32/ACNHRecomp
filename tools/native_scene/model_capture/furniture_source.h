@@ -91,12 +91,12 @@ inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_
     return enroll(request);
 }
 
-inline std::optional<uint32_t> fireplace_reference() {
+inline std::optional<uint32_t> flame_reference(const native_scene::furnishing_flame::Effect& effect) {
     Asset request;
     request.kind = native_scene::asset_channel::Kind::fireplace;
     request.bone_count = 1;
     Asset::assign(request.archive, "Park_Static");
-    Asset::assign(request.model, native_scene::asset_channel::fireplace_effect);
+    Asset::assign(request.model, effect.name);
     std::lock_guard guard(lock);
     return enroll(request);
 }
@@ -158,7 +158,8 @@ inline void opened_archive(std::string_view path) {
         std::lock_guard guard(lock);
         enroll(spirit);
     }
-    if (name == "FtrFireplace") fireplace_reference();
+    for (const auto& effect : native_scene::furnishing_flame::effects)
+        if (name == effect.model) flame_reference(effect);
     if (name.starts_with(native_scene::television_program::prefix)) {
         television_program_epoch.fetch_add(1, std::memory_order_relaxed);
         return;

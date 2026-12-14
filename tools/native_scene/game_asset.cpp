@@ -767,15 +767,20 @@ public:
         }
     }
 
-    float fireplace_fade(const ParticleEmitter& emitter) const {
+    float flame_fade(const ParticleEmitter& emitter, const furnishing_flame::Effect& effect) const {
         const auto data = emitter.section.data;
-        if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != 0x36e ||
-            file_.u32(data + 0x92c) != 100 || file_.u32(data + 0x934) != 240 ||
-            particle_values<4>(file_, data + 0x680) != std::array{0.44f, 0.4424f, 8.f, 0.f} ||
+        const bool outdoor = effect.style != furnishing_flame::Style::fireplace;
+        const bool campfire = effect.style == furnishing_flame::Style::campfire;
+        const auto fade = file_.f32(data + 0x688);
+        if (emitter.primitive != reaction_particles::no_binding || file_.u32(data + 0x954) != effect.program ||
+            file_.u32(data + 0x92c) != 100 || file_.u32(data + 0x934) != (campfire ? 20u : 240u) ||
+            std::abs(fade - (outdoor ? 4.2887f : 8.f)) > 0.00001f ||
+            file_.f32(data + 0x680) != (outdoor ? .29f : .44f) || file_.f32(data + 0x684) != .4424f ||
+            particle_values<2>(file_, data + 0x330) != (campfire ? std::array{1.5f, 1.25f} : std::array{1.f, .8f}) ||
             particle_values<4>(file_, data + 0x3c0) != std::array{0.5f, 0.f, 1.f, 0.f} ||
-            particle_values<4>(file_, data + 0x4c0) != std::array{0.25f, 0.f, 0.825f, 0.f})
-            throw std::invalid_argument("unexpected authored fireplace flame material");
-        return file_.f32(data + 0x688);
+            particle_values<4>(file_, data + 0x4c0) != std::array{.25f, campfire ? 4.f : 0.f, outdoor ? .075f : .825f, 0.f})
+            throw std::invalid_argument("unexpected authored flame material for " + std::string(effect.name));
+        return fade;
     }
 
     struct BillboardAtlas {
@@ -1436,17 +1441,17 @@ Texture particle_padded_masks(const Texture& mask, const Texture& noise) {
     return combined;
 }
 
-Texture fireplace_atlas(const TextureRecord& silhouette, const TextureRecord& noise, const TextureRecord& palette) {
+Texture flame_atlas(const TextureRecord& silhouette, const TextureRecord& noise, const TextureRecord& palette) {
     if (silhouette.file.u32(silhouette.info + 0x1c) != 0x1c06 ||
         noise.file.u32(noise.info + 0x1c) != 0x1e02 || noise.file.u32(noise.info + 0x58) != 0x01000302 ||
         palette.file.u32(palette.info + 0x1c) != 0x0b06)
-        throw std::invalid_argument("unexpected authored fireplace texture formats");
+        throw std::invalid_argument("unexpected authored flame texture formats");
     const auto shape = particle_image(silhouette, false);
     const auto colors = particle_image(palette, false);
     const auto [width, height, blocks] = untile_base_level(noise, 4, 16);
     if (shape.width != 128 || shape.height != 128 || width != 256 || height != 256 ||
         colors.width != 5 || colors.height != 5)
-        throw std::invalid_argument("unexpected authored fireplace texture extents");
+        throw std::invalid_argument("unexpected authored flame texture extents");
     std::vector<uint8_t> signed_noise(size_t{width} * height * 2);
     nx::nvn::bc_decode(0x4c, blocks.data(), width, height, 1, signed_noise.data());
 
@@ -5872,26 +5877,29 @@ struct GameReactionArchive::Archive {
 GameReactionArchive::GameReactionArchive(const std::filesystem::path& romfs)
     : archive_(std::make_shared<Archive>(romfs)) {}
 
-Scene GameReactionArchive::fireplace() {
+Scene GameReactionArchive::flame(std::string_view name) {
     const auto& file = archive_->file;
-    constexpr uint32_t ordinal = 373;
-    if (file.name(ordinal) != "Ftr_Fireplace") throw std::invalid_argument("missing authored fireplace emitter");
-    const auto emitters = file.emitters(ordinal);
-    if (emitters.size() != 1) throw std::invalid_argument("unexpected authored fireplace emitter count");
-    const auto& emitter = emitters.front();
-    constexpr std::array<std::string_view, 3> names{"fire_silhouettekamado02", "noiz04", "firecolor"};
-    constexpr std::array<uint64_t, 3> identifiers{0xf0e60638, 0xdaf30f86, 0x27ca5299};
+    const auto* effect = furnishing_flame::named(name);
+    if (!effect || file.name(effect->ordinal) != name) throw std::invalid_argument("missing authored flame emitter");
+    const auto emitters = file.emitters(effect->ordinal);
+    if (effect->emitter >= emitters.size()) throw std::invalid_argument("missing authored flame emitter index");
+    const auto& emitter = emitters[effect->emitter];
+    const std::array names{effect->silhouette, std::string_view{"noiz04"}, std::string_view{"firecolor"}};
+    const std::array identifiers{effect->silhouette_id, furnishing_flame::noise_id, furnishing_flame::palette_id};
     constexpr std::array<uint32_t, 3> sampling{0x0101, 0x0101, 0x0202};
     for (size_t slot = 0; slot < names.size(); ++slot) {
         const auto& binding = emitter.textures[slot];
         if (binding.name != names[slot] || binding.identifier != identifiers[slot] || binding.sampling != sampling[slot])
-            throw std::invalid_argument("unexpected authored fireplace texture binding");
+            throw std::invalid_argument("unexpected authored flame texture binding");
     }
     const auto origin = file.origin(emitter);
-    auto mesh = particle_quad({0.5f * origin[0], 0.5f * origin[1]});
-    mesh.soft_depth = SoftDepthMaterial{.fade_range = file.fireplace_fade(emitter), .alpha_reference = 0.f,
-                                        .unlit_pigment = true, .fireplace = true};
-    return particle_surface(std::move(mesh), fireplace_atlas(file.texture(names[0]), file.texture(names[1]), file.texture(names[2])));
+    // The outdoor producer halves the live scale for the native quad's doubled extent.
+    // Keep the authored pivot at the same world offset as the stock half-unit quad.
+    const float origin_scale = effect->style == furnishing_flame::Style::fireplace ? .5f : 1.f;
+    auto mesh = particle_quad({origin_scale * origin[0], origin_scale * origin[1]});
+    mesh.soft_depth = SoftDepthMaterial{.fade_range = file.flame_fade(emitter, *effect), .alpha_reference = 0.f,
+                                        .unlit_pigment = true, .flame = effect->style};
+    return particle_surface(std::move(mesh), flame_atlas(file.texture(names[0]), file.texture(names[1]), file.texture(names[2])));
 }
 
 Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_t texture) {

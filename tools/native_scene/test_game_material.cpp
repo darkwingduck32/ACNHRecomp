@@ -3186,10 +3186,11 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         stream.indices.size() != 480 || ramp.rgba.at(4 * (131 * ramp.width + 32)) <=
                                         ramp.rgba.at(4 * (194 * ramp.width + 32)))
         throw std::runtime_error("Furnishing shutoff lost its authored stream or descending mask");
-    const auto fire = reactions.fireplace();
+    using Flame = native_scene::furnishing_flame::Style;
+    const auto fire = reactions.flame("Ftr_Fireplace");
     const auto& flame = fire.meshes.at(0);
     const auto& flame_atlas = fire.textures.at(flame.texture.value());
-    if (!flame.alpha_blend || !flame.soft_depth || !flame.soft_depth->fireplace ||
+    if (!flame.alpha_blend || !flame.soft_depth || flame.soft_depth->flame != Flame::fireplace ||
         flame.soft_depth->fade_range != 8.f || flame_atlas.width != 394 || flame_atlas.height != 258 ||
         flame_atlas.srgb || std::abs(flame.positions.at(0)[1] - 1.9f) > 1e-6f)
         throw std::runtime_error("Fireplace lost its original flame inputs or depth fade");
@@ -3199,6 +3200,19 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     if (!std::ranges::equal(fire_pixel(0, 65), fire_pixel(128, 65)) ||
         !std::ranges::equal(fire_pixel(387, 129), fire_pixel(131, 129)))
         throw std::runtime_error("Fireplace lost its wrapped texture borders");
+    const auto campfire = reactions.flame("Ftr_Campfire");
+    const auto bonfire = reactions.flame("Ftr_Bonfire");
+    for (const auto& [scene, style] : {std::pair{&campfire, Flame::campfire}, std::pair{&bonfire, Flame::bonfire}}) {
+        const auto& mesh = scene->meshes.at(0);
+        const auto& atlas = scene->textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.soft_depth || mesh.soft_depth->flame != style ||
+            std::abs(mesh.soft_depth->fade_range - 4.2887f) > 0.00001f ||
+            atlas.width != 394 || atlas.height != 258 || atlas.srgb ||
+            std::abs(mesh.positions.at(0)[1] - 2.8f) > 1e-6f)
+            throw std::runtime_error("Outdoor flame lost its authored depth fade, origin, or texture atlas");
+    }
+    if (campfire.textures.at(0).rgba == bonfire.textures.at(0).rgba)
+        throw std::runtime_error("Outdoor flame variants lost their distinct silhouettes");
     struct EmberFixture { std::string_view model, variant; float intensity; };
     for (const auto& fixture : {EmberFixture{"FtrFireplace", "FtrFireplaceReBody0", 2.f},
                                 EmberFixture{"FtrCampfire", {}, 3.5f}}) {

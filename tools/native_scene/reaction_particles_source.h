@@ -1357,26 +1357,32 @@ inline void observe_chimney(Address emitter, uint64_t frame) {
     publish(frame, std::span(particles).first(accepted), emitter);
 }
 
-inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
+inline std::optional<ParticlePlacement> sample_flame(Address emitter, const native_scene::furnishing_flame::Effect& effect) {
+    namespace flame = native_scene::furnishing_flame;
     if (!emitter || nx::ld<uint32_t>(emitter + 0x28) != 1) return {};
     const auto resource = nx::ld<Address>(emitter + 0xa0);
-    if (!resource || nx::ld<uint32_t>(resource + 0x954) != 0x36e ||
-        nx::ld<uint64_t>(resource + 0xa40) != 0xf0e60638 || nx::ld<uint64_t>(resource + 0xa60) != 0xdaf30f86 ||
-        nx::ld<uint64_t>(resource + 0xa80) != 0x27ca5299) return {};
+    if (!resource || nx::ld<uint32_t>(resource + 0x954) != effect.program ||
+        nx::ld<uint64_t>(resource + 0xa40) != effect.silhouette_id ||
+        nx::ld<uint64_t>(resource + 0xa60) != flame::noise_id || nx::ld<uint64_t>(resource + 0xa80) != flame::palette_id) return {};
     Attribute position{}, velocity{}, scale{};
     std::array<Attribute, 4> columns{};
+    const bool outdoor = effect.style != flame::Style::fireplace;
     if (!read_attributes(emitter, 0x1d0, {&position, 1}) || !read_attributes(emitter, 0x1d8, {&velocity, 1}) ||
         !read_attributes(emitter, 0x1e8, {&scale, 1}) || !read(columns.data(), emitter + 0x3d0, sizeof(columns)) ||
-        !std::ranges::all_of(std::span(position).first<3>(), [](float value) { return value == 0.f; }) ||
-        !std::ranges::all_of(std::span(velocity).first<3>(), [](float value) { return value == 0.f; })) return {};
+        !std::ranges::all_of(position, [](float value) { return std::isfinite(value); }) ||
+        !std::ranges::all_of(velocity, [](float value) { return std::isfinite(value); }) ||
+        !std::isfinite(scale[3])) return {};
+    const Vector local_velocity{velocity[0], velocity[1], velocity[2]};
+    const Vector local_position{position[0], position[1], position[2]};
+    if (!outdoor && (local_position != Vector{} || local_velocity != Vector{})) return {};
     const auto age = nx::ld<float>(emitter + 0x44) - velocity[3];
-    if (!std::isfinite(position[3]) || !(age >= 0.f && age < position[3])) return {};
+    if (!(age >= 0.f && age < position[3])) return {};
     const auto period = nx::ld<uint32_t>(resource + 0x92c);
     const auto secondary_period = nx::ld<uint32_t>(resource + 0x934);
     const auto flicker_period = nx::ld<float>(resource + 0xe8);
     const auto scroll = nx::ld<float>(resource + 0x314);
     if (!period || !secondary_period || !(flicker_period > 0.f) || !std::isfinite(scroll)) return {};
-    static const auto mesh = native_furniture_source::fireplace_reference();
+    const auto mesh = native_furniture_source::flame_reference(effect);
     if (!mesh) return {};
     const auto cycle = [](float value) { return value - std::floor(value); };
     ParticlePlacement placement{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()),
@@ -1390,6 +1396,32 @@ inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
     for (size_t row = 0; row < 3; ++row) {
         if (!std::isfinite(columns[3][row])) return {};
         placement.model[4 * row + 3] = columns[3][row];
+    }
+    if (outdoor) {
+        const auto active = nx::ld<uint32_t>(emitter + 0x30);
+        if (active >= 3) return {};
+        const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+        Attribute strength{};
+        if (!buffer || !read(strength.data(), buffer + 0x30, sizeof(strength)) ||
+            !(strength[0] >= 0.f && strength[0] <= 1.f)) return {};
+        const float flicker = 1.f - 0.05f * (1.f + std::cos(placement.rgba[3] * 2.f * std::numbers::pi_v<float>));
+        placement.rgba[3] = strength[0] * flicker;
+        placement.billboard = true;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (!(strength[1 + axis] > 0.f && strength[1 + axis] <= 10.f)) return {};
+            placement.billboard_scale[axis] = .5f * scale[axis] * strength[1 + axis];
+        }
+        for (size_t row = 0; row < 3; ++row) {
+            // The steady outdoor emitter has full drag after its first step.
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const float shift = local_position[axis] + (age > 0.f ? scale[3] * local_velocity[axis] : 0.f);
+                placement.model[4 * row + 3] = std::fma(columns[axis][row], shift, placement.model[4 * row + 3]);
+                placement.billboard_direction[row] = std::fma(columns[axis][row], local_velocity[axis],
+                                                              placement.billboard_direction[row]);
+            }
+        }
+        if (placement.billboard_direction == Vector{}) placement.billboard_direction = {0.f, 1.f, 0.f};
+        if (!std::ranges::all_of(placement.model, [](float x) { return std::isfinite(x); })) return {};
     }
     return placement;
 }
@@ -1420,9 +1452,21 @@ inline void observe(Address set) {
         observe_chimney(nx::ld<Address>(set + 0x160), nx::g_frame.load(std::memory_order_relaxed));
         return;
     }
-    if (ordinal == 373) {
-        if (const auto flame = sample_fireplace(nx::ld<Address>(set + 0x160)))
-            publish(nx::g_frame.load(std::memory_order_relaxed), {&*flame, 1});
+    const auto flame_effect = std::ranges::find(native_scene::furnishing_flame::effects, ordinal,
+                                                &native_scene::furnishing_flame::Effect::ordinal);
+    if (flame_effect != native_scene::furnishing_flame::effects.end()) {
+        // Finished ignition and smoke emitters can be unlinked during the loop.
+        auto emitter = nx::ld<Address>(set + 0x160);
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        for (size_t i = 0; emitter && i < 16; ++i) {
+            if (auto flame = sample_flame(emitter, *flame_effect)) {
+                flame->emitter_source = set;
+                publish(frame, {&*flame, 1}, set);
+                return;
+            }
+            emitter = nx::ld<Address>(emitter + 0x80);
+        }
+        publish(frame, {}, set);
         return;
     }
     const bool reaction = reaction_ordinal(ordinal);

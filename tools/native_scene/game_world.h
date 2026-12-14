@@ -34,7 +34,7 @@ struct WorldMeshRecipe {
 
 WorldMeshRecipe read_world_recipe(std::string_view json);
 
-// A live viewer shares immutable ROMFS archives across its manifest workers.
+// A live viewer shares immutable ROMFS archives across its asset workers.
 class GameArchiveCache {
 public:
     struct Stats {
@@ -43,16 +43,34 @@ public:
 
     explicit GameArchiveCache(std::filesystem::path romfs, size_t capacity = 64ull << 20)
         : romfs_(std::move(romfs)), capacity_(capacity) {}
-    GameAssetArchive open(std::string_view name);
+    GameAssetArchive open(std::string_view name, uint32_t* preloaded_from = nullptr);
+    size_t preload(std::string_view name, uint32_t source);
     Stats stats() const;
 
 private:
+    struct ReadyArchive {
+        std::string name;
+        GameAssetArchive archive;
+        uint32_t preloaded_from{};
+    };
+    struct PendingArchive {
+        std::shared_future<GameAssetArchive> ready;
+        uint32_t preload_source{};
+    };
+    struct Lookup {
+        GameAssetArchive archive;
+        uint32_t preloaded_from{};
+        bool retained{};
+    };
+
+    Lookup lookup(std::string_view name, uint32_t preload_source);
+
     const std::filesystem::path romfs_;
     const size_t capacity_;
     mutable std::mutex mutex_;
     Stats stats_;
-    std::list<std::pair<std::string, GameAssetArchive>> ready_;
-    std::map<std::string, std::shared_future<GameAssetArchive>, std::less<>> pending_;
+    std::list<ReadyArchive> ready_;
+    std::map<std::string, PendingArchive, std::less<>> pending_;
 };
 
 // A decode batch shares decompressed archives and material textures across sections.

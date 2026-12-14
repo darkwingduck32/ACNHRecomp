@@ -463,6 +463,17 @@ void check_shared_world_archive_cache(const std::filesystem::path& romfs) {
     if (reused.opens != 1 || reused.hits != 2 || reused.retained_bytes != field.storage_bytes())
         throw std::runtime_error("Parallel manifest workers decompressed FldUnit more than once");
 
+    const auto lead_bytes = archives.preload("RoomMdlFloor6x6", 42);
+    if (!lead_bytes || archives.preload("RoomMdlFloor6x6", 43))
+        throw std::runtime_error("Room archive prefetch did not retain exactly one copy");
+    uint32_t ready_before_demand = 0;
+    const auto room = archives.open("RoomMdlFloor6x6", &ready_before_demand);
+    if (room.storage_bytes() != lead_bytes || ready_before_demand != 42)
+        throw std::runtime_error("Room archive demand missed the archive prepared during loading");
+    archives.open("RoomMdlFloor6x6", &ready_before_demand);
+    if (ready_before_demand || archives.stats().opens != 2)
+        throw std::runtime_error("The viewer decompressed or credited the same prior room preload twice");
+
     GameArchiveCache limited(romfs, field.storage_bytes());
     const auto retained = limited.open("FldUnit");
     const auto oak = limited.open("PltTreeOak");

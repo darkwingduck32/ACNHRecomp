@@ -2,6 +2,7 @@
 
 #include "design_channel.h"
 #include "game_asset.h"
+#include "game_world.h"
 #include "live_assets_channel.h"
 #include "render.h"
 #include "viewer_playback.h"
@@ -16,7 +17,6 @@
 #include <deque>
 #include <filesystem>
 #include <iostream>
-#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -29,10 +29,10 @@ namespace native_scene {
 
 class LiveFurniture {
 public:
-    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false,
+    LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, GameArchiveCache& archives, bool park_surfaces = false,
                   bool actor_block_albedo = false, bool field_block_albedo = false, HANDLE view_ready = nullptr)
         : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
-          channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
+          channel_(channel), romfs_(std::move(romfs)), archives_(archives), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
           view_ready_(view_ready),
           worker_([this](std::stop_token stop) { decode(stop, DecodeLane::main); }),
@@ -797,34 +797,12 @@ private:
     }
 
     struct RoomArchiveCue { std::string name; uint32_t source{}; };
-    struct CachedArchive { std::string name; GameAssetArchive archive; uint32_t preload_source{}; };
 
-    GameAssetArchive open_archive(std::string_view name, uint32_t preload_source = 0) {
-        // Keep one copy of each decompressed archive. Mesh and texture decoding follows this lookup.
-        std::lock_guard lock(archive_mutex_);
-        const auto cached = std::ranges::find(archives_, name, &CachedArchive::name);
-        if (cached != archives_.end()) {
-            archives_.splice(archives_.begin(), archives_, cached);
-            if (!preload_source && cached->preload_source) {
-                std::cout << "live room archive reused " << name << " opened_source=" << cached->preload_source << '\n' << std::flush;
-                cached->preload_source = 0;
-            }
-            return cached->archive;
-        }
-        GameAssetArchive archive(romfs_, name);
-        constexpr size_t archive_budget = 64ull << 20;
-        const auto bytes = archive.storage_bytes();
-        if (bytes <= archive_budget) {
-            while (archive_bytes_ > archive_budget - bytes) {
-                archive_bytes_ -= archives_.back().archive.storage_bytes();
-                archives_.pop_back();
-            }
-            archives_.emplace_front(std::string(name), archive, preload_source);
-            archive_bytes_ += bytes;
-            if (preload_source)
-                std::cout << "live room archive preloaded " << name << " opened_source=" << preload_source
-                          << " bytes=" << bytes << '\n' << std::flush;
-        }
+    GameAssetArchive open_archive(std::string_view name) {
+        uint32_t preloaded_from = 0;
+        auto archive = archives_.open(name, &preloaded_from);
+        if (preloaded_from)
+            std::osyncstream(std::cout) << "live room archive reused " << name << " opened_source=" << preloaded_from << '\n';
         return archive;
     }
 
@@ -1566,7 +1544,9 @@ private:
             }
             if (preload) {
                 try {
-                    open_archive(preload->name, preload->source);
+                    if (const auto bytes = archives_.preload(preload->name, preload->source))
+                        std::osyncstream(std::cout) << "live room archive preloaded " << preload->name
+                            << " opened_source=" << preload->source << " bytes=" << bytes << '\n';
                 } catch (const std::exception& error) {
                     std::cerr << "live room archive preload unavailable " << preload->name << ' ' << error.what() << '\n';
                 }
@@ -1615,6 +1595,7 @@ private:
     uint32_t next_room_archive_{};
     std::wstring channel_;
     std::filesystem::path romfs_;
+    GameArchiveCache& archives_;
     const bool park_surfaces_;
     const bool greenhouse_grass_preview_ = park_surfaces_ && [] {
         const auto* value = std::getenv("NX_NATIVE_SCENE_GREENHOUSE_GRASS_PREVIEW");
@@ -1625,10 +1606,7 @@ private:
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;
-    std::mutex archive_mutex_;
-    std::list<CachedArchive> archives_;
     std::map<uint64_t, std::string> television_programs_;
-    size_t archive_bytes_{};
     std::optional<GameReactionArchive> reactions_;
     uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset};
     std::array<uint32_t, field_bursts::profiles.size()> movement_dust_ = [] {

@@ -869,9 +869,10 @@ int wmain(int argc, wchar_t** argv) {
                                     .prepare_streamed_effects = follow && game_assets});
         LiveTextureStaging texture_staging(renderer);
         const win32_channel::Handle first_view_changed(follow ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr);
-        std::optional<LiveFurniture> furniture;
         std::optional<GameArchiveCache> streamed_archives;
-        if (game_assets) streamed_archives.emplace(*game_assets);
+        // Keep the previous combined allowance for manifest and live object archives.
+        if (game_assets) streamed_archives.emplace(*game_assets, 128ull << 20);
+        std::optional<LiveFurniture> furniture;
         std::future<std::array<Texture, 2>> river_normals;
         if (follow && streamed_archives)
             river_normals = std::async(std::launch::async, [&archives = *streamed_archives] {
@@ -890,7 +891,7 @@ int wmain(int argc, wchar_t** argv) {
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
         if (game_assets) {
             const Texture actor_albedo{.width = 8192, .height = 8192, .bc7 = true};
-            furniture.emplace(*channel_name, *game_assets, park_surfaces,
+            furniture.emplace(*channel_name, *game_assets, *streamed_archives, park_surfaces,
                               renderer.supports_streamed_block_texture(actor_albedo),
                               structure_block_albedo, first_view_changed.get());
         }

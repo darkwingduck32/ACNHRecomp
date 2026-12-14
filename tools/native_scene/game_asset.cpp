@@ -41,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <ranges>
+#include <utility>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -7889,46 +7890,61 @@ bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerpri
     return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
 }
 
-GameAssetArchive GameArchiveCache::open(std::string_view name) {
+GameAssetArchive GameArchiveCache::open(std::string_view name, uint32_t* preloaded_from) {
+    auto result = lookup(name, 0);
+    if (preloaded_from) *preloaded_from = result.preloaded_from;
+    return std::move(result.archive);
+}
+
+size_t GameArchiveCache::preload(std::string_view name, uint32_t source) {
+    const auto result = lookup(name, source);
+    return result.retained ? result.archive.storage_bytes() : 0;
+}
+
+GameArchiveCache::Lookup GameArchiveCache::lookup(std::string_view name, uint32_t preload_source) {
     std::unique_lock lock(mutex_);
-    const auto ready = std::ranges::find_if(ready_, [&](const auto& item) { return item.first == name; });
+    const auto ready = std::ranges::find(ready_, name, &ReadyArchive::name);
     if (ready != ready_.end()) {
         ++stats_.hits;
         ready_.splice(ready_.begin(), ready_, ready);
-        return ready->second;
+        const auto preloaded_from = preload_source ? 0 : std::exchange(ready->preloaded_from, 0);
+        return {ready->archive, preloaded_from};
     }
     const auto pending = pending_.find(name);
     if (pending != pending_.end()) {
         ++stats_.hits;
-        const auto result = pending->second;
+        // A demand that waited for the archive cannot count it as ready in advance.
+        if (!preload_source) pending->second.preload_source = 0;
+        const auto result = pending->second.ready;
         lock.unlock();
-        return result.get();
+        return {result.get()};
     }
 
     const std::string key(name);
     std::promise<GameAssetArchive> complete;
-    pending_.emplace(key, complete.get_future().share());
+    const auto flight = pending_.try_emplace(key, PendingArchive{complete.get_future().share(), preload_source}).first;
     ++stats_.opens;
     lock.unlock();
     try {
         const GameAssetArchive archive(romfs_, key);
         const auto bytes = archive.storage_bytes();
         lock.lock();
-        if (bytes <= capacity_) {
+        const bool retained = bytes <= capacity_;
+        if (retained) {
             while (stats_.retained_bytes > capacity_ - bytes) {
-                stats_.retained_bytes -= ready_.back().second.storage_bytes();
+                stats_.retained_bytes -= ready_.back().archive.storage_bytes();
                 ready_.pop_back();
             }
-            ready_.emplace_front(key, archive);
+            ready_.push_front({key, archive, flight->second.preload_source});
             stats_.retained_bytes += bytes;
         }
         complete.set_value(archive);
-        pending_.erase(key);
-        return archive;
+        pending_.erase(flight);
+        return {archive, 0, retained};
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
         complete.set_exception(std::current_exception());
-        pending_.erase(key);
+        pending_.erase(flight);
         throw;
     }
 }

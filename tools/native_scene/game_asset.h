@@ -176,6 +176,7 @@ NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std
 struct PocketArtwork {
     std::array<Texture, 3> panels;
     Texture slot, equipped, cursor, action_panel;
+    Texture wallet_base, wallet_icon;
 };
 
 PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs);

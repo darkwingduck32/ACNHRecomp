@@ -157,6 +157,10 @@ struct TextOverlays {
                          static_cast<unsigned long long>(pockets->equipped), pockets->focused,
                          static_cast<unsigned long long>(pockets->item ? native_dialogue::page_key(*pockets->item) : 0),
                          pockets->quantity);
+        if (pockets && pockets->observed_frame == frame && pockets->wallet_amount)
+            std::fprintf(stderr, "native scene pockets wallet: frame %llu amount %016llx focused %u\n", id,
+                         static_cast<unsigned long long>(native_dialogue::page_key(*pockets->wallet_amount)),
+                         pockets->wallet_focused ? 1u : 0u);
         if (actions && actions->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets actions: frame %llu options %u focus %d label %016llx\n",
                          id, actions->count, actions->focused, static_cast<unsigned long long>(actions->label_key));

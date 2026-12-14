@@ -84,6 +84,17 @@ inline std::optional<Slot> identify_slot(U pane) {
 struct NamedItem { Point anchor; Page name; };
 struct ItemIcon { Rect rect{}; uint32_t texture{}; uint8_t opacity{}; };
 
+struct WalletPane { Rect rect; uint8_t opacity; };
+
+struct Wallet {
+    std::optional<WalletPane> normal, selected, icon;
+    std::optional<Page> amount;
+
+    bool focused() const {
+        return selected && (!normal || selected->opacity > normal->opacity);
+    }
+};
+
 struct Sample {
     U frame = 0, root = 0;
     uint64_t visible = 0, measured = 0, occupied = 0, equipped = 0, expanded = 0;
@@ -96,6 +107,7 @@ struct Sample {
     std::optional<Rect> cursor_rect;
     std::optional<NamedItem> item;
     std::optional<Point> cursor;
+    Wallet wallet;
     bool conflict = false;
 };
 
@@ -173,16 +185,58 @@ inline void observe_item_icon(U frame, U pane, uint8_t opacity) {
         sample_for(frame, slot->root).item_icons[slot->index] = {*pixels, texture, opacity};
 }
 
+inline void observe_wallet(U frame, U pane, U type, std::string_view name, uint8_t opacity) {
+    const bool icon = type == 0x4a87220 && name == "P_Icon_00";
+    const bool amount = (type == 0x4a875b8 || type == 0x4a87a00) && name == "T_Num_00";
+    const bool normal = type == 0x4a88798 && name == "W_BaseStripe_00";
+    const bool selected = type == 0x4a88798 && name == "W_BaseStripe_01";
+    if (!icon && !amount && !normal && !selected) return;
+
+    const U parent = read<U>(pane + 0x18);
+    U wallet_child = parent;
+    if (amount || normal || selected) {
+        if (!pane_is(parent, amount ? "L_BellCounter_00" : normal ? "N_Select_01" : "N_Select_00")) return;
+        wallet_child = read<U>(parent + 0x18);
+    }
+    if (!pane_is(wallet_child, "N_Scale_00")) return;
+    constexpr std::array path{"L_BellBtn_00"sv, "N_Bell_00"sv, "N_Bag_02"sv, "N_Mode_02"sv,
+                              "N_InOutEtc_01"sv, "N_Main_00"sv, "RootPane"sv};
+    const U root = dialogue_root(wallet_child, path);
+    if (!root || !(read<uint8_t>(pane + 0x58) & 1)) return;
+
+    if (amount) {
+        const auto label = native_dialogue::read_page(pane);
+        if (!label || !label->size || label->size > 15) return;
+        std::lock_guard lock(mutex);
+        if (native_capture::frame() == frame) sample_for(frame, root).wallet.amount = label;
+        return;
+    }
+    // Use the pane's original centre and scale. The sprite stream draws a rectangle.
+    const auto matrix = read<std::array<float, 8>>(pane + 0x70);
+    const auto size = read<std::array<float, 2>>(pane + 0x50);
+    const Point center{640.f + matrix[3] / 1.5f, 360.f - matrix[7] / 1.5f};
+    const float dx = size[0] * std::hypot(matrix[0], matrix[4]) / 3.f;
+    const float dy = size[1] * std::hypot(matrix[1], matrix[5]) / 3.f;
+    const Rect bounds{center.x - dx, center.y - dy, center.x + dx, center.y + dy};
+    if (!(dx > 8 && dy > 4 && bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= 1280 && bounds[3] <= 720)) return;
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return;
+    auto& wallet = sample_for(frame, root).wallet;
+    (icon ? wallet.icon : normal ? wallet.normal : wallet.selected) = WalletPane{bounds, opacity};
+}
+
 inline void observe(U pane, U base) {
     const U frame = native_capture::frame();
     if (!pane || !native_dialogue::observing(frame)) return;
     const U type = nx::ld<U>(pane) - base;
     const bool part = type == 0x4a8f128 || type == 0x4a88bd8 || type == 0x4a75fc8;
-    if (!part && type != 0x4a875b8 && type != 0x4a85590 && type != 0x4a87220 && type != 0x4a87a00) return;
+    if (!part && type != 0x4a875b8 && type != 0x4a85590 && type != 0x4a87220 &&
+        type != 0x4a87a00 && type != 0x4a88798) return;
     const auto name = read<std::array<char, 25>>(pane + 0xb0);
     const std::string_view label(name.data(), name.size());
     const auto opacity = nx::ld<uint8_t>(pane + 0x5a);
     const bool authored = pocket_art_enabled();
+    if (authored && opacity) observe_wallet(frame, pane, type, label.substr(0, label.find('\0')), opacity);
     if (authored && type == 0x4a87220 && opacity) {
         if (label.starts_with("P_Icon_00\0"sv)) observe_item_icon(frame, pane, opacity);
         else observe_chrome(frame, pane, label);
@@ -291,7 +345,35 @@ struct Result {
     unsigned quantity = 0;
     std::optional<Page> item;
     U observed_frame = 0;
+    std::optional<Page> wallet_amount;
+    bool wallet_focused = false;
 };
+
+inline void append_wallet(native_dialogue::NativeSceneLiveSpriteList& sprites, const Wallet& wallet,
+                          const std::optional<Rect>& cursor_rect) {
+    const bool focused = wallet.focused();
+    const auto& base = focused ? wallet.selected : wallet.normal;
+    if (!base || !wallet.amount) return;
+    const auto& rect = base->rect;
+    const float cx = (rect[0] + rect[2]) * .5f, cy = (rect[1] + rect[3]) * .5f;
+    const float alpha = base->opacity / 255.f;
+    const Rect cream{1.f, .95f, .77f, alpha};
+    const Rect gold = focused ? Rect{.77f, .60f, .16f, alpha} : Rect{.66f, .53f, .21f, alpha};
+    native_dialogue::sprite(sprites, rect, art::uv(art::wallet_base), cream);
+    native_dialogue::sprite(sprites, {rect[0] + 3, rect[1] + 3, rect[2] - 3, rect[3] - 3}, art::uv(art::wallet_base), gold);
+    if (wallet.icon)
+        native_dialogue::sprite(sprites, wallet.icon->rect, art::uv(art::wallet_icon), {1, 1, 1, wallet.icon->opacity / 255.f});
+
+    const std::u16string_view amount(wallet.amount->text.data(), wallet.amount->size);
+    float width = 0;
+    for (const auto code : amount) width += native_dialogue::find_glyph(code).box[4];
+    if (width > 0) {
+        const float scale = std::min(.8f, (rect[2] - rect[0] - 16.f) / width);
+        native_dialogue::label_sprites(sprites, amount, cx - width * scale * .5f, rect[2] - 3, cy + 8, cream, scale);
+    }
+    if (focused && cursor_rect)
+        native_dialogue::sprite(sprites, *cursor_rect, art::uv(art::cursor), {1, 1, 1, alpha});
+}
 
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites) {
     if (!native_dialogue::observing(frame)) return {};
@@ -307,6 +389,9 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         sample.visible != (uint64_t{1} << capacity) - 1 || (sample.measured & sample.visible) != sample.visible) return {};
     Result result{capacity, sample.occupied & sample.visible, sample.equipped & sample.visible, focus_slot(sample, capacity)};
     result.observed_frame = sample.frame;
+    result.wallet_amount = sample.wallet.amount;
+    result.wallet_focused = sample.wallet.focused();
+    if (result.wallet_focused) result.focused = -1;
     if (result.focused >= 0) {
         const auto index = size_t(result.focused);
         result.quantity = sample.quantities[index];
@@ -408,6 +493,7 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     } else if (result.focused >= 0 && !(result.occupied & (uint64_t{1} << result.focused))) {
         text(u"Empty slot", text_left, text_right, detail_baseline, authored ? art_ink : muted);
     }
+    if (authored) append_wallet(sprites, sample.wallet, sample.cursor_rect);
     return result;
 }
 }  // namespace native_pockets

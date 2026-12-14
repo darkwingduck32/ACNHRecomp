@@ -35,6 +35,8 @@ inline void paint_pocket_artwork(Texture& atlas, const PocketArtwork& art) {
     paint(pocket_atlas::equipped, art.equipped, false, false);
     paint(pocket_atlas::cursor, art.cursor, false, false);
     paint(pocket_atlas::action_panel, art.action_panel, true, true, {251, 213, 88});
+    paint(pocket_atlas::wallet_base, art.wallet_base, true, false);
+    paint(pocket_atlas::wallet_icon, art.wallet_icon, false, false);
 }
 
 inline Texture load_dialogue_atlas(const std::filesystem::path& romfs, const std::filesystem::path& manifest,

@@ -151,7 +151,11 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         const Rect normal = authored ? Rect{.36f, .27f, .18f, opacity} : Rect{.89f, .92f, .93f, opacity};
         const Rect highlight = authored ? Rect{.24f, .16f, .08f, opacity} : Rect{.59f, .94f, .81f, opacity};
         const Rect color = focused ? highlight : normal;
-        if (focused) native_dialogue::label_sprites(sprites, u">", left + 24, left + 46, baseline, color);
+        if (focused && authored)
+            native_dialogue::sprite(sprites, {left + 12, baseline - 23, left + 45, baseline + 10},
+                                    native_scene::pocket_atlas::uv(native_scene::pocket_atlas::cursor), {1, 1, 1, opacity});
+        else if (focused)
+            native_dialogue::label_sprites(sprites, u">", left + 24, left + 46, baseline, color);
         native_dialogue::label_sprites(sprites, {page.text.data(), page.reveal.value_or(page.size)},
                                        left + 48, right - 22, baseline, color);
         baseline += row_height;

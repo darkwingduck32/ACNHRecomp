@@ -8072,8 +8072,10 @@ PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs) {
     const std::array archives{load_archive(romfs, "PocketMenu", "Layout"),
                              load_archive(romfs, "LPocketBtn", "Layout"),
                              load_archive(romfs, "LCursor", "Layout"),
-                             load_archive(romfs, "LPocketSelWinPlayer", "Layout")};
-    constexpr std::array names{"PocketMenu.arc", "LPocketBtn.arc", "LCursor.arc", "LPocketSelWinPlayer.arc"};
+                             load_archive(romfs, "LPocketSelWinPlayer", "Layout"),
+                             load_archive(romfs, "LPocketMenuBellBtn", "Layout")};
+    constexpr std::array names{"PocketMenu.arc", "LPocketBtn.arc", "LCursor.arc", "LPocketSelWinPlayer.arc",
+                               "LPocketMenuBellBtn.arc"};
     std::array<std::vector<TextureRecord>, names.size()> textures;
     for (size_t i = 0; i < archives.size(); ++i)
         scan_textures(layout_member(layout_member(archives[i], names[i]), "timg/__Combined.bntx"), textures[i]);
@@ -8100,7 +8102,8 @@ PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs) {
     };
     return {{mask(0, "PocketMenuBaseA^s"), mask(0, "PocketMenuBaseC^s"), mask(0, "PocketMenuBaseB^s")},
             mask(1, "Maru128_00^s"), color(1, "PocketMenuEquipIcon^_A", 0x3106, 6),
-            color(2, "Cursor_00^w", 0x2d06, 4), mask(3, "SelWinBase4S^s")};
+            color(2, "Cursor_00^w", 0x2d06, 4), mask(3, "SelWinBase4S^s"),
+            mask(4, "PocketMenuBellBaseCorner^s"), color(4, "IconBell^w", 0x2d06, 4)};
 }
 
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs) {

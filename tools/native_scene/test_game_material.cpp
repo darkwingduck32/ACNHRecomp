@@ -199,7 +199,8 @@ void check_pocket_artwork(const std::filesystem::path& romfs) {
         std::tuple{&art.panels[0], 606u, 394u}, std::tuple{&art.panels[1], 576u, 432u},
         std::tuple{&art.panels[2], 576u, 500u}, std::tuple{&art.slot, 128u, 128u},
         std::tuple{&art.equipped, 64u, 64u}, std::tuple{&art.cursor, 96u, 96u},
-        std::tuple{&art.action_panel, 320u, 256u},
+        std::tuple{&art.action_panel, 320u, 256u}, std::tuple{&art.wallet_base, 128u, 128u},
+        std::tuple{&art.wallet_icon, 96u, 96u},
     };
     for (const auto& [image, width, height] : fixtures) {
         if (image->width != width || image->height != height || image->rgba.size() != size_t(width) * height * 4)

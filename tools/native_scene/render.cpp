@@ -82,6 +82,10 @@
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
+#include "plant_wind_textured_vert_spv.h"
+#include "plant_wind_foliage_vert_spv.h"
+#include "plant_wind_shadow_vert_spv.h"
+#include "plant_wind_shadow_mask_vert_spv.h"
 #include "terrain_skinned_foliage_vert_spv.h"
 #include "emissive_frag_spv.h"
 #include "surface_emission_frag_spv.h"
@@ -442,11 +446,16 @@ struct MeshOffsets {
     VkDescriptorSet waterfall_maps{};
     std::optional<float> underwater_particle_ceiling;
     std::optional<Mesh::UnderwaterRing> underwater_ring;
+    std::optional<PlantWindMaterial> plant_wind;
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
     return mesh.casts_directional_shadow && mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water && !mesh.museum_water &&
            !mesh.alpha_blend && !mesh.room_environment;
+}
+
+size_t plant_color_pipeline(const MeshOffsets& mesh) {
+    return size_t(mesh.alpha_cutoff.has_value()) + 2 * size_t(mesh.foliage.has_value());
 }
 
 bool valid_directional_shadow_mesh(const Mesh& mesh) {
@@ -509,7 +518,7 @@ bool needs_streamed_texcoords(const Mesh& mesh) {
 }
 
 bool needs_streamed_basis(const Mesh& mesh, bool park_surface) {
-    return mesh.park_grass || park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water ||
+    return mesh.plant_wind || mesh.park_grass || park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water ||
            mesh.museum_water || mesh.wisp || mesh.waterfall || (mesh.surface_emission && mesh.surface_emission->edge) ||
            (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
                                 mesh.soft_depth->furnishing_impact == FurnishingImpact::splash));
@@ -540,6 +549,9 @@ void upload_streamed_vertices(std::byte* data, const StreamedGeometryLayout& lay
     if (mesh.shoreline_foam) {
         std::memcpy(data + layout.surface_offset + vertex * sizeof(SurfaceBasis), mesh.shoreline_foam_vertices.data() + first,
                     count * sizeof(Mesh::ShorelineFoamVertex));
+    } else if (mesh.plant_wind) {
+        auto* out = reinterpret_cast<SurfaceBasis*>(data + layout.surface_offset) + vertex;
+        for (size_t i = first; i < first + count; ++i) *out++ = {{}, mesh.plant_wind->pivot_weight[i]};
     } else if (basis) {
         auto* out = reinterpret_cast<SurfaceBasis*>(data + layout.surface_offset) + vertex;
         for (size_t i = first; i < first + count; ++i)
@@ -944,7 +956,8 @@ public:
                          const std::optional<ParkGroundLight>& ground_light,
                          const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                          const std::array<float, 4>& waterfall_flow,
-                         const IndoorLocalLights* indoor_local_lights, const std::optional<OceanWaves>& ocean_waves);
+                         const IndoorLocalLights* indoor_local_lights, const std::optional<OceanWaves>& ocean_waves,
+                         const PlantWindFrame* plant_wind);
     void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_river_normals(const std::array<Texture, 2>& normals);
@@ -1118,8 +1131,10 @@ private:
     void destroy_vr_moon();
     bool reads_opaque_depth() const { return options_.shadows || options_.soft_depth; }
     VkFormat opaque_depth_format() const { return material_shadows_ ? material_shadow_depth_format : depth_format; }
-    void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
-    void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false);
+    void create_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false,
+                         bool plant = false);
+    void ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned = false, bool caster = false,
+                         bool plant = false);
     VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
     void create_commands();
     Clock::time_point submit_commands(bool wait = true);
@@ -1247,6 +1262,9 @@ private:
     Pipeline grass_edge_;
     Pipeline foliage_;
     Pipeline masked_foliage_;
+    std::array<Pipeline, 4> plant_color_;
+    std::array<Pipeline, 2> plant_depth_;
+    std::vector<Instance> plant_instances_;
     Pipeline skinned_foliage_;
     Pipeline skinned_masked_foliage_;
     Pipeline sprite_;
@@ -1694,6 +1712,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(grass_edge_);
         destroy_pipeline(foliage_);
         destroy_pipeline(masked_foliage_);
+        for (auto& pipeline : plant_color_) destroy_pipeline(pipeline);
+        for (auto& pipeline : plant_depth_) destroy_pipeline(pipeline);
         destroy_pipeline(skinned_foliage_);
         destroy_pipeline(skinned_masked_foliage_);
         destroy_pipeline(sprite_);
@@ -2127,6 +2147,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         if (mesh.positions.empty() || mesh.positions.size() > UINT32_MAX ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX || mesh.indices.size() % 3)
             throw std::invalid_argument("invalid native scene geometry counts");
+        if (mesh.plant_wind) throw std::invalid_argument("field plant wind requires streamed meshes");
         if (!std::ranges::all_of(mesh.positions, finite<3>) ||
             std::ranges::any_of(mesh.indices, [&](std::uint32_t index) { return index >= mesh.positions.size(); }))
             throw std::invalid_argument("invalid native scene position or triangle index");
@@ -2512,7 +2533,8 @@ StreamedGeometryStage OffscreenRenderer::Impl::stage_asset_geometry(std::span<co
                 !optional_stream(mesh.texcoords) || !optional_stream(mesh.vertex_colors) || !optional_stream(mesh.indoor_light_uv) ||
                 !optional_stream(mesh.vertex_coverage) || (mesh.joint_count && mesh.skin.size() != count) ||
                 (mesh.shoreline_foam && mesh.shoreline_foam_vertices.size() != count) ||
-                (copies_basis && !mesh.shoreline_foam &&
+                (mesh.plant_wind && mesh.plant_wind->pivot_weight.size() != count) ||
+                (copies_basis && !mesh.shoreline_foam && !mesh.plant_wind &&
                  (mesh.surface_normals.size() != count || mesh.surface_tangents.size() != count)))
                 throw std::invalid_argument("invalid staged mesh streams");
             vertices += count;
@@ -3132,7 +3154,8 @@ VkShaderModule OffscreenRenderer::Impl::create_shader(std::span<const std::uint3
     return shader;
 }
 
-void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster) {
+void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster,
+                                               bool plant) {
     using Bytecode = std::span<const std::uint32_t>;
     const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage;
     const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
@@ -3253,6 +3276,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              : (masked ? Bytecode(shadow_rigid_mask_vert_spv) : Bytecode(shadow_rigid_vert_spv));
         fragment_code = masked ? Bytecode(shadow_mask_frag_spv) : Bytecode{};
     }
+    if (plant) {
+        if (caster) vertex_code = masked ? Bytecode(plant_wind_shadow_mask_vert_spv) : Bytecode(plant_wind_shadow_vert_spv);
+        else vertex_code = foliage ? Bytecode(plant_wind_foliage_vert_spv) : Bytecode(plant_wind_textured_vert_spv);
+    }
     if (shadow_apply) {
         vertex_code = Bytecode(shadow_apply_vert_spv);
         fragment_code = Bytecode(shadow_apply_frag_spv);
@@ -3351,6 +3378,16 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (depth_only) {
         vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(shadow_end - shadow_attributes.begin());
         vertex_input.pVertexAttributeDescriptions = shadow_attributes.data();
+    }
+    std::array<VkVertexInputAttributeDescription, 9> plant_attributes{};
+    if (plant) {
+        auto count = vertex_input.vertexAttributeDescriptionCount;
+        std::copy_n(vertex_input.pVertexAttributeDescriptions, count, plant_attributes.begin());
+        plant_attributes[count++] = {10, 4, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SurfaceBasis, tangent)};
+        plant_attributes[count++] = {11, 1, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Instance, plant_wind)};
+        vertex_input.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
+        vertex_input.vertexAttributeDescriptionCount = count;
+        vertex_input.pVertexAttributeDescriptions = plant_attributes.data();
     }
     if (shadow_apply) {
         vertex_input.vertexBindingDescriptionCount = 0;
@@ -3577,10 +3614,11 @@ void OffscreenRenderer::Impl::create_commands() {
     }
 }
 
-void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster) {
+void OffscreenRenderer::Impl::ensure_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster,
+                                               bool plant) {
     if (program.handle) return;
     try {
-        create_pipeline(program, material, skinned, caster);
+        create_pipeline(program, material, skinned, caster, plant);
     } catch (...) {
         destroy_pipeline(program);
         program = {};
@@ -3698,7 +3736,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             continue;
         }
         const Pipeline* selected = &flat_;
-        if (offsets.grass) {
+        if (offsets.plant_wind) selected = &plant_color_[plant_color_pipeline(offsets)];
+        else if (offsets.grass) {
             selected = &grass_;
             if (offsets.grass->normal) selected = edge_texture ? &grass_edge_ : &grass_detail_;
         }
@@ -4072,6 +4111,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         report.material_shadow_terrain_draws += material_shadow_ready_ && offsets.grass.has_value();
         report.museum_water_draws += offsets.museum_water.has_value();
         report.ocean_wave_draws += ocean_waves_active_ && ocean_surface(offsets.water);
+        report.plant_wind_draws += offsets.plant_wind.has_value();
         report.ocean_base_wave_draws += ocean_waves_active_ && ocean_base_wave_ && ocean_surface(offsets.water);
         report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_;
         report.mapped_particle_draws += mapped != nullptr;
@@ -4105,6 +4145,7 @@ void OffscreenRenderer::Impl::create_shadow_pipelines() {
 }
 
 Pipeline& OffscreenRenderer::Impl::shadow_caster_pipeline(const MeshOffsets& mesh) {
+    if (mesh.plant_wind) return plant_depth_[mesh.alpha_cutoff.has_value()];
     if (mesh.joint_count) return mesh.alpha_cutoff ? shadow_skinned_masked_ : shadow_skinned_;
     return mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_;
 }
@@ -4114,7 +4155,7 @@ bool OffscreenRenderer::Impl::shadow_caster_ready(const MeshOffsets& mesh, bool 
     auto& pipeline = shadow_caster_pipeline(mesh);
     const bool skinned = mesh.joint_count != 0;
     const auto pass = mesh.alpha_cutoff ? MaterialPass::masked : skinned ? MaterialPass::textured : MaterialPass::flat;
-    if (create) ensure_pipeline(pipeline, pass, skinned, true);
+    if (create) ensure_pipeline(pipeline, pass, skinned, true, mesh.plant_wind.has_value());
     return pipeline.handle != VK_NULL_HANDLE;
 }
 
@@ -4330,6 +4371,7 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
         }
         vkCmdDrawIndexed(commands_, mesh.index_count, end - first, mesh.first_index, mesh.first_vertex, first);
         ++report.shadow_draws;
+        report.plant_wind_shadow_draws += mesh.plant_wind.has_value();
         report.shadow_only_draws += mesh.directional_shadow_only;
         report.shadow_triangles += static_cast<uint64_t>(mesh.index_count / 3) * (end - first);
         first = end;
@@ -4737,9 +4779,9 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             ready = false;
         }
     };
-    const auto require_pipeline = [&](Pipeline& pipeline, MaterialPass pass, bool skinned = false) {
+    const auto require_pipeline = [&](Pipeline& pipeline, MaterialPass pass, bool skinned = false, bool plant = false) {
         if (pipeline.handle) return;
-        if (create) ensure_pipeline(pipeline, pass, skinned);
+        if (create) ensure_pipeline(pipeline, pass, skinned, false, plant);
         else ready = false;
     };
     if (layouts.palette) require_layout(palette_layout_, [&] {
@@ -4841,6 +4883,10 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             }
             if (mesh.water == WaterSurface::ocean_translucent)
                 require_pipeline(ocean_translucent_, MaterialPass::ocean_translucent);
+        } else if (mesh.plant_wind) {
+            const auto pass = mesh.foliage ? (mesh.alpha_cutoff ? MaterialPass::masked_foliage : MaterialPass::foliage) :
+                                           (mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured);
+            require_pipeline(plant_color_[plant_color_pipeline(mesh)], pass, false, true);
         } else if (mesh.foliage) {
             if (mesh.alpha_cutoff) {
                 require_pipeline(skin ? skinned_masked_foliage_ : masked_foliage_, MaterialPass::masked_foliage, skin);
@@ -5207,6 +5253,28 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
+        auto bounds_for_mesh = *local_bounds(mesh.positions);
+        if (mesh.plant_wind) {
+            const auto& [material, pivots] = *mesh.plant_wind;
+            if (resident_materials || (!texture && !foliage) || mesh.joint_count || mesh.alpha_blend ||
+                mesh.water != WaterSurface::none || mesh.water_mask || mesh.park_surface || mesh.grass ||
+                mesh.park_grass || mesh.soft_depth || mesh.room_environment || mesh.house_window ||
+                mesh.museum_water || mesh.furnishing_water || mesh.furnishing_gradient || mesh.resident_face ||
+                mesh.surface_emission || mesh.emissive || pivots.size() != mesh.positions.size() ||
+                !finite(std::array{material.speed, material.distance, material.rotate_x, material.rotate_z}) ||
+                !std::ranges::all_of(pivots, finite<4>))
+                throw std::invalid_argument("invalid streamed field plant wind material");
+            offsets.back().plant_wind = material;
+            // Rotating a uniformly placed vertex around its authored pivot stays within this sphere.
+            for (uint32_t i : mesh.indices) {
+                const auto& pivot = pivots[i];
+                if (pivot[3] == 0.f) continue;
+                const auto& position = mesh.positions[i];
+                const float radius = std::hypot(position[0] - pivot[0], position[1] - pivot[1], position[2] - pivot[2]);
+                rigid_bounds::extend_bounds(bounds_for_mesh, {pivot[0] - radius, pivot[1] - radius, pivot[2] - radius});
+                rigid_bounds::extend_bounds(bounds_for_mesh, {pivot[0] + radius, pivot[1] + radius, pivot[2] + radius});
+            }
+        }
         if (mesh.underwater_particle_ceiling || mesh.underwater_ring) {
             if (!texture || !mesh.alpha_cutoff || *mesh.alpha_cutoff <= 0.f || mesh.alpha_blend ||
                 mesh.water != WaterSurface::none || mesh.soft_depth || mesh.casts_directional_shadow ||
@@ -5461,7 +5529,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         offsets.back().animated_texture_shape = mesh.animated_texture_shape;
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
-        bounds.push_back(*local_bounds(mesh.positions));
+        bounds.push_back(bounds_for_mesh);
         if (options_.frustum_culling) skin_bounds.push_back(joint_rest_bounds(mesh));
     }
     VkDeviceSize texture_bytes = 0;
@@ -5495,8 +5563,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         texture_bytes = texture_offset(texture_bytes, texture) + bytes;
     }
     const bool surface_basis = surface_map_count || museum_water_count || waterfall_count || park_grass_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
-        return mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
-                                   mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
+        return mesh.plant_wind || (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
+                                   mesh.soft_depth->furnishing_impact == FurnishingImpact::splash));
     });
     auto geometry_layout = streamed_geometry_layout(vertices, indices, skinned, surface_basis);
     const auto staged_geometry = staged_geometry_.find(geometry_ticket);
@@ -6060,7 +6128,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                                               const std::array<float, 4>& waterfall_flow,
                                               const IndoorLocalLights* indoor_local_lights,
-                                              const std::optional<OceanWaves>& ocean_waves) {
+                                              const std::optional<OceanWaves>& ocean_waves,
+                                              const PlantWindFrame* plant_wind) {
     if (!finite(waterfall_flow)) throw std::invalid_argument("invalid waterfall flow");
     if (indoor_local_lights && (!indoor_surface || !valid_indoor_local_lights(*indoor_local_lights)))
         throw std::invalid_argument("invalid native indoor local lights");
@@ -6195,6 +6264,27 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     RenderedFrame frame;
     frame.width = extent_.width;
     frame.height = extent_.height;
+    if (plant_wind && (indoor_lighting || !valid_plant_wind(*plant_wind)))
+        throw std::invalid_argument("invalid field plant wind poses");
+    if (plant_wind) {
+        plant_instances_.assign(instances.begin(), instances.end());
+        const auto& environment = plant_wind->environment;
+        const float strength = std::fma(environment.weight, environment.weather, environment.weight);
+        for (auto& instance : plant_instances_) {
+            const auto& material = offsets_[instance.mesh].plant_wind;
+            if (!material) continue;
+            const float amplitude = material->distance * strength * plant_wind->weight_for(instance.model);
+            if (amplitude == 0.f) continue;
+            const float phase = std::fma(environment.time, material->speed,
+                std::fma(instance.model[3], environment.phase_xz[0], instance.model[11] * environment.phase_xz[1]));
+            const std::array values{phase, material->speed, amplitude * material->rotate_x, amplitude * material->rotate_z};
+            if (finite(values)) {
+                instance.plant_wind = values;
+                ++frame.report.plant_wind_instances;
+            }
+        }
+        instances = plant_instances_;
+    }
     const auto source_instances = instances;
     const auto refracts = [](const MeshOffsets& mesh) {
         return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || ocean_surface(mesh.water);
@@ -6828,11 +6918,13 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                                         const std::array<float, 4>& waterfall_flow,
                                         const IndoorLocalLights* indoor_local_lights,
-                                        const std::optional<OceanWaves>& ocean_waves) {
+                                        const std::optional<OceanWaves>& ocean_waves,
+                                        const PlantWindFrame* plant_wind) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
-                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights, ocean_waves);
+                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights,
+                         ocean_waves, plant_wind);
 }
 
 }  // namespace native_scene

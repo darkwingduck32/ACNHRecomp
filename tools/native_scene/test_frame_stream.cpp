@@ -75,6 +75,31 @@ void check_particle_material_stream() {
         throw std::runtime_error("particle material wire records did not round-trip and clear");
 }
 
+void check_plant_wind_stream() {
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    TypedSceneFrame frame{.id = 1, .width = 1280, .height = 720};
+    const PlantWindPlacement plant{{1, 0, 0, 23, 0, 1, 0, 1, 0, 0, 1, -14}, .4f};
+    frame.plant_wind = PlantWindFrame{{.3f, 53.f, .7f, {.01f, -.02f}}, {plant}};
+    require_rejection([&] { writer.append(frame); });
+    frame.instances.resize(1);
+    frame.plant_wind->placements.push_back(plant);
+    require_rejection([&] { writer.append(frame); });
+    frame.plant_wind->placements.pop_back();
+    writer.append(frame);
+    ++frame.id;
+    frame.plant_wind.reset();
+    writer.append(frame);
+    writer.finish();
+
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || !decoded.plant_wind || decoded.instances.size() != 1 ||
+        decoded.plant_wind->environment.time != 53.f || decoded.plant_wind->weight_for(plant.affine) != plant.weight ||
+        !reader.next(decoded) || decoded.plant_wind || reader.next(decoded))
+        throw std::runtime_error("field plant wind did not round-trip and clear between frames");
+}
+
 void check_greenhouse_probe_cycle(RoomProbeScene scene, std::array<float, 4> receiver) {
     for (auto& face : scene.faces) {
         face.environment.lighting.probe_controls[2] = 1.f;
@@ -828,6 +853,7 @@ int main() {
         check_stream();
         check_home_room_probe_stream();
         check_particle_material_stream();
+        check_plant_wind_stream();
         check_indoor_lighting_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -64,6 +64,12 @@ inline constexpr bool swimming_fish_model(std::string_view name) {
            size == "LLSea" || size == "LLLSea" || size == "MSea" || size == "SSea" || size == "SSSea";
 }
 
+inline constexpr bool caught_fish_model(std::string_view name) {
+    constexpr std::string_view prefix = "Fish";
+    return name.starts_with(prefix) && name.size() > prefix.size() && !name.starts_with("FishShadow") &&
+           !name.ends_with("Museum");
+}
+
 inline constexpr bool diving_creature_model(std::string_view name) {
     constexpr std::string_view prefix = "DiveFish";
     return name.starts_with(prefix) && name.size() > prefix.size() && name != "DiveFishShadow" &&
@@ -72,7 +78,7 @@ inline constexpr bool diving_creature_model(std::string_view name) {
 
 inline constexpr bool field_model_visibility(std::string_view name) {
     return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name) || swimming_fish_model(name) ||
-           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name) ||
+           caught_fish_model(name) || diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name) ||
            name == field_wisp_model || interactive_tree(name);
 }
 

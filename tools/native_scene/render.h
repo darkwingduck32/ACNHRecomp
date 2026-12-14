@@ -106,6 +106,7 @@ struct RenderReport {
     uint32_t museum_water_draws{};
     uint32_t waterfall_draws{};
     uint32_t ocean_wave_draws{};
+    uint32_t plant_wind_instances{}, plant_wind_draws{}, plant_wind_shadow_draws{};
     uint32_t ocean_base_wave_draws{};
     uint32_t river_wave_draws{};
     uint32_t greenhouse_grass_draws{};
@@ -269,7 +270,8 @@ public:
                          const RoomProbeScene* greenhouse_probe = nullptr,
                          const std::array<float, 4>& waterfall_flow = {},
                          const IndoorLocalLights* indoor_local_lights = nullptr,
-                         const std::optional<OceanWaves>& ocean_waves = std::nullopt);
+                         const std::optional<OceanWaves>& ocean_waves = std::nullopt,
+                         const PlantWindFrame* plant_wind = nullptr);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

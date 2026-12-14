@@ -3337,6 +3337,23 @@ public:
         return file_.u16(shape + 84) == 0 && file_.u8(shape + 90) == 0;
     }
 
+    std::optional<PlantWindMesh> field_plant_wind(uint64_t model, uint64_t shape, size_t vertices) const {
+        const auto material = material_record(model, shape);
+        if (!material || !root_surface(shape) || !skeleton(model, 1)) return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            shader_option(assignment, "enable_tree_wave") != "1" ||
+            shader_option(assignment, "enable_soft_mesh") != "0") return {};
+        const auto stream = vertex_stream(file_.u64(shape + 16), "_c0");
+        if (stream.format != VertexFormat::half4 || stream.count != vertices) return {};
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        const PlantWindMaterial wind{scalar("tree_wave_anim_speed"), scalar("tree_wave_anim_distance"),
+                                     scalar("tree_wave_anim_rotate_x"), scalar("tree_wave_anim_rotate_z")};
+        if (wind.distance == 0.f || (wind.rotate_x == 0.f && wind.rotate_z == 0.f)) return {};
+        return PlantWindMesh{wind, attributes<4>(stream)};
+    }
+
     std::vector<Mesh> oak_shadow_companions(uint64_t model, uint64_t anchor) const {
         constexpr std::string_view trunks[]{
             "mPltTreeOakTrunk", "mTreeOakSakuraTrunk", "mTreeOakTrunkSakura", "mPltTreeOakWinterTrunk",
@@ -8253,6 +8270,14 @@ Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
         recipe.material.color->archive == recipe.archive && !recipe.material.gradient && !recipe.material.opacity &&
         !recipe.material.tint && !recipe.material.channel)
         asset.attach_park_surface(scene, mesh, recipe.model, recipe.shape, recipe.material.color->name);
+    if (recipe.foreground && field_plant(recipe.model) && !mesh.joint_count && !mesh.park_surface &&
+        !mesh.alpha_blend && (mesh.texture || mesh.foliage)) {
+        // Some variants use the tree-wave material option without a compatible pivot stream.
+        try {
+            mesh.plant_wind = file.field_plant_wind(model, shape, mesh.positions.size());
+        } catch (const std::invalid_argument&) {
+        }
+    }
     scene.meshes.push_back(std::move(mesh));
     return scene;
 }

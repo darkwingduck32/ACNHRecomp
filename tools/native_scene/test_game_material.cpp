@@ -2470,6 +2470,26 @@ void check_swimming_fish(const std::filesystem::path& romfs) {
     }
 }
 
+void check_caught_fish(const std::filesystem::path& romfs) {
+    struct Fish { const char* model; const char* shape; uint32_t bones; };
+    constexpr Fish species[]{
+        {"FishFuna", "FishFuna__mFuna", 5}, {"FishKoi", "FishKoi__mKoi", 7}, {"FishDojou", "FishDojou__mDojou", 5},
+    };
+    if (native_scene::caught_fish_model("FishFunaMuseum") || native_scene::caught_fish_model("FishShadowS"))
+        throw std::runtime_error("Catch model selection included a museum fish or a fish shadow");
+    for (const auto& [model, shape, bones] : species) {
+        const native_scene::GameAssetArchive archive(romfs, model);
+        const auto decoded = archive.field_model(model, bones, {}, {}, 1);
+        if (!decoded || decoded->scene.meshes.size() != 1 || decoded->bindings.size() < 2)
+            throw std::runtime_error(std::string("Catch lost the evaluated skeleton or visibility for ") + model);
+        const auto original = archive.mesh(model, shape, true);
+        const auto& mesh = decoded->scene.meshes.front();
+        if (!mesh.texture || mesh.water_mask || mesh.skin.size() != mesh.positions.size() ||
+            mesh.positions != original.positions || mesh.indices != original.indices)
+            throw std::runtime_error(std::string("Catch lost the original textured geometry for ") + model);
+    }
+}
+
 void check_diving_creatures(const std::filesystem::path& romfs) {
     constexpr std::array creatures{std::pair{"DiveFishWakame", 5u}, std::pair{"DiveFishMizukurage", 6u}};
     for (const auto& [model, bones] : creatures) {
@@ -4556,6 +4576,7 @@ int main(int argc, char** argv) {
             check_inland_river_normals(argv[1]);
             check_waterfall(argv[1]);
             check_swimming_fish(argv[1]);
+            check_caught_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);
             check_insect_cages(argv[1]);

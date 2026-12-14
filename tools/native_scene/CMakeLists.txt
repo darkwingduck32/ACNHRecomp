@@ -361,6 +361,26 @@ add_custom_command(OUTPUT "${foliage_frag}"
     VERBATIM)
 list(APPEND shader_headers "${foliage_vert}" "${skinned_foliage_vert}" "${foliage_frag}")
 
+foreach(variant IN ITEMS textured foliage shadow shadow_mask)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/plant_wind_${variant}_vert_spv.h")
+    set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_PLANT_WIND=1)
+    if(variant STREQUAL "foliage")
+        list(APPEND defines -DNATIVE_SCENE_FOLIAGE=1)
+    elseif(variant STREQUAL "shadow" OR variant STREQUAL "shadow_mask")
+        list(APPEND defines -DNATIVE_SCENE_SHADOW=1)
+        if(variant STREQUAL "shadow_mask")
+            list(APPEND defines -DNATIVE_SCENE_MASK_ALPHA=1)
+        endif()
+    endif()
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
+                --vn "plant_wind_${variant}_vert_spv" -o "${header}" "${skinned_source}"
+        DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+                "${CMAKE_CURRENT_SOURCE_DIR}/plant_wind.glsl"
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
 set(grass_detail "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_detail_frag_spv.h")
 add_custom_command(OUTPUT "${grass_detail}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_GRASS_NORMAL=1

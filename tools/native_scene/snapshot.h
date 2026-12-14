@@ -2,6 +2,7 @@
 
 #include "furnishing_flame.h"
 #include "fountain_effects.h"
+#include "plant_wind.h"
 
 #include <algorithm>
 #include <array>
@@ -412,6 +413,7 @@ struct Mesh {
         bool shore_cutout{};
     };
     std::optional<UnderwaterRing> underwater_ring;
+    std::optional<PlantWindMesh> plant_wind;
 };
 
 inline void discard_park_surface(Mesh& mesh) {
@@ -467,6 +469,7 @@ struct Instance {
     std::array<float, 12> model;
     uint32_t palette_offset{no_bone_palette};
     float foliage_v = no_foliage;
+    std::array<float, 4> plant_wind{};
 };
 
 struct Sprite {

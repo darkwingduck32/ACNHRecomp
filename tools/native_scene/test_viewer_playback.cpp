@@ -106,7 +106,10 @@ void check_playback() {
     hud.hud_only = true;
     std::stringstream overlay_wire;
     FrameStreamWriter overlay_writer(overlay_wire, {frame.width, frame.height, frame.id, 3}, digest);
-    overlay_writer.append(frame);
+    auto backdrop = frame;
+    const PlantWindPlacement plant{{1, 0, 0, 23, 0, 1, 0, 1, 0, 0, 1, -14}, .4f};
+    backdrop.plant_wind = PlantWindFrame{{.3f, 53.f, .7f, {.01f, -.02f}}, {plant}};
+    overlay_writer.append(backdrop);
     overlay_writer.append(hud);
     auto resumed = frame;
     resumed.id += 2;
@@ -119,10 +122,12 @@ void check_playback() {
     const auto& retained = overlay_playback.current();
     require(retained.id == hud.id && retained.world_id == frame.id && retained.camera[12] == 42 &&
             retained.instances.size() == 3 && retained.park_probe_sky == frame.park_probe_sky &&
+            retained.plant_wind && retained.plant_wind->environment.time == 53.f &&
             retained.sprites.front().rgba[3] == .75f,
             "HUD-only frame did not preserve the native world while replacing its sprites");
     require(overlay_playback.presented() == hud.id && overlay_playback.current().world_id == resumed.id &&
-            overlay_playback.current().camera[12] == 28, "world updates did not resume after the HUD frame");
+            overlay_playback.current().camera[12] == 28 && !overlay_playback.current().plant_wind,
+            "world updates did not resume after the HUD frame");
     std::stringstream invalid_hud;
     FrameStreamWriter invalid_writer(invalid_hud, {frame.width, frame.height, hud.id, 1}, digest);
     require_invalid([&] {

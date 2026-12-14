@@ -21,6 +21,7 @@
 #include "sky_parameters.h"
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
+#include "plant_wind.h"
 
 #include <algorithm>
 #include <array>
@@ -75,6 +76,7 @@ struct TypedSceneFrame {
     std::optional<std::array<float, 4>> waterfall_flow{};
     std::optional<IndoorLocalLights> indoor_local_lights{};
     std::optional<OceanWaves> ocean_waves{};
+    std::optional<PlantWindFrame> plant_wind{};
     bool hud_only{};
 };
 
@@ -129,6 +131,7 @@ inline constexpr uint32_t has_park_ground_light = 1u << 28;
 inline constexpr uint32_t has_park_shadow_zone = 1u << 29;
 inline constexpr uint32_t has_waterfall_flow = 1u << 30;
 inline constexpr uint32_t has_indoor_local_lights = 1u << 31;
+inline constexpr uint32_t instance_count_has_plant_wind = 1u << 31;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 inline constexpr uint32_t hud_only_bit = 1u << 31;
 
@@ -463,6 +466,7 @@ public:
             (frame.indoor_local_lights && (!frame.indoor_surface ||
                 !valid_indoor_local_lights(*frame.indoor_local_lights))) ||
             (frame.ocean_waves && (frame.indoor_lighting || !valid_ocean_waves(*frame.ocean_waves))) ||
+            (frame.plant_wind && (frame.indoor_lighting || !instances || !valid_plant_wind(*frame.plant_wind))) ||
             !valid_room_shadow(frame) ||
             (frame.sky && !valid_sky_scatter(*frame.sky)) ||
             (frame.entrance && !valid_house_entrance_environment(*frame.entrance)) ||
@@ -511,11 +515,12 @@ public:
                                (frame.waterfall_flow ? has_waterfall_flow : 0) |
                                (frame.indoor_local_lights ? has_indoor_local_lights : 0) |
                                (frame.home_room_probe ? (extended_home_probe ? has_extended_home_room_probe : has_home_room_probe) : 0);
-        if (frame.hud_only && (flags || instances || bones || !overlays || frame.camera != std::array<float, 16>{}))
+        if (frame.hud_only && (flags || instances || bones || frame.plant_wind || !overlays ||
+                              frame.camera != std::array<float, 16>{}))
             throw std::invalid_argument("HUD-only frame contains world inputs or has no sprites");
         put(sink_, frame.id);
         put(sink_, flags);
-        put(sink_, uint32_t(instances));
+        put(sink_, uint32_t(instances) | (frame.plant_wind ? instance_count_has_plant_wind : 0));
         put(sink_, uint32_t(bones));
         put(sink_, uint32_t(overlays) | (frame.hud_only ? hud_only_bit : 0));
         put(sink_, frame.camera);
@@ -573,6 +578,12 @@ public:
         put_many(sink_, std::span(frame.bone_palette));
         put_many(sink_, std::span(frame.sprites));
         put_many(sink_, std::span(frame.foliage_v));
+        if (frame.plant_wind) {
+            const auto& wind = *frame.plant_wind;
+            put(sink_, wind.environment);
+            put(sink_, static_cast<uint32_t>(wind.placements.size()));
+            put_many(sink_, std::span(wind.placements));
+        }
         ++position_;
     }
 
@@ -612,7 +623,9 @@ public:
         frame.height = info_.height;
         frame.id = take<uint64_t>(source_);
         const auto flags = take<uint32_t>(source_);
-        const auto instances = take<uint32_t>(source_);
+        const auto instance_word = take<uint32_t>(source_);
+        const bool has_plant_wind = instance_word & instance_count_has_plant_wind;
+        const auto instances = instance_word & ~instance_count_has_plant_wind;
         const auto bones = take<uint32_t>(source_);
         const auto overlay_header = take<uint32_t>(source_);
         const auto overlays = overlay_header & ~hud_only_bit;
@@ -637,7 +650,8 @@ public:
             (!instances && (flags & (has_palette_offsets | has_foliage))))
             throw std::invalid_argument("invalid typed frame key or array count");
         frame.camera = take<decltype(frame.camera)>(source_);
-        if (frame.hud_only && (flags || instances || bones || !overlays || frame.camera != std::array<float, 16>{}))
+        if (frame.hud_only && (flags || instances || bones || has_plant_wind || !overlays ||
+                              frame.camera != std::array<float, 16>{}))
             throw std::invalid_argument("HUD-only frame contains world inputs or has no sprites");
         frame.published_ns = 0;
         frame.deformation = flags & has_drum ? std::optional{take<NativeSceneLiveDrum>(source_)} : std::nullopt;
@@ -766,6 +780,16 @@ public:
         take_many(source_, frame.bone_palette, bones);
         take_many(source_, frame.sprites, overlays);
         take_many(source_, frame.foliage_v, flags & has_foliage ? instances : 0);
+        frame.plant_wind.reset();
+        if (has_plant_wind) {
+            if (!instances || frame.indoor_lighting) throw std::invalid_argument("plant wind needs an outdoor world frame");
+            auto& wind = frame.plant_wind.emplace();
+            wind.environment = take<PlantWindEnvironment>(source_);
+            const auto count = take<uint32_t>(source_);
+            if (!count || count > max_plant_wind_placements) throw std::invalid_argument("invalid plant wind placement count");
+            take_many(source_, wind.placements, count);
+            if (!valid_plant_wind(wind)) throw std::invalid_argument("invalid plant wind input in typed frame");
+        }
         if (++position_ == info_.count && source_.peek() != std::char_traits<char>::eof())
             throw std::invalid_argument("trailing data after typed scene stream");
         return true;

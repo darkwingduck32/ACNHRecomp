@@ -543,7 +543,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.park_ground_light, input.room_shade,
                                         input.greenhouse_probe ? &*input.greenhouse_probe : nullptr,
                                         input.waterfall_flow.value_or(std::array<float, 4>{}),
-                                        input.indoor_local_lights ? &*input.indoor_local_lights : nullptr, input.ocean_waves).report;
+                                        input.indoor_local_lights ? &*input.indoor_local_lights : nullptr,
+                                        input.ocean_waves, input.plant_wind ? &*input.plant_wind : nullptr).report;
     log_outdoor_probe(input.id, report);
     if (report.home_room_probe_atlas_updated)
         std::cout << "live home room probe atlas source=" << input.id
@@ -567,6 +568,11 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
             std::cout << "live ocean wave origin source=" << input.id << " first=" << first.origin[0] << ',' << first.origin[1]
                       << " second=" << second.origin[0] << ',' << second.origin[1] << '\n';
         }
+    }
+    if (input.plant_wind) {
+        std::cout << "live plant wind source=" << input.id << " placements=" << input.plant_wind->placements.size()
+                  << " active=" << report.plant_wind_instances << " color=" << report.plant_wind_draws
+                  << " depth=" << report.plant_wind_shadow_draws << '\n';
     }
     if (report.greenhouse_grass_draws)
         std::cout << "live greenhouse grass preview draws=" << report.greenhouse_grass_draws << " source=" << input.id << '\n';

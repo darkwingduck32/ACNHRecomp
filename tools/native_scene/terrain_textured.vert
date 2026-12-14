@@ -3,6 +3,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "drum.glsl"
 #endif
+#ifdef NATIVE_SCENE_PLANT_WIND
+#include "plant_wind.glsl"
+layout(location = 10) in vec4 plant_pivot_weight;
+layout(location = 11) in vec4 plant_wind;
+#endif
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 model_row_0;
@@ -74,6 +79,10 @@ void main() {
     vec4 world_position = vec4(dot(model_row_0, local_position),
                                dot(model_row_1, local_position),
                                dot(model_row_2, local_position), 1.0);
+#ifdef NATIVE_SCENE_PLANT_WIND
+    world_position.xyz = bend_field_plant(world_position.xyz, plant_pivot_weight,
+                                          model_row_0, model_row_1, model_row_2, plant_wind);
+#endif
 #if !defined(NATIVE_SCENE_FOLIAGE) && !defined(NATIVE_SCENE_SHADOW)
     light_position = world_position.xyz;
 #endif

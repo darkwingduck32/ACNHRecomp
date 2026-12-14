@@ -59,6 +59,7 @@ struct RenderFrameInput {
     std::optional<std::array<float, 4>> waterfall_flow{};
     std::optional<IndoorLocalLights> indoor_local_lights{};
     std::optional<OceanWaves> ocean_waves{};
+    std::optional<PlantWindFrame> plant_wind{};
     // The presentation ID can advance while the last world state is retained.
     uint64_t world_id{};
 };

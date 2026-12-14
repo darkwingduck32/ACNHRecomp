@@ -14,6 +14,7 @@
 #include "native_drum_capture.h"
 #include "outdoor_lighting.h"
 #include "surface_emission_motion.h"
+#include "../plant_wind.h"
 
 #if __has_include("native_sky_source.h")
 #include "native_sky_source.h"
@@ -73,6 +74,9 @@
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_FOREGROUND
 #include "native_foreground_live.h"
+#endif
+#if __has_include("native_field_plant_wind.h")
+#include "native_field_plant_wind.h"
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_GRASS
 #include "native_grass_live.h"
@@ -426,7 +430,8 @@ struct Channel {
                     [[maybe_unused]] std::optional<native_scene::RoomProbeScene> room_probe_scene = std::nullopt,
                     [[maybe_unused]] const std::optional<std::array<float, 4>>& waterfall_flow = std::nullopt,
                     [[maybe_unused]] std::optional<native_scene::IndoorLocalLights> indoor_local_lights = std::nullopt,
-                    [[maybe_unused]] const std::optional<native_scene::OceanWaves>& ocean_waves = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::OceanWaves>& ocean_waves = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::PlantWindFrame> plant_wind = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
@@ -438,7 +443,7 @@ struct Channel {
                                                          indoor_surface, std::move(room_probe), room_shade, room_shadow_camera,
                                                          std::move(home_room_probe), park_ground_light, park_shadow_zone,
                                                          std::move(room_probe_scene), waterfall_flow, std::move(indoor_local_lights),
-                                                         ocean_waves}, digest);
+                                                         ocean_waves, std::move(plant_wind)}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1716,12 +1721,17 @@ struct FramePublication {
             }
         }
 #endif
+        std::optional<native_scene::PlantWindFrame> plant_wind;
+#if __has_include("native_field_plant_wind.h")
+        if (!instances.empty() && live_mode() == LiveMode::terrain)
+            plant_wind = native_field_plant_wind::snapshot(frame_id, outdoor_scene);
+#endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
                                               std::move(emission_motion), std::move(particle_motion),
                                               entrance, park_sky, park_clouds, scene_tone, moon,
                                               park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone,
-                                              {}, {}, {}, {}, {}, {}, {}, waterfall_flow, {}, ocean_waves);
+                                              {}, {}, {}, {}, {}, {}, {}, waterfall_flow, {}, ocean_waves, std::move(plant_wind));
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
         if (status == NATIVE_SCENE_LIVE_OK) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE

@@ -235,24 +235,53 @@ void check_original_mesh_bounds(const std::filesystem::path& romfs) {
         terrain->hi != std::array{5.f, -.390625f, 5.f})
         throw std::runtime_error("Position-only terrain bounds differ from the authored cliff");
 
-    GameWorldAssets world(romfs, true, true);
+    GameArchiveCache archives(romfs);
+    GameWorldAssets world(archives, true, true);
     WorldMeshRecipe recipe{
         .archive = "PltTreeOak", .model = "PltTreeOak4", .shape = "TrunkBottom__mPltTreeOakTrunk",
         .material = {.color = WorldTextureSource{"missing_bounds_test_archive", "missing_texture"}},
         .foreground = true,
     };
     const auto bounds = world.bounds(recipe);
-    const GameAssetArchive oak(romfs, recipe.archive);
-    const auto mesh = oak.mesh(recipe.model, recipe.shape, false);
+    recipe.material = {};
+    GameWorldAssets draw_batch(archives, true, true);
+    const auto mesh = draw_batch.decode(recipe).meshes.front();
     const auto full = rigid_bounds::local_bounds(mesh.positions);
     if (!bounds || !full || bounds->lo != full->lo || bounds->hi != full->hi)
         throw std::runtime_error("Position-only world bounds differ from the authored oak trunk");
+    if (const auto stats = archives.stats(); stats.opens != 1 || stats.hits != 1)
+        throw std::runtime_error("The mesh batch decompressed the first-view archive again");
     recipe.bindings.push_back({});
     if (world.bounds(recipe)) throw std::runtime_error("Position-only bounds admitted an evaluated palette");
 
     const GameAssetArchive office(romfs, "StrcOfficeA01");
     if (office.mesh_bounds("StrcOfficeA01", "EntranceParts01_low__mWall"))
         throw std::runtime_error("Position-only bounds admitted an authored skin stream");
+}
+
+void check_shared_world_archive_cache(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    GameArchiveCache archives(romfs);
+    const auto open_field = [&] { return archives.open("FldUnit"); };
+    std::array requests{std::async(std::launch::async, open_field),
+                        std::async(std::launch::async, open_field),
+                        std::async(std::launch::async, open_field)};
+    const auto field = requests.front().get();
+    for (size_t i = 1; i < requests.size(); ++i)
+        if (requests[i].get().storage_bytes() != field.storage_bytes())
+            throw std::runtime_error("Parallel archive requests did not return the same original bytes");
+    const auto reused = archives.stats();
+    if (reused.opens != 1 || reused.hits != 2 || reused.retained_bytes != field.storage_bytes())
+        throw std::runtime_error("Parallel manifest workers decompressed FldUnit more than once");
+
+    GameArchiveCache limited(romfs, field.storage_bytes());
+    const auto retained = limited.open("FldUnit");
+    const auto oak = limited.open("PltTreeOak");
+    if (limited.stats().retained_bytes != oak.storage_bytes())
+        throw std::runtime_error("The archive cache exceeded its retained byte capacity");
+    if (limited.open("FldUnit").storage_bytes() != retained.storage_bytes() ||
+        limited.stats().opens != 3 || limited.stats().retained_bytes != field.storage_bytes())
+        throw std::runtime_error("An evicted archive could not be reopened while a prior caller retained it");
 }
 
 void check_probe_terrain(const std::filesystem::path& romfs) {
@@ -4046,6 +4075,7 @@ int main(int argc, char** argv) {
             check_park_masked_garments(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_original_mesh_bounds(argv[1]);
+            check_shared_world_archive_cache(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);

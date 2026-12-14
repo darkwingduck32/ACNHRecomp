@@ -7483,7 +7483,61 @@ bool GameAssetArchive::matches_texture(std::string_view name, uint64_t fingerpri
     return found && texture_fingerprint(texture_payload(*found)) == fingerprint;
 }
 
+GameAssetArchive GameArchiveCache::open(std::string_view name) {
+    std::unique_lock lock(mutex_);
+    const auto ready = std::ranges::find_if(ready_, [&](const auto& item) { return item.first == name; });
+    if (ready != ready_.end()) {
+        ++stats_.hits;
+        ready_.splice(ready_.begin(), ready_, ready);
+        return ready->second;
+    }
+    const auto pending = pending_.find(name);
+    if (pending != pending_.end()) {
+        ++stats_.hits;
+        const auto result = pending->second;
+        lock.unlock();
+        return result.get();
+    }
+
+    const std::string key(name);
+    std::promise<GameAssetArchive> complete;
+    pending_.emplace(key, complete.get_future().share());
+    ++stats_.opens;
+    lock.unlock();
+    try {
+        const GameAssetArchive archive(romfs_, key);
+        const auto bytes = archive.storage_bytes();
+        lock.lock();
+        if (bytes <= capacity_) {
+            while (stats_.retained_bytes > capacity_ - bytes) {
+                stats_.retained_bytes -= ready_.back().second.storage_bytes();
+                ready_.pop_back();
+            }
+            ready_.emplace_front(key, archive);
+            stats_.retained_bytes += bytes;
+        }
+        complete.set_value(archive);
+        pending_.erase(key);
+        return archive;
+    } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
+        complete.set_exception(std::current_exception());
+        pending_.erase(key);
+        throw;
+    }
+}
+
+GameArchiveCache::Stats GameArchiveCache::stats() const {
+    std::lock_guard lock(mutex_);
+    return stats_;
+}
+
 const GameAssetArchive& GameWorldAssets::archive(const std::string& name) {
+    if (cache_) {
+        const auto found = archives_.find(name);
+        if (found != archives_.end()) return found->second;
+        return archives_.emplace(name, cache_->open(name)).first->second;
+    }
     return archives_.try_emplace(name, romfs_, name).first->second;
 }
 

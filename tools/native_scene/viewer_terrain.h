@@ -27,9 +27,9 @@ namespace native_scene {
 
 class LiveTerrain {
 public:
-    LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes,
+    LiveTerrain(GameArchiveCache& archive_cache, const std::filesystem::path& manifest, size_t bootstrap_meshes,
                 bool world = false, bool park_surfaces = false, bool directional_shadows = false, bool block_albedo = false)
-        : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
+        : archive_cache_(archive_cache), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
           requested_(resident_.size()), bounds_started_(resident_.size()), world_(world), park_surfaces_(park_surfaces),
           directional_shadows_(directional_shadows),
           block_albedo_(block_albedo), worker_([this](std::stop_token stop) { decode(stop); }) {}
@@ -564,9 +564,9 @@ private:
                 if (index >= groups.size()) return;
                 const auto& [archive, slots] = *groups[index];
                 try {
-                    GameWorldAssets world_assets(romfs_, park_surfaces_, block_albedo_);
+                    GameWorldAssets world_assets(archive_cache_, park_surfaces_, block_albedo_);
                     std::optional<GameAssetArchive> terrain;
-                    if (!world_) terrain.emplace(romfs_, archive);
+                    if (!world_) terrain.emplace(archive_cache_.open(archive));
                     for (const auto id : slots) {
                         if (stop.stop_requested()) return;
                         const auto& source = *selected_[id];
@@ -718,7 +718,7 @@ private:
         }
     }
 
-    std::filesystem::path romfs_;
+    GameArchiveCache& archive_cache_;
     std::vector<std::optional<Source>> selected_;
     std::vector<ResidentSection> resident_;
     std::vector<bool> requested_, bounds_started_;

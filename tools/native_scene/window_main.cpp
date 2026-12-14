@@ -834,12 +834,14 @@ int wmain(int argc, wchar_t** argv) {
                                     .material_shadows = material_shadows});
         LiveTextureStaging texture_staging(renderer);
         std::optional<LiveFurniture> furniture;
+        std::optional<GameArchiveCache> streamed_archives;
+        if (game_assets) streamed_archives.emplace(*game_assets);
         std::optional<LiveTerrain> terrain, world_models;
         const bool structure_block_albedo = renderer.supports_streamed_block_texture(
             Texture{.width = 8192, .height = 8192, .bc1 = true});
-        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(),
+        if (world_manifest) world_models.emplace(*streamed_archives, *world_manifest, live_meshes.size(),
                                                  true, park_surfaces, shadows, structure_block_albedo);
-        if (terrain_manifest) terrain.emplace(*game_assets, *terrain_manifest, live_meshes.size());
+        if (terrain_manifest) terrain.emplace(*streamed_archives, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
@@ -853,9 +855,9 @@ int wmain(int argc, wchar_t** argv) {
         std::future<Texture> room_projection;
         bool requested_room_projection = false;
         std::future<ProbeTerrainAsset> probe_terrain;
-        if (reflection_probe && game_assets)
-            probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {
-                return GameAssetArchive(romfs, "FldEnvMap").probe_terrain(GameAssetArchive(romfs, "FldUnit"));
+        if (reflection_probe && streamed_archives)
+            probe_terrain = std::async(std::launch::async, [&archives = *streamed_archives] {
+                return archives.open("FldEnvMap").probe_terrain(archives.open("FldUnit"));
             });
         using RoomProxySources = std::array<std::optional<RoomProbeProxySource>, max_room_probe_placements>;
         std::future<RoomProxySources> room_proxies;
@@ -1145,6 +1147,12 @@ int wmain(int argc, wchar_t** argv) {
                         }
                         const auto required_assets = waiting + manifest_waiting + shoreline_waiting;
                         const auto decision = first_view.evaluate(live_frame.id, scene_view, required_assets);
+                        if (streamed_archives && (decision.started_wait || decision.finished_wait)) {
+                            const auto info = streamed_archives->stats();
+                            std::cout << "live first view archives phase=" << (decision.started_wait ? "wait" : "ready")
+                                      << " frame=" << live_frame.id << " opened=" << info.opens << " reused=" << info.hits
+                                      << " retained_bytes=" << info.retained_bytes << '\n';
+                        }
                         if (decision.started_wait)
                             std::cout << "live first view waiting frame=" << live_frame.id
                                       << " assets=" << required_assets << " indoors=" << scene_view.indoors

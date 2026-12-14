@@ -196,12 +196,14 @@ public:
             return (sprite.texture & asset_channel::dynamic_bit) &&
                    ((sprite.texture & ~asset_channel::dynamic_bit) != map_revision_ || !map_revision_);
         });
+        bool full_map_present = false;
         for (auto& sprite : frame.sprites) {
             if (!(sprite.texture & asset_channel::dynamic_bit)) continue;
             if (icon(sprite)) {
                 const auto& uv = icons_[sprite.texture & island_layout::revision_mask];
                 sprite.texture = *icons_texture_;
-                std::ranges::copy(uv, sprite.uv);
+                for (unsigned i = 0; i < 4; ++i)
+                    sprite.uv[i] = std::lerp(uv[i % 2], uv[i % 2 + 2], sprite.uv[i]);
                 if (traced_icons_ != map_revision_) {
                     std::cout << "live minimap markers placed revision=" << map_revision_ << " frame=" << frame.id << std::endl;
                     traced_icons_ = map_revision_;
@@ -209,20 +211,38 @@ public:
                 continue;
             }
             sprite.texture = texture_;
-            // Full UVs are the standard window selector used by existing producers.
+            // The publisher uses the original window UVs as selectors.
             constexpr std::array<float, 4> full_uv{0, 0, 1, 1};
-            if (std::ranges::equal(sprite.uv, full_uv)) std::ranges::copy(minimap::window_uv(0), sprite.uv);
+            if (minimap::is_full_map_window(sprite.uv)) {
+                const auto uv = minimap::island_atlas_full_uv();
+                for (unsigned i = 0; i < 4; ++i)
+                    sprite.uv[i] = std::lerp(uv[i % 2], uv[i % 2 + 2], sprite.uv[i] * 2.f);
+                if (!full_map_open_)
+                    std::cout << "live full island map placed revision=" << map_revision_ << " frame=" << frame.id << '\n';
+                full_map_present = true;
+            } else {
+                if (std::ranges::equal(sprite.uv, full_uv))
+                    std::ranges::copy(minimap::island_atlas_window_uv(0), sprite.uv);
+                else for (uint32_t key = 1; key < minimap::window_profiles.size(); ++key) {
+                    if (std::ranges::equal(sprite.uv, minimap::window_uv(key))) {
+                        std::ranges::copy(minimap::island_atlas_window_uv(key), sprite.uv);
+                        break;
+                    }
+                }
+            }
             if (traced_map_ != map_revision_) {
                 std::cout << "live minimap placed revision=" << map_revision_ << " frame=" << frame.id << std::endl;
                 traced_map_ = map_revision_;
             }
         }
+        full_map_open_ = full_map_present;
         resolve_shoreline(frame);
     }
 
     std::size_t texture_limit() const noexcept { return texture_limit_; }
 
 private:
+    bool full_map_open_{};
     struct MapResult {
         uint32_t revision;
         std::string key;

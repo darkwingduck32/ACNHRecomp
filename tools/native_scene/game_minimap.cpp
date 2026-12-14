@@ -200,12 +200,42 @@ MapLayout map_layout(const GameLayout& map, const GameLayout& terrain, const Tex
     return result;
 }
 
+MapLayout full_map_layout(const GameLayout& terrain) {
+    constexpr int size = minimap::full_map_extent;
+    const auto capture = terrain.pane("P_Capture_00");
+    if (capture.extent != std::array{1024.f, 1024.f})
+        throw std::invalid_argument("unsupported full island map canvas");
+    const auto center = capture.extent[0] / 2;
+    const auto raster = float(size) / capture.extent[0];
+    const auto grid_y = terrain.pane("N_Line_00").position[1];
+    std::array<float, 6> columns;
+    std::array<float, 5> rows;
+    for (size_t i = 0; i < columns.size(); ++i)
+        columns[i] = terrain.pane("P_LineLength_0" + std::to_string(i)).position[0];
+    for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = terrain.pane("P_LineSide_0" + std::to_string(i)).position[1] + grid_y;
+    const auto pitch = columns[1] - columns[0];
+    if (pitch != 128 || rows[0] - rows[1] != pitch)
+        throw std::invalid_argument("unsupported full island map acre spacing");
+    MapLayout result{{size, size}, {size, size}, {},
+                     {int((center + columns[0] - pitch) * raster), int((center - rows[0] - pitch) * raster)},
+                     {}, {}, int(pitch * raster / acre_tiles)};
+    for (size_t i = 0; i < columns.size(); ++i)
+        result.columns[i] = int((center + columns[i]) * raster);
+    for (size_t i = 0; i < rows.size(); ++i)
+        result.rows[i] = int((center - rows[i]) * raster);
+    if (result.field[0] < 0 || result.field[1] < 0 || result.field[0] + tiles_wide * result.pixels_per_tile > size ||
+        result.field[1] + tiles_high * result.pixels_per_tile > size)
+        throw std::invalid_argument("full island map grid exceeds the canvas");
+    return result;
+}
+
 class Geography {
 public:
-    explicit Geography(Extent extent)
+    explicit Geography(Extent extent, Color background)
         : surface(image(extent[0], extent[1])), depth(size_t(extent[0]) * extent[1]), priority(depth.size()) {
         for (size_t i = 0; i < surface.rgba.size(); i += 4)
-            std::ranges::copy(water, surface.rgba.begin() + i);
+            std::ranges::copy(background, surface.rgba.begin() + i);
         reset_depth();
     }
 
@@ -305,6 +335,7 @@ struct GameMinimap::Resources {
         const GameLayout page(romfs, "MapMini");
         const auto artwork = page.art("W_Base_00", GameLayoutArt::frame);
         layout = map_layout(page, GameLayout(romfs, "LMapMini"), artwork);
+        full_layout = full_map_layout(GameLayout(romfs, "LMap"));
         frame = resize(artwork, layout.size[0], layout.size[1]);
         hotel_frame = resize(artwork, minimap::window_profiles[1].width, layout.size[1]);
     }
@@ -344,7 +375,11 @@ struct GameMinimap::Resources {
     std::filesystem::path romfs;
     GameRoadResources models;
     GameShoreline shore;
-    MapLayout layout{};
+    Texture render_geography(const MinimapTiles& tiles, const ShorelineAcres& acres,
+                             const minimap::Infrastructure& structures, const MapLayout& projection,
+                             bool full, std::stop_token stop);
+
+    MapLayout layout{}, full_layout{};
     Texture frame, hotel_frame;
     std::optional<ShorelineAcres> coast_acres;
     MinimapCoast coast;
@@ -378,16 +413,49 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
         state.coast_acres = acres;
     }
     const auto& layout = state.layout;
-    const auto [px, py] = layout.field;
-    const auto tile_size = layout.pixels_per_tile;
+    auto geography = state.render_geography(tiles, acres, structures, layout, false, stop);
+    if (stop.stop_requested()) return {};
+    if (!atlas) return frame_geography(state.frame, geography, layout, 0);
+
+    auto result = image(minimap::island_atlas_width, minimap::island_atlas_height);
+    const auto copy_cell = [&](const Texture& cell, int atlas_y) {
+        const int width = cell.width, height = cell.height;
+        // Duplicate edges to keep linear filtering inside the selected cell.
+        for (int y = -1; y <= height; ++y)
+            for (int x = -1; x <= width; ++x)
+                std::ranges::copy(pixel(cell, std::clamp(x, 0, width - 1), std::clamp(y, 0, height - 1)),
+                                  pixel(result, x + 1, atlas_y + y + 1).begin());
+    };
+    for (size_t i = 0; i < minimap::window_profiles.size(); ++i) {
+        const auto [width, capture_x] = minimap::window_profiles[i];
+        // The window anchors at its right edge. The capture keeps its own origin.
+        const auto offset = width - layout.size[0] + capture_x;
+        if (layout.clip_origin[0] + offset < 0 || layout.clip_origin[0] + offset + layout.clip_size[0] > width)
+            throw std::invalid_argument("minimap profile capture falls outside its frame");
+        copy_cell(frame_geography(i ? state.hotel_frame : state.frame, geography, layout, offset),
+                  int(i) * minimap::atlas_stride);
+    }
+    auto full = state.render_geography(tiles, acres, structures, state.full_layout, true, stop);
+    if (stop.stop_requested()) return {};
+    copy_cell(frame_geography(image(minimap::full_map_extent, minimap::full_map_extent), full, state.full_layout, 0),
+              minimap::atlas_height);
+    result.clamp = true;
+    return result;
+}
+
+Texture GameMinimap::Resources::render_geography(const MinimapTiles& tiles, const ShorelineAcres& acres,
+                                                const minimap::Infrastructure& structures, const MapLayout& projection,
+                                                bool full, std::stop_token stop) {
+    const auto [px, py] = projection.field;
+    const auto tile_size = projection.pixels_per_tile;
     const double scale = double(tile_size) / (acre_width / acre_tiles);
-    Geography geography(layout.clip_size);
+    Geography geography(projection.clip_size, full ? Color{} : water);
     for (size_t i = 0; i < tiles.size(); i += tile_fields) {
         const auto x = int(i / tile_fields / tiles_high), z = int(i / tile_fields % tiles_high);
-        const auto name = state.models.name(tiles[i]);
+        const auto name = models.name(tiles[i]);
         if (name.empty() || tiles[i + 2] > 3 || tiles[i + 5] > 3)
             throw std::invalid_argument("invalid live minimap terrain selector or rotation");
-        if (!land_cell(x, z, acres, state.coast)) continue;
+        if (!land_cell(x, z, acres, coast)) continue;
         const auto color = terrain_color(name, tiles[i + 6]);
         const auto start_x = px + x * tile_size, start_y = py + z * tile_size;
         for (int y = start_y; y < start_y + tile_size; ++y)
@@ -397,22 +465,22 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
     for (size_t i = 0; i < tiles.size() && !stop.stop_requested(); i += tile_fields) {
         if (!tiles[i + 3]) continue;
         const auto x = int(i / tile_fields / tiles_high), z = int(i / tile_fields % tiles_high);
-        if (!land_cell(x, z, acres, state.coast)) continue;
-        const auto* road = state.road(uint32_t(tiles[i + 3]) << 16 | tiles[i + 4]);
-        if (!road) continue;
+        if (!land_cell(x, z, acres, coast)) continue;
+        const auto* surface = road(uint32_t(tiles[i + 3]) << 16 | tiles[i + 4]);
+        if (!surface) continue;
         constexpr std::array<double, 2> turns[]{{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
         const auto [c, s] = turns[tiles[i + 5]];
         const auto cx = px + (x + .5) * tile_size, cz = py + (z + .5) * tile_size;
         points.clear();
-        for (const auto& [vx, vy, vz] : road->mesh.positions)
+        for (const auto& [vx, vy, vz] : surface->mesh.positions)
             points.push_back({cx + (c * vx + s * vz) * scale, cz + (c * vz - s * vx) * scale, vy});
-        geography.triangles(road->mesh, points, road->color, 1);
+        geography.triangles(surface->mesh, points, surface->color, 1);
     }
     geography.reset_depth();
-    for (const auto& instance : state.coast.scene.instances) {
+    for (const auto& instance : coast.scene.instances) {
         if (stop.stop_requested()) return {};
-        const auto& mesh = state.coast.scene.meshes[instance.mesh];
-        const auto [r, g, b, priority] = state.coast.materials[instance.mesh];
+        const auto& mesh = coast.scene.meshes[instance.mesh];
+        const auto [r, g, b, priority] = coast.materials[instance.mesh];
         const double tx = instance.model[3], tz = instance.model[11];
         points.clear();
         for (const auto& [x, y, z] : mesh.positions)
@@ -420,7 +488,7 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
         geography.triangles(mesh, points, {r, g, b, 255}, priority);
     }
 
-    auto layer = image(layout.clip_size[0], layout.clip_size[1]);
+    auto layer = image(projection.clip_size[0], projection.clip_size[1]);
     for (const auto& item : structures) {
         if (stop.stop_requested()) return {};
         const auto id = static_cast<uint32_t>(item.structure);
@@ -433,40 +501,34 @@ Texture GameMinimap::compose(const MinimapTiles& tiles, const ShorelineAcres& ac
                         std::abs(double(a) * d - double(b) * c) >= .01) ||
             !std::ranges::all_of(item.transform, [](float value) { return std::abs(value) <= 2; }))
             throw std::invalid_argument("invalid live minimap infrastructure placement");
-        const auto& artwork = state.decoration(id);
+        auto placement = item;
+        if (full) {
+            const auto magnification = float(tile_size) / layout.pixels_per_tile;
+            for (size_t axis = 0; axis < 2; ++axis) {
+                const auto direction = axis ? -1.f : 1.f;
+                const auto previous = layout.clip_size[axis] / 2.f + direction * item.center[axis] - layout.field[axis];
+                placement.center[axis] = direction *
+                    (projection.field[axis] + magnification * previous - projection.clip_size[axis] / 2.f);
+                placement.size[axis] *= magnification;
+            }
+        }
+        const auto& artwork = decoration(id);
         if (item.structure == minimap::Structure::bridge || item.structure == minimap::Structure::bridge_frame)
-            draw_decoration(layer, bridge_span(artwork, item.size), item);
+            draw_decoration(layer, bridge_span(artwork, placement.size), placement);
         else
-            draw_decoration(layer, artwork, item);
+            draw_decoration(layer, artwork, placement);
     }
-    for (int y = 0; y < layout.clip_size[1]; ++y)
-        for (int x = 0; x < layout.clip_size[0]; ++x)
+    for (int y = 0; y < projection.clip_size[1]; ++y)
+        for (int x = 0; x < projection.clip_size[0]; ++x)
             composite(pixel(geography.surface, x, y), pixel(layer, x, y));
-    if (!atlas) return frame_geography(state.frame, geography.surface, layout, 0);
-
-    auto result = image(minimap::atlas_width, minimap::atlas_height);
-    for (size_t i = 0; i < minimap::window_profiles.size(); ++i) {
-        const auto [width, capture_x] = minimap::window_profiles[i];
-        // The window anchors at its right edge. The capture keeps its own origin.
-        const auto offset = width - layout.size[0] + capture_x;
-        if (layout.clip_origin[0] + offset < 0 || layout.clip_origin[0] + offset + layout.clip_size[0] > width)
-            throw std::invalid_argument("minimap profile capture falls outside its frame");
-        const auto profile = frame_geography(i ? state.hotel_frame : state.frame, geography.surface, layout, offset);
-        // Duplicate the edge pixels for linear filtering between atlas entries.
-        for (int y = -1; y <= minimap::window_height; ++y)
-            for (int x = -1; x <= width; ++x)
-                std::ranges::copy(pixel(profile, std::clamp(x, 0, width - 1), std::clamp(y, 0, minimap::window_height - 1)),
-                                  pixel(result, x + 1, int(i) * minimap::atlas_stride + y + 1).begin());
-    }
-    result.clamp = true;
-    return result;
+    return std::move(geography.surface);
 }
 
 const MinimapMarkers& GameMinimap::markers() {
     auto& state = *resources_;
     if (state.marker_atlas) return *state.marker_atlas;
     using minimap::Icon;
-    std::array<Texture, minimap::marker_count> icons;
+    std::array<Texture, static_cast<size_t>(minimap::FullMapArt::end)> icons;
     icons[minimap::marker_texture(Icon::player)] = GameLayout(state.romfs, minimap::marker_art[0].part).art("P_Player_00");
     for (uint32_t index = 1; index < minimap::marker_art.size(); ++index) {
         const auto& source = minimap::marker_art[index];
@@ -477,12 +539,40 @@ const MinimapMarkers& GameMinimap::markers() {
     }
     icons[minimap::marker_texture(Icon::sea_pattern)] =
         GameLayout(state.romfs, "MapMini").art("P_SeaPattern_00", GameLayoutArt::sea_pattern);
+    const auto large = minimap::full_marker_offset;
+    icons[large + minimap::marker_texture(Icon::player)] = GameLayout(state.romfs, "LMapIconPlayer").art("P_Player_00");
+    for (uint32_t index = 1; index < minimap::marker_art.size(); ++index) {
+        const auto& source = minimap::marker_art[index];
+        const GameLayout part(state.romfs, source.part.substr(0, source.part.size() - 1));
+        for (uint32_t type = 0; type < source.type_count; ++type)
+            icons[large + minimap::marker_texture(static_cast<Icon>(index), type)] =
+                part.art("P_Icon_00", GameLayoutArt::full_map_marker, type);
+    }
+    using minimap::FullMapArt;
+    const auto store_art = [&](FullMapArt cell, const GameLayout& page, std::string_view pane) {
+        auto art = page.art(pane, GameLayoutArt::full_map_picture);
+        constexpr double maximum = 120;
+        const auto largest = double(std::max(art.width, art.height));
+        if (largest > maximum)
+            art = resize(art, std::max(1, int(art.width * maximum / largest)),
+                         std::max(1, int(art.height * maximum / largest)));
+        icons[static_cast<uint32_t>(cell)] = std::move(art);
+    };
+    const GameLayout map(state.romfs, "MenuMapFull");
+    store_art(FullMapArt::background, map, "P_Base_00");
+    store_art(FullMapArt::sea_pattern, map, "P_SeaPattern_00");
+    store_art(FullMapArt::resident_panel, map, "P_BtnBase_00");
+    store_art(FullMapArt::selected_place, GameLayout(state.romfs, "LMapIconName"), "P_Base_00");
+    const GameLayout cursor(state.romfs, "LCursor");
+    store_art(FullMapArt::cursor, cursor, "P_Cursor_00");
+    store_art(FullMapArt::side_cursor, cursor, "P_Side_00");
+    icons[large + minimap::marker_texture(Icon::sea_pattern)] = icons[static_cast<uint32_t>(FullMapArt::sea_pattern)];
     Extent stride{};
     for (const auto& icon : icons) {
         stride[0] = std::max(stride[0], int(icon.width) + 2);
         stride[1] = std::max(stride[1], int(icon.height) + 2);
     }
-    constexpr int columns = 4;
+    constexpr int columns = 8;
     const int width = columns * stride[0], height = (int(icons.size()) + columns - 1) / columns * stride[1];
     MinimapMarkers result{image(width, height), {}};
     for (size_t i = 0; i < icons.size(); ++i) {
@@ -491,7 +581,6 @@ const MinimapMarkers& GameMinimap::markers() {
         const auto x = int(i % columns) * stride[0] + 1, y = int(i / columns) * stride[1] + 1;
         for (int dy = -1; dy <= h; ++dy)
             for (int dx = -1; dx <= w; ++dx) {
-                if ((dy == -1 || dy == h) && (dx == -1 || dx == w)) continue;
                 std::ranges::copy(pixel(icon, std::clamp(dx, 0, w - 1), std::clamp(dy, 0, h - 1)),
                                   pixel(result.texture, x + dx, y + dy).begin());
             }

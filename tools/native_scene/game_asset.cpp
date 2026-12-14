@@ -8007,11 +8007,13 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
     const bool bell = kind == GameLayoutArt::bell;
     const bool bell_icon = bell && pane == "P_Icon_00";
     const bool sea_pattern = kind == GameLayoutArt::sea_pattern;
-    const bool marker = kind == GameLayoutArt::minimap_marker;
+    const bool full_map_picture = kind == GameLayoutArt::full_map_picture;
+    const bool full_map_marker = kind == GameLayoutArt::full_map_marker;
+    const bool marker = kind == GameLayoutArt::minimap_marker || full_map_marker;
     const bool clock_mask = kind == GameLayoutArt::clock_mask;
     const bool dialogue_mask = kind == GameLayoutArt::dialogue_mask;
     const bool dialogue_body = dialogue_mask && pane == "P_Base_00";
-    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker ||
+    const bool is_picture = kind == GameLayoutArt::picture || sea_pattern || marker || full_map_picture ||
                             ((bell || clock_mask || dialogue_mask) && pane.starts_with("P_"));
     const auto picture = archive_->block(is_picture ? "pic1" : "wnd1", pane);
     uint16_t material_index{};
@@ -8043,14 +8045,16 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
         throw std::invalid_argument("invalid minimap material extent");
     const BinaryView material(materials.bytes(offset, limit - offset));
     const auto textures = archive_->block("txl1");
-    const auto texture_index = material.u16(44), texture_count = textures.u16(8);
+    const auto texture_index = material.u16(full_map_picture && pane == "P_BtnBase_00" ? 48 : 44);
+    const auto texture_count = textures.u16(8);
     if (texture_index >= texture_count) throw std::invalid_argument("invalid minimap texture slot");
     const uint64_t start = 12ull + textures.u32(12 + 4 * texture_index);
     if (start < 12u + 4u * texture_count || start >= textures.size())
         throw std::invalid_argument("invalid minimap texture name");
     std::string name(layout_string(textures.bytes(start, textures.size() - start)));
     if (marker) {
-        if (pane != "P_Icon_00" || !name.ends_with("00^t") || type > 2)
+        const bool full_house = full_map_marker && name == "FullMapIconNPC01^t";
+        if (pane != "P_Icon_00" || (!name.ends_with("00^t") && !full_house) || type > 2)
             throw std::invalid_argument("invalid minimap marker texture pattern");
         name[name.size() - 3] = char('0' + type);
     } else if (type) {
@@ -8103,6 +8107,40 @@ Texture GameLayout::art(std::string_view pane, GameLayoutArt kind, uint32_t type
     if (entry == records.end()) throw std::invalid_argument("missing authored minimap texture");
     const auto& [asset, info, label] = *entry;
     const auto format = asset.u32(info + 0x1c);
+    if (full_map_picture) {
+        if (pane == "P_Base_00" && name == "Noise^r") {
+            const auto noise = decode_color(*entry, false);
+            double mean = 0;
+            for (size_t i = 0; i < noise.rgba.size(); i += 4) mean += noise.rgba[i];
+            mean /= 255. * noise.width * noise.height;
+            // Use the mean of the authored noise ramp at screen scale. The UI
+            // attachment takes display RGB while the ramp is in linear light.
+            Texture fill{1, 1, {0, 0, 0, 255}, false, true};
+            for (uint32_t channel = 0; channel < 3; ++channel) {
+                const auto linear = std::lerp(double(material.u8(36 + channel)), double(material.u8(40 + channel)), mean) / 255.;
+                const auto display = linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055;
+                fill.rgba[channel] = static_cast<uint8_t>(std::lround(255. * display));
+            }
+            return fill;
+        }
+        if (((pane == "P_Cursor_00" && name == "Cursor_00^w") ||
+             (pane == "P_Side_00" && name == "Cursor_04^w")) && format == 0x2d06 &&
+            asset.u32(info + 0x24) == 96 && asset.u32(info + 0x28) == 96) {
+            auto [width, height, blocks] = untile_base_level(*entry, 4, 16);
+            Texture cursor{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+            if (nx::nvn::astc_decode_image(blocks.data(), width, height, 1, 4, 4, true, cursor.rgba.data()))
+                throw std::invalid_argument("invalid authored map cursor");
+            return cursor;
+        }
+        if (format != 0x1d01 || asset.u16(info + 0x16) != 1 || asset.u16(info + 0x18) != 1 ||
+            asset.u32(info + 0x58) != 0x02010101u)
+            throw std::invalid_argument("unsupported authored full map mask " + std::string(label) +
+                                        " format " + std::to_string(format));
+        if (name != "MapBGPattern00^s" && name != "MapBtnBase^s" && name != "MapNameBase^s")
+            throw std::invalid_argument("unexpected full map picture binding");
+        return tint_opacity(decode_color(*entry, false),
+                            {material.u8(40) / 255.f, material.u8(41) / 255.f, material.u8(42) / 255.f});
+    }
     if (dialogue_mask) {
         std::array<uint32_t, 2> extent{};
         if (dialogue_body && name == "MsgWinBaseBU^s") extent = {700, 420};

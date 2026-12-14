@@ -1501,6 +1501,16 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
+#if defined(NX_COMPILED_NATIVE_STREAM_LAYOUT) && defined(NX_COMPILED_NATIVE_LIVE_MINIMAP)
+        if (stream_minimap()) {
+            if (const auto map = native_full_map::window(frame_id)) {
+                if (!layout_revision) layout_revision = publish_island_layout(frame_id);
+                const auto revision = layout_revision ? layout_revision :
+                    last_island_layout_revision.load(std::memory_order_relaxed);
+                if (revision) append_full_island_map(revision, *map, sprites);
+            }
+        }
+#endif
         std::vector<native_scene::ParticleMaterialMotion> particle_motion;
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
         std::optional<std::array<float, 4>> particle_drum;

@@ -2,6 +2,7 @@
 #include "native_capture.h"
 #ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
 #include "native_minimap_live.h"
+#include "native_full_map.h"
 #include <cmath>
 #endif
 
@@ -156,7 +157,7 @@ inline native_scene::minimap::Structure structure_part(std::string_view parent, 
     return empty;
 }
 
-inline std::optional<uint32_t> solved_marker_type(native_scene::minimap::Icon icon, U pane) {
+inline std::optional<uint32_t> solved_marker_type(native_scene::minimap::Icon icon, U pane, bool large = false) {
     using native_scene::minimap::Icon;
     if (icon == Icon::player) return 0;
 
@@ -173,7 +174,7 @@ inline std::optional<uint32_t> solved_marker_type(native_scene::minimap::Icon ic
     std::array<char, 32> text{};
     if (!size || size >= text.size() || !read_metadata(text.data(), name + 2, size + 1) || text[size] != '\0')
         return std::nullopt;
-    return native_scene::minimap::marker_type(icon, {text.data(), size});
+    return native_scene::minimap::marker_type(icon, {text.data(), size}, large);
 }
 
 inline void solved_sea_pattern(U frame, U pane, U draw_info) {
@@ -202,7 +203,7 @@ inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture
     if (!(flags & 1) || !alpha) return;
     std::optional<Icon> icon;
     auto structure = Structure::empty;
-    U outer{}, capture{};
+    U outer{}, capture{}, full_map{};
     U parent = load<U>(pane, 0x18);
     for (unsigned depth = 0; parent && depth < 12; ++depth, parent = load<U>(parent, 0x18)) {
         std::array<char, 25> name{};
@@ -215,21 +216,26 @@ inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture
                 !named(load<U>(outer, 0x18), "RootPane")) return;
             break;
         }
+        if (label == "L_Map_00") {
+            full_map = native_full_map::map_root(parent);
+            break;
+        }
         if (label == "N_Capture_00") {
             if (structure == Structure::empty) return;
             capture = parent;
         }
-        if (label == "RootPane") return;
+        if (label == "RootPane" && !native_full_map::named(load<U>(parent, 0x18), "L_Map_00")) return;
         if (!capture) {
             if (!icon) icon = icon_part(label);
             if (structure == Structure::empty) structure = structure_part(label, picture);
         }
     }
-    if (!outer) return;
+    if (!outer && !full_map) return;
 
     const auto size = load<std::array<float, 2>>(pane, 0x50);
     const auto position = load<std::array<float, 12>>(pane, 0x70);
     if (capture) {
+        if (full_map) return;
         // The offscreen capture evaluates in map coordinates about the capture center.
         // A second evaluation in screen coordinates can visit the same pane.
         if ((flags >> 24) != 0 || !(std::abs(position[3]) < 200) || !(std::abs(position[7]) < 170) ||
@@ -242,11 +248,13 @@ inline void solved_marker(U frame, U pane, U draw_info, std::string_view picture
         return;
     }
     if (!icon || (picture == "P_Player_00") != (*icon == Icon::player)) return;
-    const auto rectangle = native_scene::minimap::picture_rectangle(position, size, flags >> 24);
+    const auto rectangle = full_map ? native_full_map::bounds(pane, flags >> 24) :
+        native_scene::minimap::picture_rectangle(position, size, flags >> 24);
     if (!rectangle) return;
-    const auto type = solved_marker_type(*icon, pane);
+    const auto type = solved_marker_type(*icon, pane, full_map != 0);
     if (!type) return;
-    native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
+    if (full_map) native_full_map::marker(frame, full_map, {pane, *icon, *rectangle, float(alpha) / 255, *type});
+    else native_minimap_live::publish_marker(frame, {pane, outer, draw_info,
         {*icon, *rectangle, {1, 1, 1, float(alpha) / 255}, 1, *type}});
 }
 #endif
@@ -259,6 +267,7 @@ inline void solved(U pane, U draw_info) {
 #ifdef NX_COMPILED_NATIVE_LIVE_MINIMAP
     if (native_minimap_live::observing(frame)) {
         const std::string_view picture(name.data(), std::find(name.begin(), name.end(), '\0') - name.begin());
+        native_full_map::observe(frame, pane, picture);
         if (native_scene::minimap::sea_pattern_pane(picture)) solved_sea_pattern(frame, pane, draw_info);
         else if (picture == "P_Player_00" || picture == "P_Icon_00" || picture == "P_IconFrame_00" ||
                  picture == "P_pict_00") solved_marker(frame, pane, draw_info, picture);

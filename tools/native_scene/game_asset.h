@@ -184,7 +184,10 @@ Texture read_indoor_projection_texture(const std::filesystem::path& romfs);
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
 Texture read_reaction_list_atlas(const std::filesystem::path& romfs);
 
-enum class GameLayoutArt { picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask };
+enum class GameLayoutArt {
+    picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask,
+    full_map_picture, full_map_marker
+};
 
 std::vector<uint8_t> read_bell_number_font(const std::filesystem::path& romfs);
 std::vector<uint8_t> read_dialogue_font(const std::filesystem::path& romfs);

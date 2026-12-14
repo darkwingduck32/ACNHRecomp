@@ -66,6 +66,23 @@ void check_marker_patterns() {
     }
     for (const auto used : occupied) require(used, "marker atlas has an unused slot");
 }
+
+void check_full_map() {
+    require(is_full_map_window(full_map_window) &&
+            is_full_map_window(std::array{0.f, .02f, .5f, .48f}),
+            "full map window lost the clipped selector");
+    require(!is_full_map_window(std::array{0.f, 0.f, 1.f, 1.f}), "full map matched the legacy minimap");
+    for (uint32_t key = 0; key < window_profiles.size(); ++key) {
+        require(!is_full_map_window(window_uv(key)) &&
+                island_atlas_window_uv(key)[3] < island_atlas_full_uv()[1],
+                "full map overlapped the minimap atlas");
+    }
+    require(marker_type(Icon::museum, "FullMapIconMsm01^t", true) == 1 &&
+            marker_type(Icon::villager_house, "FullMapIconNPC02^t", true) == 2 &&
+            !marker_type(Icon::museum, "MiniMapIconMsm01^t", true) &&
+            !marker_type(Icon::museum, "FullMapIconMsm01^t"),
+            "full map and minimap marker families were mixed");
+}
 }
 
 int main() try {
@@ -74,6 +91,7 @@ int main() try {
     check_window(2, 405, 746);
     check_sea_pattern();
     check_marker_patterns();
+    check_full_map();
     require(!window_rectangle(1, {746, -353}, {936, -358}, {380, 320}, {746, -353}),
             "a hotel selection accepted stale standard geometry");
     require(!window_rectangle(UINT32_MAX, {746, -353}, {936, -358}, {380, 320}, {746, -353}),

@@ -38,7 +38,7 @@ def install(source, game, generated):
                           encoding='utf-8')
         mapping[name] = str(target)
     mapping_path.write_text(json.dumps(mapping, indent=2)+'\n', encoding='utf-8')
-    for header in ('native_minimap_capture.h', 'native_minimap_live.h'):
+    for header in ('native_minimap_capture.h', 'native_minimap_live.h', 'native_full_map.h'):
         shutil.copyfile(Path(__file__).with_name(header), source / header)
     structure_header = Path(__file__).resolve().parents[1] / 'minimap_infrastructure.h'
     shutil.copyfile(structure_header, source / structure_header.name)
@@ -55,7 +55,7 @@ def install(source, game, generated):
         'live_window.h': hook_root / 'live_window.h',
         'native_minimap_live.h': source / 'native_minimap_live.h',
     }
-    for name in ('native_minimap_capture.h', 'native_minimap_live.h'):
+    for name in ('native_minimap_capture.h', 'native_minimap_live.h', 'native_full_map.h'):
         header = source / name
         text = header.read_text(encoding='utf-8')
         for include, target in replacements.items():
@@ -65,6 +65,7 @@ def install(source, game, generated):
     # the capture headers. Match the include scope already present in each TU.
     shutil.copyfile(Path(__file__).with_name('native_minimap_live.h'), adapter / 'native_minimap_live.h')
     if adapter != source:
+        shutil.copyfile(Path(__file__).with_name('native_full_map.h'), adapter / 'native_full_map.h')
         shutil.copyfile(structure_header, adapter / structure_header.name)
     publisher = adapter / 'live_capture.h'
     text = publisher.read_text(encoding='utf-8')

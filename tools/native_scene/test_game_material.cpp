@@ -1,6 +1,7 @@
 #include "field_model_names.h"
 #include "game_asset.h"
 #include "game_material.h"
+#include "game_minimap.h"
 #include "game_world.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -17,6 +18,46 @@
 #include <stdexcept>
 
 namespace {
+
+void check_full_map_art(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    using minimap::FullMapArt;
+    GameMinimap map(romfs);
+    const auto& [atlas, windows] = map.markers();
+    if (windows.size() != static_cast<size_t>(FullMapArt::end) ||
+        atlas.rgba.size() != size_t(atlas.width) * atlas.height * 4)
+        throw std::runtime_error("Full island map did not provide an authored artwork atlas");
+    const auto alpha_range = [&](size_t slot) {
+        const auto& bounds = windows.at(slot);
+        const uint32_t left = std::lround(bounds[0] * atlas.width), top = std::lround(bounds[1] * atlas.height);
+        const uint32_t right = std::lround(bounds[2] * atlas.width), bottom = std::lround(bounds[3] * atlas.height);
+        auto range = std::array<uint8_t, 2>{255, 0};
+        for (uint32_t y = top; y < bottom; ++y) {
+            for (uint32_t x = left; x < right; ++x) {
+                const auto value = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3];
+                range[0] = std::min(range[0], value);
+                range[1] = std::max(range[1], value);
+            }
+        }
+        return range;
+    };
+    const auto sea = alpha_range(static_cast<size_t>(FullMapArt::sea_pattern));
+    const auto cursor = alpha_range(static_cast<size_t>(FullMapArt::cursor));
+    const auto side_cursor = alpha_range(static_cast<size_t>(FullMapArt::side_cursor));
+    const auto museum = alpha_range(minimap::full_marker_offset + minimap::marker_texture(minimap::Icon::museum, 1));
+    if (sea[0] >= sea[1] || cursor[0] >= cursor[1] || side_cursor[0] >= side_cursor[1] || museum[0] >= museum[1] ||
+        alpha_range(static_cast<size_t>(FullMapArt::background)) != std::array<uint8_t, 2>{255, 255})
+        throw std::runtime_error("Full island map lost the authored marker or panel coverage");
+    const auto& base = windows.at(static_cast<size_t>(FullMapArt::background));
+    const uint32_t x = std::lround(base[0] * atlas.width), y = std::lround(base[1] * atlas.height);
+    for (uint32_t dy = y - 1; dy <= y + 1; ++dy) {
+        for (uint32_t dx = x - 1; dx <= x + 1; ++dx) {
+            const size_t pixel = (size_t(dy) * atlas.width + dx) * 4;
+            if (atlas.rgba[pixel] < 100 || atlas.rgba[pixel + 3] != 255)
+                throw std::runtime_error("Full island map backdrop must fill the bilinear filter footprint");
+        }
+    }
+}
 
 uint64_t opacity_hash(std::span<const uint8_t> pixels) {
     uint64_t hash = 14695981039346656037ull;
@@ -3913,6 +3954,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--full-map") {
+        try {
+            check_full_map_art(argv[2]);
+            std::cout << "Full island map artwork decoded from the original archives\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc > 2) {
         std::cerr << "Usage: native_scene_game_material_test [romfs]\n";
         return 1;
@@ -3967,6 +4018,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2) {
         try {
+            check_full_map_art(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_field_albedo_mips(argv[1]);

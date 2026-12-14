@@ -57,8 +57,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if reaction_list:
         capture += '\n    native_reaction_list::observe(x19);'
         headers += '#include "native_reaction_list.h"\n'
-    source = in_function(source, '0027D4C0', lambda body: insert(
-        body, '// strb w8, [x19, #0x5c]', capture, after=True))
+    scope = 'native_dialogue::SolvedPaneReads solved_pane_reads(x19);'
+    marker = scope if scope in source else '// strb w8, [x19, #0x5c]'
+    source = in_function(source, '0027D4C0', lambda body: insert(body, marker, capture, after=True))
     dest = output / unit
     dest.write_text(headers + source, encoding='utf-8')
     for header in ('native_road_picker.h', 'road_picker_atlas_layout.h'):

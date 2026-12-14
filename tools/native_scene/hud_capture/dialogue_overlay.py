@@ -17,12 +17,7 @@ def install(exefs, analysis, generated, output, catalog):
     mapping = json.loads(mapping_file.read_text(encoding='utf-8'))
     unit = 'code_054.cpp'
     source = Path(mapping.get(unit, generated / unit)).read_text(encoding='utf-8-sig')
-    text = in_function(source, '0027D4C0', lambda body: insert(
-        body, '// strb w8, [x19, #0x5c]',
-        '    native_dialogue::observe(x19, NXB);\n'
-        '    native_dialogue_choices::observe(x19, NXB);\n'
-        '    native_pockets::observe(x19, NXB);\n'
-        '    native_diy_recipes::observe(x19);', after=True))
+    text = in_function(source, '0027D4C0', solved_observers)
     dest = output / unit
     dest.write_text('#include "native_dialogue_choices.h"\n#include "native_pockets.h"\n'
                     '#include "native_diy_recipes.h"\n' + text, encoding='utf-8')
@@ -38,6 +33,18 @@ def install(exefs, analysis, generated, output, catalog):
     dest.write_text('#include "native_menu_art.h"\n' + source, encoding='utf-8')
     mapping[unit] = str(dest)
     mapping_file.write_text(json.dumps(mapping, indent=2), encoding='utf-8')
+
+
+def solved_observers(body):
+    body = insert(body, '// strb w8, [x19, #0x5c]',
+                  '    {\n'
+                  '        native_dialogue::SolvedPaneReads solved_pane_reads(x19);\n'
+                  '        native_dialogue::observe(x19, NXB);\n'
+                  '        native_dialogue_choices::observe(x19, NXB);\n'
+                  '        native_pockets::observe(x19, NXB);\n'
+                  '        native_diy_recipes::observe(x19);', after=True)
+    # Other HUD installers may already have placed observations at the same store.
+    return insert(body, 'L_27D6EC:;', '    }')
 
 
 def menu_texture_hook(body):

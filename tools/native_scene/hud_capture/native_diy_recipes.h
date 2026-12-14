@@ -27,12 +27,10 @@ inline bool observing(U frame) {
 }
 
 inline Name<> pane_name(U pane) {
-    auto name = pane ? read<Name<>>(pane + 0xb0) : Name<>{};
-    name.value.back() = 0;
-    return name;
+    return {native_dialogue::SolvedPaneReads::name(pane)};
 }
 
-inline U parent(U pane) { return pane ? read<U>(pane + 0x18) : 0; }
+inline U parent(U pane) { return native_dialogue::SolvedPaneReads::parent(pane); }
 
 inline U ancestor(U pane, std::string_view name, unsigned depth = 12) {
     for (U p = parent(pane); p && depth; p = parent(p), --depth)
@@ -195,10 +193,16 @@ inline std::array<Workbench, 4> workbenches;
 inline WorkbenchChoice workbench_choice;
 inline std::mutex mutex;
 
+inline bool workbench_grid(const Page& page) {
+    return page.workbench && page.card_count != 0;
+}
+
 inline bool workbench_active(U frame) {
     std::lock_guard lock(mutex);
     const auto& bench = workbenches[frame % workbenches.size()];
-    return bench.frame == frame && (bench.background || (bench.panel && bench.preview));
+    const auto& page = pages[frame % pages.size()];
+    return (bench.frame == frame && (bench.background || (bench.panel && bench.preview))) ||
+           (page.frame == frame && workbench_grid(page));
 }
 
 inline size_t index(U part) {
@@ -290,6 +294,8 @@ inline bool observe_workbench(U frame, U pane, std::string_view name) {
 inline void observe(U pane) {
     const U frame = native_capture::frame();
     if (!pane || !observing(frame)) return;
+    const auto flags = read<uint32_t>(pane + 0x58);
+    if (!(flags & 1) || !uint8_t(flags >> 16)) return;
     const auto field = pane_name(pane);
     const auto name = field.view();
     if ((name.starts_with("P_") || name.starts_with("T_") || name.starts_with("W_")) &&
@@ -418,7 +424,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         const auto& workshop = workbenches[frame % workbenches.size()];
         if (current.frame == frame) page = current;
         if (workshop.frame == frame) bench = workshop;
-        if (bench.background && page.workbench && page.cursor && page.title.size && frame >= workbench_choice.frame) {
+        if (workbench_grid(page) && page.cursor && page.title.size && frame >= workbench_choice.frame) {
             const auto& cursor = page.cursor.box;
             const auto cards = std::span(page.cards).first(page.card_count);
             const auto active = std::ranges::find_if(cards, [&](const Card& card) {
@@ -431,7 +437,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         if (workbench_choice.frame <= frame && frame - workbench_choice.frame <= 600) choice = workbench_choice;
     }
     const bool detail = bench.panel && bench.preview;
-    const bool workbench = bench.background || detail;
+    const bool workbench = bench.background || detail || workbench_grid(page);
     if (!workbench && (!page.background || !page.tab_bar)) return;
     constexpr Rect white{1, 1, 1, 1}, ink{.31f, .235f, .155f, 1}, warm{.95f, .71f, .31f, 1};
     const auto paint = [&](Picture pic, art::Cell cell, Rect tint = {1, 1, 1, 1}, uint32_t texture = art::texture) {
@@ -504,7 +510,10 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     };
 
     if (workbench) {
-        const auto background = bench.background ? bench.background : Picture{{0, 0, 1, 1}, bench.panel.alpha};
+        auto opacity = std::max({bench.panel.alpha, page.background.alpha, page.cursor.alpha});
+        for (const auto& card : std::span(page.cards).first(page.card_count))
+            opacity = std::max({opacity, card.body.alpha, card.thumbnail.alpha});
+        const auto background = bench.background ? bench.background : Picture{{0, 0, 1, 1}, opacity};
         paint(background, art::workbench_wood);
     }
     else paint(page.background, art::background);

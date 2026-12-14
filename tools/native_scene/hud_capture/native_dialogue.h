@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -32,23 +33,96 @@ inline bool observing(U frame) {
     return enabled && native_capture::live::frame_window().contains(frame);
 }
 
+// All observers at the solved-pane hook see the same pane. Share its readable
+// fields and ancestor identities only while that hook is running.
+class SolvedPaneReads {
+public:
+    explicit SolvedPaneReads(U pane) : pane_(pane), previous_(active_) { active_ = this; }
+    ~SolvedPaneReads() { active_ = previous_; }
+    SolvedPaneReads(const SolvedPaneReads&) = delete;
+    SolvedPaneReads& operator=(const SolvedPaneReads&) = delete;
+
+    static bool copy(void* target, U address, size_t size) {
+        return active_ && active_->copy_pane(target, address, size);
+    }
+
+    static U parent(U pane) {
+        if (const auto* entry = active_ ? active_->identity(pane) : nullptr) return entry->parent;
+        U result{};
+        if (pane && !copy(&result, pane + parent_offset, sizeof(result)))
+            native_capture::read_metadata(&result, pane + parent_offset, sizeof(result));
+        return result;
+    }
+
+    static std::array<char, 25> name(U pane) {
+        if (const auto* entry = active_ ? active_->identity(pane) : nullptr) return entry->name;
+        std::array<char, 25> result{};
+        if (pane && !copy(result.data(), pane + name_offset, result.size()))
+            native_capture::read_metadata(result.data(), pane + name_offset, result.size());
+        result.back() = 0;
+        return result;
+    }
+
+private:
+    static constexpr U parent_offset = 0x18, name_offset = 0xb0;
+    using Span = std::array<uint8_t, name_offset - parent_offset + 25>;
+    struct Identity {
+        U pane{}, parent{};
+        std::array<char, 25> name{};
+    };
+
+    bool copy_pane(void* target, U address, size_t size) {
+        if (!pane_ || address < pane_) return false;
+        const auto offset = address - pane_;
+        if (offset < parent_offset || offset - parent_offset >= fields_.size() ||
+            size > fields_.size() - (offset - parent_offset)) return false;
+        if (!attempted_) {
+            attempted_ = true;
+            readable_ = native_capture::read_metadata(fields_.data(), pane_ + parent_offset, fields_.size());
+        }
+        if (!readable_) return false;
+        std::memcpy(target, fields_.data() + offset - parent_offset, size);
+        return true;
+    }
+
+    const Identity* identity(U pane) {
+        if (!pane || pane == pane_) return nullptr;
+        auto& entry = ancestors_[(pane >> 4) % ancestors_.size()];
+        if (entry.pane == pane) return &entry;
+        Span fields;
+        if (!native_capture::read_metadata(fields.data(), pane + parent_offset, fields.size())) return nullptr;
+        entry.pane = pane;
+        std::memcpy(&entry.parent, fields.data(), sizeof(entry.parent));
+        std::memcpy(entry.name.data(), fields.data() + name_offset - parent_offset, entry.name.size());
+        entry.name.back() = 0;
+        return &entry;
+    }
+
+    U pane_;
+    SolvedPaneReads* previous_;
+    Span fields_;
+    bool attempted_{}, readable_{};
+    std::array<Identity, 24> ancestors_{};
+    static inline thread_local SolvedPaneReads* active_{};
+};
+
 template<class T>
 T read(U address) {
     T value{};
-    if (address) native_capture::read_metadata(&value, address, sizeof(value));
+    if (address && !SolvedPaneReads::copy(&value, address, sizeof(value)))
+        native_capture::read_metadata(&value, address, sizeof(value));
     return value;
 }
 
 inline bool pane_is(U pane, std::string_view name) {
-    auto field = pane ? read<std::array<char, 25>>(pane + 0xb0) : std::array<char, 25>{};
-    field.back() = 0;
+    const auto field = SolvedPaneReads::name(pane);
     return name == field.data();
 }
 
 inline U dialogue_root(U pane, std::span<const std::string_view> ancestors) {
     for (const auto name : ancestors) {
         if (!pane) return 0;
-        pane = read<U>(pane + 0x18);
+        pane = SolvedPaneReads::parent(pane);
         if (!pane_is(pane, name)) return 0;
     }
     return pane;

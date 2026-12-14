@@ -1842,12 +1842,17 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "swimming_wake_source.h"
 #include "fire_smoke_source.h"
 #include "field_burst_source.h"
+#include "shovel_contact_source.h"
 
 namespace native_reaction_particles {
 
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (const auto* contact = native_scene::shovel_contact::find(ordinal)) {
+        observe_shovel_contact(set, *contact, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     const auto& bursts = native_scene::field_bursts::profiles;
     if (ordinal >= bursts.front().ordinal && ordinal <= bursts.back().ordinal) {
         const auto burst = std::ranges::find(bursts, ordinal, &native_scene::field_bursts::Profile::ordinal);

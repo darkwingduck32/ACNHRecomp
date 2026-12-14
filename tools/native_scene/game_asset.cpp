@@ -7,6 +7,7 @@
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
 #include "field_bursts.h"
+#include "shovel_contact.h"
 #include "watering_particles.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
@@ -5888,6 +5889,38 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), particle_mip_image(source, profile.sampling == 0x0202));
     }
 
+    Scene shovel_dust(const shovel_contact::Effect& effect) {
+        const auto emitters = file.emitters(effect.ordinal);
+        if (file.name(effect.ordinal) != effect.name || emitters.empty())
+            throw std::invalid_argument("missing original shovel dust emitter");
+        const auto& emitter = emitters.front();
+        const auto& [mask, detail, unused] = emitter.textures;
+        const bool stamp = effect.secondary != reaction_particles::no_binding;
+        const auto sampling = stamp ? 0x0202u : 0x0101u;
+        if (file.emitter_program(emitter) != effect.program || emitter.primitive != reaction_particles::no_binding ||
+            mask.identifier != effect.mask || mask.sampling != sampling || detail.identifier != effect.secondary ||
+            unused.identifier != reaction_particles::no_binding || (stamp && detail.sampling != sampling))
+            throw std::invalid_argument("unexpected original shovel dust bindings");
+        const auto& shape = file.texture(mask.name);
+        const auto controls = file.reaction_values<6>(emitter, 0x5e0);
+        if (!(stamp ? particle_opacity_mask(shape) : particle_gray_alpha(shape)) ||
+            !(controls[2] >= 0.f && controls[2] < 1.f && controls[5] >= 0.f))
+            throw std::invalid_argument("invalid shovel dust opacity or depth controls");
+        auto mesh = particle_quad();
+        const auto mode = stamp ? ParticleSurfaceMode::shovel_stamp : ParticleSurfaceMode::field_burst;
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = controls[5], .alpha_reference = controls[2],
+            .particle_surface = ParticleSurfaceMaterial{mode, stamp ? 1u : 0u}};
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        auto scene = particle_surface(std::move(mesh), particle_mip_image(shape, stamp));
+        if (stamp) {
+            const auto& edge = file.texture(detail.name);
+            if (!particle_opacity_mask(edge)) throw std::invalid_argument("invalid shovel dust secondary mask");
+            scene.textures.push_back(particle_mip_image(edge, true));
+        }
+        return scene;
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -6913,6 +6946,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->watering_spray();
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
         return archive_->field_burst(*profile);
+    if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)
+        return archive_->shovel_dust(*contact);
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

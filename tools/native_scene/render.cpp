@@ -3971,6 +3971,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::swimming_foam: parameters.color_mode = 40u; break;
                 case ParticleSurfaceMode::water_spray: parameters.color_mode = 41u; break;
                 case ParticleSurfaceMode::field_burst: parameters.color_mode = 42u; break;
+                case ParticleSurfaceMode::shovel_stamp: parameters.color_mode = 43u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -5061,7 +5062,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::fire_smoke &&
-                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::water_spray))) ||
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::water_spray &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::field_burst))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -5406,6 +5408,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::water_spray &&
                  surface.mode != ParticleSurfaceMode::field_burst &&
+                 surface.mode != ParticleSurfaceMode::shovel_stamp &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
                 !((leaf || swim_sheet) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||

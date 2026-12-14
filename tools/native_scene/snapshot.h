@@ -299,7 +299,7 @@ constexpr bool water_impact_height(FurnishingImpact impact) {
 enum class ReactionWind { ribbon, wisp };
 
 enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke,
-                                 swimming_sheet, swimming_foam, water_spray, field_burst };
+                                 swimming_sheet, swimming_foam, water_spray, field_burst, shovel_stamp };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;

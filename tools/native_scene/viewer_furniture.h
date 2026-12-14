@@ -171,6 +171,9 @@ public:
                 demand.prefer(watering_spray_);
             if (entry.net_tool && net_dust_ != missing_asset && !entries_[net_dust_].range.finished)
                 demand.prefer(net_dust_);
+            if (entry.shovel_tool)
+                for (const auto dust : shovel_dust_)
+                    if (dust != missing_asset && !entries_[dust].range.finished) demand.prefer(dust);
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
                 const bool visible = current.contains(instance, base.rigid_bounds);
@@ -621,6 +624,7 @@ private:
             const auto model = asset_channel::Asset::name(asset.model);
             entry.watering_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolWatering");
             entry.net_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolNet");
+            entry.shovel_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolScoop");
             if (asset.kind == asset_channel::Kind::reaction_particle && model == watering_particles::name)
                 watering_spray_ = index;
             if (asset.kind == asset_channel::Kind::reaction_particle) {
@@ -628,6 +632,8 @@ private:
                     if (model == "Net_StopSmoke") net_dust_ = index;
                     else movement_dust_[profile - field_bursts::profiles.data()] = index;
                 }
+                if (const auto* contact = shovel_contact::find(model))
+                    shovel_dust_[contact - shovel_contact::effects.data()] = index;
             }
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
@@ -705,7 +711,7 @@ private:
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
-        bool watering_tool{}, net_tool{};
+        bool watering_tool{}, net_tool{}, shovel_tool{};
     };
 
     struct PlacedAnimatedView {
@@ -1609,6 +1615,7 @@ private:
     std::map<uint64_t, std::string> television_programs_;
     std::optional<GameReactionArchive> reactions_;
     uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset};
+    std::array<uint32_t, shovel_contact::effects.size()> shovel_dust_{missing_asset, missing_asset};
     std::array<uint32_t, field_bursts::profiles.size()> movement_dust_ = [] {
         std::array<uint32_t, field_bursts::profiles.size()> ids;
         ids.fill(missing_asset);

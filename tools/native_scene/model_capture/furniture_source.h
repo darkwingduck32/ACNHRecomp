@@ -166,6 +166,7 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
     if (path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
         reaction_reference(native_scene::chimney_smoke::name, 0);
         for (const auto& profile : native_scene::field_bursts::profiles) reaction_reference(profile.name, 0);
+        for (const auto& effect : native_scene::shovel_contact::effects) reaction_reference(effect.name, 0);
         reaction_reference(native_scene::watering_particles::name, 0);
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
         for (const auto& effect : native_scene::tree_leaf_particles::effects)

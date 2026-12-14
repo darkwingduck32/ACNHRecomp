@@ -38,8 +38,28 @@ layout(set = 2, binding = 2, std430) readonly buffer ParticleMaterialBuffer {
 
 vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
 
+vec4 leaf_particle_surface(ParticleMaterialParameters p) {
+    vec2 leaf_uv = particle_uv(p.primary_uv);
+    vec4 pigment = texture(albedo, leaf_uv);
+    vec2 tangent_normal = texture(secondary_map, leaf_uv).xy;
+    vec2 uv_dx = dFdx(leaf_uv), uv_dy = dFdy(leaf_uv);
+    vec3 position_dx = dFdx(light_position), position_dy = dFdy(light_position);
+    vec3 normal = normalize(cross(position_dy, position_dx));
+    float orientation = sign(uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x);
+    if (orientation != 0.0) {
+        vec3 tangent = normalize((position_dx * uv_dy.y - position_dy * uv_dx.y) * orientation);
+        vec3 bitangent = normalize((position_dy * uv_dx.x - position_dx * uv_dy.x) * orientation);
+        float z = sqrt(max(0.0, 1.0 - dot(tangent_normal, tangent_normal)));
+        normal = normalize(mat3(tangent, bitangent, normal) * vec3(tangent_normal, z));
+    }
+    vec3 rgb = pigment.rgb * instance_color.rgb * world_irradiance(normal) * 0.318309886;
+    float alpha = clamp(pigment.a * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+    return vec4(rgb, alpha);
+}
+
 vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
+    if (material.color_mode == 30u) return leaf_particle_surface(p);
     vec3 pigment = instance_color.rgb;
     float coverage;
     if (material.color_mode == 22u) {
@@ -281,6 +301,10 @@ void main() {
     vec4 particle = mapped_particle_surface();
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
     if (particle_alpha <= material.alpha_reference) discard;
+    if (material.color_mode == 30u) {
+        color = vec4(linear_to_display(particle.rgb), particle_alpha);
+        return;
+    }
     vec3 density = clamp(-log(max(1.0 - particle.rgb, vec3(exp(-5.0)))), 0.0, 5.0);
     color = vec4(linear_to_display(density), particle_alpha);
     return;

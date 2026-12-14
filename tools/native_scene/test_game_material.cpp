@@ -10,6 +10,7 @@
 #include "room_environment.h"
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
+#include "tree_leaf_particles.h"
 #include "../../runtime/src/nvn/nvn_bc_decode.h"
 
 #include <algorithm>
@@ -3654,6 +3655,16 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             std::ranges::count(mesh.vertex_coverage, 1.f) != 214 ||
             std::ranges::count(mesh.vertex_coverage, 0.f) != 12))
             throw std::runtime_error("Cold Chill wisp lost its authored vertex opacity");
+    }
+    for (const auto& effect : native_scene::tree_leaf_particles::effects) {
+        const auto leaf = reactions.decode(effect.name, 0, 0);
+        const auto& mesh = leaf.meshes.at(0);
+        const auto mode = native_scene::ParticleSurfaceMode::leaf;
+        if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->particle_surface ||
+            mesh.soft_depth->particle_surface->mode != mode || mesh.soft_depth->alpha_reference != .5f ||
+            mesh.positions.size() != 16 || mesh.indices.size() != 108 || leaf.textures.size() != 2 ||
+            !leaf.textures[0].srgb || !leaf.textures[1].bc5_signed)
+            throw std::runtime_error("Tree leaf effect lost its authored mesh, masks, or signed normals");
     }
     for (uint32_t material = 0; material < 16; ++material) {
         const auto heart = reactions.decode("Mnp_BrokenHeart", material, 0);

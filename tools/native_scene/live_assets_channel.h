@@ -12,6 +12,7 @@
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "television_program.h"
+#include "tree_leaf_particles.h"
 
 #include <array>
 #include <cstdint>
@@ -315,6 +316,7 @@ struct Asset {
                                     (kind == Kind::reaction_particle && bone_count == 1 && name(archive) == "Park_Static" &&
                                      !body.front() && !fabric.front() && !fabric_digest &&
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
+                                                       (!item_id && tree_leaf_particles::named(name(model))) ||
                                                        furnishing_flow::supports(name(model), item_id) ||
                                                        fountain_effects::supports(name(model), item_id))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&

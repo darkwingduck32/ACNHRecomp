@@ -13,6 +13,7 @@
 #include "room_environment.h"
 #include "television_program.h"
 #include "texture_srt.h"
+#include "tree_leaf_particles.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -5645,6 +5646,29 @@ private:
 
 }  // namespace
 
+namespace {
+
+Mesh leaf_particle_mesh(const ParticleFile& file, std::array<float, 3> origin = {}) {
+    auto mesh = ModelFile(file.embedded_model(tree_leaf_particles::model_index, tree_leaf_particles::model_id))
+        .mesh("leaf", "pPlane1__lambert1", true);
+    for (auto& [x, y, z] : mesh.positions) {
+        // The emitter's pivot is applied before the stock XZ to XY model rotation.
+        const auto original_y = y;
+        x += .5f * origin[0];
+        y = z + .5f * origin[2];
+        z = -original_y - .5f * origin[1];
+    }
+    const auto front_count = mesh.indices.size();
+    mesh.indices.reserve(2 * front_count);
+    for (size_t i = 0; i < front_count; i += 3) {
+        const std::array back{mesh.indices[i], mesh.indices[i + 2], mesh.indices[i + 1]};
+        mesh.indices.insert(mesh.indices.end(), back.begin(), back.end());
+    }
+    return mesh;
+}
+
+} // namespace
+
 struct GameReactionArchive::Archive {
     explicit Archive(const std::filesystem::path& romfs) : data(load_yaz0_asset(romfs / "Effect/Park_Static.Nin_NX_NVN.szs")), file(data) {}
 
@@ -5655,6 +5679,42 @@ struct GameReactionArchive::Archive {
         if (white_mask && !particle_opacity_mask(source) && !particle_gray_alpha(source))
             throw std::invalid_argument("unsupported reaction opacity mask channels");
         return textures.emplace(key, particle_image(source, white_mask)).first->second;
+    }
+
+    Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
+        const auto emitters = file.emitters(effect.ordinal);
+        if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
+            throw std::invalid_argument("unexpected tree leaf emitter set");
+        const auto& emitter = emitters.front();
+        const auto& [albedo, normal, unused] = emitter.textures;
+        const std::array grid{float(effect.columns), float(effect.rows)};
+        const float cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        const auto origin = file.reaction_values<3>(emitter, 0xd0);
+        if (file.emitter_program(emitter) != effect.program || albedo.identifier != effect.albedo ||
+            normal.identifier != effect.normal || unused.identifier != reaction_particles::no_binding ||
+            albedo.sampling != 0x0101 || normal.sampling != 0x0101 ||
+            file.reaction_values<2>(emitter, 0x308) != grid || file.reaction_values<2>(emitter, 0x358) != grid ||
+            !(cutoff >= 0.f && cutoff < 1.f) ||
+            !std::ranges::all_of(origin, [](float value) { return std::isfinite(value); }))
+            throw std::invalid_argument("unexpected tree leaf material bindings");
+        const auto& albedo_source = file.texture(albedo.name);
+        auto image = particle_image(albedo_source, false);
+        auto normal_image = decode_surface_normal(file.texture(normal.name), true);
+        if (!normal_image || !image.srgb) throw std::invalid_argument("unexpected tree leaf image formats");
+        const auto levels = albedo_source.file.u16(albedo_source.info + 0x16);
+        if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
+            throw std::invalid_argument("unexpected tree leaf mip count");
+        for (uint32_t level = 1; level < levels; ++level)
+            image.lower_mips.push_back(particle_image(albedo_source, false, level).rgba);
+        image.clamp = false;
+        auto mesh = leaf_particle_mesh(file, origin);
+        mesh.soft_depth = SoftDepthMaterial{
+            .alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::leaf, 1},
+        };
+        auto scene = particle_surface(std::move(mesh), std::move(image));
+        scene.textures.push_back(std::move(*normal_image));
+        return scene;
     }
 
     Scene sprite(uint32_t ordinal, uint64_t identifier) {
@@ -5944,15 +6004,7 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected Cold Chill particle texture extent");
         if (layer == ChillLayer::leaf) {
             file.billboard_atlas_grid(emitter, profile);
-            auto mesh = ModelFile(file.embedded_model(chill_leaf_model_index, chill_leaf_model))
-                .mesh("leaf", "pPlane1__lambert1", true);
-            // The stock model particle interprets the leaf's XZ plane in its XY local rotation.
-            for (auto& position : mesh.positions) position = {position[0], position[2], -position[1]};
-            const auto front_count = mesh.indices.size();
-            for (size_t i = 0; i < front_count; i += 3) {
-                const std::array back{mesh.indices[i], mesh.indices[i + 2], mesh.indices[i + 1]};
-                mesh.indices.insert(mesh.indices.end(), back.begin(), back.end());
-            }
+            auto mesh = leaf_particle_mesh(file);
             mesh.soft_depth = file.billboard_soft_depth(emitter);
             return particle_surface(std::move(mesh), image);
         }
@@ -6503,6 +6555,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         mesh.rigid_wave = true;
         return particle_surface(std::move(mesh), std::move(atlas));
     }
+    if (const auto* leaf = tree_leaf_particles::named(model); leaf && !item && !texture)
+        return archive_->leaf_particle(*leaf);
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

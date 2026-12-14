@@ -34,14 +34,42 @@ public:
 
     bool uses_greenhouse_preview() const { return greenhouse_grass_preview_; }
 
-    void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
+    void collect_view_requests() { collect_requests(); }
+
+    // Loading progress may precede the first typed frame of the target scene.
+    void wait_for_view_requests() {
+        std::lock_guard lock(mutex_);
+        loading_ = true;
+        view_demand_ = {};
+    }
+
+    bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
+              size_t max_background_bytes = SIZE_MAX) {
         collect_requests();
-        if (upload_animated_view(renderer, meshes)) return;
+        if (scope == LiveUploadScope::background && upload_animated_view(renderer, meshes, max_background_bytes))
+            return true;
         Result result;
         {
             std::lock_guard lock(mutex_);
-            if (ready_.empty()) return;
-            const auto next = view_demand_.next_ready(ready_);
+            if (scope == LiveUploadScope::background) resume_prefetch(max_background_bytes);
+            auto next = ready_.end();
+            for (auto item = ready_.begin(); item != ready_.end(); ++item) {
+                const bool required = required_result(*item);
+                if (required != (scope == LiveUploadScope::required)) continue;
+                if (!required && upload_bytes(*item) > max_background_bytes) continue;
+                if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
+            }
+            if (next == ready_.end()) {
+                if (scope == LiveUploadScope::background && max_background_bytes) {
+                    const auto oversized = speculative_ready();
+                    if (oversized != ready_.end()) {
+                        budget_deferred_.emplace_back(replay_request(*oversized), upload_bytes(*oversized));
+                        ready_.erase(oversized);
+                        changed_.notify_one();
+                    }
+                }
+                return false;
+            }
             result = std::move(*next);
             ready_.erase(next);
             changed_.notify_one();
@@ -51,27 +79,27 @@ public:
             entries_[result.index].range.finished = true;
             if (result.animated_texture) {
                 animated_uploads_.push_back(std::move(result));
-                upload_animated_view(renderer, meshes);
+                upload_animated_view(renderer, meshes, max_background_bytes);
             }
-            return;
+            return true;
         }
         if (!result.warm) {
             entries_[result.index].range.finished = true;
-            if (reuse_expression(result.index, result.asset)) return;
+            if (reuse_expression(result.index, result.asset)) return true;
         } else if (kind == asset_channel::Kind::face ? prepared_faces_.contains(face_key(result.asset)) :
                    prepared_actor_expressions_.contains(actor_expression_key(result.asset))) {
-            return;
+            return true;
         }
-        if (!result.scene) return;
+        if (!result.scene) return true;
         uint32_t first = 0;
         try {
             remove_unsupported_block_textures(renderer, *result.scene, result.texture_digests);
-            if (result.scene->meshes.empty()) return;
+            if (result.scene->meshes.empty()) return true;
             first = renderer.register_asset(*result.scene, result.texture_digests);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                       << " " << error.what() << std::endl;
-            return;
+            return true;
         }
         if (first != meshes.size()) throw std::logic_error("live furniture mesh IDs are misaligned");
         const auto uses = mesh_uses(result.scene->meshes);
@@ -96,13 +124,14 @@ public:
                     std::cout << "live actor expression warmed " << asset_channel::Asset::name(result.asset.model)
                               << " shape=" << result.asset.item_id << " variant=" << result.asset.body_digest << '\n';
             }
-            return;
+            return true;
         }
         range.aquarium = kind == asset_channel::Kind::furniture &&
             asset_channel::Asset::name(result.asset.model).starts_with("FtrFish");
         entries_[result.index].range = std::move(range);
         std::cout << "live asset uploaded " << asset_channel::Asset::name(result.asset.model)
                   << " id=" << result.index << " meshes=" << uses.size() << std::endl;
+        return true;
     }
 
     LiveSceneView scene_view(const TypedSceneFrame& frame) {
@@ -121,7 +150,7 @@ public:
         return result;
     }
 
-    size_t prioritize_view(const TypedSceneFrame& frame) {
+    size_t prioritize_view(const TypedSceneFrame& frame, bool loading) {
         LiveAssetViewDemand demand;
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
@@ -136,9 +165,10 @@ public:
             }
             if (entry.range.count) continue;
             const auto role = entry.role;
-            const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
-                ((role == ViewRole::furnishing || role == ViewRole::actor) && near_view(frame, instance));
-            if (required && entry.villager_neutral != missing_asset) {
+            const bool required = role == ViewRole::room_shell || role == ViewRole::resident || near_view(frame, instance);
+            if (required && !loading && !entry.range.finished) {
+                demand.add(id, true);
+            } else if (required && entry.villager_neutral != missing_asset) {
                 const auto& neutral = entries_[entry.villager_neutral].range;
                 auto readiness = LiveAssetReadiness::pending;
                 if (neutral.count) readiness = LiveAssetReadiness::ready;
@@ -153,7 +183,10 @@ public:
         {
             std::lock_guard lock(mutex_);
             std::swap(view_demand_, demand);
+            loading_ = loading;
+            resume_prefetch(0);
         }
+        changed_.notify_one();
         return waiting;
     }
 
@@ -438,7 +471,7 @@ private:
         scene.textures = std::move(available);
     }
 
-    enum class ViewRole : uint8_t { background, room_shell, resident, furnishing, actor };
+    enum class ViewRole : uint8_t { background, room_shell, resident };
     enum ResidentSlot : uint8_t { no_resident_slot, skin_slot, eyes_slot, mouth_slot, socks_slot, cheeks_slot,
                                   left_ear_slot, right_ear_slot, nose_slot, resident_slot_count };
     using ResidentParts = std::array<uint32_t, resident_slot_count>;
@@ -472,13 +505,6 @@ private:
             (asset.kind == Kind::held_tool && asset_channel::Asset::name(asset.model) != "Sub") ||
             (asset.kind == Kind::custom_shirt && asset.item_id != 0) || asset.kind == Kind::face_paint)
             return ViewRole::resident;
-        if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit ||
-            asset.kind == Kind::npc_attachment || asset.kind == Kind::museum_exhibit)
-            return ViewRole::actor;
-        if (asset.kind == Kind::furniture || asset.kind == Kind::field || asset.kind == Kind::house ||
-            asset.kind == Kind::television ||
-            asset.kind == Kind::custom_shirt)
-            return ViewRole::furnishing;
         return ViewRole::background;
     }
 
@@ -645,9 +671,9 @@ private:
         std::array<float, 12> transform;
     };
 
-    bool upload_animated_view(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
+    bool upload_animated_view(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget) {
         const auto ready = std::ranges::find_if(animated_uploads_, [&](const auto& result) {
-            return entries_[entries_[result.index].animated_base].range.finished;
+            return entries_[entries_[result.index].animated_base].range.finished && upload_bytes(result) <= budget;
         });
         if (ready == animated_uploads_.end()) return false;
         Result result = std::move(*ready);
@@ -1131,6 +1157,51 @@ private:
         throw std::invalid_argument("unknown live asset kind");
     }
 
+    bool required_result(const Result& result) const {
+        return !result.warm && view_demand_.priority(result.index) == 2;
+    }
+
+    int upload_priority(const Result& result) const {
+        return result.warm ? 0 : 1 + view_demand_.priority(result.index);
+    }
+
+    static uint64_t upload_bytes(const Result& result) {
+        if (result.animated_texture) return texture_storage_bytes(*result.animated_texture) + 15;
+        return result.scene ? live_scene_upload_bytes(*result.scene) : 0;
+    }
+
+    auto required_pending(std::deque<Result>& queue) {
+        return std::ranges::find_if(queue, [&](const auto& result) { return required_result(result); });
+    }
+
+    auto speculative_ready() {
+        return std::ranges::find_if(ready_, [&](const auto& result) { return !required_result(result); });
+    }
+
+    static Result replay_request(const Result& completed) {
+        return {.index = completed.index, .asset = completed.asset, .warm = completed.warm};
+    }
+
+    void retry(Result request) {
+        auto& queue = !request.warm ? queue_ :
+            request.asset.kind == asset_channel::Kind::face ? face_warm_queue_ : actor_warm_queue_;
+        queue.push_front(std::move(request));
+    }
+
+    void defer_ready(std::deque<Result>::iterator completed) {
+        retry(replay_request(*completed));
+        ready_.erase(completed);
+    }
+
+    void resume_prefetch(size_t budget) {
+        const bool resumed = std::erase_if(budget_deferred_, [&](auto& item) {
+            if (!required_result(item.first) && (!budget || item.second > budget)) return false;
+            retry(std::move(item.first));
+            return true;
+        }) != 0;
+        if (resumed) changed_.notify_one();
+    }
+
     void decode(std::stop_token stop) {
         std::error_code error;
         if (!stop.stop_requested() && std::filesystem::is_regular_file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs", error)) {
@@ -1145,9 +1216,24 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] {
-                        return !scene_queue_.empty() || !queue_.empty() || !face_warm_queue_.empty() || !actor_warm_queue_.empty();
+                        const bool has_required = required_pending(scene_queue_) != scene_queue_.end() ||
+                            required_pending(queue_) != queue_.end();
+                        if (ready_.size() >= 2) return has_required && speculative_ready() != ready_.end();
+                        return has_required || (!loading_ && (!scene_queue_.empty() || !queue_.empty() ||
+                            !face_warm_queue_.empty() || !actor_warm_queue_.empty()));
                     })) return;
-                if (auto requested = view_demand_.take(scene_queue_, queue_)) {
+                // Make a ready slot available for the required decode.
+                if (ready_.size() >= 2) defer_ready(speculative_ready());
+                if (loading_) {
+                    auto* pending = &scene_queue_;
+                    auto required = required_pending(*pending);
+                    if (required == pending->end()) {
+                        pending = &queue_;
+                        required = required_pending(*pending);
+                    }
+                    result = std::move(*required);
+                    pending->erase(required);
+                } else if (auto requested = view_demand_.take(scene_queue_, queue_)) {
                     result = std::move(*requested);
                 } else {
                     auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ :
@@ -1169,8 +1255,7 @@ private:
                 std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                           << " " << error.what() << std::endl;
             }
-            std::unique_lock lock(mutex_);
-            if (!changed_.wait(lock, stop, [&] { return ready_.size() < 2; })) return;
+            std::lock_guard lock(mutex_);
             ready_.push_back(std::move(result));
         }
     }
@@ -1196,6 +1281,7 @@ private:
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_, actor_warm_queue_;
     std::deque<Result> animated_uploads_;
+    std::deque<std::pair<Result, uint64_t>> budget_deferred_;
     std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;
@@ -1205,6 +1291,7 @@ private:
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
     const bool animated_trace_ = std::getenv("NX_NATIVE_SCENE_ANIMATED_TEXTURE_TRACE") != nullptr;
     LiveAssetViewDemand view_demand_;
+    bool loading_{true};
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
     std::map<ActorSectionKey, uint32_t> villager_sections_;

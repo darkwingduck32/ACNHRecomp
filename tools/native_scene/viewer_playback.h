@@ -40,6 +40,53 @@ struct LiveFirstViewDecision {
     bool hold{}, started_wait{}, finished_wait{}, superseded{};
 };
 
+enum class LiveUploadScope : uint8_t { required, background };
+
+inline size_t live_mesh_upload_bytes(const Mesh& mesh) {
+    // Leave room for packed normals, tangents, skinning and transfer padding.
+    return mesh.positions.size() * 128 + mesh.indices.size() * sizeof(uint32_t);
+}
+
+inline size_t live_scene_upload_bytes(const Scene& scene) {
+    size_t bytes = 0;
+    for (const auto& mesh : scene.meshes) bytes += live_mesh_upload_bytes(mesh);
+    for (const auto& texture : scene.textures) bytes += texture_storage_bytes(texture);
+    return bytes;
+}
+
+class LiveBackgroundUploads {
+public:
+    void presented(uint64_t received) {
+        received_ = received;
+        used_ = false;
+        estimated_ns_ = minimum_ns + (estimated_ns_ - minimum_ns) * 7 / 8;
+    }
+
+    void pause() { used_ = true; }
+
+    size_t allowance(uint64_t now) const {
+        if (used_ || now < received_ || now - received_ >= frame_window_ns) return 0;
+        const auto remaining = frame_window_ns - (now - received_);
+        if (remaining < estimated_ns_) return 0;
+        return static_cast<size_t>(std::min<uint64_t>(max_bytes, remaining * bytes_per_ms / 1'000'000));
+    }
+
+    void uploaded(uint64_t start, uint64_t end) {
+        used_ = true;
+        estimated_ns_ = std::max(estimated_ns_, end - start);
+    }
+
+private:
+    // A local estimate for a 30 Hz feed. Reserve time for source-to-viewer
+    // delivery and the next frame. An archive upload is synchronous once begun.
+    static constexpr uint64_t frame_window_ns = 33'333'334 - 8'000'000;
+    static constexpr uint64_t minimum_ns = 2'000'000;
+    static constexpr uint64_t bytes_per_ms = 256 * 1024;
+    static constexpr uint64_t max_bytes = 4 * 1024 * 1024;
+    uint64_t received_{}, estimated_ns_{minimum_ns};
+    bool used_{true};
+};
+
 class LiveFirstViewGate {
 public:
     void note_loading(uint64_t source) {

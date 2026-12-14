@@ -169,6 +169,9 @@ public:
     void wait_transfer() {
         check(vkWaitForFences(context.device, 1, &finished, VK_TRUE, UINT64_MAX), "transfer wait");
     }
+    bool transfer_ready() const {
+        return submitted && vkWaitForFences(context.device, 1, &finished, VK_TRUE, 0) == VK_SUCCESS;
+    }
     void drain() {
         check(vkDeviceWaitIdle(context.device), "vkDeviceWaitIdle");
         check(wait_presentation(), "present fence wait");
@@ -632,11 +635,11 @@ std::uint64_t frame_count(std::wstring_view value) {
     return count;
 }
 
-void wait_for_channel(SceneChannelReader& follow) {
+void wait_for_channel(SceneChannelReader& follow, bool waiting_for_transfer = false) {
     const HANDLE changed = follow.notification();
     // Poll periodically for an older publisher, a second reader or producer exit.
     MsgWaitForMultipleObjects(changed ? 1 : 0, changed ? &changed : nullptr,
-                              FALSE, changed ? 32 : 8, QS_ALLINPUT);
+                              FALSE, waiting_for_transfer ? 2 : changed ? 32 : 8, QS_ALLINPUT);
 }
 }
 
@@ -873,6 +876,17 @@ int wmain(int argc, wchar_t** argv) {
         bool channel_closed = false;
         std::optional<scene_status::Phase> visible_status;
         LiveFirstViewGate first_view;
+        LiveBackgroundUploads background_uploads;
+        bool loading_objects = true;
+        size_t next_background = 0;
+        const auto begin_asset_transition = [&] {
+            if (loading_objects) return;
+            loading_objects = true;
+            background_uploads.pause();
+            if (furniture) furniture->wait_for_view_requests();
+            if (terrain) terrain->set_loading(true);
+            if (world_models) world_models->set_loading(true);
+        };
         const auto show_status = [&](scene_status::Phase phase, uint64_t frame) {
             const auto card = std::ranges::find(status_cards, phase);
             if (card == status_cards.end() || visible_status == phase ||
@@ -949,14 +963,15 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     for (auto& atlas : hud_atlases)
                         if (atlas) atlas->poll(renderer);
-                    if (furniture) furniture->poll(renderer, live_meshes);
+                    if (furniture) furniture->collect_view_requests();
                     if (island_layout) island_layout->poll(renderer, live_meshes);
-                    if (terrain) terrain->poll(renderer, live_meshes);
-                    if (world_models) world_models->poll(renderer, live_meshes);
                     const auto progress = status->sample();
-                    if (progress.phase == scene_status::Phase::loading)
+                    if (progress.phase == scene_status::Phase::loading) {
                         first_view.note_loading(progress.frame);
+                        begin_asset_transition();
+                    }
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
+                    const auto received = performance_counter_ns();
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
                     const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
@@ -965,7 +980,29 @@ int wmain(int argc, wchar_t** argv) {
                         if (channel_closed) break;
                         const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
-                        wait_for_channel(*follow);
+                        bool waiting_for_transfer = false;
+                        if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
+                            const auto bytes = background_uploads.allowance(received);
+                            if (bytes && presenter.transfer_ready()) {
+                                for (size_t i = 0; i < 3; ++i) {
+                                    const auto lane = (next_background + i) % 3;
+                                    const auto after = LiveUploadScope::background;
+                                    const bool uploaded = lane == 0 ? furniture && furniture->poll(renderer, live_meshes, after, bytes) :
+                                        lane == 1 ? terrain && terrain->poll(renderer, live_meshes, after, bytes) :
+                                                    world_models && world_models->poll(renderer, live_meshes, after, bytes);
+                                    if (!uploaded) continue;
+                                    const auto complete = performance_counter_ns();
+                                    background_uploads.uploaded(received, complete);
+                                    if (deadline_path)
+                                        std::cout << "live background upload source=" << live_input.id
+                                                  << " queue=" << std::array{"objects", "terrain", "world"}[lane]
+                                                  << " allowance=" << bytes << " elapsed_ns=" << complete - received << '\n';
+                                    next_background = (lane + 1) % 3;
+                                    break;
+                                }
+                            } else waiting_for_transfer = bytes != 0;
+                        }
+                        wait_for_channel(*follow, waiting_for_transfer);
                         continue;
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
@@ -997,6 +1034,7 @@ int wmain(int argc, wchar_t** argv) {
                         }
                     } else if (!reflection_probe) live_frame.room_probe.reset();
                     live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
+                    if (live_title) begin_asset_transition();
                     if (!reflection_probe) live_frame.home_room_probe.reset();
                     if (!greenhouse_probe_assets || live_title) live_frame.room_probe_scene.reset();
                     if (greenhouse_probe_assets) {
@@ -1010,11 +1048,23 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (furniture && !live_title) {
                         const auto scene_view = furniture->scene_view(live_frame);
-                        const auto waiting = furniture->prioritize_view(live_frame);
+                        const bool preparing = first_view.needs_readiness(scene_view);
+                        if (preparing) begin_asset_transition();
+                        size_t waiting = 0;
                         size_t manifest_waiting = 0;
-                        if (first_view.needs_readiness(scene_view) && !first_view.source_is_superseded(live_frame.id)) {
-                            if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
-                            if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                        if (!first_view.source_is_superseded(live_frame.id)) {
+                            const auto prioritize = [&] {
+                                waiting = furniture->prioritize_view(live_frame, loading_objects);
+                                manifest_waiting = 0;
+                                if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
+                                if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                            };
+                            prioritize();
+                            const auto required = LiveUploadScope::required;
+                            const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required);
+                            const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required);
+                            const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required);
+                            if (preparing && (furniture_uploaded || terrain_uploaded || world_uploaded)) prioritize();
                         }
                         const auto decision = first_view.evaluate(live_frame.id, scene_view, waiting + manifest_waiting);
                         if (decision.started_wait)
@@ -1033,7 +1083,7 @@ int wmain(int argc, wchar_t** argv) {
                                       << " indoors=" << scene_view.indoors << std::endl;
                     }
                     live_frame_held = false;
-                    if (deadline_path) scene_received = performance_counter_ns();
+                    scene_received = received;
                     if (terrain) terrain->resolve(live_frame);
                     if (world_models) world_models->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
@@ -1057,6 +1107,14 @@ int wmain(int argc, wchar_t** argv) {
                     ++frames;
                     if (playback) std::cout << "stream_frame=" << playback->presented() << '\n';
                     if (live_frame_pending) {
+                        if (!live_title) {
+                            if (loading_objects) {
+                                loading_objects = false;
+                                if (terrain) terrain->set_loading(false);
+                                if (world_models) world_models->set_loading(false);
+                            }
+                            background_uploads.presented(scene_received);
+                        }
                         if (camera_path) {
                             // Preserve the NXC1 layout for existing trace readers.
                             const uint64_t row[]{input.id, performance_counter_ns(), 0, 0};

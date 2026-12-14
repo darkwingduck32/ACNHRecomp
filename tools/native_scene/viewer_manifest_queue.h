@@ -16,6 +16,10 @@ namespace native_scene {
 class LiveManifestQueue {
 public:
     bool empty() const { return pending_.empty(); }
+    bool required(uint32_t id) const { return near_.contains(id); }
+    bool has_work(bool background) const {
+        return background ? !empty() : std::ranges::any_of(pending_, [&](uint32_t id) { return required(id); });
+    }
 
     void update(std::span<const uint32_t> added, std::set<uint32_t> visible_ids) {
         pending_.insert(pending_.end(), added.begin(), added.end());
@@ -23,11 +27,11 @@ public:
     }
 
     template<class Archive>
-    std::vector<uint32_t> take(Archive archive) {
+    std::vector<uint32_t> take(Archive archive, bool background = true) {
         auto end = pending_.begin();
         if (!near_.empty())
             end = std::stable_partition(pending_.begin(), pending_.end(), [&](auto id) { return near_.contains(id); });
-        if (end == pending_.begin()) {
+        if (end == pending_.begin() && background) {
             // Match the existing decoder's three parallel archive workers.
             // Keep all sections in each selected archive together.
             std::array<std::string_view, 3> groups{};

@@ -32,7 +32,19 @@ public:
           requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces), directional_shadows_(directional_shadows),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
-    void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
+    void set_loading(bool loading) {
+        std::lock_guard lock(mutex_);
+        if (loading_ == loading) return;
+        loading_ = loading;
+        if (loading) {
+            work_.update({}, {});
+            has_near_demand_ = false;
+        }
+        changed_.notify_one();
+    }
+
+    bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
+              size_t max_background_bytes = SIZE_MAX) {
         Batch ready;
         Scene world;
         std::vector<StreamedTextureDigest> texture_digests;
@@ -40,10 +52,16 @@ public:
             std::lock_guard lock(mutex_);
             for (const auto id : failed_) resident_[id].finished = true;
             failed_.clear();
-            work_.prioritize_ready(ready_, [](const auto& item) { return item.id; });
+            const bool required = scope == LiveUploadScope::required;
             size_t texture_bytes = 0;
+            size_t background_bytes = 0;
             while (!ready_.empty()) {
-                auto& next = ready_.front();
+                const auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
+                    return work_.required(candidate.id) == required && (required ||
+                        candidate.upload_bytes <= max_background_bytes - background_bytes);
+                });
+                if (item == ready_.end()) break;
+                auto& next = *item;
                 if (const auto& park = next.mesh.park_surface; park &&
                     (!renderer.supports_streamed_block_texture(next.textures.at(park->albedo)) ||
                      !renderer.supports_streamed_block_texture(next.textures.at(park->normal)) ||
@@ -76,10 +94,11 @@ public:
                 if (!next.shadow_companions.meshes.empty())
                     ready.shadow_companions.emplace_back(next.id, std::move(next.shadow_companions));
                 texture_bytes += bytes;
-                ready_.pop_front();
+                if (!required) background_bytes += next.upload_bytes;
+                ready_.erase(item);
             }
         }
-        if (ready.ids.empty()) return;
+        if (ready.ids.empty()) return false;
         try {
             uint32_t first;
             if (world_) {
@@ -106,6 +125,7 @@ public:
             std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
         }
         for (const auto id : ready.ids) resident_[id].finished = true;
+        return true;
     }
 
     size_t prepare_view(const TypedSceneFrame& frame) {
@@ -119,14 +139,6 @@ public:
             request(id, new_ids);
         }
         const auto required = waiting.size();
-        if (!required) {
-            // The transition may still be waiting on furniture or the resident.
-            // The manifest is free to decode sections already referenced by this scene.
-            for (const auto& instance : frame.instances) {
-                const auto id = instance.mesh;
-                if (id < selected_.size() && selected_[id] && !resident_[id].finished) request(id, new_ids);
-            }
-        }
         enqueue(new_ids, std::move(waiting));
         return required;
     }
@@ -214,7 +226,7 @@ private:
         has_near_demand_ = !visible_ids.empty();
         std::lock_guard lock(mutex_);
         work_.update(ids, std::move(visible_ids));
-        if (!ids.empty()) changed_.notify_one();
+        changed_.notify_one();
     }
 
     struct Batch {
@@ -230,6 +242,7 @@ private:
         std::vector<Texture> textures;
         std::vector<StreamedTextureDigest> digests;
         Scene shadow_companions{};
+        size_t upload_bytes{};
     };
 
     struct TerrainSource {
@@ -437,10 +450,10 @@ private:
             std::vector<uint32_t> ids;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return !work_.empty(); })) return;
+                if (!changed_.wait(lock, stop, [&] { return work_.has_work(!loading_); })) return;
                 ids = work_.take([&](uint32_t id) {
                     return std::visit([](const auto& source) -> std::string_view { return source.archive; }, *selected_[id]);
-                });
+                }, !loading_);
             }
             std::vector<Decoded> ready;
             try {
@@ -449,7 +462,11 @@ private:
                 std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
             }
             std::set<uint32_t> decoded;
-            for (const auto& result : ready) decoded.insert(result.id);
+            for (auto& result : ready) {
+                decoded.insert(result.id);
+                result.upload_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
+                for (const auto& texture : result.textures) result.upload_bytes += texture_storage_bytes(texture);
+            }
             std::lock_guard lock(mutex_);
             for (const auto id : ids)
                 if (!decoded.contains(id)) failed_.push_back(id);
@@ -463,7 +480,7 @@ private:
     std::vector<bool> requested_;
     const bool world_, park_surfaces_, directional_shadows_;
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
-    bool has_near_demand_{};
+    bool has_near_demand_{}, loading_{true};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     LiveManifestQueue work_;

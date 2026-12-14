@@ -218,7 +218,10 @@ void check_manifest_approach_queue() {
     LiveManifestQueue queue;
     const std::vector<uint32_t> requested{0, 1, 2, 3, 4, 5, 6, 7};
     queue.update(requested, {3});
-    require(queue.take(archive) == std::vector<uint32_t>{3}, "doorway geometry was batched behind far sections");
+    require(queue.has_work(false) && queue.take(archive, false) == std::vector<uint32_t>{3},
+            "doorway geometry was batched behind far sections");
+    require(!queue.has_work(false) && queue.take(archive, false).empty() && queue.has_work(true),
+            "offscreen sections ran during transition or disappeared from the queue");
     queue.update({}, {});
     require(queue.take(archive) == std::vector<uint32_t>({0, 1, 2, 5}),
             "transition prefetch failed to bound archive work or split a selected archive");
@@ -232,6 +235,26 @@ void check_manifest_approach_queue() {
     require(queue.take(archive) == std::vector<uint32_t>{4}, "active exterior work did not replace old demand");
     require(queue.take(archive) == std::vector<uint32_t>{6} && queue.empty(),
             "view changes orphaned or duplicated background archive requests");
+}
+
+void check_background_upload_budget() {
+    LiveBackgroundUploads uploads;
+    constexpr uint64_t ms = 1'000'000;
+    const uint64_t first_frame = 100 * ms;
+    require(!uploads.allowance(first_frame), "background upload ran before a scene was shown");
+    uploads.presented(first_frame);
+    const auto full = uploads.allowance(first_frame + 9 * ms);
+    const auto tail = uploads.allowance(first_frame + 22 * ms);
+    require(full > tail && tail && !uploads.allowance(first_frame + 25 * ms),
+            "background allowance did not shrink as the frame ran out of time");
+    uploads.uploaded(first_frame + 9 * ms, first_frame + 24 * ms);
+    require(!uploads.allowance(first_frame + 12 * ms), "another background upload used the same frame");
+    const auto next_frame = first_frame + 33 * ms;
+    uploads.presented(next_frame);
+    require(uploads.allowance(next_frame + 6 * ms) && !uploads.allowance(next_frame + 15 * ms),
+            "a measured slow upload failed to reserve time on the next frame");
+    uploads.pause();
+    require(!uploads.allowance(next_frame + 6 * ms), "background allowance survived a new transition");
 }
 
 void check_actor_expression_demand() {
@@ -301,6 +324,7 @@ int main() {
         check_first_view_geometry();
         check_first_view_room_transitions();
         check_manifest_approach_queue();
+        check_background_upload_budget();
         check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {

@@ -8,7 +8,8 @@ layout(set = 2, binding = 0) uniform sampler2D opaque_color;
 layout(set = 2, binding = 3) uniform sampler2D interaction_height;
 layout(set = 2, binding = 4) uniform sampler2D ocean_normal;
 layout(set = 2, binding = 5) uniform sampler2D ocean_normal_ory;
-
+layout(set = 2, binding = 6) uniform sampler2D ocean_base_normal;
+layout(set = 2, binding = 7) uniform sampler2D ocean_base_indirect;
 #endif
 
 #ifdef NATIVE_SCENE_RIVER_WAVES
@@ -33,8 +34,8 @@ vec2 water_normal_layer(sampler2D map, vec2 position, vec4 origin_scale, vec4 ro
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) flat in vec3 water_view;
-#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
-layout(location = 5) in float vertex_coverage;
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+layout(location = 5) in vec3 ocean_uv_coverage;
 #endif
 layout(location = 0) out vec4 color;
 
@@ -131,11 +132,23 @@ void main() {
     vec2 position = light_position.xz;
     float time = material.water_phase;
     vec3 wave;
+    float normal_height = 1.0;
     if (ocean) {
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
         if (view.ocean_waves[0].z > 0.0) {
             vec2 slopes = water_normal_layer(ocean_normal, position, view.ocean_waves[0], view.ocean_waves[1]) +
                           water_normal_layer(ocean_normal_ory, position, view.ocean_waves[2], view.ocean_waves[3]);
+            if (view.ocean_base_controls.z > 0.0 && ocean_uv_coverage.z > 0.0) {
+                vec2 uv = ocean_uv_coverage.xy;
+                // The original indirection map places its signed red and green lanes in X and W.
+                vec2 displacement = texture(ocean_base_indirect, uv).xy * (255.0 / 127.0) - (128.0 / 127.0);
+                vec2 normal_uv = uv * view.ocean_base_uv.xy + view.ocean_base_uv.zw +
+                                 displacement * view.ocean_base_controls.xy;
+                float coverage = ocean_uv_coverage.z;
+                vec2 coarse = texture(ocean_base_normal, normal_uv).xy * coverage;
+                slopes = slopes * (1.0 - coverage) + coarse;
+                normal_height = sqrt(max(0.0, 1.0 - dot(coarse, coarse)));
+            }
             wave = vec3(-slopes.x, slopes.y, 0.0);
         } else
 #endif
@@ -156,7 +169,7 @@ void main() {
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
     if (view.impact.w > 0.0) wave.xy += swimming_wake_slope();
 #endif
-    vec3 normal = normalize(vec3(-wave.x, 1.0, -wave.y));
+    vec3 normal = normalize(vec3(-wave.x, normal_height, -wave.y));
     vec3 up = vec3(0.0, 1.0, 0.0);
     bool lit = material.lights.w != 0u;
     vec3 illumination = lit ? world_irradiance(up) : vec3(0.9, 1.0, 1.1);
@@ -184,7 +197,7 @@ void main() {
     linear = through_ocean(linear, wave.xy);
 #endif
 #ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
-    float alpha = clamp(vertex_coverage, 0.0, 1.0);
+    float alpha = clamp(ocean_uv_coverage.z, 0.0, 1.0);
 #else
     float alpha = instance_color.a;
 #endif

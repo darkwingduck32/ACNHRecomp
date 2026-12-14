@@ -4087,7 +4087,21 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
             map.lower_mips.size() != 7 || !native_scene::valid_texture_mips(map))
             throw std::runtime_error("An authored ocean normal lost its native format, repeat sampler, or mip chain");
     }
+    if (!scene.ocean_base_wave || !scene.ocean_base_wave->clip || !scene.ocean_base_wave->clip->translate_v[2])
+        throw std::runtime_error("The ocean lost its authored base wave animation");
+    const auto& base = *scene.ocean_base_wave;
+    const auto& normal = scene.textures.at(base.textures[0]);
+    const auto& indirect = scene.textures.at(base.textures[1]);
+    if (normal.width != 256 || normal.height != 256 || normal.lower_mips.size() != 8 ||
+        indirect.width != 64 || indirect.height != 64 || indirect.lower_mips.size() != 6 ||
+        !std::ranges::all_of(std::array{&normal, &indirect}, [](const auto* map) {
+            return map->bc5_signed && !map->clamp && !map->clamp_v && native_scene::valid_texture_mips(*map);
+        }) || base.clip->translate_v[2]->sample(15) == base.clip->translate_v[2]->sample(150))
+        throw std::runtime_error("The authored ocean base texture or scroll was lost");
     for (const auto& mesh : scene.meshes) {
+        if (native_scene::ocean_surface(mesh.water) &&
+            (mesh.texcoords.size() != mesh.positions.size() || mesh.vertex_coverage.size() != mesh.positions.size()))
+            throw std::runtime_error("The native ocean lost its original UV or base weight");
         if (!mesh.seabed) continue;
         if (!mesh.texture || *mesh.texture >= scene.textures.size() || !mesh.front_faces_only ||
             mesh.alpha_cutoff != 0.f || mesh.vertex_coverage.size() != mesh.positions.size())

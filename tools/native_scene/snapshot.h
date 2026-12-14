@@ -420,7 +420,8 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.waterfall) return mesh.vertex_coverage.empty(); // The original vertex color carries opacity.
-    if (mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam)
+    if (mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam ||
+        (mesh.water == WaterSurface::ocean && !mesh.vertex_coverage.empty()))
         return mesh.vertex_coverage.size() == mesh.positions.size() &&
                std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();
@@ -477,6 +478,14 @@ inline bool valid_sprite(const Sprite& sprite, std::size_t textures) {
     return true;
 }
 
+struct OceanBaseWave {
+    std::array<uint32_t, 2> textures;
+    std::array<float, 4> normal_uv;
+    std::array<float, 2> indirect_scale;
+    float translation_v;
+    std::shared_ptr<const ShorelineFoamClip> clip;
+};
+
 struct Scene {
     uint32_t width, height;
     std::array<float, 16> view_projection;
@@ -489,6 +498,7 @@ struct Scene {
     std::vector<Sprite> sprites;
     std::optional<GrassEdgeParameters> grass_edge;
     std::optional<std::array<uint32_t, 2>> ocean_normal_maps{};
+    std::optional<OceanBaseWave> ocean_base_wave{};
 };
 
 Scene load_snapshot(const std::filesystem::path& path);

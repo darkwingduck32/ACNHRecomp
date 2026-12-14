@@ -16,11 +16,14 @@ struct ShorelineFoamCurve {
     struct Key {
         float frame;
         std::array<float, 4> coefficients;
+        bool operator==(const Key&) const = default;
     };
 
     std::vector<Key> keys;
     float scale;
     float offset;
+
+    bool operator==(const ShorelineFoamCurve&) const = default;
 
     float sample(float frame) const {
         const auto next = std::ranges::upper_bound(keys, frame, {}, &Key::frame);

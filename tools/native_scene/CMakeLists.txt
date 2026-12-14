@@ -52,14 +52,14 @@ add_custom_command(OUTPUT "${water_frag}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
     VERBATIM)
 list(APPEND shader_headers "${water_vert}" "${water_frag}")
-set(ocean_translucent_vert "${CMAKE_CURRENT_BINARY_DIR}/ocean_translucent_vert_spv.h")
-add_custom_command(OUTPUT "${ocean_translucent_vert}"
+set(ocean_vert "${CMAKE_CURRENT_BINARY_DIR}/ocean_surface_vert_spv.h")
+add_custom_command(OUTPUT "${ocean_vert}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_WATER=1
-            -DNATIVE_SCENE_OCEAN_TRANSLUCENT=1 --vn ocean_translucent_vert_spv
-            -o "${ocean_translucent_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert"
+            -DNATIVE_SCENE_OCEAN_VERTEX=1 --vn ocean_surface_vert_spv
+            -o "${ocean_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
     VERBATIM)
-list(APPEND shader_headers "${ocean_translucent_vert}")
+list(APPEND shader_headers "${ocean_vert}")
 set(water_fish_frag "${CMAKE_CURRENT_BINARY_DIR}/water_fish_frag_spv.h")
 set(water_fish_depth_vert "${CMAKE_CURRENT_BINARY_DIR}/water_fish_depth_vert_spv.h")
 add_custom_command(OUTPUT "${water_fish_frag}"

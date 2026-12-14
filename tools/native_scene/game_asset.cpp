@@ -458,6 +458,9 @@ struct ShorelineFoamTextures {
 constexpr ShorelineFoamTextures wave_foam_textures{
     "mWaveFoam_AlbGry", "mWaveFoam_WavSclXY", "mWaveFoam_AlbOry", "mWaveFoam_Ind"};
 constexpr ShorelineFoamTextures white_foam_textures{"mWhiteFoam_AlbGry", "mWhiteFoam_WavSclX", {}, {}};
+constexpr std::string_view ocean_base_normal = "mSeaWave_Nrm";
+constexpr std::array ocean_base_uv{.5f, .5f, 0.f, .5f};
+constexpr std::array ocean_indirect_scale{.1f, .008f};
 
 Texture decode_shoreline_foam_texture(const TextureRecord& source) {
     const auto& [file, info, name] = source;
@@ -3115,12 +3118,36 @@ public:
 
     void decode_shoreline_coverage(const SurfaceSection& section, Mesh& mesh) const {
         const auto stream = vertex_stream(file_.u64(section.shape + 16), "_c0");
-        if (alpha_faces(section.material) != BlendFaces::front ||
+        if ((mesh.water != WaterSurface::ocean && alpha_faces(section.material) != BlendFaces::front) ||
             stream.format != VertexFormat::unorm8x4 || stream.count != mesh.positions.size())
-            throw std::invalid_argument("unsupported authored translucent shoreline surface");
+            throw std::invalid_argument("unsupported authored shoreline coverage");
         mesh.vertex_coverage.reserve(stream.count);
         for (uint64_t i = 0; i < stream.count; ++i)
             mesh.vertex_coverage.push_back(file_.u8(stream.offset + i * stream.stride + 3) / 255.f);
+    }
+
+    bool decode_ocean_base_wave(const SurfaceSection& section, Mesh& mesh) const {
+        const auto shader = file_.u64(section.material + 32);
+        if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" ||
+            file_.name(file_.u64(shader + 8)) != "park_uber" ||
+            shader_option(shader, "normal_texcoord") != "2" || shader_option(shader, "tex_coord2_uv") != "0" ||
+            shader_option(shader, "tex_coord2_mtx") != "2" ||
+            sampler_texture(section.material, shader, "_n0", SamplerAddress::repeat) != ocean_base_normal ||
+            sampler_texture(section.material, shader, "_ind", SamplerAddress::repeat) != wave_foam_textures.normal)
+            return false;
+        const auto transform = [&](std::string_view name) {
+            const auto at = material_parameter(section.material, name, 30, sizeof(TextureSrt));
+            return axis_aligned_texture_transform(TextureSrt{file_.u32(at), file_.f32(at + 4), file_.f32(at + 8),
+                file_.f32(at + 12), file_.f32(at + 16), file_.f32(at + 20)});
+        };
+        const auto scale = material_parameter(section.material, "indirect_scale", 13, 8);
+        if (transform("tex_srt0") != std::array{1.f, 1.f, 0.f, 0.f} || transform("tex_srt2") != ocean_base_uv ||
+            std::array{file_.f32(scale), file_.f32(scale + 4)} != ocean_indirect_scale) return false;
+        const auto vertex = file_.u64(section.shape + 16);
+        if (!dictionary_index(file_.u64(vertex + 16), "_u0")) return false;
+        mesh.texcoords = attributes<2>(vertex, "_u0");
+        if (mesh.water == WaterSurface::ocean) decode_shoreline_coverage(section, mesh);
+        return true;
     }
 
     std::array<float, 4> decode_shoreline_foam(const SurfaceSection& section, Mesh& mesh,
@@ -8906,6 +8933,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
     }
 
     std::array<std::shared_ptr<const ShorelineFoamClip>, 4> foam_clips{};
+    std::shared_ptr<const ShorelineFoamClip> ocean_clip;
     const auto& romfs = field_.archive_->romfs;
     if (!map && !parts.empty() && !stop.stop_requested() &&
         std::filesystem::is_regular_file(romfs / "Model/FldOutAnim.Nin_NX_NVN.zs")) {
@@ -8917,6 +8945,11 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             if (!decoded) throw std::invalid_argument("missing authored shoreline foam clip " + std::string(material.name));
             foam_clips[static_cast<size_t>(material.foam)] = std::make_shared<ShorelineFoamClip>(std::move(*decoded));
         }
+        auto opaque = decode_shoreline_foam_clip(clip, "mSeaWave");
+        const auto translucent = decode_shoreline_foam_clip(clip, "mSeaWaveXlu");
+        if (opaque && translucent && opaque->frame_count == translucent->frame_count && opaque->translate_v[2] &&
+            opaque->translate_v[2] == translucent->translate_v[2])
+            ocean_clip = std::make_shared<ShorelineFoamClip>(std::move(*opaque));
     }
 
     // Each archive is independent. Assemble in acreage order after decoding
@@ -8947,6 +8980,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                     const auto color = foam ? file.decode_shoreline_foam(section, mesh, foam) : material->color;
                     if (mesh.water == WaterSurface::ocean_translucent)
                         file.decode_shoreline_coverage(section, mesh);
+                    if (ocean_clip && ocean_surface(mesh.water))
+                        file.decode_ocean_base_wave(section, mesh);
                     if (section.material_name == seabed) {
                         // SeaBack faces down from the surface. SeaFloor faces up beneath it.
                         mesh.seabed = true;
@@ -9025,6 +9060,20 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             const auto first = static_cast<uint32_t>(scene.textures.size());
             scene.ocean_normal_maps = std::array{first, first + 1};
             for (auto& normal : normals) scene.textures.push_back(std::move(normal));
+        }
+        const auto* base = field_.archive_->texture(ocean_base_normal);
+        if (complete && ocean_clip && complete_park_room_texture(base, 0x1e02, 0x01000302) &&
+            field_.archive_->texture(wave_foam_textures.normal) &&
+            std::ranges::all_of(scene.meshes, [](const auto& mesh) {
+                return !ocean_surface(mesh.water) || (!mesh.texcoords.empty() && !mesh.vertex_coverage.empty());
+            })) {
+            if (auto normal = decode_surface_normal(*base, true)) {
+                const auto indirect = texture_slot(wave_foam_textures.normal, true);
+                const auto original = static_cast<uint32_t>(scene.textures.size());
+                scene.textures.push_back(std::move(*normal));
+                scene.ocean_base_wave = OceanBaseWave{{original, indirect}, ocean_base_uv, ocean_indirect_scale, 0.f,
+                                                     std::move(ocean_clip)};
+            }
         }
     }
     constexpr size_t columns = 9;

@@ -117,7 +117,7 @@
 #include "ocean_frag_spv.h"
 #include "ocean_fish_frag_spv.h"
 #include "ocean_translucent_frag_spv.h"
-#include "ocean_translucent_vert_spv.h"
+#include "ocean_surface_vert_spv.h"
 #include "shoreline_foam_frag_spv.h"
 #include "shoreline_foam_vert_spv.h"
 #include "waterfall_frag_spv.h"
@@ -502,7 +502,7 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 }
 
 bool needs_streamed_texcoords(const Mesh& mesh) {
-    return mesh.texture || mesh.foliage || mesh.animated_texture_unbound || mesh.water == WaterSurface::ocean_translucent;
+    return mesh.texture || mesh.foliage || mesh.animated_texture_unbound || ocean_surface(mesh.water);
 }
 
 bool needs_streamed_basis(const Mesh& mesh, bool park_surface) {
@@ -784,12 +784,13 @@ struct alignas(16) FurnishingWaterView {
     std::array<float, 4> eye, layer_origin, impact;
     std::array<float, 4> screen_right, screen_down;
     OceanWaves ocean_waves{};
+    std::array<float, 4> ocean_base_uv{}, ocean_base_controls{};
 };
 struct alignas(16) MuseumWaterConstants {
     std::array<std::array<float, 4>, 4> uv_rows;
     std::array<float, 4> color0, color1, optics, fresnel;
 };
-static_assert(sizeof(FurnishingWaterView) == 176 && offsetof(FurnishingWaterView, screen_right) == 80 &&
+static_assert(sizeof(FurnishingWaterView) == 208 && offsetof(FurnishingWaterView, screen_right) == 80 &&
               sizeof(FurnishingWaterConstants) == 24 && sizeof(MuseumWaterConstants) == 128);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
@@ -1193,6 +1194,7 @@ private:
     VkSampler furnishing_color_sampler_{}, furnishing_depth_sampler_{};
     Buffer furnishing_uniform_;
     bool ocean_normal_maps_ready_{}, ocean_waves_active_{};
+    std::optional<OceanBaseWave> ocean_base_wave_;
     VkDescriptorSetLayout river_wave_layout_{};
     VkDescriptorPool river_wave_pool_{};
     VkDescriptorSet river_wave_set_{};
@@ -2121,7 +2123,9 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
                 !std::ranges::all_of(mesh.texcoords, finite<2>))
                 throw std::invalid_argument("invalid native scene texture slot or UV coordinates");
             has_texcoords_ = true;
-        } else if (!mesh.texcoords.empty()) {
+        } else if (!mesh.texcoords.empty() &&
+                   (!ocean_surface(mesh.water) || mesh.texcoords.size() != mesh.positions.size() ||
+                    !std::ranges::all_of(mesh.texcoords, finite<2>))) {
             throw std::invalid_argument("native scene UV coordinates require a texture slot");
         }
         if (mesh.alpha_cutoff && (!(mesh.texture || mesh.foliage) || !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)))
@@ -2161,7 +2165,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
         if (!valid_textured_vertex_colors(mesh)) throw std::invalid_argument("invalid native vertex colors");
-        has_texcoords_ |= mesh.water == WaterSurface::ocean_translucent;
+        has_texcoords_ |= ocean_surface(mesh.water);
         if (mesh.seabed && (!mesh.texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid native seabed material");
         has_water_ |= mesh.water != WaterSurface::none;
@@ -2207,7 +2211,7 @@ void OffscreenRenderer::Impl::upload_geometry(std::span<const Mesh> meshes, VkDe
                     mesh.positions.size() * sizeof(std::array<float, 3>));
         std::memcpy(bytes + index_offset_ + first_index * sizeof(std::uint32_t), mesh.indices.data(),
                     mesh.indices.size() * sizeof(std::uint32_t));
-        if (mesh.texture || mesh.foliage || mesh.water == WaterSurface::ocean_translucent)
+        if (needs_streamed_texcoords(mesh))
             upload_texcoords(bytes + texcoords_offset_ + first_vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(bytes + skin_offset_ + first_vertex * sizeof(SkinInfluence), mesh.skin.data(),
@@ -2864,6 +2868,8 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
         VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, furnishing_layout_, furnishing_pool_, furnishing_set_);
     create_buffer(furnishing_uniform_, sizeof(FurnishingWaterView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -2901,6 +2907,12 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
                              .pImageInfo = &images[2]},
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
                              .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &images[2]},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
+                             .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &images[2]},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
+                             .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                              .pImageInfo = &images[2]},
     };
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -3170,7 +3182,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) :
                              foliage ? (skinned ? Bytecode(terrain_skinned_foliage_vert_spv) : Bytecode(terrain_foliage_vert_spv)) :
-                             water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
+                             water ? (ocean ? Bytecode(ocean_surface_vert_spv) : Bytecode(water_surface_vert_spv)) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
                              ground ? Bytecode(terrain_grass_vert_spv) :
                              fountain_jet ? Bytecode(fountain_jet_vert_spv) :
@@ -3289,9 +3301,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     }};
     VkPipelineVertexInputStateCreateInfo vertex_input{};
     vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertex_input.vertexBindingDescriptionCount = skinned ? 4 : (textured ? 3 : 2);
+    const bool vertex_texcoords = textured || ocean;
+    vertex_input.vertexBindingDescriptionCount = skinned ? 4 : (vertex_texcoords ? 3 : 2);
     vertex_input.pVertexBindingDescriptions = bindings.data();
-    vertex_input.vertexAttributeDescriptionCount = ground ? 4 : skinned ? 9 : (textured ? 6 : 5);
+    vertex_input.vertexAttributeDescriptionCount = ground ? 4 : skinned ? 9 : (vertex_texcoords ? 6 : 5);
     vertex_input.pVertexAttributeDescriptions = attributes.data();
     if (foliage) {
         vertex_input.vertexBindingDescriptionCount = skinned ? 4 : 3;
@@ -4006,6 +4019,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         report.material_shadow_terrain_draws += material_shadow_ready_ && offsets.grass.has_value();
         report.museum_water_draws += offsets.museum_water.has_value();
         report.ocean_wave_draws += ocean_waves_active_ && ocean_surface(offsets.water);
+        report.ocean_base_wave_draws += ocean_waves_active_ && ocean_base_wave_ && ocean_surface(offsets.water);
         report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_;
         report.mapped_particle_draws += mapped != nullptr;
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
@@ -4839,6 +4853,19 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                     !asset.textures[index].clamp && !asset.textures[index].clamp_v;
          })))
         throw std::invalid_argument("invalid original ocean normal maps");
+    if (const auto& base = asset.ocean_base_wave) {
+        if (!asset.ocean_normal_maps || !base->clip || !base->clip->translate_v[2] ||
+            base->clip->translate_v[2]->keys.empty() || !(base->clip->frame_count > 0.f) ||
+            !std::isfinite(base->translation_v) || !finite(base->normal_uv) || !finite(base->indirect_scale) ||
+            !std::ranges::all_of(base->textures, [&](uint32_t index) {
+                return index < asset.textures.size() && asset.textures[index].bc5_signed &&
+                       !asset.textures[index].clamp && !asset.textures[index].clamp_v;
+            }) || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
+                return ocean_surface(mesh.water) && (mesh.texcoords.size() != mesh.positions.size() ||
+                                                      mesh.vertex_coverage.size() != mesh.positions.size());
+            }))
+            throw std::invalid_argument("invalid original ocean base wave");
+    }
 
     const auto first_texture = static_cast<uint32_t>(texture_images_.size());
     const auto first_mesh = static_cast<uint32_t>(offsets_.size());
@@ -4872,6 +4899,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
         const bool textured = mesh.texture || mesh.foliage || mesh.animated_texture_unbound;
+        const bool carries_uv = textured || (ocean_surface(mesh.water) && !mesh.texcoords.empty());
         if (mesh.positions.empty() || mesh.positions.size() > INT32_MAX - vertices ||
             mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices || mesh.indices.size() % 3 ||
             (mesh.grass && !resident_materials) || !valid_water_mesh(mesh) ||
@@ -4882,7 +4910,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             (mesh.animated_texture_unbound && (mesh.animated_texture_shape == UINT32_MAX || mesh.texture ||
                                                mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage)) ||
             (!textured && !mesh.water_mask && (mesh.joint_count || mesh.alpha_cutoff)) ||
-            mesh.texcoords.size() != (textured ? mesh.positions.size() : 0) ||
+            mesh.texcoords.size() != (carries_uv ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
@@ -5435,6 +5463,14 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             write_texture_descriptor(furnishing_set_, 4 + layer, first_texture + index, sampler_for(asset.textures[index]));
         }
         ocean_normal_maps_ready_ = true;
+    }
+    if (asset.ocean_base_wave && !ocean_base_wave_) {
+        const auto& base = *asset.ocean_base_wave;
+        for (uint32_t layer = 0; layer < base.textures.size(); ++layer) {
+            const auto index = base.textures[layer];
+            write_texture_descriptor(furnishing_set_, 6 + layer, first_texture + index, sampler_for(asset.textures[index]));
+        }
+        ocean_base_wave_ = base;
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
     if (park_grass_count) append_park_grass_materials(offsets, asset.textures, first_texture, park_grass_count);
@@ -6301,7 +6337,16 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const auto b = phase(55.96751 + 0.008682 * elapsed, 59.076843 - 0.049241 * elapsed,
                              -0.2588190, -0.9659258, 50.0, 70.0);
         view.layer_origin = {a[0], a[1], b[0], b[1]};
-        if (ocean_waves_active_) view.ocean_waves = *ocean_waves;
+        if (ocean_waves_active_) {
+            view.ocean_waves = *ocean_waves;
+            if (const auto& base = ocean_base_wave_) {
+                const float frame = static_cast<float>(std::fmod(static_cast<double>(source_frame), base->clip->frame_count));
+                view.ocean_base_uv = base->normal_uv;
+                view.ocean_base_uv[3] += base->normal_uv[1] *
+                    (base->clip->translate_v[2]->sample(frame) - base->translation_v);
+                view.ocean_base_controls = {base->indirect_scale[0], base->indirect_scale[1], 1.f, 0.f};
+            }
+        }
         if (museum_water_.handle) {
             const auto screen_axis = [&](size_t row) -> std::array<float, 4> {
                 const auto x = camera[row], y = camera[row + 1], z = camera[row + 2];

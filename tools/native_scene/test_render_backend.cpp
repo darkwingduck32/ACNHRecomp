@@ -863,6 +863,7 @@ void test_water_material() {
     tile.water = native_scene::WaterSurface::river;
     auto ocean = tile;
     ocean.water = native_scene::WaterSurface::ocean;
+    ocean.texcoords = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     Mesh waterfall{{{-8, -8, 0}, {8, -8, 0}, {-8, 8, 0}, {8, 8, 0}}, {0, 1, 2, 1, 3, 2}};
     waterfall.water = native_scene::WaterSurface::waterfall;
     const std::array meshes{tile, ocean, waterfall};
@@ -985,6 +986,7 @@ void test_river_mouth_translucency() {
                                {.shadows = true, .material_shadows = true});
     auto ocean = quad;
     ocean.water = native_scene::WaterSurface::ocean;
+    ocean.texcoords = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     auto mouth = ocean;
     mouth.water = native_scene::WaterSurface::ocean_translucent;
     mouth.vertex_coverage = {0, 1, 0, 1};

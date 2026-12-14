@@ -105,6 +105,7 @@ struct RenderReport {
     uint32_t museum_water_draws{};
     uint32_t waterfall_draws{};
     uint32_t ocean_wave_draws{};
+    uint32_t ocean_base_wave_draws{};
     uint32_t river_wave_draws{};
     uint32_t greenhouse_grass_draws{};
     uint32_t indoor_projected_shade_draws{};

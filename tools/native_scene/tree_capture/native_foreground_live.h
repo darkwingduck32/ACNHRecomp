@@ -3,6 +3,7 @@
 #include "live_render.h"
 #include "live_window.h"
 #include "native_foreground.h"
+#include "flower_contact_scale.h"
 #include "../field_excavation.h"
 #include "../tree_fruits.h"
 
@@ -218,7 +219,9 @@ inline void observe(U owner, U stack) {
         Affine matrix{};
         native_capture::copy(matrix.data(), slot + 8, sizeof(matrix));
         const auto grade = nx::ld<float>(slot + 0xe4);
-        if (native_foreground::rigid(matrix) && grade >= 0.f && grade <= 1.f) emit(mesh, matrix, grade);
+        if (!native_foreground::rigid(matrix) || !(grade >= 0.f && grade <= 1.f)) return;
+        native_flower_contact::apply_scale(slot, matrix);
+        emit(mesh, matrix, grade);
     });
 #ifdef NX_LIVE_CROP_CATALOG
     // The primary foreground pool keeps the crop's evaluated growth and yield model.

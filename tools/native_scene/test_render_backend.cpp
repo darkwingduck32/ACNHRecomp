@@ -1068,7 +1068,7 @@ void test_shoreline_foam_animation() {
     };
     const Mesh quad{{{-.8f, 0, -.8f}, {.8f, 0, -.8f}, {-.8f, 0, .8f}, {.8f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
     const Texture mask{1, 1, {255, 255, 255, 255}};
-    OffscreenRenderer renderer(128, 96, std::span(&quad, 1), std::span(&mask, 1));
+    OffscreenRenderer renderer(128, 96, std::span(&quad, 1), std::span(&mask, 1), {.soft_depth = true});
 
     auto clip = std::make_shared<native_scene::ShorelineFoamClip>();
     clip->frame_count = 20;
@@ -1100,6 +1100,31 @@ void test_shoreline_foam_animation() {
     auto back = coast;
     back.mesh = mesh + 1;
     require(draw(back, 10).rgba == dark.rgba, "shoreline foam drew the back face");
+
+    auto petal = quad;
+    petal.texture = 0;
+    petal.texcoords.assign(4, {.5f, .5f});
+    petal.alpha_blend = true;
+    petal.soft_depth = native_scene::SoftDepthMaterial{
+        .particle_surface = native_scene::ParticleSurfaceMaterial{native_scene::ParticleSurfaceMode::leaf_palette, 1, 2},
+    };
+    const Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    const Texture palette{.width = 1, .height = 1, .rgba = {240, 70, 45, 255}, .srgb = true};
+    const auto petal_mesh = renderer.register_asset({.meshes = {petal}, .textures = {mask, normal, palette}});
+    auto bloom = place(petal_mesh, {255, 255, 255, 255}, 0, 0);
+    bloom.model[7] = 2.f;
+    const native_scene::OutdoorLighting daylight{
+        {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, -1, 0}, 4.f, 7.f,
+    };
+    const auto draw_petal = [&](std::span<const Instance> instances) {
+        const std::array parameters{native_scene::ParticleMaterialMotion{uint32_t(instances.size() - 1), {}}};
+        return pixel(renderer.render(top_down, instances, {}, {}, {}, {}, {}, daylight, 10, {},
+                                     {}, {}, {}, {}, {}, {}, {}, {}, parameters), 64, 48);
+    };
+    const auto alone = draw_petal(std::array{ground, bloom});
+    require(alone[0] > alone[1] && alone[1] > alone[2] &&
+                draw_petal(std::array{ground, coast, bloom}) == alone,
+            "shoreline foam changed the outdoor lighting of a later paletted particle");
 }
 
 void test_directional_shadows() {

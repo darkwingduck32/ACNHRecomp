@@ -174,6 +174,8 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
         for (const auto& effect : native_scene::tree_leaf_particles::effects)
             reaction_reference(effect.name, 0);
+        for (const auto& family : native_scene::flower_contact::families)
+            reaction_reference(family.asset, 0);
         for (const auto& effect : native_scene::river_ripples::effects)
             for (uint32_t layer = 0; layer < effect.layer_count(); ++layer)
                 reaction_reference(effect.name, layer);

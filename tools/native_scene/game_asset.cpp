@@ -22,6 +22,7 @@
 #include "television_program.h"
 #include "texture_srt.h"
 #include "tree_leaf_particles.h"
+#include "flower_contact.h"
 #include "river_ripples.h"
 #include "swimming_wake.h"
 #include "hud_capture/diy_recipe_atlas.h"
@@ -6135,6 +6136,45 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene flower_particle(const flower_contact::Family& family) {
+        const auto emitters = file.emitters(family.first);
+        if (file.name(family.first) != family.asset || emitters.size() != 1)
+            throw std::invalid_argument("missing original flower contact emitter");
+        const auto& emitter = emitters.front();
+        const auto& [albedo, normal, palette] = emitter.textures;
+        const float cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (file.emitter_program(emitter) != family.program || emitter.primitive != reaction_particles::no_binding ||
+            file.emitter_model(emitter) != family.model ||
+            albedo.identifier != family.albedo || normal.identifier != family.normal || palette.identifier != family.palette ||
+            albedo.sampling != 0x0101 || normal.sampling != 0x0101 || palette.sampling != 0x0202 ||
+            !(cutoff >= 0.f && cutoff < 1.f))
+            throw std::invalid_argument("unexpected original flower contact material bindings");
+
+        const auto& pigment = file.texture(albedo.name);
+        auto image = particle_mip_image(pigment, false);
+        auto bump = decode_surface_normal(file.texture(normal.name), true);
+        auto gradient = particle_mip_image(file.texture(palette.name), true);
+        if (!particle_gray_alpha(pigment) || image.srgb || !bump || !gradient.srgb)
+            throw std::invalid_argument("unexpected original flower contact texture encoding");
+
+        auto mesh = ModelFile(file.embedded_model(family.model_index, family.model))
+            .mesh(family.model_name, family.shape, true);
+        // Petals use both faces of the authored primitive.
+        const auto front_count = mesh.indices.size();
+        mesh.indices.reserve(2 * front_count);
+        for (size_t i = 0; i < front_count; i += 3) {
+            const std::array back{mesh.indices[i], mesh.indices[i + 2], mesh.indices[i + 1]};
+            mesh.indices.insert(mesh.indices.end(), back.begin(), back.end());
+        }
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::leaf_palette, 1, 2u}};
+        mesh.casts_directional_shadow = false;
+        auto scene = particle_surface(std::move(mesh), std::move(image));
+        scene.textures.push_back(std::move(*bump));
+        scene.textures.push_back(std::move(gradient));
+        return scene;
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -7156,6 +7196,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
     }
     if (const auto* leaf = tree_leaf_particles::named(model); leaf && !item && !texture)
         return archive_->leaf_particle(*leaf);
+    if (const auto* flower = flower_contact::find(model); flower && !item && !texture)
+        return archive_->flower_particle(*flower);
     if (const auto* ripple = river_ripples::named(model); ripple && item < ripple->layer_count() && !texture)
         return archive_->river_ripple(*ripple, item);
     if (const auto* wake = swimming_wake::named(model); wake && item < wake->count && !texture)

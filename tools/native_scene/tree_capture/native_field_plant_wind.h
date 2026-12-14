@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_capture.h"
+#include "flower_contact_scale.h"
 #include "../plant_wind.h"
 
 #include <map>
@@ -33,11 +34,13 @@ inline void observe(U site, U slot, U model_reference, U affine, U shape, U fram
     if ((!evaluated && !original) || (evaluated && frame_pointer < 0x28) ||
         shape != (evaluated ? frame_pointer - 0x28 : slot + 0xdc)) return;
     std::array<char, 32> model{};
-    if (!read_metadata(model.data(), slot + 0x4c, model.size()) ||
-        !field_plant({model.data(), static_cast<size_t>(std::ranges::find(model, '\0') - model.begin())})) return;
+    if (!read_metadata(model.data(), slot + 0x4c, model.size())) return;
+    const std::string_view name(model.data(), std::ranges::find(model, '\0') - model.begin());
+    if (!field_plant(name)) return;
     PlantWindPlacement entry{};
     if (!read_metadata(entry.affine.data(), affine, sizeof(entry.affine)) ||
         !read_metadata(&entry.weight, shape + 4, sizeof(entry.weight)) || !valid_plant_wind_placement(entry)) return;
+    if (name.starts_with("PltFlw")) native_flower_contact::apply_scale(slot, entry.affine);
     const U id = native_capture::frame();
     std::lock_guard guard(lock);
     auto& current = samples[id % samples.size()];

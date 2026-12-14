@@ -1918,6 +1918,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "fire_ignition_source.h"
 #include "fire_smoke_source.h"
 #include "field_burst_source.h"
+#include "flower_contact_source.h"
 #include "shovel_contact_source.h"
 #include "shovel_opening_source.h"
 
@@ -1926,6 +1927,10 @@ namespace native_reaction_particles {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (const auto* flower = native_scene::flower_contact::find(ordinal)) {
+        observe_flower_contact(set, *flower, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     if (const auto* opening = native_scene::shovel_opening::find(ordinal)) {
         observe_shovel_opening(set, *opening, nx::g_frame.load(std::memory_order_relaxed));
         return;

@@ -3718,6 +3718,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     WaterSurface active_water{};
     const auto rigid = constants.without_wave();
     std::optional<bool> rigid_wave;
+    bool shared_lighting_current = false;
     for (std::uint32_t first = 0; first < instances.size();) {
         const std::uint32_t mesh_index = instances[first].mesh;
         // Preserve submission order for sections that overlap at the same depth.
@@ -3784,8 +3785,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 ++report.greenhouse_grass_draws;
                 report.indoor_projected_shade_draws += indoor_projected_shade_active_;
                 report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
-                vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
-                                   sizeof(lighting), &lighting);
+                shared_lighting_current = false;
                 active = nullptr;
             }
             first = end;
@@ -3799,8 +3799,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             // Equipment shares its field deformation with the fallback color and shadow draws.
             const auto& draw = offsets.park_surface->equipment && !offsets.rigid_wave ? constants : rigid;
             draw_park_surface(draw, offsets, end - first, first_instance + first, report);
-            vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
-                               sizeof(lighting), &lighting);
+            shared_lighting_current = false;
             active = nullptr;
             first = end;
             continue;
@@ -3885,9 +3884,6 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                         &field_grass_set_, 0, nullptr);
             if (material_shadows_ && offsets.grass)
                 vkCmdSetStencilReference(commands_, VK_STENCIL_FACE_FRONT_AND_BACK, material_shadow_ready_);
-            if (active == &emissive_)
-                vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
-                                   sizeof(lighting), &lighting);
             if (offsets.joint_count)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, offsets.foliage ? 3 : 1, 1,
                                         &palette_set_, 0, nullptr);
@@ -3932,6 +3928,14 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active_soft_depth = nullptr;
             rigid_wave.reset();
         }
+        // These materials use the shared lighting bytes for their own constants.
+        if (offsets.shoreline_foam || offsets.furnishing_water || offsets.emissive) {
+            shared_lighting_current = false;
+        } else if (!shared_lighting_current) {
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
+                               sizeof(lighting), lighting.data());
+            shared_lighting_current = true;
+        }
         if (selected == &depth_biased_particle_) {
             const auto draw = constants.with_particle_depth_bias(*offsets.soft_depth->oops_star_depth_bias);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(draw), &draw);
@@ -3970,8 +3974,6 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                     &offsets.waterfall_maps, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(waterfall_flow), waterfall_flow.data());
-            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
-                               sizeof(lighting), &lighting);
             ++report.waterfall_draws;
         }
         if (const auto& foam = offsets.shoreline_foam) {
@@ -4616,9 +4618,6 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         report.sky_tone_applied = true;
     } else draw_background();
     if (!instances.empty()) {
-        // World pipelines share the fragment push-constant range.
-        vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting),
-                           lighting.data());
         if (water_.handle)
             vkCmdPushConstants(commands_, fish_mask_active_ ? water_fish_.layout : water_.layout,
                                VK_SHADER_STAGE_FRAGMENT_BIT, water_phase_offset,
@@ -4657,7 +4656,6 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         draw_instances(constants, instances.subspan(first_refractive, opaque_refractors), first_refractive,
                        std::nullopt, lighting, {}, report);
         if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting), lighting.data());
         const auto first_ocean_overlay = first_refractive + opaque_refractors;
         if (translucent_ocean_count)
             draw_instances(constants, instances.subspan(first_ocean_overlay, translucent_ocean_count), first_ocean_overlay,

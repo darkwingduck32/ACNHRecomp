@@ -20,6 +20,7 @@
 #include "room_environment.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
+#include "flower_contact.h"
 #include "river_ripples.h"
 #include "swimming_wake.h"
 
@@ -351,6 +352,7 @@ struct Asset {
                                      !body.front() && !fabric.front() && !fabric_digest &&
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
                                                        (!item_id && tree_leaf_particles::named(name(model))) ||
+                                                       (!item_id && flower_contact::find(name(model))) ||
                                                        (!item_id && name(model) == fire_smoke::asset) ||
                                                        (!item_id && name(model) == fire_ignition::asset) ||
                                                        (!item_id && field_bursts::named(name(model))) ||

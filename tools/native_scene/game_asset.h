@@ -201,6 +201,7 @@ Texture read_nook_miles_atlas(const std::filesystem::path& romfs);
 Texture read_map_facility_atlas(const std::filesystem::path& romfs);
 Texture read_camera_guide_atlas(const std::filesystem::path& romfs);
 Texture read_camera_filter_atlas(const std::filesystem::path& romfs);
+Texture read_tool_ring_atlas(const std::filesystem::path& romfs);
 Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive);
 
 enum class GameLayoutArt {

@@ -856,7 +856,8 @@ int wmain(int argc, wchar_t** argv) {
         constexpr size_t map_facilities_atlas_index = software_keyboard_atlas_index + 1;
         constexpr size_t camera_guide_atlas_index = map_facilities_atlas_index + 1;
         constexpr size_t camera_filter_atlas_index = camera_guide_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, camera_filter_atlas_index + 1> hud_atlases;
+        constexpr size_t tool_ring_atlas_index = camera_filter_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, tool_ring_atlas_index + 1> hud_atlases;
         std::optional<LivePassportPhoto> passport_photo;
         if (follow) passport_photo.emplace(*channel_name);
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
@@ -1390,6 +1391,7 @@ int wmain(int argc, wchar_t** argv) {
                     start_streamed_atlas(camera_filter_atlas_index, grade_marker,
                                          LiveHudAtlas::Kind::camera_filter, phone_atlas::runtime_texture);
                     std::erase_if(live_frame.sprites, [](const auto& sprite) { return camera_filter_atlas::is_marker(sprite.texture); });
+                    start_streamed_atlas(tool_ring_atlas_index, tool_ring_atlas::texture, LiveHudAtlas::Kind::tool_ring);
                     if (keyboard)
                         keyboard->editing(std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
                             return sprite.texture == software_keyboard_atlas::texture;

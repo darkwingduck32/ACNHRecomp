@@ -3,6 +3,7 @@
 #include "hud_capture/clock_runtime_atlas.h"
 #include "hud_capture/camera_guide_runtime_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
+#include "hud_capture/tool_ring_atlas.h"
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/dialogue_runtime_atlas.h"
 #include "hud_capture/diy_recipe_atlas.h"
@@ -27,7 +28,7 @@ namespace native_scene {
 class LiveHudAtlas {
 public:
     enum class Kind { clock, dialogue, road_picker, nook_phone, reaction_wheel, reaction_list, diy_recipes,
-                      critterpedia, nook_miles, passport, software_keyboard, map_facilities, camera_guide, camera_filter };
+                      critterpedia, nook_miles, passport, software_keyboard, map_facilities, camera_guide, camera_filter, tool_ring };
 
     static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
                                         std::span<const Texture> textures, Kind kind) {
@@ -81,7 +82,7 @@ public:
         decoded_.reset();
         constexpr std::array names{"clock", "dialogue", "road picker", "NookPhone", "reaction wheel", "reaction list",
                                    "DIY Recipes", "Critterpedia", "Nook Miles", "Passport", "software keyboard",
-                                   "Map facilities", "Camera guide", "Camera filter"};
+                                   "Map facilities", "Camera guide", "Camera filter", "Tool Ring"};
         std::cout << "live " << names[static_cast<size_t>(kind_)] << " atlas registered slot="
                   << slot_ << " texture=" << *texture_ << std::endl;
         return true;
@@ -120,6 +121,7 @@ private:
         case Kind::map_facilities: return read_map_facility_atlas(romfs);
         case Kind::camera_guide: return load_camera_guide_atlas(romfs);
         case Kind::camera_filter: return read_camera_filter_atlas(romfs);
+        case Kind::tool_ring: return read_tool_ring_atlas(romfs);
         }
         throw std::invalid_argument("unknown runtime HUD atlas");
     }

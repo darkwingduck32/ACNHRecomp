@@ -6,6 +6,7 @@
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
+#include "hud_capture/tool_ring_atlas.h"
 #ifdef _WIN32
 #include "hud_capture/camera_guide_runtime_atlas.h"
 #endif
@@ -4599,6 +4600,29 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--tool-ring") {
+        try {
+            namespace ring = native_scene::tool_ring_atlas;
+            const auto atlas = native_scene::read_tool_ring_atlas(argv[2]);
+            if (atlas.width != ring::width || atlas.height != ring::height)
+                throw std::runtime_error("Tool Ring atlas does not match the authored layout");
+            for (const auto cell : {ring::cloud, ring::empty, ring::halo, ring::arrow, ring::title}) {
+                unsigned lo = 255, hi = 0;
+                for (unsigned y = cell.y; y < cell.y + cell.height; ++y)
+                    for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                        const auto value = unsigned(atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3]);
+                        lo = std::min(lo, value);
+                        hi = std::max(hi, value);
+                    }
+                if (lo == hi) throw std::runtime_error("Tool Ring atlas lost an authored opacity mask");
+            }
+            std::cout << "Tool Ring artwork decoded from the original game files\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--camera-guide") {
         try {
             check_camera_guide_art(argv[2]);

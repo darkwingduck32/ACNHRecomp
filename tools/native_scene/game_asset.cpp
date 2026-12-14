@@ -35,6 +35,7 @@
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/map_facility_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
+#include "hud_capture/tool_ring_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
@@ -9212,6 +9213,11 @@ Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
     mirror_menu_atlas_rows(atlas, guide::corners[2]);
     mirror_menu_atlas_rows(atlas, guide::corners[3]);
     return atlas;
+}
+
+Texture read_tool_ring_atlas(const std::filesystem::path& romfs) {
+    namespace ring = tool_ring_atlas;
+    return read_menu_layout_atlas(romfs, ring::width, ring::height, ring::artwork);
 }
 
 namespace {

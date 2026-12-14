@@ -1915,6 +1915,36 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     }
 
     using native_scene::FurnishingUvMotion;
+    struct ConveyorFixture {
+        const char* model;
+        const char* body;
+        const char* fabric;
+        uint32_t bones;
+        size_t sections;
+    };
+    constexpr ConveyorFixture conveyors[]{
+        {"FtrBeltconveyor", "FtrBeltconveyorReBody0", "", 1, 2},
+        {"FtrBeltconveyor", "FtrBeltconveyorReBody5", "", 1, 2},
+        {"FtrFactorydetector", "FtrFactorydetectorReBody0", "FtrFactorydetectorReFabric0", 4, 3},
+        {"FtrFactorydetector", "FtrFactorydetectorReBody5", "FtrFactorydetectorReFabric4", 4, 3},
+    };
+    for (const auto& fixture : conveyors) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto asset = archive.furniture(fixture.model, fixture.bones, {fixture.body}, {fixture.fabric}, true);
+        if (!asset || asset->scene.meshes.size() != fixture.sections)
+            throw std::runtime_error("Missing original conveyor sections");
+        for (const auto& mesh : asset->scene.meshes) {
+            const bool belt = mesh.furnishing_shape == 0;
+            if (mesh.furnishing_uv != (belt ? FurnishingUvMotion::axis_aligned : FurnishingUvMotion::none))
+                throw std::runtime_error("Conveyor UV state affected the wrong original section");
+            if (!belt) continue;
+            if (!mesh.texture || bool(mesh.joint_count) != (fixture.bones > 1))
+                throw std::runtime_error("Conveyor belt lost its authored texture or skeletal binding");
+            const auto& texture = asset->scene.textures.at(*mesh.texture);
+            if (!texture.anisotropic_4x || texture.lower_mips.empty() || !valid_texture_mips(texture))
+                throw std::runtime_error("Conveyor belt lost its authored repeating mip chain");
+        }
+    }
     for (const auto remake : {"FtrWashingmachineDrumReBody0", "FtrWashingmachineDrumReBody5"}) {
         const native_scene::GameAssetArchive archive(romfs, "FtrWashingmachineDrum");
         const auto asset = archive.furniture("FtrWashingmachineDrum", 2, {remake}, {}, true);

@@ -21,6 +21,10 @@ inline constexpr std::array furnishing_texture_motion_profiles{
                                    FurnishingUvMotion::axis_aligned},
     FurnishingTextureMotionProfile{"FtrWashingmachineDrum", "Door__mWindow", "mWindow", 2, 3, 0,
                                    FurnishingUvMotion::uniform_rotation},
+    FurnishingTextureMotionProfile{"FtrBeltconveyor", "Beltconveyor_low__mBody", "mBody", 1, 2, 0,
+                                   FurnishingUvMotion::axis_aligned},
+    FurnishingTextureMotionProfile{"FtrFactorydetector", "BeltConveyor01_low__mBody", "mBody", 4, 3, 0,
+                                   FurnishingUvMotion::axis_aligned},
 };
 
 inline constexpr std::array furnishing_rgb_emission_materials{

@@ -236,6 +236,12 @@ compile_native_scene_shader(sky_capture/sky_tone.vert sky_tone_vert)
 compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl scene_tone.glsl)
 compile_native_scene_shader(park_indoor_surface.frag park_indoor_surface_frag
                             INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl scene_tone.glsl room_shade.glsl park_indoor_scene.glsl)
+compile_native_scene_shader(park_surface.vert park_indoor_skylight_vert
+    DEFINES NATIVE_SCENE_STANDALONE_DRUM=1 NATIVE_SCENE_INDOOR_SKYLIGHT=1
+    INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl)
+compile_native_scene_shader(park_indoor_surface.frag park_indoor_skylight_frag
+    DEFINES NATIVE_SCENE_INDOOR_SKYLIGHT=1
+    INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl scene_tone.glsl room_shade.glsl park_indoor_scene.glsl)
 compile_native_scene_shader(park_grass.vert park_grass_vert
     INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl terrain_material/grass_lookup.glsl
              park_indoor_scene.glsl park_grass_material.glsl)

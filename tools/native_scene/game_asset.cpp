@@ -4142,16 +4142,27 @@ public:
         return ParkOpaqueSurface{*maps, result};
     }
 
-    std::optional<ParkSurfaceMaterial> park_room_surface(uint64_t model, const ModelSection& section) const {
+    std::optional<ParkSurfaceMaterial> park_room_surface(uint64_t model, const ModelSection& section,
+                                                        bool museum_lobby = false) const {
         const bool floor = section.color == "mDummyFloor_Alb";
-        if ((!floor && section.color != "mDummyWall_Alb") || section.alpha_cutoff || section.alpha_blend ||
-            section.tint || !section.opacity.empty() || file_.u8(section.shape + 90) || file_.u8(section.shape + 91) != 1)
+        const bool lobby_wood = museum_lobby && section.material == "mWainscot";
+        const bool lobby_fixture = museum_lobby && (section.material == "mBench" || section.material == "mStair");
+        const bool lobby_floor = museum_lobby && (section.material == "mEntranceInterior" ||
+            section.material == "mEntranceInteriorEnt3" || section.material == "mTileMedallion");
+        const bool opaque_facing = museum_lobby && section.front_faces_only && section.alpha_cutoff == 0.f;
+        if ((museum_lobby ? !lobby_wood && !lobby_fixture && !lobby_floor : !floor && section.color != "mDummyWall_Alb") ||
+            (section.alpha_cutoff && !opaque_facing) || section.alpha_blend || section.tint || !section.opacity.empty() ||
+            file_.u8(section.shape + 90) || file_.u8(section.shape + 91) != 1)
             return std::nullopt;
         const auto material = material_record(model, section.shape);
         if (!material) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         // Park v05072 (floor) and v05064 (wall) share the normal and mix-map layout.
-        const auto fingerprint = floor ? 0xde4c7406e6e81a51ull : 0xfb97778e040e3763ull;
+        // The museum wood and rigid fixture profiles use the lobby's directional lighting input.
+        // Museum v03408 adds vertex-modulated albedo and the authored world-projected skylight.
+        const auto fingerprint = lobby_wood ? 0x6c18869470850142ull : lobby_fixture ? 0x0bf5b454e03b1e03ull :
+                                 lobby_floor ? 0x6d10741b8602eb17ull :
+                                 floor ? 0xde4c7406e6e81a51ull : 0xfb97778e040e3763ull;
         if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
             file_.name(file_.u64(assignment + 8)) != "park_uber" || park_shader_fingerprint(assignment) != fingerprint)
             return std::nullopt;
@@ -4166,31 +4177,57 @@ public:
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
 
-        const auto address_v = floor ? SamplerAddress::repeat : SamplerAddress::clamp;
-        const std::string_view dummy = floor ? "mDummyFloor" : "mDummyWall";
+        const auto address_v = floor || museum_lobby ? SamplerAddress::repeat : SamplerAddress::clamp;
+        const std::string_view map_prefix = museum_lobby ? section.material : floor ? "mDummyFloor" : "mDummyWall";
         constexpr std::pair<std::string_view, std::string_view> bindings[]{
             {"_a0", "_Alb"}, {"_n0", "_Nrm"}, {"_s0", "_Mix"},
         };
         for (const auto& [role, suffix] : bindings)
-            if (!linear_anisotropic_sampler(*material, assignment, role, std::string(dummy).append(suffix),
+            if (!linear_anisotropic_sampler(*material, assignment, role, std::string(map_prefix).append(suffix),
                                             SamplerAddress::repeat, true, address_v))
                 return std::nullopt;
 
-        const auto transform = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
-        const TextureSrt srt{file_.u32(transform), file_.f32(transform + 4), file_.f32(transform + 8),
-                             file_.f32(transform + 12), file_.f32(transform + 16), file_.f32(transform + 20)};
-        if (axis_aligned_texture_transform(srt) != std::array{1.f, 1.f, 0.f, 0.f}) return std::nullopt;
+        const auto uv = [&](std::string_view key) {
+            const auto at = material_parameter(*material, key, 30, sizeof(TextureSrt));
+            return axis_aligned_texture_transform({file_.u32(at), file_.f32(at + 4), file_.f32(at + 8),
+                                                   file_.f32(at + 12), file_.f32(at + 16), file_.f32(at + 20)});
+        };
+        if (uv("tex_srt0") != std::array{1.f, 1.f, 0.f, 0.f}) return std::nullopt;
         const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
         const auto f0 = scalar("material_fresnel_offset"), roughness = scalar("material_roughness");
-        const auto ambient = scalar("material_tc_ambient");
+        const auto ambient = scalar("material_tc_ambient"), environment = scalar("model_env_instance_intensity");
         const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
         const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
         if (!unit(f0) || !unit(roughness) || !(ambient > 0.f && ambient <= 16.f) ||
-            scalar("material_game_fill_ratio") != 0.f || scalar("model_env_instance_intensity") != 1.f ||
+            scalar("material_game_fill_ratio") != 0.f ||
+            (museum_lobby ? !(environment >= 0.f && environment <= 16.f) : environment != 1.f) ||
             scalar("material_force_alpha") != 1.f || file_.f32(output_alpha) != 1.f)
             return std::nullopt;
-        return ParkSurfaceMaterial{.roughness_channel = 2, .dielectric_f0 = f0, .ambient = ambient,
-                                   .indoor_roughness_scale = roughness, .indoor_probe_required = !floor};
+        ParkSurfaceMaterial result{.roughness_channel = 2, .dielectric_f0 = f0, .ambient = ambient,
+                                   .indoor_roughness_scale = roughness, .indoor_probe_required = !floor && !lobby_floor,
+                                   .indoor_environment_intensity = museum_lobby ? std::optional{environment} : std::nullopt};
+        if (lobby_floor) {
+            const auto skylight_uv = uv("tex_srt1");
+            const auto address = section.material == "mEntranceInteriorEnt3" ? SamplerAddress::repeat : SamplerAddress::clamp;
+            if (!root_surface(section.shape) || !skylight_uv || (*skylight_uv)[0] <= 0.f || (*skylight_uv)[1] <= 0.f ||
+                !linear_anisotropic_sampler(*material, assignment, "_ex0", "mSkylight_Alb", address, true))
+                return std::nullopt;
+            result.indoor_skylight = ParkSurfaceMaterial::IndoorSkylight{UINT32_MAX, *skylight_uv};
+        }
+        return result;
+    }
+
+    std::vector<std::array<uint8_t, 4>> lobby_skylight_colors(uint64_t shape, size_t vertices) const {
+        const auto color = vertex_stream(file_.u64(shape + 16), "_c0");
+        if (color.count != vertices || color.format != VertexFormat::unorm8x4)
+            throw std::invalid_argument("unsupported lobby skylight vertex colors");
+        std::vector<std::array<uint8_t, 4>> colors(vertices);
+        auto at = color.offset;
+        for (auto& vertex : colors) {
+            std::ranges::copy(file_.bytes(at, vertex.size()), vertex.begin());
+            at += color.stride;
+        }
+        return colors;
     }
 
     std::optional<HomeRoomProbeMaterial> park_room_probe_material(uint64_t model, const ModelSection& section) const {
@@ -7198,8 +7235,8 @@ void attach_park_equipment_maps(Scene& scene, Mesh& mesh, const ModelFile& file,
 
 void attach_park_room_maps(Scene& scene, Mesh& mesh, const ModelFile& file, const ModelSection& section,
                            ParkSurfaceMaterial material, const TextureRecord* color, const TextureRecord* normal,
-                           const TextureRecord* mix) {
-    auto maps = decode_park_room_maps(color, normal, mix, section.color == "mDummyWall_Alb");
+                           const TextureRecord* mix, bool bc7_mix = false) {
+    auto maps = decode_park_room_maps(color, normal, mix, section.color == "mDummyWall_Alb", bc7_mix);
     if (!maps) return;
     file.attach_surface_basis(mesh, section.shape, true);
     scene.textures.reserve(scene.textures.size() + maps->size());
@@ -9663,6 +9700,9 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     const auto body_archive = select_variant(body, "ReBody", false);
     const auto fabric_archive = select_variant(fabric, "ReFabric", false);
     const bool indoor = archive_->name.starts_with("Idr");
+    const bool museum_lobby = park_surfaces && !sign && !body_archive && !fabric_archive &&
+        museum_rooms::archive(model) == archive_->name &&
+        (archive_->name == "IdrMuseumEnt01" || archive_->name == "IdrMuseumEnt02" || archive_->name == "IdrMuseumEnt03");
 
     enum class FieldTexture { color, opacity, emission };
     const auto load = [](const GameAssetArchive& owner, std::string_view name, FieldTexture usage) {
@@ -9671,11 +9711,15 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         return source ? decode_surface_emission(*source) : std::nullopt;
     };
     std::map<std::string, std::optional<GameAssetArchive>> supplemental;
-    const auto external = [&](const std::string& name, std::string_view texture, FieldTexture usage) {
+    const auto external_archive = [&](const std::string& name) -> const GameAssetArchive* {
         const auto [entry, inserted] = supplemental.try_emplace(name);
         if (inserted && std::filesystem::is_regular_file(archive_->romfs / "Model" / (name + ".Nin_NX_NVN.zs")))
             entry->second.emplace(archive_->romfs, name);
-        return entry->second ? load(*entry->second, texture, usage) : std::nullopt;
+        return entry->second ? &*entry->second : nullptr;
+    };
+    const auto external = [&](const std::string& name, std::string_view texture, FieldTexture usage) {
+        const auto* owner = external_archive(name);
+        return owner ? load(*owner, texture, usage) : std::nullopt;
     };
     const auto resolve = [&](std::string_view name, FieldTexture usage) -> std::optional<Texture> {
         if (body_archive && name.starts_with("mReBody_")) return load(*body_archive, name, usage);
@@ -9707,6 +9751,53 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     };
     std::map<std::string_view, uint32_t> emission_textures;
     DecodedGameModel result{};
+    std::map<std::string_view, ParkSurfaceMaterial> lobby_materials;
+    std::array<std::optional<uint32_t>, 2> lobby_skylights;
+    const auto attach_lobby_material = [&](Mesh& mesh, const ModelSection& section) {
+        try {
+            const auto park = file.park_room_surface(record, section, true);
+            if (!park) return;
+            auto colors = park->indoor_skylight ? file.lobby_skylight_colors(section.shape, mesh.positions.size()) :
+                                                 std::vector<std::array<uint8_t, 4>>{};
+            if (const auto ready = lobby_materials.find(section.material); ready != lobby_materials.end()) {
+                file.attach_surface_basis(mesh, section.shape, true);
+                mesh.park_surface = ready->second;
+                mesh.vertex_colors = std::move(colors);
+                return;
+            }
+            const auto sidecar = [&](const std::string& name) -> const TextureRecord* {
+                const auto* owner = external_archive(archive_->name + "_Tex_" + name);
+                return owner ? owner->archive_->texture(name) : nullptr;
+            };
+            std::optional<Texture> skylight;
+            const bool clamp_skylight = section.material != "mEntranceInteriorEnt3";
+            auto& skylight_slot = lobby_skylights[clamp_skylight];
+            if (park->indoor_skylight && !skylight_slot) {
+                const auto* source = sidecar("mSkylight_Alb");
+                if (!complete_park_room_texture(source, 0x1a06, 0x05040302) ||
+                    source->file.u32(source->info + 0x24) != 1024 || source->file.u32(source->info + 0x28) != 1024)
+                    return;
+                skylight = decode_park_color_blocks(*source);
+                if (!valid_texture_mips(*skylight)) return;
+                skylight->clamp = clamp_skylight;
+            }
+            const std::string prefix(section.material);
+            attach_park_room_maps(result.scene, mesh, file, section, *park, sidecar(prefix + "_Alb"),
+                                  sidecar(prefix + "_Nrm"), sidecar(prefix + "_Mix"), section.material == "mWainscot");
+            if (!mesh.park_surface) return;
+            if (auto& projection = mesh.park_surface->indoor_skylight) {
+                if (skylight) {
+                    skylight_slot = static_cast<uint32_t>(result.scene.textures.size());
+                    result.scene.textures.push_back(std::move(*skylight));
+                }
+                projection->texture = *skylight_slot;
+                mesh.vertex_colors = std::move(colors);
+            }
+            lobby_materials.emplace(section.material, *mesh.park_surface);
+        } catch (const std::invalid_argument&) {
+            // Keep the lobby's albedo draw when a mapped input is unavailable.
+        }
+    };
     std::optional<uint32_t> grass_texture_base;
     const auto load_grass_textures = [&] {
         struct Source {
@@ -9834,7 +9925,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             // Draw each assembly with the drum bend alone to preserve the intended depth ordering.
             mesh.rigid_wave = model == "EvtobjCountdownStall" || bulletin_board(model) ||
                 (use_material_wave_setting && file.drum_without_wave(record, section.shape));
-            if (park_surfaces && !sign && !body_archive && !fabric_archive && !section.tint && section.opacity.empty())
+            if (museum_lobby) attach_lobby_material(mesh, section);
+            else if (park_surfaces && !sign && !body_archive && !fabric_archive && !section.tint && section.opacity.empty())
                 attach_park_surface(result.scene, mesh, model, section.name, section.color);
             result.scene.meshes.push_back(std::move(mesh));
             result.bindings = std::move(bindings);

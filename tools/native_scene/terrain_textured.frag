@@ -14,7 +14,7 @@ void main() {
     vec3 lit = light_surface(texel.rgb * instance_color.rgb, light_position);
 #ifdef NATIVE_SCENE_MASK_ALPHA
     if ((material.front_faces_only != 0u && !gl_FrontFacing) ||
-        texel.a * clamp(vertex_coverage, 0.0, 1.0) < material.alpha_cutoff)
+        (material.alpha_cutoff > 0.0 && texel.a * clamp(vertex_coverage, 0.0, 1.0) < material.alpha_cutoff))
         discard;
 #endif
     color = vec4(lit, texel.a * instance_color.a);

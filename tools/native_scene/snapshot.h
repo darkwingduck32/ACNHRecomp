@@ -211,6 +211,11 @@ struct ParkEquipmentMaterial {
 
 // Authored Park material maps use scene-local texture IDs until upload.
 struct ParkSurfaceMaterial {
+    struct IndoorSkylight {
+        uint32_t texture;
+        std::array<float, 4> uv;
+    };
+
     uint32_t albedo, normal, mix, roughness_channel;
     float dielectric_f0, ambient;
     std::optional<ParkGrazingDiffuse> grazing_diffuse;
@@ -219,6 +224,8 @@ struct ParkSurfaceMaterial {
     bool indoor_probe_required{};
     std::optional<ParkEquipmentMaterial> equipment;
     std::optional<uint32_t> opacity;
+    std::optional<float> indoor_environment_intensity;
+    std::optional<IndoorSkylight> indoor_skylight;
 };
 
 struct ParkGrassMaterial {
@@ -380,6 +387,7 @@ struct Mesh {
     };
     std::optional<ShorelineFoam> shoreline_foam;
     std::vector<ShorelineFoamVertex> shoreline_foam_vertices;
+    std::vector<std::array<uint8_t, 4>> vertex_colors;
 };
 
 inline void discard_park_surface(Mesh& mesh) {

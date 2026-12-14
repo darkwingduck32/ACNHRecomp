@@ -196,24 +196,39 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const bool skinned = mesh.joint_count != 0;
     const bool wearable = surface.wearable();
     const bool masked = surface.opacity.has_value();
-    const auto& program = indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
+    const auto& skylight = surface.indoor_skylight;
+    const auto& program = skylight ? indoor_skylight_ : indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
                           wearable ? park_wearables_[masked].pipeline[skinned] : (skinned ? skinned_park_surface_ : park_surface_);
-    const ParkSurfacePush material{surface.dielectric_f0, surface.indoor_roughness_scale.value_or(1.f),
-                                   surface.grazing_profile, surface.probe_roughness_floor};
     static_assert(park_surface_material_offset == light_offset);
     const auto environment = indoors ? indoor_surface_set_ : park_surface_sets_[*park_surface_slot_];
-    const std::array sets{texture_sets_[surface.albedo], surface.maps, environment, palette_set_};
+    const auto fourth_set = skylight ? texture_sets_[skylight->texture] : palette_set_;
+    const std::array sets{texture_sets_[surface.albedo], surface.maps, environment, fourth_set};
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
     if (material_shadows_ && !indoors)
         vkCmdSetStencilReference(commands_, VK_STENCIL_FACE_FRONT_AND_BACK, material_shadow_ready_);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
-                            skinned ? 4u : 3u, sets.data(), 0, nullptr);
+                            skinned || skylight ? 4u : 3u, sets.data(), 0, nullptr);
     vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
-    const auto& camera = constants.camera;
-    const std::array wearable_material{surface.dielectric_f0, camera[12], camera[13], camera[14]};
-    static_assert(sizeof(wearable_material) == sizeof(material));
-    vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
-                       sizeof(material), wearable ? static_cast<const void*>(wearable_material.data()) : &material);
+    if (indoors) {
+        if (skylight)
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
+                               sizeof(skylight->uv), skylight->uv.data());
+        struct {
+            float dielectric_f0, roughness_scale, environment_intensity;
+            uint32_t directional_probe;
+        } room_material{surface.dielectric_f0, *surface.indoor_roughness_scale,
+                        surface.indoor_environment_intensity.value_or(0.f), surface.indoor_environment_intensity.has_value()};
+        static_assert(sizeof(room_material) == sizeof(ParkSurfacePush));
+        vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
+                           sizeof(room_material), &room_material);
+    } else {
+        const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile, surface.probe_roughness_floor};
+        const auto& camera = constants.camera;
+        const std::array wearable_material{surface.dielectric_f0, camera[12], camera[13], camera[14]};
+        static_assert(sizeof(wearable_material) == sizeof(material));
+        vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
+                           sizeof(material), wearable ? static_cast<const void*>(wearable_material.data()) : &material);
+    }
     vkCmdDrawIndexed(commands_, mesh.index_count, count, mesh.first_index, mesh.first_vertex, first);
     ++report.draws;
     if (indoors) {

@@ -48,6 +48,8 @@
 #include "park_surface_wearable_frag_spv.h"
 #include "park_surface_masked_wearable_frag_spv.h"
 #include "park_indoor_surface_frag_spv.h"
+#include "park_indoor_skylight_frag_spv.h"
+#include "park_indoor_skylight_vert_spv.h"
 #include "room_probe_proxy_vert_spv.h"
 #include "room_probe_proxy_frag_spv.h"
 #include "room_probe_opaque_vert_spv.h"
@@ -362,6 +364,8 @@ struct ParkSurfaceBinding {
     bool indoor_probe_required;
     std::optional<ParkEquipmentMaterial> equipment;
     std::optional<uint32_t> opacity;
+    std::optional<float> indoor_environment_intensity;
+    std::optional<ParkSurfaceMaterial::IndoorSkylight> indoor_skylight;
 
     bool wearable() const {
         return equipment && (equipment->profile == ParkEquipmentProfile::opaque_wearable ||
@@ -441,6 +445,14 @@ bool valid_directional_shadow_mesh(const Mesh& mesh) {
 
 using TexturedVertex = std::array<float, 3>;
 
+bool valid_textured_vertex_colors(const Mesh& mesh) {
+    const bool skylight = mesh.park_surface && mesh.park_surface->indoor_skylight;
+    if (!skylight) return mesh.vertex_colors.empty();
+    // The skylight packs the original vertex RGBA into the opaque fallback's unused coverage word.
+    return mesh.park_surface->indoor_environment_intensity && !mesh.joint_count && mesh.texture &&
+           mesh.alpha_cutoff == 0.f && mesh.front_faces_only && mesh.vertex_colors.size() == mesh.positions.size();
+}
+
 struct SurfaceBasis {
     std::array<float, 3> normal;
     std::array<float, 4> tangent;
@@ -455,6 +467,8 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
     for (size_t i = 0; i < mesh.positions.size(); ++i) {
         const auto coord = mesh.texcoords.empty() ? std::array<float, 2>{} : mesh.texcoords[i];
         uv[i] = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
+        if (!mesh.vertex_colors.empty())
+            std::memcpy(&uv[i][2], mesh.vertex_colors[i].data(), sizeof(float));
     }
 }
 
@@ -464,7 +478,7 @@ enum class MaterialPass {
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    park_wearable, park_masked_wearable, park_indoor_surface,
+    park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight,
     mapped_particle, depth_biased_particle, museum_water, park_grass, shoreline_foam
 };
 
@@ -1273,7 +1287,7 @@ private:
     std::array<ParkWearablePipelines, 2> park_wearables_;
     VkDescriptorSetLayout park_wearable_map_layout_{};
     std::vector<std::pair<std::array<float, 4>, Buffer>> wearable_edge_uniforms_;
-    Pipeline indoor_surface_, skinned_indoor_surface_;
+    Pipeline indoor_surface_, skinned_indoor_surface_, indoor_skylight_;
     VkDescriptorSetLayout indoor_surface_layout_{};
     VkDescriptorPool indoor_surface_pool_{};
     VkDescriptorSet indoor_surface_set_{};
@@ -1512,6 +1526,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_sky_tone();
         destroy_pipeline(skinned_indoor_surface_);
         destroy_pipeline(indoor_surface_);
+        destroy_pipeline(indoor_skylight_);
         vkDestroyDescriptorPool(device_, indoor_surface_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, indoor_surface_layout_, nullptr);
         vkDestroySampler(device_, room_projection_.sampler, nullptr);
@@ -2007,6 +2022,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             throw std::invalid_argument("shoreline foam material requires a streamed asset");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
+        if (!valid_textured_vertex_colors(mesh)) throw std::invalid_argument("invalid native vertex colors");
         has_texcoords_ |= mesh.water == WaterSurface::ocean_translucent;
         if (mesh.seabed && (!mesh.texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid native seabed material");
@@ -2869,7 +2885,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool wisp_flame = material == MaterialPass::wisp_flame;
     const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
-    const bool indoor_surface = material == MaterialPass::park_indoor_surface;
+    const bool indoor_skylight = material == MaterialPass::park_indoor_skylight;
+    const bool indoor_surface = material == MaterialPass::park_indoor_surface || indoor_skylight;
     const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
     const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
     const bool park_surface = material == MaterialPass::park_surface || park_wearable || indoor_surface;
@@ -2900,7 +2917,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool water = material == MaterialPass::water || water_fish || ocean;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
-    auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
+    auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_vert_spv) :
+                             park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
@@ -2914,7 +2932,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              depth_biased_particle ? Bytecode(depth_biased_particle_vert_spv) :
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
-    auto fragment_code = park_grass ? Bytecode(park_grass_frag_spv) : indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
+    auto fragment_code = park_grass ? Bytecode(park_grass_frag_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_frag_spv) :
+                         indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
@@ -2998,7 +3017,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     }};
     const std::array foliage_attributes{attributes[0], attributes[1], attributes[2], attributes[3], attributes[4], attributes[5],
         VkVertexInputAttributeDescription{6, 1, VK_FORMAT_R32_SFLOAT, offsetof(Instance, foliage_v)}};
-    std::array<VkVertexInputAttributeDescription, 11> surface_attributes{};
+    std::array<VkVertexInputAttributeDescription, 12> surface_attributes{};
     auto shadow_attributes = attributes;
     auto shadow_end = std::remove_if(shadow_attributes.begin(), shadow_attributes.end(),
         [=](const auto& attribute) {
@@ -3030,6 +3049,11 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         surface_attributes[basis + 1] = {10, 4, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SurfaceBasis, tangent)};
         vertex_input.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
         vertex_input.vertexAttributeDescriptionCount = basis + 2;
+        if (indoor_skylight) {
+            surface_attributes[5].format = VK_FORMAT_R32G32_SFLOAT;
+            surface_attributes[vertex_input.vertexAttributeDescriptionCount++] = {11, 2, VK_FORMAT_R8G8B8A8_UNORM,
+                                                                                  2 * sizeof(float)};
+        }
         vertex_input.pVertexAttributeDescriptions = surface_attributes.data();
     }
     if (sprite) {
@@ -3146,12 +3170,12 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                    furnishing_layout_, furnishing_layout_};
     const std::array park_grass_layouts{park_grass_material_layout_, indoor_surface_layout_};
     const std::array park_layouts{texture_layout_, park_wearable ? park_wearable_map_layout_ : surface_map_layout_,
-        indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, palette_layout_};
+        indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, indoor_skylight ? texture_layout_ : palette_layout_};
     if (park_grass) {
         layout.setLayoutCount = static_cast<uint32_t>(park_grass_layouts.size());
         layout.pSetLayouts = park_grass_layouts.data();
     } else if (park_surface) {
-        layout.setLayoutCount = skinned ? 4 : 3;
+        layout.setLayoutCount = skinned || indoor_skylight ? 4 : 3;
         layout.pSetLayouts = park_layouts.data();
     } else if (shadow_apply) {
         layout.setLayoutCount = 1;
@@ -4381,7 +4405,10 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             require_pipeline(park_grass_, MaterialPass::park_grass);
         } else if (mesh.park_surface && mesh.park_surface->indoor_roughness_scale) {
             require_layout(indoor_surface_layout_, [&] { create_indoor_surface_scene(); });
-            require_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
+            if (mesh.park_surface->indoor_skylight)
+                require_pipeline(indoor_skylight_, MaterialPass::park_indoor_skylight);
+            else
+                require_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
         }
         if (mesh.water_mask) {
             require_layout(fish_layout_, [&] { create_fish_targets(); });
@@ -4527,7 +4554,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
             std::ranges::any_of(mesh.indices, [&](uint32_t index) { return index >= mesh.positions.size(); }) ||
             (mesh.alpha_cutoff && !(*mesh.alpha_cutoff >= 0.0f && *mesh.alpha_cutoff <= 1.0f)) ||
-            !valid_alpha_blend_mesh(mesh) || !valid_vertex_coverage(mesh))
+            !valid_alpha_blend_mesh(mesh) || !valid_vertex_coverage(mesh) || !valid_textured_vertex_colors(mesh))
             throw std::invalid_argument("unsupported streamed mesh");
         skinned |= mesh.joint_count != 0;
         const auto texture = mesh.texture ? std::optional{(resident_materials ? 0 : first_texture) + *mesh.texture} :
@@ -4837,21 +4864,30 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             const bool masked_wearable = surface.equipment && surface.equipment->profile == ParkEquipmentProfile::masked_wearable;
             const bool wearable = masked_wearable ||
                 (surface.equipment && surface.equipment->profile == ParkEquipmentProfile::opaque_wearable);
+            // The ordinary fallback uses a zero cutoff to cull back faces on opaque museum meshes.
+            const bool room_front_only = surface.indoor_environment_intensity && mesh.front_faces_only && mesh.alpha_cutoff == 0.f;
+            const auto& skylight = surface.indoor_skylight;
+            const bool valid_skylight = !skylight || (surface.indoor_roughness_scale && !mesh.joint_count &&
+                skylight->texture < textures.size() && textures[skylight->texture].srgb &&
+                !textures[skylight->texture].repeat_v && !textures[skylight->texture].clamp_v && finite(skylight->uv));
             const bool valid_opacity = masked_wearable ?
                 mesh.alpha_cutoff == .5f && !mesh.front_faces_only && mesh.vertex_coverage.empty() &&
                     surface.opacity && *surface.opacity < textures.size() && !textures[*surface.opacity].srgb &&
-                    !textures[*surface.opacity].bc5_signed : !mesh.alpha_cutoff && !surface.opacity;
+                    !textures[*surface.opacity].bc5_signed : (!mesh.alpha_cutoff || room_front_only) && !surface.opacity;
             const bool valid_equipment = !surface.equipment || ((wearable || surface.equipment->profile == ParkEquipmentProfile::opaque_tool) &&
                 !surface.indoor_roughness_scale && !surface.grazing_diffuse &&
                 !surface.probe_roughness_floor && (!wearable ||
                     std::ranges::all_of(std::array{surface.equipment->edge_width, surface.equipment->edge_coordinate_brightness,
                         surface.equipment->edge_specular_width, surface.equipment->edge_specular_intensity},
                         [](float value) { return std::isfinite(value) && value >= 0.f; })));
-            if (valid_equipment && valid_opacity && surface.albedo < textures.size() && surface.normal < textures.size() && surface.mix < textures.size() &&
+            if (valid_equipment && valid_opacity && valid_skylight && surface.albedo < textures.size() &&
+                surface.normal < textures.size() && surface.mix < textures.size() &&
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
                 !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == (wearable ? 3u : 2u) &&
                 (!wearable || (textures[surface.albedo].bc7 && textures[surface.mix].bc7)) &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
+                (!surface.indoor_environment_intensity || (surface.indoor_roughness_scale &&
+                    std::isfinite(*surface.indoor_environment_intensity))) &&
                 (!surface.indoor_roughness_scale || (!surface.grazing_diffuse && !surface.probe_roughness_floor &&
                     *surface.indoor_roughness_scale >= 0.f && *surface.indoor_roughness_scale <= 1.f)) &&
                 (!surface.probe_roughness_floor || (!surface.grazing_diffuse && *surface.probe_roughness_floor >= 0.f &&
@@ -4861,7 +4897,10 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                         surface.normal + first_texture, surface.mix + first_texture, surface.dielectric_f0, *profile,
                         surface.probe_roughness_floor.value_or(-1.f), {}, surface.indoor_roughness_scale,
                         surface.indoor_probe_required, surface.equipment,
-                        surface.opacity ? std::optional{*surface.opacity + first_texture} : std::nullopt};
+                        surface.opacity ? std::optional{*surface.opacity + first_texture} : std::nullopt,
+                        surface.indoor_environment_intensity,
+                        skylight ? std::optional{ParkSurfaceMaterial::IndoorSkylight{skylight->texture + first_texture, skylight->uv}}
+                                 : std::nullopt};
                     ++surface_map_count;
                 }
             }

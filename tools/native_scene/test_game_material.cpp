@@ -726,6 +726,94 @@ void check_museum_room_color_pass(const std::filesystem::path& romfs) {
     }
 }
 
+void check_museum_lobby_materials(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        std::string_view archive, model;
+        uint32_t mask;
+        uint32_t side;
+        size_t sections;
+        bool bc7_mix;
+        uint64_t vertex_color_hash{};
+        bool repeat_skylight{};
+    };
+    constexpr Fixture surfaces[]{
+        {"IdrMuseumEnt01", "IdrMuseumEnt01", 1u << 6, 512, 1, true},
+        {"IdrMuseumEnt02", "IdrMuseumEnt02", 1u << 10, 256, 1, false},
+        {"IdrMuseumEnt02", "IdrMuseumEnt02", (1u << 2) | (1u << 8), 512, 2, true},
+        {"IdrMuseumEnt02", "IdrMuseumEnt02R0Structure00", 1u, 512, 1, false},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03", 1u << 11, 256, 1, false},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03R0Structure00", 1u, 512, 1, false},
+        {"IdrMuseumEnt01", "IdrMuseumEnt01", 1u << 1, 512, 1, false, 0x0efaea3087457639ull},
+        {"IdrMuseumEnt01", "IdrMuseumEnt01R0Structure00", 1u << 2, 2048, 1, false, 0xbf6c235199d87b9aull},
+        {"IdrMuseumEnt02", "IdrMuseumEnt02", 1u << 1, 512, 1, false, 0xef8447524bf36d2eull},
+        {"IdrMuseumEnt02", "IdrMuseumEnt02R0Structure00", 1u << 2, 2048, 1, false, 0x41c048d460dd4fd4ull},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03", 1u << 2, 512, 1, false, 0xef8447524bf36d2eull},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03R0Structure00", 1u << 1, 512, 1, false, 0xaa63d469aa7c7ae2ull, true},
+        {"IdrMuseumEnt03", "IdrMuseumEnt03R0Structure00", 1u << 3, 2048, 1, false, 0xee0e8c006f7da682ull},
+    };
+    for (const auto& [archive, model, mask, side, sections, bc7_mix, color_hash, repeat_skylight] : surfaces) {
+        const GameAssetArchive source(romfs, archive);
+        const auto plain = source.field_model(model, 1, {}, {}, mask);
+        const auto decoded = source.field_model(model, 1, {}, {}, mask, true);
+        const bool projected = color_hash != 0;
+        if (!decoded || !plain || decoded->scene.meshes.size() != sections || plain->scene.meshes.size() != sections ||
+            decoded->scene.textures.size() != plain->scene.textures.size() + 3 + size_t{projected})
+            throw std::runtime_error("Wrong mapped section or shared material count for " + std::string(model) +
+                                     " mask " + std::to_string(mask));
+        for (size_t i = 0; i < sections; ++i) {
+            const auto& mesh = decoded->scene.meshes[i];
+            const auto& fallback = plain->scene.meshes[i];
+            if (fallback.park_surface || !fallback.vertex_colors.empty() || !mesh.park_surface ||
+                mesh.positions != fallback.positions ||
+                mesh.indices != fallback.indices || mesh.texcoords != fallback.texcoords ||
+                !mesh.front_faces_only || mesh.surface_normals.size() != mesh.positions.size() ||
+                mesh.surface_tangents.size() != mesh.positions.size())
+                throw std::runtime_error("The museum lobby changed placement or lost its authored surface basis");
+            const auto& material = *mesh.park_surface;
+            if (material.roughness_channel != 2 || material.indoor_roughness_scale != .9f ||
+                material.indoor_probe_required == projected || material.dielectric_f0 != .04f || material.ambient != 1.5f ||
+                material.indoor_environment_intensity != 1.f || material.indoor_skylight.has_value() != projected)
+                throw std::runtime_error("The museum lobby lost an authored lighting control");
+            const auto& color = decoded->scene.textures.at(material.albedo);
+            const auto& normal = decoded->scene.textures.at(material.normal);
+            const auto& mix = decoded->scene.textures.at(material.mix);
+            if (!color.bc1 || !color.srgb || !normal.bc5_signed || normal.srgb || mix.bc7 != bc7_mix ||
+                mix.bc1 == bc7_mix || mix.srgb)
+                throw std::runtime_error("The museum lobby lost an authored texture format");
+            for (const auto* map : {&color, &normal, &mix}) {
+                if (!map->anisotropic_4x || map->clamp || map->clamp_v || map->width != side || map->height != side ||
+                    map->lower_mips.size() + 1 != std::bit_width(side) || !valid_texture_mips(*map))
+                    throw std::runtime_error("The museum lobby lost original map dimensions, sampler, or mip chain");
+            }
+            if (projected) {
+                // Hash the raw authored UNORM8 vertex stream independently of the decoder.
+                uint64_t hash = 14695981039346656037ull;
+                for (const auto& vertex : mesh.vertex_colors)
+                    for (const auto byte : vertex) hash = (hash ^ byte) * 1099511628211ull;
+                const auto& [slot, uv] = *material.indoor_skylight;
+                const auto& skylight = decoded->scene.textures.at(slot);
+                constexpr std::array expected_uv{.008f, .008f, -.776f, -1.216f};
+                for (size_t lane = 0; lane < uv.size(); ++lane)
+                    if (std::abs(uv[lane] - expected_uv[lane]) > 1e-6f)
+                        throw std::runtime_error("The museum lobby lost the authored Maya skylight projection");
+                if (hash != color_hash || mesh.vertex_colors.size() != mesh.positions.size() || !skylight.bc1 ||
+                    !skylight.srgb || !skylight.anisotropic_4x || skylight.clamp == repeat_skylight || skylight.clamp_v ||
+                    skylight.width != 1024 || skylight.height != 1024 || skylight.lower_mips.size() != 10 ||
+                    !valid_texture_mips(skylight))
+                    throw std::runtime_error("The museum lobby lost authored skylight texels or vertex colors");
+            } else if (!mesh.vertex_colors.empty()) {
+                throw std::runtime_error("The museum lobby admitted unnecessary vertex colors");
+            }
+        }
+    }
+
+    const GameAssetArchive source(romfs, "IdrMuseumEnt03");
+    const auto brick = source.field_model("IdrMuseumEnt03", 1, {}, {}, 1u << 4, true);
+    if (!brick || brick->scene.meshes.size() != 1 || brick->scene.meshes.front().park_surface)
+        throw std::runtime_error("The museum brick was admitted without its secondary UV lighting");
+}
+
 void check_common_park_furniture(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -3812,6 +3900,7 @@ int main(int argc, char** argv) {
             check_world_structure_albedo_mips(argv[1]);
             check_common_park_exteriors(argv[1]);
             check_museum_room_color_pass(argv[1]);
+            check_museum_lobby_materials(argv[1]);
             check_room_projection_texture(argv[1]);
             check_greenhouse_grass(argv[1]);
             check_museum_water(argv[1]);

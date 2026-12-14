@@ -555,7 +555,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.waterfall_flow.value_or(std::array<float, 4>{}),
                                         input.indoor_local_lights ? &*input.indoor_local_lights : nullptr,
                                         input.ocean_waves, input.plant_wind ? &*input.plant_wind : nullptr,
-                                        input.field_grass_wind).report;
+                                        input.field_grass_wind, input.camera_monochrome).report;
+    if (report.camera_monochrome_applied)
+        std::cout << "live Camera monochrome resolved source=" << input.id << '\n';
     log_outdoor_probe(input.id, report);
     if (report.home_room_probe_atlas_updated)
         std::cout << "live home room probe atlas source=" << input.id
@@ -853,7 +855,8 @@ int wmain(int argc, wchar_t** argv) {
         constexpr size_t software_keyboard_atlas_index = passport_atlas_index + 1;
         constexpr size_t map_facilities_atlas_index = software_keyboard_atlas_index + 1;
         constexpr size_t camera_guide_atlas_index = map_facilities_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, camera_guide_atlas_index + 1> hud_atlases;
+        constexpr size_t camera_filter_atlas_index = camera_guide_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, camera_filter_atlas_index + 1> hud_atlases;
         std::optional<LivePassportPhoto> passport_photo;
         if (follow) passport_photo.emplace(*channel_name);
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
@@ -1380,6 +1383,11 @@ int wmain(int argc, wchar_t** argv) {
                                              LiveHudAtlas::Kind::map_facilities, phone_atlas::runtime_texture);
                     start_streamed_atlas(camera_guide_atlas_index, camera_guide_atlas::texture,
                                          LiveHudAtlas::Kind::camera_guide, phone_atlas::runtime_texture);
+                    start_streamed_atlas(camera_filter_atlas_index, camera_filter_atlas::monochrome,
+                                         LiveHudAtlas::Kind::camera_monochrome, phone_atlas::runtime_texture);
+                    const bool monochrome = std::erase_if(live_frame.sprites, [](const auto& sprite) {
+                        return sprite.texture == camera_filter_atlas::monochrome;
+                    }) != 0;
                     if (keyboard)
                         keyboard->editing(std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
                             return sprite.texture == software_keyboard_atlas::texture;
@@ -1402,6 +1410,8 @@ int wmain(int argc, wchar_t** argv) {
                         texture_limit = std::max(texture_limit, diy_thumbnails->texture_limit());
                     }
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
+                    const auto& filter = hud_atlases[camera_filter_atlas_index];
+                    live_input.camera_monochrome = monochrome && filter ? filter->texture() : std::nullopt;
                     if (live_title) {
                         title_source_frame = progress.frame;
                         live_input.sprites.push_back(viewer_status_sprite(uint32_t(catalog_textures), progress.phase));

@@ -34,6 +34,7 @@
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/map_facility_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
+#include "hud_capture/camera_filter_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
 #include "hud_capture/software_keyboard_atlas.h"
@@ -9198,6 +9199,38 @@ Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
     mirror_menu_atlas_rows(atlas, guide::corners[2]);
     mirror_menu_atlas_rows(atlas, guide::corners[3]);
     return atlas;
+}
+
+Texture read_camera_monochrome_atlas(const std::filesystem::path& romfs) {
+    const auto archive = load_yaz0_asset(romfs / "Env/GameEnv.szs");
+    const BinaryView recipe(layout_member(layout_member(archive, "GameEnv.genvb"), "mono.baglccr"));
+    if (!recipe.is(0, "AAMP") || recipe.u32(4) != 2 || !recipe.is(0x30, "aglccr"))
+        throw std::invalid_argument("unsupported Camera Monochrome color correction recipe");
+    const auto root = 0x30ull + recipe.u32(0x14);
+    const auto first = root + 4ull * recipe.u16(root + 8);
+    const auto last = first + 8ull * recipe.u16(root + 10);
+    const auto parameter = [&](uint32_t object, uint32_t key, unsigned type) {
+        for (auto obj = first; obj < last; obj += 8) {
+            if (recipe.u32(obj) != object) continue;
+            const auto begin = obj + 4ull * recipe.u16(obj + 4);
+            const auto end = begin + 8ull * recipe.u16(obj + 6);
+            for (auto entry = begin; entry < end; entry += 8) {
+                const auto value = recipe.u32(entry + 4);
+                if (recipe.u32(entry) == key && (value >> 24) == type)
+                    return entry + 4ull * (value & 0xffffff);
+            }
+        }
+        throw std::invalid_argument("missing Camera Monochrome recipe parameter");
+    };
+    constexpr uint32_t correction = 0x070f1a76;  // color_correction
+    const auto saturation = parameter(correction, 0x601b1ed9, 5);  // param0
+    if (!recipe.u32(parameter(correction, 0xf3a0c832, 0)) ||  // enable
+        recipe.u32(parameter(correction, 0x94a59d5f, 2)) != 0 ||  // data_index1
+        recipe.u32(parameter(0x20cd1c30, 0x8cde5729, 2)) != 3 ||  // data0.type
+        recipe.u32(saturation) != 0)
+        throw std::invalid_argument("unsupported Camera Monochrome saturation operation");
+    namespace filter = camera_filter_atlas;
+    return read_menu_layout_atlas(romfs, filter::width, filter::height, filter::artwork);
 }
 
 Texture read_map_facility_atlas(const std::filesystem::path& romfs) {

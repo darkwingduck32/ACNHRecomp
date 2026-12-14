@@ -39,7 +39,7 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     capture = '    native_road_picker::observe(x19);'
     headers = '#include "native_road_picker.h"\n'
     if nook_phone:
-        capture += '\n    native_nook_phone::observe(x19);'
+        capture += '\n    native_nook_phone::observe(x19, NXB);'
         headers += '#include "native_nook_phone.h"\n'
     if critterpedia:
         capture += '\n    native_critterpedia::observe(x19);'
@@ -66,7 +66,7 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         shutil.copyfile(catalog / 'live_dialogue_catalog.h', output / 'live_dialogue_catalog.h')
     if nook_phone:
         for header in ('native_nook_phone.h', 'phone_atlas_layout.h', 'native_camera_guide.h',
-                       'camera_guide_atlas.h', 'layout_atlas.h'):
+                       'camera_guide_atlas.h', 'camera_filter_atlas.h', 'layout_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
         if (catalog / 'live-nook-phone-atlas-slot.txt').is_file():
             shutil.copyfile(catalog / 'live_nook_phone_catalog.h', output / 'live_nook_phone_catalog.h')

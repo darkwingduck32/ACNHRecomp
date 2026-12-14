@@ -170,12 +170,12 @@ inline bool observe_wipe(U frame, U pane, std::string_view name) {
     return true;
 }
 
-inline void observe(U pane) {
+inline void observe(U pane, U module_base) {
     const U frame = native_capture::frame();
     if (!pane || !observing(frame)) return;
     const auto label = pane_name(pane);
     const auto name = label.name();
-    native_camera_guide::observe(frame, pane, name);
+    native_camera_guide::observe(frame, pane, name, module_base);
     if ((name == "P_Base_00" || name == "P_Icon_00" || name == "P_Ef_04") && observe_wipe(frame, pane, name)) return;
     const auto text = std::ranges::find(text_panes, name);
     const auto type = std::ranges::find(app_types, name);

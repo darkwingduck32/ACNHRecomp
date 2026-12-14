@@ -5,6 +5,7 @@
 #include "game_world.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
+#include "hud_capture/camera_filter_atlas.h"
 #ifdef _WIN32
 #include "hud_capture/camera_guide_runtime_atlas.h"
 #endif
@@ -333,6 +334,10 @@ void check_full_map_art(const std::filesystem::path& romfs) {
 
 void check_camera_guide_art(const std::filesystem::path& romfs) {
     namespace camera = native_scene::camera_guide_atlas;
+    const auto monochrome = native_scene::read_camera_monochrome_atlas(romfs);
+    if (monochrome.width != native_scene::camera_filter_atlas::width ||
+        monochrome.height != native_scene::camera_filter_atlas::height)
+        throw std::runtime_error("Camera Monochrome artwork has an unexpected extent");
 #ifdef _WIN32
     const auto atlas = native_scene::load_camera_guide_atlas(romfs);
     for (unsigned index = 0; index < camera::buttons.size(); ++index) {

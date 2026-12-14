@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera_guide_atlas.h"
+#include "camera_filter_atlas.h"
 #include "native_road_picker.h"
 
 #include <atomic>
@@ -44,6 +45,7 @@ inline std::mutex mutex;
 inline std::array<Guide, 4> guides;
 inline std::array<Footer, guides.size()> footers;
 inline std::atomic<U> painted_frame;
+inline std::atomic<U> camera_module;
 
 inline std::optional<Bounds> authored_bounds(U pane, uint32_t origin) {
     auto rect = solved_bounds(pane);
@@ -122,7 +124,9 @@ inline void observe_footer(U frame, U pane, std::string_view name) {
     } else if (name == "T_Text_02") control.text = value;
 }
 
-inline void observe(U frame, U pane, std::string_view name) {
+inline void observe(U frame, U pane, std::string_view name, U module_base) {
+    if (name == "N_Filter_01" && ancestor(pane, {"N_InOut_00", "RootPane"}))
+        camera_module.store(module_base, std::memory_order_relaxed);
     if (name == "W_Base_00" || name == "T_Icon_00" || name == "T_Text_02") observe_footer(frame, pane, name);
     const bool border = name.starts_with("P_PhotoFrame_") || name.starts_with("P_KuroObi_");
     const bool panel = name == "W_FilterBase_00" || name == "W_FilterBase_01";
@@ -185,6 +189,15 @@ inline uint64_t key(std::u16string_view text) {
 }
 
 inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+    // The Camera manager still owns the selector while the shutter hides its layout.
+    const auto module_base = camera_module.load(std::memory_order_relaxed);
+    const auto slot = module_base ? read<U>(module_base + 0x4ab7ff8) : 0;
+    const auto manager = slot && slot == module_base + 0x55b6f18 ? read<U>(slot) : 0;
+    constexpr uint32_t composing = 3, shutter_exposing = 7;
+    const auto state = manager ? read<uint32_t>(manager + 0x588) : 0;
+    if ((state == composing || state == shutter_exposing) && read<uint32_t>(manager + 0x5d0) == 6) {
+        sprites.push_back({native_scene::camera_filter_atlas::monochrome, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}});
+    }
     if (painted_frame.load(std::memory_order_relaxed) != frame) return;
     Guide guide;
     Footer footer;

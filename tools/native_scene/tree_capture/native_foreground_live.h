@@ -103,6 +103,14 @@ inline bool visible_fruit(const native_foreground::Registered& item, std::string
     return index == UINT8_MAX && bool(flags & 0x10) == airborne;
 }
 
+inline bool scale_held_item(U slot, Affine& matrix) {
+    const auto scale = nx::ld<float>(slot + 0xec);
+    if (!(scale > 0.f && scale <= 4.f)) return false;
+    for (size_t row = 0; row < 3; ++row)
+        for (size_t axis = 0; axis < 3; ++axis) matrix[row * 4 + axis] *= scale;
+    return true;
+}
+
 template<class Visit>
 inline void visit_flowers(const native_foreground::Pool& source, U stack, Visit visit) {
     // The foreground owner's type 2 registrations index a second model pool.
@@ -167,11 +175,15 @@ inline void observe(U owner, U stack) {
         }
     };
     std::bitset<native_foreground::capacity> included;
-    const auto fruit_placement = [&](const auto& item, const native_scene::TreeFruit& fruit, bool airborne) {
-        if (included.test(item.index) || !visible_fruit(item, fruit.model, airborne)) return;
+    const auto fruit_placement = [&](const auto& item, const native_scene::TreeFruit& fruit, bool temporary) {
+        if (included.test(item.index)) return;
+        // Temporary attachment 0xfd is the hand-held prop and uses the evaluated item scale.
+        const bool held = temporary && nx::ld<uint8_t>(item.record + 0x6e) == 0xfd &&
+            (nx::ld<U>(item.slot + 0x108) & 0x200000u) && slot_model(item.slot, fruit.model);
+        if (!held && !visible_fruit(item, fruit.model, temporary)) return;
         Affine matrix{};
         native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
-        if (!native_foreground::rigid(matrix)) return;
+        if (!native_foreground::rigid(matrix) || (held && !scale_held_item(item.slot, matrix))) return;
         const auto fallback = first_mesh(item.id);
         included.set(item.index);
         ++frame.objects;
@@ -238,12 +250,9 @@ inline void observe(U owner, U stack) {
             // The pickup reserves a render slot while the produce follows the hand. Zero scale hides it.
             if (!produce || nx::ld<uint32_t>(slot + 0xfc) == 4 || !(nx::ld<U>(slot + 0x108) & 0x200000u) ||
                 !slot_model(slot, produce->model)) continue;
-            const auto scale = nx::ld<float>(slot + 0xec);
             Affine matrix{};
             native_capture::copy(matrix.data(), slot + 8, sizeof(matrix));
-            if (!(scale > 0.f && scale <= 4.f) || !native_foreground::rigid(matrix)) continue;
-            for (size_t row = 0; row < 3; ++row)
-                for (size_t axis = 0; axis < 3; ++axis) matrix[row * 4 + axis] *= scale;
+            if (!native_foreground::rigid(matrix) || !scale_held_item(slot, matrix)) continue;
             frame.items.push_back({produce->model, matrix, nullptr});
             ++frame.objects;
         }

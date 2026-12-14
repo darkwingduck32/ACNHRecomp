@@ -44,43 +44,42 @@ public:
         view_demand_ = {};
     }
 
+    void finish_view_loading() {
+        {
+            std::lock_guard lock(mutex_);
+            loading_ = false;
+        }
+        changed_.notify_one();
+    }
+
     bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
               size_t max_background_bytes, LiveTextureStaging& staging) {
         collect_requests();
         const bool background = scope == LiveUploadScope::background;
-        const bool had_stage = staged_.has_value();
+        if (background ? loading_ || !max_background_bytes : !loading_) return false;
         if (staged_ && !staging.owns(LiveTextureLane::objects)) staged_->textures_ready = false;
-        if (!background && staged_ && required_upload_ready(staged_->result))
-            return commit_staged(renderer, meshes, max_background_bytes, staging);
-        if (background && upload_animated_view(renderer, meshes, max_background_bytes)) return true;
-        if (background && staged_ && poll_staged(renderer, meshes, max_background_bytes, staging)) return true;
-        std::optional<Result> result;
-        {
-            std::lock_guard lock(mutex_);
-            if (background) resume_prefetch(max_background_bytes);
-            auto next = ready_.end();
-            for (auto item = ready_.begin(); item != ready_.end(); ++item) {
-                if (required_result(*item) == background) continue;
-                if (!background && !required_upload_ready(*item)) continue;
-                if (background && upload_bytes(*item) > max_background_bytes) continue;
-                if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
-            }
-            if (next != ready_.end()) {
-                result.emplace(std::move(*next));
-                ready_.erase(next);
-                changed_.notify_one();
-            } else if (background && max_background_bytes) {
-                const auto oversized = speculative_ready();
-                if (oversized != ready_.end()) {
-                    if (!staged_ && can_stage(*oversized)) staged_.emplace(StagedResult{std::move(*oversized)});
-                    else budget_deferred_.emplace_back(replay_request(*oversized), upload_bytes(*oversized));
-                    ready_.erase(oversized);
-                    changed_.notify_one();
-                }
-            }
+        const auto budget = background ? std::optional{max_background_bytes} : std::nullopt;
+        const auto poll_ready = [&](bool visible_only) {
+            auto result = select_upload(visible_only, budget);
+            return result && commit_result(renderer, meshes, std::move(*result), max_background_bytes);
+        };
+        if (!background) {
+            if (staged_ && required_result(staged_->result))
+                return commit_staged(renderer, meshes, max_background_bytes, staging);
+            return poll_ready(true);
         }
-        if (result) return commit_result(renderer, meshes, std::move(*result), max_background_bytes);
-        return background && !had_stage && staged_ && poll_staged(renderer, meshes, max_background_bytes, staging);
+
+        bool stage_polled = false;
+        const auto advance_stage = [&] {
+            if (stage_polled || !staged_) return false;
+            const bool consumed = poll_staged(renderer, meshes, max_background_bytes, staging);
+            stage_polled = staged_.has_value();
+            return consumed;
+        };
+        if (staged_ && required_result(staged_->result) && advance_stage()) return true;
+        if (poll_ready(true) || advance_stage()) return true;
+        if (upload_animated_view(renderer, meshes, max_background_bytes)) return true;
+        return poll_ready(false) || advance_stage();
     }
 
     LiveSceneView scene_view(const TypedSceneFrame& frame) {
@@ -612,7 +611,6 @@ private:
         bool warm{};
         std::vector<StreamedTextureDigest> texture_digests;
         std::optional<Texture> animated_texture;
-        bool has_upload_bounds{};
         bool staging_failed{};
     };
     struct Range {
@@ -1150,10 +1148,35 @@ private:
             geometry_upload_bytes(*result.scene) <= LiveBackgroundUploads::max_bytes;
     }
 
-    bool required_upload_ready(const Result& result) const {
-        // Classify newly decoded bounds against the next view before bypassing its budget.
-        return required_result(result) &&
-            (loading_ || !result.has_upload_bounds || entries_[result.index].rigid_bounds.has_value());
+    std::optional<Result> select_upload(bool visible_only, std::optional<size_t> budget) {
+        std::lock_guard lock(mutex_);
+        if (budget) {
+            resume_prefetch(*budget);
+            const auto deferred = std::erase_if(ready_, [&](const Result& result) {
+                const auto bytes = upload_bytes(result);
+                if (bytes <= *budget || can_stage(result)) return false;
+                budget_deferred_.emplace_back(replay_request(result), bytes);
+                return true;
+            });
+            if (deferred) changed_.notify_one();
+        }
+        auto next = ready_.end();
+        for (auto item = ready_.begin(); item != ready_.end(); ++item) {
+            if (visible_only && !required_result(*item)) continue;
+            // Keep a decoded candidate while another asset owns the staging slot.
+            if (budget && staged_ && upload_bytes(*item) > *budget) continue;
+            if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
+        }
+        if (next == ready_.end()) return std::nullopt;
+
+        std::optional<Result> result;
+        if (budget && upload_bytes(*next) > *budget)
+            staged_.emplace(StagedResult{std::move(*next)});
+        else
+            result.emplace(std::move(*next));
+        ready_.erase(next);
+        changed_.notify_one();
+        return result;
     }
 
     bool commit_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
@@ -1174,7 +1197,6 @@ private:
 
     bool poll_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
                      LiveTextureStaging& staging) {
-        if (!budget || required_result(staged_->result)) return false;
         auto& [result, textures_ready, textures_filtered] = *staged_;
         auto& scene = *result.scene;
         if (!textures_filtered) {
@@ -1322,7 +1344,8 @@ private:
 
     void resume_prefetch(size_t budget) {
         const bool resumed = std::erase_if(budget_deferred_, [&](auto& item) {
-            if (!required_result(item.first) && (!budget || item.second > budget)) return false;
+            const bool required = loading_ && required_result(item.first);
+            if (!required && (!budget || item.second > budget)) return false;
             retry(std::move(item.first));
             return true;
         }) != 0;
@@ -1387,7 +1410,6 @@ private:
                 ? rigid_upload_bounds(result.scene->meshes) : std::nullopt;
             std::lock_guard lock(mutex_);
             if (bounds) decoded_bounds_.emplace_back(result.index, *bounds);
-            result.has_upload_bounds = bounds.has_value();
             ready_.push_back(std::move(result));
         }
     }

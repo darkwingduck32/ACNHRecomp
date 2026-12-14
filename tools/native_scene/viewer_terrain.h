@@ -49,24 +49,34 @@ public:
         Scene world;
         std::vector<StreamedTextureDigest> texture_digests;
         const bool required = scope == LiveUploadScope::required;
-        bool includes_staged = false;
         {
             std::lock_guard lock(mutex_);
             for (const auto id : failed_) resident_[id].finished = true;
             failed_.clear();
+            if (required != loading_) return false;
+        }
+        if (world_ && !required && poll_staged_world(renderer, meshes, staging, max_background_bytes, true))
+            return true;
+
+        bool includes_staged = false;
+        {
+            std::lock_guard lock(mutex_);
             size_t texture_bytes = 0;
             size_t background_bytes = 0;
-            if (required && staged_world_ && required_ready(staged_world_->section)) {
+            if (required && staged_world_ && work_.required(staged_world_->section.id)) {
                 auto& section = staged_world_->section;
                 texture_bytes = section.upload_bytes - section.geometry_bytes;
                 append_section(ready, world, texture_digests, section);
                 includes_staged = true;
             }
             while (!ready_.empty()) {
-                const auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
-                    if (required) return required_ready(candidate);
-                    return !work_.required(candidate.id) && candidate.upload_bytes <= max_background_bytes - background_bytes;
+                const auto fits_budget = [&](const auto& candidate) {
+                    return candidate.upload_bytes <= max_background_bytes - background_bytes;
+                };
+                auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
+                    return work_.required(candidate.id) && (required || fits_budget(candidate));
                 });
+                if (!required && item == ready_.end()) item = std::ranges::find_if(ready_, fits_budget);
                 if (item == ready_.end()) break;
                 auto& next = *item;
                 filter_unsupported_park(renderer, next);
@@ -86,7 +96,7 @@ public:
             register_batch(renderer, meshes, ready, world, texture_digests);
             return true;
         }
-        return world_ && !required && poll_staged_world(renderer, meshes, staging, max_background_bytes);
+        return world_ && !required && poll_staged_world(renderer, meshes, staging, max_background_bytes, false);
     }
 
     size_t prepare_view(const TypedSceneFrame& frame) {
@@ -218,7 +228,6 @@ private:
         Scene shadow_companions{};
         size_t geometry_bytes{};
         size_t upload_bytes{};
-        bool has_upload_bounds{};
         bool staging_failed{};
     };
 
@@ -226,12 +235,6 @@ private:
         Decoded section;
         bool textures_ready{};
     };
-
-    bool required_ready(const Decoded& section) const {
-        // A worker can finish after the view classified this slot by origin.
-        return work_.required(section.id) &&
-               (loading_ || !section.has_upload_bounds || resident_[section.id].upload_bounds.has_value());
-    }
 
     static void filter_unsupported_park(OffscreenRenderer& renderer, Decoded& section) {
         const auto& park = section.mesh.park_surface;
@@ -316,11 +319,11 @@ private:
         staged_world_.reset();
     }
 
-    void select_staged_world(OffscreenRenderer& renderer) {
+    void select_staged_world(OffscreenRenderer& renderer, bool visible) {
         std::lock_guard lock(mutex_);
         const auto cap = LiveBackgroundUploads::max_bytes;
         for (auto candidate = ready_.begin(); candidate != ready_.end(); ++candidate) {
-            if (work_.required(candidate->id) || candidate->staging_failed || candidate->upload_bytes <= cap ||
+            if (work_.required(candidate->id) != visible || candidate->staging_failed || candidate->upload_bytes <= cap ||
                 candidate->geometry_bytes > cap || candidate->textures.empty()) continue;
             filter_unsupported_park(renderer, *candidate);
             if (candidate->upload_bytes <= cap) continue;
@@ -342,11 +345,11 @@ private:
     }
 
     bool poll_staged_world(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes,
-                           LiveTextureStaging& staging, size_t budget) {
+                           LiveTextureStaging& staging, size_t budget, bool visible) {
         constexpr auto lane = LiveTextureLane::world;
         if (!budget) return false;
-        if (!staged_world_ && staging.available(lane)) select_staged_world(renderer);
-        if (!staged_world_) return false;
+        if (!staged_world_ && staging.available(lane)) select_staged_world(renderer, visible);
+        if (!staged_world_ || work_.required(staged_world_->section.id) != visible) return false;
         auto& [section, textures_ready] = *staged_world_;
         if (!staging.owns(lane)) textures_ready = false;
         if (!textures_ready) {
@@ -356,7 +359,7 @@ private:
                 textures_ready = slice.ready;
                 if (slice.submitted_bytes) {
                     std::cout << "live world staging section=" << section.id << " bytes=" << slice.submitted_bytes
-                              << " budget=" << budget << '\n';
+                              << " budget=" << budget << std::endl;
                     return true;
                 }
             } catch (const std::length_error& error) {
@@ -603,10 +606,8 @@ private:
                 result.geometry_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
                 result.upload_bytes = result.geometry_bytes;
                 for (const auto& texture : result.textures) result.upload_bytes += texture_storage_bytes(texture);
-                if (const auto bounds = rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1))) {
-                    result.has_upload_bounds = true;
+                if (const auto bounds = rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1)))
                     bounds_updates.emplace_back(result.id, *bounds);
-                }
             }
             std::lock_guard lock(mutex_);
             for (const auto id : ids)

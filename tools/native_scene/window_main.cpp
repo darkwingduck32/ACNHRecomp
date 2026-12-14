@@ -1101,12 +1101,14 @@ int wmain(int argc, wchar_t** argv) {
                                     prioritize();
                                 }
                             }
-                            const auto required = LiveUploadScope::required;
-                            const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
-                                                                            texture_staging);
-                            const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
-                            const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
-                            if (preparing && (furniture_uploaded || terrain_uploaded || world_uploaded)) prioritize();
+                            if (preparing) {
+                                const auto required = LiveUploadScope::required;
+                                const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
+                                                                                texture_staging);
+                                const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
+                                const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
+                                if (furniture_uploaded || terrain_uploaded || world_uploaded) prioritize();
+                            }
                         }
                         if (preparing && !superseded && !scene_view.indoors &&
                             live_frame.park_sky && visible_status == scene_status::Phase::loading) {
@@ -1178,6 +1180,7 @@ int wmain(int argc, wchar_t** argv) {
                         if (!live_title) {
                             if (loading_objects) {
                                 loading_objects = false;
+                                if (furniture) furniture->finish_view_loading();
                                 if (terrain) terrain->set_loading(false);
                                 if (world_models) world_models->set_loading(false);
                             }

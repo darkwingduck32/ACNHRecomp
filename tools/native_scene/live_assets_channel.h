@@ -1,6 +1,7 @@
 #pragma once
 
 #include "furnishing_flame.h"
+#include "fire_smoke.h"
 #include "fountain_effects.h"
 
 #include "animated_texture_binding.h"
@@ -331,6 +332,7 @@ struct Asset {
                                      !body.front() && !fabric.front() && !fabric_digest &&
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
                                                        (!item_id && tree_leaf_particles::named(name(model))) ||
+                                                       (!item_id && name(model) == fire_smoke::asset) ||
                                                        river_ripples::supports(name(model), item_id) ||
                                                        furnishing_flow::supports(name(model), item_id) ||
                                                        fountain_effects::supports(name(model), item_id))) ||

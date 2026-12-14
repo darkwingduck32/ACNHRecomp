@@ -294,7 +294,7 @@ struct WispFlameMaterial {
 enum class FurnishingImpact { none, ring, splash };
 enum class ReactionWind { ribbon, wisp };
 
-enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple };
+enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;

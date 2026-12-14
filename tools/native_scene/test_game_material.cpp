@@ -10,6 +10,7 @@
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "river_ripples.h"
+#include "fire_smoke.h"
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
@@ -3463,6 +3464,17 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     }
     if (campfire.textures.at(0).rgba == bonfire.textures.at(0).rgba)
         throw std::runtime_error("Outdoor flame variants lost their distinct silhouettes");
+    const auto smoke = reactions.decode(native_scene::fire_smoke::asset, 0, 0);
+    const auto& smoke_quad = smoke.meshes.at(0);
+    if (!smoke_quad.alpha_blend || !smoke_quad.soft_depth || !smoke_quad.soft_depth->particle_surface ||
+        smoke_quad.soft_depth->particle_surface->mode != native_scene::ParticleSurfaceMode::fire_smoke ||
+        smoke_quad.soft_depth->fade_range != 0.f || smoke_quad.positions.size() != 4 || smoke_quad.indices.size() != 6 ||
+        smoke.textures.size() != 2 || !smoke.textures[0].clamp || smoke.textures[1].clamp)
+        throw std::runtime_error("Outdoor smoke lost its shared shape and noise maps");
+    for (const auto& map : smoke.textures)
+        if (map.srgb || map.width != 128 || map.height != 128 || map.lower_mips.size() != 7 ||
+            !native_scene::valid_texture_mips(map))
+            throw std::runtime_error("Outdoor smoke lost its original mask mip chain");
     using namespace native_scene::fountain_effects;
     for (const auto& effect : native_scene::fountain_effects::effects) {
         for (uint32_t layer = 0; layer < effect.layers.size(); ++layer) {

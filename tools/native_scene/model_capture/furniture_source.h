@@ -186,8 +186,12 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         std::lock_guard guard(lock);
         enroll(spirit);
     }
-    for (const auto& effect : native_scene::furnishing_flame::effects)
-        if (name == effect.model) flame_reference(effect);
+    for (const auto& effect : native_scene::furnishing_flame::effects) {
+        if (name != effect.model) continue;
+        flame_reference(effect);
+        if (effect.style != native_scene::furnishing_flame::Style::fireplace)
+            reaction_reference(native_scene::fire_smoke::asset, 0);
+    }
     if (name.starts_with(native_scene::television_program::prefix)) {
         television_program_epoch.fetch_add(1, std::memory_order_relaxed);
         return;

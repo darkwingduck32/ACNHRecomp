@@ -3,6 +3,7 @@
 #include "field_model_names.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
+#include "fire_smoke.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -1187,6 +1188,17 @@ Texture particle_image(const TextureRecord& source, bool white_mask, uint32_t le
             rgba[channel] = white_mask && channel < 3 ? uint8_t{255} : channels[mapping[channel]];
     }
     return result;
+}
+
+Texture particle_mip_image(const TextureRecord& source, bool clamp) {
+    auto image = particle_image(source, false);
+    const auto levels = source.file.u16(source.info + 0x16);
+    if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
+        throw std::invalid_argument("unexpected particle mip count");
+    for (uint32_t level = 1; level < levels; ++level)
+        image.lower_mips.push_back(particle_image(source, false, level).rgba);
+    image.clamp = clamp;
+    return image;
 }
 
 float particle_mask_sample(const Texture& layer, float u, float v, bool repeat = false, uint32_t channel = 3) {
@@ -5704,6 +5716,29 @@ struct GameReactionArchive::Archive {
         return textures.emplace(key, particle_image(source, white_mask)).first->second;
     }
 
+    Scene fire_smoke_particle() {
+        const auto emitters = file.emitters(fire_smoke::asset_ordinal);
+        const auto emitter = std::ranges::find_if(emitters, [&](const auto& entry) {
+            return file.emitter_program(entry) == fire_smoke::steady;
+        });
+        if (file.name(fire_smoke::asset_ordinal) != fire_smoke::asset || emitter == emitters.end())
+            throw std::invalid_argument("missing original campfire smoke");
+        const auto& [unused, shape, noise] = emitter->textures;
+        if (unused.identifier != reaction_particles::no_binding ||
+            shape.identifier != fire_smoke::shape_mask || shape.sampling != 0x0202 ||
+            noise.identifier != fire_smoke::noise_mask || noise.sampling != 0x0101)
+            throw std::invalid_argument("unexpected fire smoke texture bindings");
+        const auto& shape_source = file.texture(shape.name);
+        const auto& noise_source = file.texture(noise.name);
+        if (!particle_opacity_mask(shape_source) || !particle_opacity_mask(noise_source))
+            throw std::invalid_argument("unexpected fire smoke mask format");
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::fire_smoke, 1}};
+        auto scene = particle_surface(std::move(mesh), particle_mip_image(shape_source, true));
+        scene.textures.push_back(particle_mip_image(noise_source, false));
+        return scene;
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -5722,18 +5757,7 @@ struct GameReactionArchive::Archive {
             !(cutoff >= 0.f && cutoff < 1.f) ||
             !std::ranges::all_of(origin, [](float value) { return std::isfinite(value); }))
             throw std::invalid_argument("unexpected tree leaf material bindings");
-        const auto leaf_map = [&](std::string_view name) {
-            const auto& source = file.texture(name);
-            auto image = particle_image(source, false);
-            const auto levels = source.file.u16(source.info + 0x16);
-            if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
-                throw std::invalid_argument("unexpected tree leaf mip count");
-            for (uint32_t level = 1; level < levels; ++level)
-                image.lower_mips.push_back(particle_image(source, false, level).rgba);
-            image.clamp = false;
-            return image;
-        };
-        auto image = leaf_map(albedo.name);
+        auto image = particle_mip_image(file.texture(albedo.name), false);
         auto normal_image = decode_surface_normal(file.texture(normal.name), true);
         if (!normal_image || image.srgb == paletted || (paletted && !particle_gray_alpha(file.texture(albedo.name))))
             throw std::invalid_argument("unexpected tree leaf image formats");
@@ -5746,7 +5770,7 @@ struct GameReactionArchive::Archive {
         auto scene = particle_surface(std::move(mesh), std::move(image));
         scene.textures.push_back(std::move(*normal_image));
         if (paletted) {
-            auto gradient = leaf_map(palette.name);
+            auto gradient = particle_mip_image(file.texture(palette.name), false);
             if (!gradient.srgb || gradient.height != 48)
                 throw std::invalid_argument("unexpected tree leaf season palette");
             scene.textures.push_back(std::move(gradient));
@@ -5761,18 +5785,6 @@ struct GameReactionArchive::Archive {
         const auto& layer = effect.layers[layer_index];
         const auto& emitter = emitters[layer_index];
         file.validate_river_ripple(emitter, layer);
-        const auto load_texture = [&](const ParticleTexture& binding, bool clamp) {
-            const auto& source = file.texture(binding.name);
-            auto image = particle_image(source, false);
-            const auto levels = source.file.u16(source.info + 0x16);
-            if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
-                throw std::invalid_argument("unexpected river ripple mip count");
-            for (uint32_t level = 1; level < levels; ++level)
-                image.lower_mips.push_back(particle_image(source, false, level).rgba);
-            image.clamp = clamp;
-            return image;
-        };
-
         auto mesh = layer.geometry
             ? ModelFile(file.embedded_model(layer.geometry->index, layer.geometry->id))
                   .mesh(layer.geometry->model, layer.geometry->shape, true)
@@ -5794,8 +5806,8 @@ struct GameReactionArchive::Archive {
             .alpha_reference = cutoff,
             .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::river_ripple, 1},
         };
-        auto scene = particle_surface(std::move(mesh), load_texture(emitter.textures[0], true));
-        scene.textures.push_back(load_texture(emitter.textures[1], false));
+        auto scene = particle_surface(std::move(mesh), particle_mip_image(file.texture(emitter.textures[0].name), true));
+        scene.textures.push_back(particle_mip_image(file.texture(emitter.textures[1].name), false));
         return scene;
     }
 
@@ -6641,6 +6653,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->leaf_particle(*leaf);
     if (const auto* ripple = river_ripples::named(model); ripple && item < ripple->layer_count() && !texture)
         return archive_->river_ripple(*ripple, item);
+    if (model == fire_smoke::asset && !item && !texture)
+        return archive_->fire_smoke_particle();
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

@@ -64,6 +64,15 @@ vec4 leaf_particle_surface(ParticleMaterialParameters p) {
 vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
     if (leaf_particle_mode()) return leaf_particle_surface(p);
+    if (material.color_mode == 35u) {
+        float shape = texture(albedo, particle_uv(p.primary_uv)).a;
+        float noise = texture(secondary_map, particle_uv(p.secondary_uv)).a;
+        float opacity = clamp((shape * noise - p.opacity.y) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+        vec3 facing = cross(dFdy(light_position), dFdx(light_position));
+        facing *= inversesqrt(max(dot(facing, facing), 1e-20));
+        vec3 pigment = instance_color.rgb * world_irradiance(facing) * 0.318309886;
+        return vec4(pigment, opacity);
+    }
     if (material.color_mode == 31u) {
         // The authored sparkle texture mirrors while the noise or pattern repeats.
         vec2 coords = particle_uv(p.primary_uv);
@@ -319,7 +328,7 @@ void main() {
     vec4 particle = mapped_particle_surface();
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
     if (particle_alpha <= material.alpha_reference) discard;
-    if (leaf_particle_mode() || material.color_mode == 31u) {
+    if (leaf_particle_mode() || material.color_mode == 31u || material.color_mode == 35u) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

@@ -3738,6 +3738,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::leaf: parameters.color_mode = 30u; break;
                 case ParticleSurfaceMode::leaf_palette: parameters.color_mode = 34u; break;
                 case ParticleSurfaceMode::river_ripple: parameters.color_mode = 31u; break;
+                case ParticleSurfaceMode::fire_smoke: parameters.color_mode = 35u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -4765,7 +4766,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                 (!mesh.soft_depth->particle_surface ||
                                  (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&
-                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple))) ||
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::fire_smoke))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -5094,6 +5096,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 depth->wisp_flame || depth->multiply_tint || depth->furnishing_flow ||
                 depth->furnishing_impact != FurnishingImpact::none ||
                 (!layered && !leaf && !ripple && surface.mode != ParticleSurfaceMode::warped_mask &&
+                 surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
                 !(leaf ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||

@@ -1111,7 +1111,7 @@ struct LeafFieldInputs {
     float drag;
 };
 
-inline Address leaf_uniform_block(Address emitter, size_t binding) {
+inline Address emitter_uniform_block(Address emitter, size_t binding) {
     const auto wrapper = nx::ld<Address>(emitter + 0x240);
     const auto pool = wrapper ? nx::ld<Address>(wrapper + 0x20) : 0;
     const auto cpu = pool ? nx::ld<Address>(pool + 0x1a0) : 0;
@@ -1128,8 +1128,8 @@ inline std::optional<LeafFieldInputs> read_leaf_field_inputs(Address emitter) {
         !read(&owner, owner_pointer, sizeof(owner)) || !owner ||
         !read(&system, owner + 0x18, sizeof(system)) || !system ||
         !read(inputs.wind.data(), system + 0x90, sizeof(inputs.wind)) ||
-        !read(controls.data(), leaf_uniform_block(emitter, 0x28), sizeof(controls)) ||
-        !read(inputs.field.data(), leaf_uniform_block(emitter, 0x40), sizeof(inputs.field))) return {};
+        !read(controls.data(), emitter_uniform_block(emitter, 0x28), sizeof(controls)) ||
+        !read(inputs.field.data(), emitter_uniform_block(emitter, 0x40), sizeof(inputs.field))) return {};
     // Restrict the proof to the evaluated world-space leaf variant with no optional forces.
     if ((controls[21] & ~1u) != 0x49802 || controls[23] || inputs.field[12] != 0.f ||
         inputs.field[13] != 1.f || inputs.field[15] != 0.f ||
@@ -1304,7 +1304,7 @@ inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_
     LeafAtlasPattern pigment_atlas{}, normal_atlas{};
     bool separate_atlas_seeds{};
     if (effect.palette != no_binding) {
-        const auto uniforms = leaf_uniform_block(emitter, 0x28);
+        const auto uniforms = emitter_uniform_block(emitter, 0x28);
         uint32_t palette_flags{};
         if (!uniforms || !read(&palette_flags, uniforms + 0x54, sizeof(palette_flags)) ||
             !read_leaf_atlas_pattern(uniforms, 0x110, 0x300, grid, pigment_atlas) ||
@@ -1743,6 +1743,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "furnishing_flow_source.h"
 #include "fountain_effects_source.h"
 #include "river_ripples_source.h"
+#include "fire_smoke_source.h"
 
 namespace native_reaction_particles {
 
@@ -1792,8 +1793,11 @@ inline void observe(Address set) {
     }
     const auto flame_effect = std::ranges::find(native_scene::furnishing_flame::effects, ordinal,
                                                 &native_scene::furnishing_flame::Effect::ordinal);
+    if (std::ranges::find(native_scene::fire_smoke::sets, ordinal) != native_scene::fire_smoke::sets.end()) {
+        observe_outdoor_fire(set, flame_effect != native_scene::furnishing_flame::effects.end() ? &*flame_effect : nullptr);
+        return;
+    }
     if (flame_effect != native_scene::furnishing_flame::effects.end()) {
-        // Finished ignition and smoke emitters can be unlinked during the loop.
         auto emitter = nx::ld<Address>(set + 0x160);
         const auto frame = nx::g_frame.load(std::memory_order_relaxed);
         for (size_t i = 0; emitter && i < 16; ++i) {

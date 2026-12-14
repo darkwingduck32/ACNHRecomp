@@ -136,6 +136,9 @@ inline void opened_archive(std::string_view path) {
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
         for (const auto& effect : native_scene::tree_leaf_particles::effects)
             reaction_reference(effect.name, 0);
+        for (const auto& effect : native_scene::river_ripples::effects)
+            for (uint32_t layer = 0; layer < effect.layer_count(); ++layer)
+                reaction_reference(effect.name, layer);
         for (const auto& effect : native_scene::furnishing_flow::effects)
             for (uint32_t material = 0; material < native_scene::furnishing_flow::material_count; ++material)
                  if (effect.supports(material)) reaction_reference(effect.name, material);

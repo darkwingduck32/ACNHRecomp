@@ -501,7 +501,7 @@ enum class MaterialPass {
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
-    mapped_particle, depth_biased_particle, museum_water, park_grass, shoreline_foam, waterfall
+    mapped_particle, additive_mapped_particle, depth_biased_particle, museum_water, park_grass, shoreline_foam, waterfall
 };
 
 enum class AssetRegistrationMode { immediate, ready_only, prepare_pipelines };
@@ -1163,7 +1163,7 @@ private:
     Pipeline depth_biased_particle_;
     Pipeline wisp_outer_, wisp_inner_;
     Pipeline wisp_flame_;
-    Pipeline mapped_particle_;
+    Pipeline mapped_particle_, additive_mapped_particle_;
     Pipeline soft_depth_multiply_;
     Pipeline house_entrance_;
     bool house_entrance_ready_{};
@@ -1619,6 +1619,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(wisp_inner_);
         destroy_pipeline(wisp_flame_);
         destroy_pipeline(mapped_particle_);
+        destroy_pipeline(additive_mapped_particle_);
         destroy_pipeline(soft_depth_multiply_);
         destroy_pipeline(house_entrance_);
         destroy_pipeline(house_window_);
@@ -2933,7 +2934,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool wisp_inner = material == MaterialPass::wisp_inner;
     const bool wisp = wisp_inner || material == MaterialPass::wisp_outer;
     const bool wisp_flame = material == MaterialPass::wisp_flame;
-    const bool mapped_particle = material == MaterialPass::mapped_particle;
+    const bool additive_mapped = material == MaterialPass::additive_mapped_particle;
+    const bool mapped_particle = material == MaterialPass::mapped_particle || additive_mapped;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool indoor_skylight = material == MaterialPass::park_indoor_skylight;
     const bool indoor_light_mask = material == MaterialPass::park_indoor_light_mask;
@@ -3173,13 +3175,13 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (sprite || alpha_blend) {
         rgba.blendEnable = VK_TRUE;
         rgba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        rgba.dstColorBlendFactor = emissive || furnishing_ring || wisp_flame ?
+        rgba.dstColorBlendFactor = emissive || furnishing_ring || wisp_flame || additive_mapped ?
             VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         rgba.colorBlendOp = VK_BLEND_OP_ADD;
         rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         rgba.dstAlphaBlendFactor = sprite ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ZERO;
         rgba.alphaBlendOp = VK_BLEND_OP_ADD;
-        if (furnishing_ring) {
+        if (furnishing_ring || additive_mapped) {
             rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             rgba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         }
@@ -3479,7 +3481,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         else if (offsets.soft_depth)
             selected = offsets.soft_depth->house_entrance ? &house_entrance_ :
                 offsets.soft_depth->wisp_flame ? &wisp_flame_ :
-                mapped ? &mapped_particle_ :
+                mapped ? (mapped->mode == ParticleSurfaceMode::river_ripple ? &additive_mapped_particle_ : &mapped_particle_) :
                 offsets.soft_depth->oops_star_depth_bias ? &depth_biased_particle_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 offsets.soft_depth->furnishing_flow ? (offsets.soft_depth->fountain ? &fountain_jet_ : &furnishing_flow_) :
@@ -3707,6 +3709,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::optical_sprite: parameters.color_mode = 24u; break;
                 case ParticleSurfaceMode::leaf: parameters.color_mode = 30u; break;
                 case ParticleSurfaceMode::leaf_palette: parameters.color_mode = 34u; break;
+                case ParticleSurfaceMode::river_ripple: parameters.color_mode = 31u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -4551,8 +4554,12 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
                 require_pipeline(skin ? skinned_view_glass_ : view_glass_, MaterialPass::view_glass, skin);
             else if (mesh.soft_depth->wisp_flame)
                 require_pipeline(wisp_flame_, MaterialPass::wisp_flame);
-            else if (mesh.soft_depth->particle_surface)
-                require_pipeline(mapped_particle_, MaterialPass::mapped_particle);
+            else if (mesh.soft_depth->particle_surface) {
+                if (mesh.soft_depth->particle_surface->mode == ParticleSurfaceMode::river_ripple)
+                    require_pipeline(additive_mapped_particle_, MaterialPass::additive_mapped_particle);
+                else
+                    require_pipeline(mapped_particle_, MaterialPass::mapped_particle);
+            }
             else if (mesh.soft_depth->oops_star_depth_bias)
                 require_pipeline(depth_biased_particle_, MaterialPass::depth_biased_particle);
             else if (mesh.soft_depth->furnishing_flow) {
@@ -4727,7 +4734,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                 !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass &&
                                 (!mesh.soft_depth->particle_surface ||
                                  (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
-                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette))) ||
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -5041,22 +5049,24 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         if (auto& depth = offsets.back().soft_depth; depth && depth->particle_surface) {
             auto& surface = *depth->particle_surface;
             const auto& textures = asset.textures;
-            const auto color = [&](uint32_t slot, bool srgb) {
-                return slot < textures.size() && textures[slot].srgb == srgb && !textures[slot].bc5_signed;
+            const auto color = [&](uint32_t slot, bool srgb, bool either_encoding = false) {
+                return slot < textures.size() && (either_encoding || textures[slot].srgb == srgb) &&
+                       !textures[slot].bc5_signed;
             };
             const bool layered = surface.mode == ParticleSurfaceMode::layer_mix;
             const bool paletted = surface.mode == ParticleSurfaceMode::leaf_palette;
             const bool leaf = surface.mode == ParticleSurfaceMode::leaf || paletted;
+            const bool ripple = surface.mode == ParticleSurfaceMode::river_ripple;
             const bool signed_normal = surface.secondary_texture < textures.size() &&
                 textures[surface.secondary_texture].bc5_signed && !textures[surface.secondary_texture].srgb;
             if (!mesh.texture || mesh.joint_count || !mesh.alpha_blend || mesh.wisp || furnishing_water ||
                 resident_face || surface_emission || emissive || house_window || depth->house_entrance ||
                 depth->wisp_flame || depth->multiply_tint || depth->furnishing_flow ||
                 depth->furnishing_impact != FurnishingImpact::none ||
-                (!layered && !leaf && surface.mode != ParticleSurfaceMode::warped_mask &&
+                (!layered && !leaf && !ripple && surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
-                !color(*mesh.texture, layered || (leaf && !paletted)) ||
-                !(leaf ? signed_normal : color(surface.secondary_texture, layered)) ||
+                !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
+                !(leaf ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||
                 (layered || paletted) != surface.mask_texture.has_value() ||
                 (surface.mask_texture && !color(*surface.mask_texture, paletted)))
                 throw std::invalid_argument("invalid mapped particle material");

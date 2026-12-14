@@ -9,6 +9,7 @@
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "river_ripples.h"
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
@@ -3689,6 +3690,26 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         if (paletted && (mesh.soft_depth->particle_surface->mask_texture != 2 || !leaf.textures[2].srgb ||
             leaf.textures[2].height != 48 || (leaf.textures[2].width != 64 && leaf.textures[2].width != 128)))
             throw std::runtime_error("Green tree leaf effect lost its original season palette");
+    }
+    for (const auto& effect : native_scene::river_ripples::effects) {
+        for (uint32_t layer = 0; layer < effect.layer_count(); ++layer) {
+            const auto ripple = reactions.decode(effect.name, layer, 0);
+            const auto& mesh = ripple.meshes.at(0);
+            const auto& primary = ripple.textures.at(0);
+            const auto& secondary = ripple.textures.at(1);
+            const auto* geometry = effect.layers[layer].geometry;
+            const bool pole = geometry == &native_scene::river_ripples::ring;
+            if (!mesh.alpha_blend || !mesh.soft_depth || !mesh.soft_depth->particle_surface ||
+                mesh.soft_depth->particle_surface->mode != native_scene::ParticleSurfaceMode::river_ripple ||
+                mesh.soft_depth->alpha_reference != 0.f || mesh.texture != 0 ||
+                mesh.soft_depth->particle_surface->secondary_texture != 1 || ripple.textures.size() != 2 ||
+                mesh.positions.size() != (pole ? 76u : geometry ? 52u : 4u) ||
+                mesh.texcoords.size() != mesh.positions.size() ||
+                mesh.indices.size() != (pole ? 648u : geometry ? 288u : 12u) ||
+                !primary.clamp || secondary.clamp || !native_scene::valid_texture_mips(primary) ||
+                !native_scene::valid_texture_mips(secondary))
+                throw std::runtime_error("River ripple lost its authored ribbon, glow quad, or texture bindings");
+        }
     }
     for (uint32_t material = 0; material < 16; ++material) {
         const auto heart = reactions.decode("Mnp_BrokenHeart", material, 0);

@@ -14,6 +14,7 @@
 #include "television_program.h"
 #include "texture_srt.h"
 #include "tree_leaf_particles.h"
+#include "river_ripples.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -738,6 +739,28 @@ public:
 
     uint32_t emitter_program(const ParticleEmitter& emitter) const {
         return file_.u32(emitter.section.data + 0x954);
+    }
+
+    void validate_river_ripple(const ParticleEmitter& emitter, const river_ripples::Layer& layer) const {
+        using namespace river_ripples;
+        const auto resource = emitter.section.data;
+        const auto& [primary, secondary, unused] = emitter.textures;
+        if (emitter_program(emitter) != layer.program || emitter.primitive != unbound ||
+            file_.u64(resource + 0x910) != (layer.geometry ? layer.geometry->id : unbound) ||
+            file_.u32(resource + 0x958) != UINT32_MAX || file_.u8(resource + 0x792) != 0 ||
+            primary.identifier != primary_texture || primary.sampling != 0x0202 ||
+            secondary.identifier != layer.secondary_texture || secondary.sampling != 0x0101 ||
+            unused.identifier != unbound)
+            throw std::invalid_argument("unexpected river ripple emitter bindings");
+        if (layer.primary_palette()) {
+            const auto count = file_.u32(resource + 0x60);
+            if (!count || count > 8) throw std::invalid_argument("invalid river ripple palette count");
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto color = particle_values<4>(file_, resource + 0x3c0 + i * 16);
+                if (color[3] != 0.f || std::ranges::any_of(color, [](float value) { return value < 0.f; }))
+                    throw std::invalid_argument("invalid river ripple birth palette");
+            }
+        }
     }
 
     void validate_fountain(const ParticleEmitter& emitter, const fountain_effects::Material& material) const {
@@ -5731,6 +5754,51 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene river_ripple(const river_ripples::Effect& effect, uint32_t layer_index) {
+        const auto emitters = file.emitters(effect.ordinal);
+        if (file.name(effect.ordinal) != effect.name || emitters.size() != effect.layer_count())
+            throw std::invalid_argument("unexpected river ripple emitter set");
+        const auto& layer = effect.layers[layer_index];
+        const auto& emitter = emitters[layer_index];
+        file.validate_river_ripple(emitter, layer);
+        const auto load_texture = [&](const ParticleTexture& binding, bool clamp) {
+            const auto& source = file.texture(binding.name);
+            auto image = particle_image(source, false);
+            const auto levels = source.file.u16(source.info + 0x16);
+            if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
+                throw std::invalid_argument("unexpected river ripple mip count");
+            for (uint32_t level = 1; level < levels; ++level)
+                image.lower_mips.push_back(particle_image(source, false, level).rgba);
+            image.clamp = clamp;
+            return image;
+        };
+
+        auto mesh = layer.geometry
+            ? ModelFile(file.embedded_model(layer.geometry->index, layer.geometry->id))
+                  .mesh(layer.geometry->model, layer.geometry->shape, true)
+            : particle_quad();
+        const auto origin = file.reaction_values<3>(emitter, 0xd0);
+        for (auto& position : mesh.positions)
+            for (size_t axis = 0; axis < position.size(); ++axis)
+                position[axis] = (layer.geometry ? position[axis] : .5f * position[axis]) + .5f * origin[axis];
+        // Curved ribbons can turn away from the camera. Retain their authored triangles on both sides.
+        const auto index_count = mesh.indices.size();
+        mesh.indices.reserve(2 * index_count);
+        for (size_t i = 0; i < index_count; i += 3) {
+            const std::array winding{mesh.indices[i], mesh.indices[i + 2], mesh.indices[i + 1]};
+            mesh.indices.insert(mesh.indices.end(), winding.begin(), winding.end());
+        }
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid river ripple alpha cutoff");
+        mesh.soft_depth = SoftDepthMaterial{
+            .alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::river_ripple, 1},
+        };
+        auto scene = particle_surface(std::move(mesh), load_texture(emitter.textures[0], true));
+        scene.textures.push_back(load_texture(emitter.textures[1], false));
+        return scene;
+    }
+
     Scene sprite(uint32_t ordinal, uint64_t identifier) {
         if (!reaction_particles::reaction_ordinal(ordinal) || !identifier || identifier == reaction_particles::no_binding ||
             !file.name(ordinal).starts_with("Mnp_"))
@@ -6571,6 +6639,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
     }
     if (const auto* leaf = tree_leaf_particles::named(model); leaf && !item && !texture)
         return archive_->leaf_particle(*leaf);
+    if (const auto* ripple = river_ripples::named(model); ripple && item < ripple->layer_count() && !texture)
+        return archive_->river_ripple(*ripple, item);
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

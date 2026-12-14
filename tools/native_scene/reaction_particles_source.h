@@ -1742,12 +1742,18 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 
 #include "furnishing_flow_source.h"
 #include "fountain_effects_source.h"
+#include "river_ripples_source.h"
 
 namespace native_reaction_particles {
 
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    namespace ripples = native_scene::river_ripples;
+    if (ordinal >= ripples::effects.front().ordinal && ordinal <= ripples::effects.back().ordinal) {
+        observe_river_ripple(set, ripples::effects[ordinal - ripples::effects.front().ordinal]);
+        return;
+    }
     namespace leaves = native_scene::tree_leaf_particles;
     if (ordinal >= leaves::effects.front().ordinal && ordinal <= leaves::effects.back().ordinal) {
         const auto effect = std::ranges::find(leaves::effects, ordinal, &leaves::Effect::ordinal);

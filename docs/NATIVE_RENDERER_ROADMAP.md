@@ -703,4 +703,15 @@ Isolated commit `88c873eb` decodes the original inland water transmission tint, 
 
 The background desktop score presented all 96 frames at 30 fps with interpolation and readback off and zero guest commands. P99 source interval was 33.48 ms, presentation interval 37.37 ms, viewer work 5.66 ms, and deadline slack +13.15 ms. P01 slack was +4.33 ms, with zero late or missing deadlines. The experiment and native baseline readback runs had seven and one late frames respectively, with zero missing. [Timing and isolation verification](/H:/ACNH/ACNHRecomp/private/native-river-transmission/verification.json)
 
+## 2026-12-15 Held fruit
+
+Commit `09e243c1` uses the title's foreground item registration and evaluated affine and scale for the fruit held during eating. The original Apple model loads in C++ through the shared fruit asset registry. A 68-frame comparison with stock shows the apple follow the hands, shrink during the bite, and clear on release. The verification used Apple on the copied island. The other fruit models share the path and await a live check. Fruit bite particles and their lighting remain separate work. [Matched stock and native motion](/H:/ACNH/ACNHRecomp/private/native-held-consumables/held-fruit-cutout-stock-native-30fps.mp4) · [Matched motion receipt](/H:/ACNH/ACNHRecomp/private/native-held-consumables/apple-held-fruit-cutout-album/verified-held-fruit.json) · [Authored pose and lifetime evidence](/H:/ACNH/ACNHRecomp/private/native-held-consumables/EVIDENCE.md)
+
+Both desktop scores ran at full supported fidelity and 30 fps with interpolation and readback off. Both delivered every frame in F1525–1592 with zero guest graphics recordings or submitted handles. Completion wait was the longest stage on all 18 late frames in each run. The current Cutout score overlapped the riverbed test's title and loading warmup. [Exact current viewer audit](/H:/ACNH/ACNHRecomp/private/native-wardrobe-cutout-current/aggregate-release-audit.json)
+
+| Desktop route | Presented | P99 source interval | P99 presentation interval | P99 viewer work | P99 deadline slack | P01 deadline slack | Late / missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Held fruit, previous Wardrobe Release](/H:/ACNH/ACNHRecomp/private/native-held-consumables/apple-held-fruit-release-score/verified-held-fruit.json) | 68 / 68 | 33.76 ms | 55.81 ms | 24.87 ms | +3.73 ms | −19.59 ms | 18 / 0 |
+| [Held fruit, current Cutout Release](/H:/ACNH/ACNHRecomp/private/native-held-consumables/apple-held-fruit-cutout-score/verified-held-fruit.json) | 68 / 68 | 33.39 ms | 56.15 ms | 33.31 ms | +3.37 ms | −28.06 ms | 18 / 0 |
+
 For each follow-up, record the change, what remains, and a receipt or commit. Compare representative scenes against stock in motion at 30 fps with interpolation off and full supported fidelity. Record p99 presentation interval, p99 viewer work time, p99 deadline slack, and missed deadlines from background desktop runs. Favor coverage across asset families and complete interactions before tuning minor color differences.

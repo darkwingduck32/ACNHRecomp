@@ -24,6 +24,18 @@ inline constexpr Cell paper{1, 1, 128, 128}, card_corner{133, 1, 42, 42}, card_c
                       miles_icon{543, 133, 128, 128}, bonus{675, 133, 50, 40},
                       scroll{729, 133, 22, 22}, scroll_track{755, 133, 32, 32};
 
+inline constexpr Cell detail_message{1, 709, 190, 140}, detail_nook{195, 709, 100, 100},
+                      detail_flag{299, 709, 64, 78}, detail_link{367, 709, 96, 32},
+                      detail_ready{467, 709, 64, 128}, detail_arrow{535, 709, 64, 90},
+                      detail_arrow_mirror{603, 709, 64, 90}, detail_fish{671, 709, 80, 16},
+                      award_panel{755, 709, 120, 160}, award_panel_right{879, 709, 120, 160},
+                      award_profile{195, 813, 72, 72}, award_button{271, 813, 71, 70},
+                      award_button_right{346, 813, 71, 70}, award_sit{421, 843, 66, 80},
+                      award_tail{491, 843, 30, 35}, detail_arrow_bottom{1, 895, 64, 90},
+                      detail_arrow_mirror_bottom{69, 895, 64, 90}, detail_ready_right{137, 895, 64, 128};
+
+constexpr Cell award_run(unsigned index) { return {525 + 78 * index, 875, 74, 60}; }
+
 inline constexpr std::array artwork{
     Artwork{"MenuPointResultBg", "TexPaper^r", paper, false, true},
     Artwork{"LResultBtn", "PointCardBaseLU^t", card_corner},
@@ -46,6 +58,29 @@ inline constexpr std::array artwork{
     Artwork{"LSonkatsu", "PocketMenuBellBaseCornerL^s", counter_cap},
     Artwork{"LSonkatsu", "PocketMenuBellBaseCornerL^s", counter_cap_right, true},
     Artwork{"LSonkatsu", "IconMileColor^w", miles_icon},
+    Artwork{"LResultWinBtn", "PointCardMsgBase^s", detail_message},
+    Artwork{"LResultWinBtn", "PointCardNook^w", detail_nook},
+    Artwork{"LResultWinBtn", "PointDialogFlag^t", detail_flag},
+    Artwork{"LResultWinBtn", "pointCardStampLine^s", detail_link},
+    Artwork{"LResultWinBtn", "PointGetBase^w", detail_ready},
+    Artwork{"LResultWinBtn", "PointGetBase^w", detail_ready_right, true},
+    Artwork{"LResultWinBtn", "CardPatternFish_00^s", detail_fish},
+    Artwork{"LArrowBtn", "ListArrow^s", detail_arrow},
+    Artwork{"LArrowBtn", "ListArrow^s", detail_arrow_mirror, true},
+    Artwork{"LArrowBtn", "ListArrow^s", detail_arrow_bottom},
+    Artwork{"LArrowBtn", "ListArrow^s", detail_arrow_mirror_bottom, true},
+    Artwork{"MenuPointResultDialog", "CmnDialogWinBaseL^s", award_panel},
+    Artwork{"MenuPointResultDialog", "CmnDialogWinBaseL^s", award_panel_right, true},
+    Artwork{"MenuPointResultDialog", "DeviceIconProfile^w", award_profile},
+    Artwork{"LResultDialogBtn", "PointBtnCorner^s", award_button},
+    Artwork{"LResultDialogBtn", "PointBtnCorner^s", award_button_right, true},
+    Artwork{"LResultDialogBtn", "PointDialogAnimSit^w", award_sit},
+    Artwork{"LResultDialogBtn", "PointDialogAnimTail^w", award_tail},
+    Artwork{"LResultDialogBtn", "PointDialogAnim_00^w", award_run(0)},
+    Artwork{"LResultDialogBtn", "PointDialogAnim_01^w", award_run(1)},
+    Artwork{"LResultDialogBtn", "PointDialogAnim_02^w", award_run(2)},
+    Artwork{"LResultDialogBtn", "PointDialogAnim_03^w", award_run(3)},
+    Artwork{"LResultDialogBtn", "PointDialogAnim_04^w", award_run(4)},
 };
 
 inline constexpr std::array<std::string_view, 56> stamp_names{

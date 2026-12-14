@@ -8900,7 +8900,10 @@ Texture read_nook_miles_atlas(const std::filesystem::path& romfs) {
     std::vector entries(miles::artwork.begin(), miles::artwork.end());
     for (unsigned index = 0; index < miles::stamp_names.size(); ++index)
         entries.push_back({"LResultStamp", miles::stamp_names[index], miles::stamp(index)});
-    return read_menu_layout_atlas(romfs, miles::width, miles::height, entries);
+    auto atlas = read_menu_layout_atlas(romfs, miles::width, miles::height, entries);
+    for (const auto cell : {miles::detail_arrow_bottom, miles::detail_arrow_mirror_bottom})
+        mirror_menu_atlas_rows(atlas, cell);
+    return atlas;
 }
 
 Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive) {

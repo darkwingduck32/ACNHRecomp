@@ -294,7 +294,6 @@ inline void observe(U pane) {
     const auto name = field.view();
     if ((name.starts_with("P_") || name.starts_with("T_") || name.starts_with("W_")) &&
         observe_workbench(frame, pane, name)) return;
-    const bool workbench = ancestor(pane, "N_ChangeList_00", 16) != 0;
     constexpr std::array card_panes{"P_CardDIY_00", "P_CardCook_00", "P_CardTapa_00", "P_CardNook_00"};
     const auto card_kind = std::ranges::find(card_panes, name);
     const auto detail = std::ranges::find(Page::detail_names, name);
@@ -302,7 +301,8 @@ inline void observe(U pane) {
     const bool ready = name == "P_CanMakeIcon_00" || name == "P_CanMakeIconCook_00";
     const bool cursor = name == "P_Cursor_00" || name == "P_Side_00";
     U card = 0, category = 0, ingredient = 0;
-    const bool ready_content = workbench && (name == "W_CanMake_00" || name == "T_CanMake_00");
+    const bool ready_content = name == "W_CanMake_00" || name == "T_CanMake_00";
+    bool requires_workbench = ready_content;
     if (card_kind != card_panes.end() || ready || card_badge || ready_content) {
         card = part(pane, "L_Btn_");
         if (!card || !ancestor(card, "L_BtnList_00", 5)) return;
@@ -319,8 +319,10 @@ inline void observe(U pane) {
     } else if (name == "T_Name_00" || name == "T_Num_01" || name == "T_NeedNum_00" || name == "T_Slash_00" ||
                name == "P_NumBase_00" || name == "P_NameLine_00" || name == "P_Gauge_00" || name == "P_GaugeBase_00") {
         ingredient = part(pane, "L_Material_");
-        if (!ingredient && !ancestor(pane, "N_ItemName_00", 2) &&
-            !(workbench && name == "T_Name_00" && ancestor(pane, "L_ItemName_00"))) return;
+        if (!ingredient && !ancestor(pane, "N_ItemName_00", 2)) {
+            if (name != "T_Name_00" || !ancestor(pane, "L_ItemName_00")) return;
+            requires_workbench = true;
+        }
     } else if (cursor) {
         if (!ancestor(pane, "L_Cursor_00")) return;
     } else if (name == "P_Base_00") {
@@ -330,8 +332,11 @@ inline void observe(U pane) {
                name != "T_L_00" && name != "T_R_00") return;
 
     const auto root = page_root(pane);
+    if (!root) return;
+    const bool workbench = ancestor(pane, "N_ChangeList_00", 16) != 0;
+    if (requires_workbench && !workbench) return;
     const auto draw = picture(pane, workbench);
-    if (!root || !draw) return;
+    if (!draw) return;
     const auto label = name.starts_with("T_") ? text(pane, draw) : Text{};
     const auto icon = category && name.starts_with("P_Icon_") ? category_art(pane) : std::nullopt;
     const auto thumbnail = (card || ingredient) && name == "P_Icon_00"

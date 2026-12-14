@@ -30,7 +30,7 @@ inline constexpr std::array artwork = [] {
         Artwork{"LClosetBtn", "Maru64_00^s", empty},
         Artwork{"LClosetBtn", "IconCatCheck_64^s", check},
         Artwork{"LClosetBtn", "InteriorPocketMark^s", pocket},
-        Artwork{"ClosetBG", "ClosetPattern03^_A", pattern},
+        Artwork{.archive = "ClosetBG", .name = "ClosetPattern03^_A", .cell = pattern, .intensity_alpha = true},
         Artwork{"ClosetBG", "ClosetPlayerBgMask^s", player_back},
         Artwork{"Closet", "CmnCategoryBase_C^s", tab_back},
         Artwork{"Closet", "WorkBenchScrollBarCorner^s", scroll_track},

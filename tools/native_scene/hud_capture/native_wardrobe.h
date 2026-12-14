@@ -24,7 +24,7 @@ struct Slot {
 
 struct Wardrobe {
     U frame{}, root{};
-    Picture background, paper, tabs, player_back, scroll_track, scroll_thumb, cursor, name_anchor;
+    Picture background, background_fill, paper, tabs, player_back, scroll_track, scroll_thumb, cursor, name_anchor;
     std::array<Picture, art::category_names.size()> categories{};
     std::array<Picture, 9> finishing_icons{};
     std::array<Slot, 54> slots{};
@@ -104,7 +104,11 @@ inline void observe(U pane) {
     auto& screen = frames[frame % frames.size()];
     if (screen.frame > frame) return;
     if (screen.frame != frame) screen = Wardrobe{frame};
-    if (app_background) { screen.background = tile(art::pattern, rgb); return; }
+    if (app_background) {
+        screen.background = tile(art::pattern, rgb);
+        screen.background_fill = tile(art::paper, read<uint32_t>(material + 8) & 0xffffff);
+        return;
+    }
     if (app_backdrop) {
         screen.player_back = tile(art::player_back, rgb);
         screen.paper = tile(art::paper, read<uint32_t>(material + 8) & 0xffffff);
@@ -202,12 +206,13 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         current.player_back.bounds = {.368f, .201f, .638f, .855f};
         draw(sprites, current.player_back);
         constexpr Bounds mat{.376f, .197f, .620f, .832f};
-        draw(sprites, {mat, art::uv(art::paper), backdrop.rgba, art::texture});
+        auto fill = current.background_fill;
+        fill.bounds = mat;
+        draw(sprites, fill);
         constexpr float width = 280.f / 1920.f, height = 220.f / 1080.f;
         for (float y = mat[1]; y < mat[3]; y += height) {
             for (float x = mat[0]; x < mat[2]; x += width) {
                 auto section = backdrop;
-                section.rgba[0] = section.rgba[1] = section.rgba[2] = 1.f;
                 section.bounds = {x, y, std::min(x + width, mat[2]), std::min(y + height, mat[3])};
                 section.uv[2] = std::lerp(section.uv[0], section.uv[2], (section.bounds[2] - x) / width);
                 section.uv[3] = std::lerp(section.uv[1], section.uv[3], (section.bounds[3] - y) / height);

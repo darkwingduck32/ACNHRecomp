@@ -9173,7 +9173,7 @@ void paint_menu_layout_artwork(const std::filesystem::path& romfs, Texture& atla
                 if (artwork.light_paper) {
                     std::fill_n(pixel, 3, uint8_t(240 + original[0] / 18));
                     pixel[3] = 255;
-                } else if (swizzle == 0x02010101) {
+                } else if (artwork.intensity_alpha || swizzle == 0x02010101) {
                     std::fill_n(pixel, 3, 255);
                     pixel[3] = original[0];
                 } else if (swizzle == 0x03020202) {

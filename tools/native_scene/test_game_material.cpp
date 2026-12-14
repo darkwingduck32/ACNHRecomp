@@ -7,6 +7,7 @@
 #include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
 #include "hud_capture/tool_ring_atlas.h"
+#include "hud_capture/wardrobe_atlas.h"
 #ifdef _WIN32
 #include "hud_capture/camera_guide_runtime_atlas.h"
 #endif
@@ -39,6 +40,23 @@
 #include <stdexcept>
 
 namespace {
+
+void check_wardrobe_pattern(const std::filesystem::path& romfs) {
+    const auto atlas = native_scene::read_wardrobe_atlas(romfs);
+    const auto pattern = native_scene::wardrobe_atlas::pattern;
+    uint8_t minimum = 255, maximum = 0;
+    for (unsigned y = pattern.y; y < pattern.y + pattern.height; ++y) {
+        for (unsigned x = pattern.x; x < pattern.x + pattern.width; ++x) {
+            const auto pixel = (size_t(y) * atlas.width + x) * 4;
+            if (atlas.rgba[pixel] != 255 || atlas.rgba[pixel + 1] != 255 || atlas.rgba[pixel + 2] != 255)
+                throw std::runtime_error("Wardrobe pattern intensity leaked into its runtime tint");
+            minimum = std::min(minimum, atlas.rgba[pixel + 3]);
+            maximum = std::max(maximum, atlas.rgba[pixel + 3]);
+        }
+    }
+    if (minimum >= maximum)
+        throw std::runtime_error("Wardrobe pattern lost the original intensity mask");
+}
 
 void check_tree_fruit(const std::filesystem::path& romfs) {
     for (const auto& fruit : native_scene::tree_fruits) {
@@ -4932,6 +4950,7 @@ int main(int argc, char** argv) {
             check_nook_phone_art(argv[1]);
             check_nook_miles_art(argv[1]);
             check_critterpedia_art(argv[1]);
+            check_wardrobe_pattern(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_field_albedo_mips(argv[1]);

@@ -57,8 +57,10 @@ public:
             size_t background_bytes = 0;
             while (!ready_.empty()) {
                 const auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
-                    return work_.required(candidate.id) == required && (required ||
-                        candidate.upload_bytes <= max_background_bytes - background_bytes);
+                    if (work_.required(candidate.id) != required) return false;
+                    if (!required) return candidate.upload_bytes <= max_background_bytes - background_bytes;
+                    // A worker can finish after the view classified this slot by origin.
+                    return loading_ || !candidate.has_upload_bounds || resident_[candidate.id].upload_bounds.has_value();
                 });
                 if (item == ready_.end()) break;
                 auto& next = *item;
@@ -135,12 +137,13 @@ public:
     }
 
     size_t prepare_view(const TypedSceneFrame& frame) {
+        collect_upload_bounds();
         std::set<uint32_t> waiting;
         std::vector<uint32_t> new_ids;
         for (const auto& instance : frame.instances) {
             const auto id = instance.mesh;
             if (id >= selected_.size() || !selected_[id] || resident_[id].finished || waiting.contains(id) ||
-                !near_view(frame, instance)) continue;
+                !view_requires_upload(frame, instance)) continue;
             waiting.insert(id);
             request(id, new_ids);
         }
@@ -166,7 +169,8 @@ public:
                 if (instance.mesh == UINT32_MAX) {
                     if (!section.finished) {
                         request(original, new_ids);
-                        if (!visible_ids.contains(original) && near_view(frame, frame.instances[read])) visible_ids.insert(original);
+                        if (!visible_ids.contains(original) && view_requires_upload(frame, frame.instances[read]))
+                            visible_ids.insert(original);
                     }
                     continue;
                 }
@@ -221,6 +225,17 @@ public:
     }
 
 private:
+    void collect_upload_bounds() {
+        std::lock_guard lock(mutex_);
+        for (const auto& [id, bounds] : upload_bounds_updates_)
+            resident_[id].upload_bounds = bounds;
+        upload_bounds_updates_.clear();
+    }
+
+    bool view_requires_upload(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance) const {
+        return required_upload_placement(frame, instance, loading_, resident_[instance.mesh].upload_bounds);
+    }
+
     void request(uint32_t id, std::vector<uint32_t>& new_ids) {
         if (requested_[id]) return;
         requested_[id] = true;
@@ -249,6 +264,7 @@ private:
         std::vector<StreamedTextureDigest> digests;
         Scene shadow_companions{};
         size_t upload_bytes{};
+        bool has_upload_bounds{};
     };
 
     struct TerrainSource {
@@ -262,6 +278,7 @@ private:
         uint32_t shadow_anchor{UINT32_MAX}, shadow_alias{UINT32_MAX};
         uint32_t shadow_first{}, shadow_count{};
         bool shadow_fallback{}, finished{};
+        std::optional<rigid_bounds::Bounds> upload_bounds;
     };
 
     using ShadowPlacement = std::pair<uint32_t, std::array<uint32_t, 12>>;
@@ -468,14 +485,20 @@ private:
                 std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
             }
             std::set<uint32_t> decoded;
+            std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> bounds_updates;
             for (auto& result : ready) {
                 decoded.insert(result.id);
                 result.upload_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
                 for (const auto& texture : result.textures) result.upload_bytes += texture_storage_bytes(texture);
+                if (const auto bounds = rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1))) {
+                    result.has_upload_bounds = true;
+                    bounds_updates.emplace_back(result.id, *bounds);
+                }
             }
             std::lock_guard lock(mutex_);
             for (const auto id : ids)
                 if (!decoded.contains(id)) failed_.push_back(id);
+            upload_bounds_updates_.insert(upload_bounds_updates_.end(), bounds_updates.begin(), bounds_updates.end());
             ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
         }
     }
@@ -491,6 +514,7 @@ private:
     std::condition_variable_any changed_;
     LiveManifestQueue work_;
     std::vector<uint32_t> failed_;
+    std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> upload_bounds_updates_;
     std::deque<Decoded> ready_;
     std::jthread worker_;
 };

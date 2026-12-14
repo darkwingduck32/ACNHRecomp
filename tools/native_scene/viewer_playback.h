@@ -2,8 +2,10 @@
 
 #include "frame_stream.h"
 #include "live_probe/frame_input.h"
+#include "rigid_bounds.h"
 #include "world_deformation.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -24,6 +26,47 @@ inline bool near_view(const TypedSceneFrame& frame, const NativeSceneLiveInstanc
     const double w = project(3);
     return w > 0 && std::abs(project(0)) <= 1.25 * w && std::abs(project(1)) <= 1.25 * w &&
            project(2) >= -.25 * w && project(2) <= 1.25 * w;
+}
+
+inline std::optional<rigid_bounds::Bounds> rigid_upload_bounds(std::span<const Mesh> meshes) {
+    std::optional<rigid_bounds::Bounds> result;
+    for (const auto& mesh : meshes) {
+        if (mesh.directional_shadow_only || mesh.water_mask) continue;
+        // These vertex paths can change the position or clip depth independently of the affine model.
+        if (mesh.joint_count || (mesh.soft_depth && (mesh.soft_depth->wisp_flame || mesh.soft_depth->oops_star_depth_bias)))
+            return {};
+        const auto section = rigid_bounds::local_bounds(mesh.positions);
+        if (!section) continue;
+        if (!result) {
+            result = section;
+            continue;
+        }
+        for (size_t axis = 0; axis < 3; ++axis) {
+            result->lo[axis] = std::min(result->lo[axis], section->lo[axis]);
+            result->hi[axis] = std::max(result->hi[axis], section->hi[axis]);
+        }
+    }
+    return result;
+}
+
+inline bool upload_bounds_in_view(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance,
+                                  const rigid_bounds::Bounds& bounds) {
+    const auto planes = rigid_bounds::clip_planes(frame.camera);
+    std::optional<rigid_bounds::DeformationBounds> deformation;
+    if (frame.deformation) {
+        const auto& [wave, drum] = *frame.deformation;
+        if (rigid_bounds::deformation_affects_bounds(wave, drum))
+            deformation = rigid_bounds::prepare_deformation_bounds(wave, drum);
+    }
+    const auto intersects =
+        rigid_bounds::intersects_rigid_bounds(bounds, instance.model, planes, deformation ? &*deformation : nullptr);
+    return intersects ? *intersects : near_view(frame, instance);
+}
+
+inline bool required_upload_placement(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance,
+                                      bool loading, const std::optional<rigid_bounds::Bounds>& bounds) {
+    // Keep the wider first-view predictor while transition assets are still arriving.
+    return !loading && bounds ? upload_bounds_in_view(frame, instance, *bounds) : near_view(frame, instance);
 }
 
 struct LiveRoomIdentity {

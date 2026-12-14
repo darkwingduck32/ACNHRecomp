@@ -56,6 +56,8 @@ public:
             for (auto item = ready_.begin(); item != ready_.end(); ++item) {
                 const bool required = required_result(*item);
                 if (required != (scope == LiveUploadScope::required)) continue;
+                // If decode just finished, use the next view's classification before bypassing the budget.
+                if (required && !loading_ && item->has_upload_bounds && !entries_[item->index].rigid_bounds) continue;
                 if (!required && upload_bytes(*item) > max_background_bytes) continue;
                 if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
             }
@@ -151,6 +153,11 @@ public:
     }
 
     size_t prioritize_view(const TypedSceneFrame& frame, bool loading) {
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& [id, bounds] : decoded_bounds_) entries_[id].rigid_bounds = bounds;
+            decoded_bounds_.clear();
+        }
         LiveAssetViewDemand demand;
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
@@ -158,14 +165,16 @@ public:
             if (id >= entries_.size()) continue;
             const auto& entry = entries_[id];
             if (entry.animated_base != missing_asset) {
-                const auto& base = entries_[entry.animated_base].range;
-                if (!base.finished) demand.add(entry.animated_base, near_view(frame, instance));
+                const auto& base = entries_[entry.animated_base];
+                if (!base.range.finished)
+                    demand.add(entry.animated_base, required_upload_placement(frame, instance, loading, base.rigid_bounds));
                 if (!entry.range.finished) demand.add(id, false);
                 continue;
             }
             if (entry.range.count) continue;
             const auto role = entry.role;
-            const bool required = role == ViewRole::room_shell || role == ViewRole::resident || near_view(frame, instance);
+            const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
+                                  required_upload_placement(frame, instance, loading, entry.rigid_bounds);
             const auto substitute = entry.compatible_view_variant();
             if (required && !loading && !entry.range.finished) {
                 demand.add(id, true);
@@ -176,7 +185,6 @@ public:
                 else if (neutral.finished) readiness = LiveAssetReadiness::unavailable;
                 demand.require_variant(id, !entry.range.finished, substitute, readiness);
             } else if (!entry.range.finished) {
-                // A large mesh can be visible even when its origin is outside the view.
                 demand.add(id, required);
             }
         }
@@ -647,6 +655,7 @@ private:
         bool warm{};
         std::vector<StreamedTextureDigest> texture_digests;
         std::optional<Texture> animated_texture;
+        bool has_upload_bounds{};
     };
     struct Range {
         uint32_t first{}, count{};
@@ -666,6 +675,7 @@ private:
         }
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
+        std::optional<rigid_bounds::Bounds> rigid_bounds;
     };
 
     struct PlacedAnimatedView {
@@ -1264,7 +1274,12 @@ private:
                 std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                           << " " << error.what() << std::endl;
             }
+            // Attachment poses can replace the source placement transform during resolve.
+            const auto bounds = !result.warm && !result.pose && result.scene
+                ? rigid_upload_bounds(result.scene->meshes) : std::nullopt;
             std::lock_guard lock(mutex_);
+            if (bounds) decoded_bounds_.emplace_back(result.index, *bounds);
+            result.has_upload_bounds = bounds.has_value();
             ready_.push_back(std::move(result));
         }
     }
@@ -1290,6 +1305,7 @@ private:
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_, actor_warm_queue_;
     std::deque<Result> animated_uploads_;
+    std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> decoded_bounds_;
     std::deque<std::pair<Result, uint64_t>> budget_deferred_;
     std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};

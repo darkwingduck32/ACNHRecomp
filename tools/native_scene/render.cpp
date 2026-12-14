@@ -1,4 +1,5 @@
 #include "render_vulkan.h"
+#include "rigid_bounds.h"
 #include "game_asset.h"
 #include "room_environment.h"
 #include "sky_capture/home_room_probe_ranges.h"
@@ -230,16 +231,21 @@ struct VrMoonDraw {
 };
 static_assert(sizeof(VrMoonDraw) == 16 * 16);
 
-struct Bounds {
-    std::array<float, 3> lo, hi;
-};
-
-void extend_bounds(Bounds& bounds, const std::array<float, 3>& position) {
-    for (size_t axis = 0; axis < position.size(); ++axis) {
-        bounds.lo[axis] = std::min(bounds.lo[axis], position[axis]);
-        bounds.hi[axis] = std::max(bounds.hi[axis], position[axis]);
-    }
-}
+using rigid_bounds::Bounds;
+using rigid_bounds::Interval;
+using rigid_bounds::WorldBounds;
+using rigid_bounds::affine_bounds;
+using rigid_bounds::bound_deformation;
+using rigid_bounds::bounds_magnitude_limit;
+using rigid_bounds::clip_planes;
+using rigid_bounds::deformation_affects_bounds;
+using rigid_bounds::extend_bounds;
+using rigid_bounds::intersects_frustum;
+using rigid_bounds::local_bounds;
+using rigid_bounds::magnitude;
+using rigid_bounds::prepare_deformation_bounds;
+using rigid_bounds::scaled;
+using rigid_bounds::sum;
 
 struct JointRestBounds {
     uint32_t joint;
@@ -263,11 +269,6 @@ std::vector<JointRestBounds> joint_rest_bounds(const Mesh& mesh) {
     return used;
 }
 
-struct WorldBounds {
-    std::array<double, 3> lo, hi, magnitude;
-    bool bounded;
-};
-
 struct CachedBounds {
     std::uint32_t mesh = UINT32_MAX;
     std::array<float, 12> model{};
@@ -275,46 +276,6 @@ struct CachedBounds {
     WorldBounds world{};
     bool visible{};
 };
-
-struct ClipPlane {
-    std::array<double, 4> coefficient, error_weight;
-};
-
-struct Interval {
-    double lo, hi;
-};
-
-constexpr double bounds_magnitude_limit = 1e8;
-
-struct DeformationBounds {
-    double frequency_x, displacement_x, frequency_z, displacement_z;
-    double angle, offset, intensity, radius, abs_radius;
-    bool valid;
-};
-
-DeformationBounds prepare_deformation_bounds(const DrumParameters& parameters) {
-    const auto& [wave, drum] = parameters;
-    constexpr double radians_per_unit = std::numbers::pi / (180.0 * 160.0);
-    const double radius = drum[2] == 0.0f ? 0.0 : double(drum[3]) / drum[0];
-    const double abs_radius = std::abs(radius);
-    return {std::abs(wave[0]), 0.5 * std::abs(wave[1]), std::abs(wave[2]), 0.5 * std::abs(wave[3]),
-            drum[0] * radians_per_unit, drum[1], drum[2], radius, abs_radius,
-            abs_radius <= bounds_magnitude_limit && std::abs(drum[2]) <= 16.0f};
-}
-
-Interval scaled(Interval range, double scale) {
-    const double first = range.lo * scale, second = range.hi * scale;
-    return {std::min(first, second), std::max(first, second)};
-}
-
-Interval product(Interval a, Interval b) {
-    const auto [lo, hi] = std::minmax({a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi});
-    return {lo, hi};
-}
-
-double magnitude(Interval range) { return std::max(std::abs(range.lo), std::abs(range.hi)); }
-
-Interval sum(Interval a, Interval b) { return {a.lo + b.lo, a.hi + b.hi}; }
 
 Interval fit_shadow_interval(Interval casters, Interval previous, uint32_t texels) {
     const double padding = std::max(0.01, (casters.hi - casters.lo) * 0.01);
@@ -334,134 +295,13 @@ Interval fit_shadow_interval(Interval casters, Interval previous, uint32_t texel
     return {center - span * 0.5, center + span * 0.5};
 }
 
-Interval sine_range(Interval angle) {
-    constexpr double half_pi = std::numbers::pi / 2;
-    constexpr double period = 2 * std::numbers::pi;
-    const auto contains_extremum = [&](double phase) {
-        return std::ceil((angle.lo - phase) / period) <= std::floor((angle.hi - phase) / period);
-    };
-    auto [lo, hi] = std::minmax({std::sin(angle.lo), std::sin(angle.hi)});
-    if (contains_extremum(-half_pi)) lo = -1.0;
-    if (contains_extremum(half_pi)) hi = 1.0;
-    return {lo, hi};
-}
-
-bool bound_deformation(std::array<double, 3>& lo, std::array<double, 3>& hi,
-                       std::array<double, 3>& world_magnitude, const DeformationBounds& parameters) {
-    // Keep extreme transforms and wave arguments on the GPU. The bounded path uses
-    // monotonic trigonometric ranges and leaves room for shader float arithmetic.
-    if (!parameters.valid || std::ranges::max(world_magnitude) > bounds_magnitude_limit ||
-        (parameters.displacement_x && world_magnitude[2] * parameters.frequency_z > bounds_magnitude_limit) ||
-        (parameters.displacement_z && world_magnitude[0] * parameters.frequency_x > bounds_magnitude_limit))
-        return false;
-
-    const auto extend = [&](std::size_t axis, double displacement) -> Interval {
-        const double margin = displacement * 1.00001 + world_magnitude[axis] * 1e-6 + 1e-6;
-        return {lo[axis] - margin, hi[axis] + margin};
-    };
-    const Interval x = extend(0, parameters.displacement_x);
-    Interval y = extend(1, 0.0);
-    Interval z = extend(2, parameters.displacement_z);
-    if (parameters.intensity != 0.0) {
-        auto t = scaled(sum(z, {parameters.offset, parameters.offset}), parameters.angle);
-        constexpr double trig_margin = 2e-6;
-        t = sum(t, {-trig_margin, trig_margin});
-        const double farthest = magnitude(t);
-        if (farthest > bounds_magnitude_limit) return false;
-        Interval cos_minus_one, sine;
-        if (farthest < std::numbers::pi / 2) {
-            const double closest = std::clamp(0.0, t.lo, t.hi);
-            const double far_square = farthest * farthest, near_square = closest * closest;
-            // The alternating Taylor series bound both functions on this monotonic interval.
-            cos_minus_one = {-0.5 * far_square - trig_margin,
-                             near_square * (-0.5 + near_square / 24.0) + trig_margin};
-            const auto cubic_sine = [](double angle) { return angle * (1.0 - angle * angle / 6.0); };
-            const double sine_margin = far_square * far_square * farthest / 120.0 + trig_margin;
-            sine = {cubic_sine(t.lo) - sine_margin, cubic_sine(t.hi) + sine_margin};
-        } else {
-            // Keep casters on the far side of the drum. The padded angle also
-            // covers float error in the offset, multiplication and conversion.
-            const double argument_error = 1e-5 * (magnitude(z) + std::abs(parameters.offset)) *
-                                          std::abs(parameters.angle);
-            t = sum(t, {-argument_error, argument_error});
-            sine = sum(sine_range(t), {-trig_margin, trig_margin});
-            const double half_pi = std::numbers::pi / 2;
-            cos_minus_one = sum(sine_range(sum(t, {half_pi, half_pi})),
-                                {-1.0 - trig_margin, -1.0 + trig_margin});
-        }
-        const Interval height = sum(y, {parameters.radius, parameters.radius});
-        // These are the interval forms of the vertex shader's interpolation.
-        y = sum(y, scaled(product(height, cos_minus_one), parameters.intensity));
-        z = sum(scaled(z, 1.0 - parameters.intensity), scaled(product(height, sine), parameters.intensity));
-        const double margin = 1e-5 * (parameters.abs_radius + magnitude(y) + magnitude(z) +
-                                      world_magnitude[1] + world_magnitude[2]) + 1e-6;
-        y = sum(y, {-margin, margin});
-        z = sum(z, {-margin, margin});
-    }
-    lo = {x.lo, y.lo, z.lo};
-    hi = {x.hi, y.hi, z.hi};
-    world_magnitude = {magnitude(x), magnitude(y), magnitude(z)};
-    return true;
-}
-
-std::array<ClipPlane, 6> clip_planes(const std::array<float, 16>& camera) {
-    std::array<ClipPlane, 6> planes{};
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const bool zero_to_one = axis == 2;
-        for (std::size_t col = 0; col < 4; ++col) {
-            const double coordinate = camera[axis * 4 + col];
-            const double w = camera[12 + col];
-            const double near_origin = zero_to_one ? 0.0 : w;
-            planes[axis * 2].coefficient[col] = near_origin + coordinate;
-            planes[axis * 2].error_weight[col] = std::abs(near_origin) + std::abs(coordinate);
-            planes[axis * 2 + 1].coefficient[col] = w - coordinate;
-            planes[axis * 2 + 1].error_weight[col] = std::abs(w) + std::abs(coordinate);
-        }
-    }
-    return planes;
-}
-
-WorldBounds affine_bounds(const Bounds& bounds, const Instance& instance) {
-    const auto& m = instance.model;
-    WorldBounds world{};
-    if (m[1] == 0 && m[2] == 0 && m[4] == 0 && m[6] == 0 && m[8] == 0 && m[9] == 0) {
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            const double scale = m[axis * 5];
-            const double translation = m[axis * 4 + 3];
-            const auto [lo, hi] = scaled({bounds.lo[axis], bounds.hi[axis]}, scale);
-            world.lo[axis] = translation + lo;
-            world.hi[axis] = translation + hi;
-            world.magnitude[axis] = std::abs(translation) + std::max(std::abs(lo), std::abs(hi));
-        }
-        world.bounded = true;
-        return world;
-    }
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const double translation = m[axis * 4 + 3];
-        world.lo[axis] = world.hi[axis] = translation;
-        world.magnitude[axis] = std::abs(translation);
-        for (std::size_t col = 0; col < 3; ++col) {
-            const double scale = m[axis * 4 + col];
-            const double lo = scale * bounds.lo[col];
-            const double hi = scale * bounds.hi[col];
-            world.lo[axis] += std::min(lo, hi);
-            world.hi[axis] += std::max(lo, hi);
-            world.magnitude[axis] += std::max(std::abs(lo), std::abs(hi));
-        }
-    }
-    world.bounded = true;
-    return world;
-}
-
 WorldBounds skin_world_bounds(std::span<const JointRestBounds> joints, std::span<const BoneMatrix> palette,
                               const Instance& instance) {
     constexpr double inf = std::numeric_limits<double>::infinity();
     if (joints.empty()) return {};
     std::array<double, 3> lo{inf, inf, inf}, hi{-inf, -inf, -inf}, magnitude{};
     for (const auto& rest : joints) {
-        Instance pose{};
-        pose.model = palette[rest.joint];
-        const auto joint = affine_bounds(rest.bounds, pose);
+        const auto joint = affine_bounds(rest.bounds, palette[rest.joint]);
         for (size_t axis = 0; axis < lo.size(); ++axis) {
             lo[axis] = std::min(lo[axis], joint.lo[axis]);
             hi[axis] = std::max(hi[axis], joint.hi[axis]);
@@ -477,25 +317,9 @@ WorldBounds skin_world_bounds(std::span<const JointRestBounds> joints, std::span
         local.lo[axis] = static_cast<float>(lo[axis] - margin);
         local.hi[axis] = static_cast<float>(hi[axis] + margin);
     }
-    auto world = affine_bounds(local, instance);
+    auto world = affine_bounds(local, instance.model);
     world.bounded = std::ranges::max(world.magnitude) <= bounds_magnitude_limit;
     return world;
-}
-
-bool intersects_frustum(const WorldBounds& world, std::span<const ClipPlane, 6> planes) {
-    if (!world.bounded) return true;
-    for (const auto& plane : planes) {
-        const auto& p = plane.coefficient;
-        double maximum = p[3];
-        for (std::size_t axis = 0; axis < 3; ++axis)
-            maximum += p[axis] * (p[axis] > 0 ? world.hi[axis] : world.lo[axis]);
-        // Leave uncertain edges to GPU clipping, including cancellation in w - z.
-        const auto& w = plane.error_weight;
-        const double scale = w[3] + w[0] * world.magnitude[0] + w[1] * world.magnitude[1] + w[2] * world.magnitude[2];
-        if (maximum < -(1e-5 * scale + 1e-6))
-            return false;
-    }
-    return true;
 }
 
 struct SurfaceEmissionBinding {
@@ -672,9 +496,7 @@ Bounds posed_bounds(const Bounds& rest, std::span<const BoneMatrix> bones, bool 
     Bounds local = include_rest ? rest : Bounds{{infinity, infinity, infinity}, {-infinity, -infinity, -infinity}};
     // A normalized skin blend stays within the envelope of the bone bounds.
     for (const auto& bone : bones) {
-        Instance pose{};
-        pose.model = bone;
-        const auto joint = affine_bounds(rest, pose);
+        const auto joint = affine_bounds(rest, bone);
         for (size_t i = 0; i < local.lo.size(); ++i) {
             local.lo[i] = static_cast<float>(std::min<double>(local.lo[i], joint.lo[i]));
             local.hi[i] = static_cast<float>(std::max<double>(local.hi[i], joint.hi[i]));
@@ -2142,11 +1964,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
         if (!valid_directional_shadow_mesh(mesh)) throw std::invalid_argument("invalid directional shadow geometry");
         vertex_count += mesh.positions.size();
         index_count += mesh.indices.size();
-        if (needs_bounds) {
-            Bounds bounds{mesh.positions.front(), mesh.positions.front()};
-            for (const auto& position : mesh.positions) extend_bounds(bounds, position);
-            bounds_.push_back(bounds);
-        }
+        if (needs_bounds) bounds_.push_back(*local_bounds(mesh.positions));
         if (options_.frustum_culling) skin_bounds_.push_back(joint_rest_bounds(mesh));
     }
     texcoords_offset_ = vertex_count * sizeof(std::array<float, 3>);
@@ -3767,7 +3585,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     const std::array axes{right, cross(forward, right), forward};
     const auto receiver_region = receiver_error ?
         shadow_receiver_region(receivers, axes, constants.camera, extent_) : std::array<Interval, 3>{};
-    const auto deformation = prepare_deformation_bounds(constants.deformation);
+    const auto deformation = prepare_deformation_bounds(constants.deformation.wave, constants.deformation.drum);
     const bool reuse_rigid_bounds = options_.frustum_culling &&
         (deformation.displacement_x || deformation.displacement_z || constants.deformation.drum[2] != 0.0f);
     constexpr double infinity = std::numeric_limits<double>::infinity();
@@ -3792,7 +3610,7 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
             Bounds local = bounds_[instance.mesh];
             if (mesh.joint_count)
                 local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
-            world = affine_bounds(local, instance);
+            world = affine_bounds(local, instance.model);
             world.bounded = bound_deformation(world.lo, world.hi, world.magnitude, deformation);
         }
         if (!world.bounded) continue;
@@ -4909,9 +4727,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         offsets.back().animated_texture_shape = mesh.animated_texture_shape;
         vertices += static_cast<uint32_t>(mesh.positions.size());
         indices += static_cast<uint32_t>(mesh.indices.size());
-        Bounds box{mesh.positions.front(), mesh.positions.front()};
-        for (const auto& point : mesh.positions) extend_bounds(box, point);
-        bounds.push_back(box);
+        bounds.push_back(*local_bounds(mesh.positions));
         if (options_.frustum_culling) skin_bounds.push_back(joint_rest_bounds(mesh));
     }
     VkDeviceSize texture_bytes = 0;
@@ -5435,7 +5251,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const auto& [wave, bend] = constants.deformation;
     if (!finite(wave) || !finite(bend) || (bend[2] != 0.0f && bend[0] == 0.0f))
         throw std::invalid_argument("invalid native scene Drum parameters");
-    const bool deformed = wave[1] != 0.0f || wave[3] != 0.0f || bend[2] != 0.0f;
+    const bool deformed = deformation_affects_bounds(wave, bend);
     if (instances.size() > UINT32_MAX ||
         instances.size() > std::numeric_limits<std::size_t>::max() / sizeof(Instance))
         throw std::invalid_argument("too many native scene instances");
@@ -5529,7 +5345,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (options_.frustum_culling) {
         const auto start = Clock::now();
         const auto planes = clip_planes(camera);
-        const auto deformation_bounds = prepare_deformation_bounds(constants.deformation);
+        const auto deformation_bounds = prepare_deformation_bounds(constants.deformation.wave, constants.deformation.drum);
         visible_.clear();
         visible_.reserve(instances.size());
         world_bounds_.resize(instances.size());
@@ -5574,7 +5390,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (moved) {
                 cached.mesh = instance.mesh;
                 cached.model = instance.model;
-                cached.affine = affine_bounds(bounds_[instance.mesh], instance);
+                cached.affine = affine_bounds(bounds_[instance.mesh], instance.model);
             }
             if (deformed && (moved || deformation_changed)) {
                 cached.world = cached.affine;
@@ -5633,7 +5449,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             if (mesh.joint_count)
                 local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count));
             const auto& projection = mesh.rigid_wave ? rigid : constants;
-            blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance), projection)});
+            blended_placements_.push_back({&instance, instance_depth(affine_bounds(local, instance.model), projection)});
         }
         opaque_count = static_cast<uint32_t>(ordered_instances_.size());
         ring_count = static_cast<uint32_t>(furnishing_rings_.size());

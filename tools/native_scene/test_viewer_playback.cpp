@@ -167,6 +167,39 @@ void check_first_view_geometry() {
     require(near_view(frame, instance), "an indoor origin in front of the camera was skipped");
 }
 
+void check_streamed_rigid_bounds() {
+    TypedSceneFrame frame{};
+    frame.camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    NativeSceneLiveInstance instance{0, {1, 1, 1, 1}, {1, 0, 0, -3, 0, 1, 0, 0, 0, 0, 1, 0}};
+    std::array<Mesh, 2> parts;
+    parts[0].positions = {{2.5f, -.25f, .25f}, {3.5f, .25f, .75f}};
+    parts[1].positions = {{-2.f, 0, .5f}, {10.f, 0, .5f}};
+    parts[1].directional_shadow_only = true;
+    const auto bounds = rigid_upload_bounds(parts);
+    require(bounds && bounds->lo == parts[0].positions.front() && bounds->hi == parts[0].positions.back(),
+            "shadow-only geometry inflated the upload bounds");
+    require(!required_upload_placement(frame, instance, true, bounds) &&
+            required_upload_placement(frame, instance, false, bounds),
+            "visible off-center geometry missed gameplay promotion or prolonged a loading transition");
+    instance.model[3] = 0;
+    require(required_upload_placement(frame, instance, true, bounds) &&
+            !required_upload_placement(frame, instance, false, bounds),
+            "an offscreen decoded mesh displaced visible gameplay uploads");
+
+    frame.deformation = NativeSceneLiveDrum{{0, -6, 0, 0}, {}};
+    require(required_upload_placement(frame, instance, false, bounds),
+            "Wave displacement was omitted from gameplay upload bounds");
+    frame.deformation = NativeSceneLiveDrum{{}, {0, 0, 1, 10}};
+    instance.model[3] = -20;
+    require(!required_upload_placement(frame, instance, false, bounds),
+            "unbounded deformation bypassed the origin predictor");
+    parts[0].joint_count = 1;
+    require(!rigid_upload_bounds(parts), "posed geometry was classified from rest positions");
+    parts[0].joint_count = 0;
+    parts[0].soft_depth.emplace().wisp_flame.emplace();
+    require(!rigid_upload_bounds(parts), "camera-facing geometry was classified from rest positions");
+}
+
 void check_first_view_room_transitions() {
     const auto view = [](char model) {
         LiveRoomIdentity room;
@@ -322,6 +355,7 @@ int main() {
         check_surface_emission_remapping();
         check_live_asset_view_demand();
         check_first_view_geometry();
+        check_streamed_rigid_bounds();
         check_first_view_room_transitions();
         check_manifest_approach_queue();
         check_background_upload_budget();

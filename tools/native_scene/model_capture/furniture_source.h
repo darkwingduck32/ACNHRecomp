@@ -1,6 +1,9 @@
 #pragma once
 
 #include "../live_assets_channel.h"
+#include "../field_excavation.h"
+#include "../tree_fruits.h"
+#include "../harvested_produce.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -13,6 +16,7 @@ namespace native_furniture_source {
 
 using native_scene::asset_channel::Asset;
 using native_scene::asset_channel::Registry;
+using native_scene::asset_channel::VillagerMouthBindings;
 
 inline bool enabled() {
     static const bool active = [] {
@@ -90,12 +94,12 @@ inline std::optional<uint32_t> reaction_reference(std::string_view name, uint32_
     return enroll(request);
 }
 
-inline std::optional<uint32_t> fireplace_reference() {
+inline std::optional<uint32_t> flame_reference(const native_scene::furnishing_flame::Effect& effect) {
     Asset request;
     request.kind = native_scene::asset_channel::Kind::fireplace;
     request.bone_count = 1;
     Asset::assign(request.archive, "Park_Static");
-    Asset::assign(request.model, native_scene::asset_channel::fireplace_effect);
+    Asset::assign(request.model, effect.name);
     std::lock_guard guard(lock);
     return enroll(request);
 }
@@ -126,13 +130,80 @@ inline std::optional<uint32_t> winter_plant_reference(std::string_view model) {
     return reference;
 }
 
-inline void opened_archive(std::string_view path) {
+inline std::optional<uint32_t> world_item_reference(std::string_view model) {
+    if (!enabled() || !(native_scene::tree_fruit_model(model) || native_scene::harvested_produce_model(model))) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::field;
+    request.bone_count = 1;
+    Asset::assign(request.archive, model);
+    request.model = request.archive;
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
+inline std::optional<uint32_t> crop_reference(std::string_view model) {
+    const auto archive = native_scene::rooted_crop_archive(model);
+    if (!enabled() || archive.empty()) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::rooted_crop;
+    request.bone_count = 1;
+    if (!Asset::assign(request.archive, archive) || !Asset::assign(request.model, model)) return {};
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
+inline std::optional<uint32_t> excavation_reference(std::string_view model) {
+    const auto archive = native_scene::field_excavation::archive(model);
+    if (!enabled() || archive.empty()) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::field;
+    request.bone_count = 1;
+    if (!Asset::assign(request.archive, archive) || !Asset::assign(request.model, model)) return {};
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
+inline void opened_archive(std::string_view path, uint32_t source = 0) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled()) return;
     if (path == "content:/Effect/Park_Static.Nin_NX_NVN.szs") {
         reaction_reference(native_scene::chimney_smoke::name, 0);
+        for (const auto& profile : native_scene::field_bursts::profiles) reaction_reference(profile.name, 0);
+        for (const auto& effect : native_scene::shovel_contact::effects) reaction_reference(effect.name, 0);
+        for (const auto& material : native_scene::shovel_opening::materials)
+            reaction_reference(material.name, material.slot);
+        reaction_reference(native_scene::watering_particles::name, 0);
+        reaction_reference(native_scene::watering_particles::damp_name, 0);
+        reaction_reference(native_scene::watering_particles::damp_name, 1);
+        reaction_reference(native_scene::watering_particles::special_damp_name, 1);
+        reaction_reference(native_scene::watering_particles::water_splash_name, 0);
+        reaction_reference(native_scene::watering_particles::water_splash_name, 1);
+        reaction_reference(native_scene::rain_weather::name, 0);
+        reaction_reference("Env_RainSplash", 0);
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
+        for (const auto& effect : native_scene::tree_leaf_particles::effects)
+            reaction_reference(effect.name, 0);
+        for (const auto& family : native_scene::flower_contact::families)
+            reaction_reference(family.asset, 0);
+        for (const auto& effect : native_scene::river_ripples::effects)
+            for (uint32_t layer = 0; layer < effect.layer_count(); ++layer)
+                reaction_reference(effect.name, layer);
+        for (const auto& effect : native_scene::swimming_wake::effects)
+            for (uint32_t layer = 0; layer < effect.count; ++layer)
+                reaction_reference(effect.name, layer);
         for (const auto& effect : native_scene::furnishing_flow::effects)
             for (uint32_t material = 0; material < native_scene::furnishing_flow::material_count; ++material)
                  if (effect.supports(material)) reaction_reference(effect.name, material);
@@ -145,6 +216,63 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (stream_field()) {
+        const auto& trees = native_scene::interactive_trees;
+        if (std::ranges::find(trees, name, &native_scene::InteractiveTree::archive) != trees.end()) {
+            std::lock_guard guard(lock);
+            opened[std::string(name)].base = true;
+            return;
+        }
+        if (std::ranges::find(trees, name, &native_scene::InteractiveTree::animations) != trees.end()) {
+            std::lock_guard guard(lock);
+            for (const auto& tree : trees) {
+                if (tree.animations != name || !opened.contains(tree.archive)) continue;
+                Asset request;
+                request.kind = native_scene::asset_channel::Kind::field;
+                request.bone_count = tree.bones;
+                Asset::assign(request.archive, tree.archive);
+                Asset::assign(request.model, tree.model);
+                enroll(request);
+            }
+            return;
+        }
+    }
+    if (native_scene::tree_fruit_model(name) || native_scene::harvested_produce_model(name)) {
+        world_item_reference(name);
+        return;
+    }
+    if (name == native_scene::field_excavation::hole_archive) {
+        excavation_reference(native_scene::field_excavation::hole_open);
+        excavation_reference(native_scene::field_excavation::hole_closed);
+        return;
+    }
+    using native_scene::asset_channel::ArchiveLoadPriority;
+    const auto load_priority = native_scene::asset_channel::loading_archive_priority(name);
+    if (source && (load_priority == ArchiveLoadPriority::resident || load_priority == ArchiveLoadPriority::menu ||
+                   (load_priority != ArchiveLoadPriority::none && stream_rooms()))) {
+        Asset cue;
+        cue.kind = native_scene::asset_channel::Kind::room_archive;
+        cue.item_id = source;
+        Asset::assign(cue.archive, name);
+        cue.model = cue.archive;
+        std::lock_guard guard(lock);
+        try {
+            static Registry archives(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true,
+                native_scene::asset_channel::RegistryUse::room_archives);
+            archives.enroll(cue);
+        } catch (const std::exception&) {
+            // The placement registry still provides the normal demand-load path.
+        }
+    }
+    if (load_priority == ArchiveLoadPriority::menu) return;
+    if (name == "FtrFountain" || name == "Ftr8fairFountain") {
+        const uint32_t ordinal = name == "FtrFountain" ? 446 : 448;
+        for (const auto& effect : native_scene::fountain_effects::effects) {
+            if (effect.ordinal != ordinal && effect.ordinal != ordinal + 1) continue;
+            for (uint32_t layer = 0; layer < effect.layers.size(); ++layer)
+                if (effect.supports(layer)) reaction_reference(effect.name, layer);
+        }
+    }
     if ((name == "NpcSpGstA" || name == "NpcSpGstB") && stream_field()) {
         // The main Wisp loads before its collectible spirits scatter around the island.
         reaction_reference(native_scene::wisp_flame::model, 0);
@@ -157,7 +285,14 @@ inline void opened_archive(std::string_view path) {
         std::lock_guard guard(lock);
         enroll(spirit);
     }
-    if (name == "FtrFireplace") fireplace_reference();
+    for (const auto& effect : native_scene::furnishing_flame::effects) {
+        if (name != effect.model) continue;
+        flame_reference(effect);
+        if (effect.style != native_scene::furnishing_flame::Style::fireplace) {
+            reaction_reference(native_scene::fire_smoke::asset, 0);
+            reaction_reference(native_scene::fire_ignition::asset, 0);
+        }
+    }
     if (name.starts_with(native_scene::television_program::prefix)) {
         television_program_epoch.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -242,6 +377,21 @@ inline std::optional<uint32_t> museum_exhibit_reference(std::string_view model, 
     return enroll(request);
 }
 
+inline std::optional<uint32_t> animated_texture_reference(std::string_view model, uint32_t bones, uint32_t original,
+                                                          native_scene::AnimatedTextureBinding binding) {
+    using native_scene::asset_channel::dynamic_bit;
+    if (!enabled() || !(original & dynamic_bit) || !native_scene::valid_animated_texture_binding(model, binding)) return {};
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::animated_texture;
+    request.bone_count = bones;
+    request.item_id = binding.shape | (binding.sampler << 16);
+    request.body_digest = binding.fingerprint;
+    request.fabric_digest = uint64_t{original & ~dynamic_bit} + 1;
+    if (!Asset::assign(request.archive, model) || !Asset::assign(request.model, model)) return {};
+    std::lock_guard guard(lock);
+    return enroll(request);
+}
+
 inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t bones,
                                                std::array<uint64_t, 2> remakes, bool field = false,
                                                uint32_t shape_mask = 0, uint32_t television_frames = 0,
@@ -250,8 +400,9 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
     const auto museum = field ? native_scene::museum_rooms::archive(model) : std::string_view{};
-    auto match = opened.find(museum.empty() ? model : museum);
-    if (field && museum.empty() && (match == opened.end() || !match->second.base))
+    const auto* tree = field ? native_scene::interactive_tree(model) : nullptr;
+    auto match = opened.find(tree ? tree->archive : museum.empty() ? model : museum);
+    if (field && !tree && museum.empty() && (match == opened.end() || !match->second.base))
         for (size_t length = model.size(); length > 3; --length) {
             const auto parent = opened.find(model.substr(0, length));
             if (parent != opened.end() && parent->second.base) {
@@ -470,9 +621,8 @@ inline std::optional<uint32_t> resident_detail_reference(std::string_view shape,
     return enroll(request);
 }
 
-inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
-                                                  uint64_t color, uint64_t opacity = 0) {
-    Asset request;
+inline std::optional<uint32_t> enroll_villager_reference(Asset request, std::string_view name, uint16_t bones,
+                                                        uint16_t shape, const VillagerMouthBindings* mouth) {
     if (!Asset::assign(request.archive, name) || !Asset::assign(request.model, name)) return {};
     request.kind = native_scene::asset_channel::Kind::villager;
     if (native_scene::asset_channel::npc_outfit_model(name))
@@ -481,12 +631,24 @@ inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_
         request.kind = native_scene::asset_channel::Kind::npc_attachment;
     request.bone_count = bones;
     request.item_id = shape;
-    request.body_digest = color;
-    request.fabric_digest = opacity;
+    if (mouth && !request.assign_villager_mouth_bindings(*mouth)) return {};
     std::lock_guard guard(lock);
     const auto match = opened.find(name);
     if (match == opened.end() || !match->second.base) return {};
     return enroll(request);
+}
+
+inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
+                                                  uint64_t color, uint64_t opacity = 0) {
+    Asset request;
+    request.body_digest = color;
+    request.fabric_digest = opacity;
+    return enroll_villager_reference(request, name, bones, shape, nullptr);
+}
+
+inline std::optional<uint32_t> villager_reference(std::string_view name, uint16_t bones, uint16_t shape,
+                                                  const VillagerMouthBindings& mouth) {
+    return enroll_villager_reference({}, name, bones, shape, &mouth);
 }
 
 inline bool stream_roads() {

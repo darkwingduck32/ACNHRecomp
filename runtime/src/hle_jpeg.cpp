@@ -6,9 +6,11 @@
 // copy landed: a black, garbled band at the top of each picture. Before the SDK's SetPixelData, the submits made so
 // far are replayed (as nvnQueueFinish does) and the ones whose write-backs cover the pixels retired.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 #include <nx/guest.h>
+#include <nx/cpu_jpeg.h>
 #include <nx/runtime.h>
 
 #include "nvn/nvn.h"
@@ -17,6 +19,8 @@
 namespace nx {
 
 namespace {
+
+std::atomic<CpuJpegObserver> jpeg_observer{};
 
 // Bytes of a width x height picture whose rows are rounded up to lineAlignment pixels, 4 bytes each (RGBA8: the
 // formats the game uses).
@@ -49,22 +53,36 @@ void Decode(CPU& c) {
     static const uint64_t real = find_symbol("_ZN2nn5image11JpegDecoder6DecodeEPvmi");
     // Dimension GetAnalyzedDimension() const: the decoded picture's size, which may be smaller than the buffer.
     static const uint64_t dimension = find_symbol("_ZNK2nn5image11JpegDecoder20GetAnalyzedDimensionEv");
-    const uint64_t pixels = c.x[1], buffer = c.x[2];
+    const uint64_t pixels = c.x[1], buffer = c.x[2], return_address = c.x[30];
     const int32_t align = int32_t(c.x[3]);
     uint64_t size = buffer;  // without GetAnalyzedDimension: the whole buffer
+    int32_t width = 0, height = 0;
     if (dimension) {
         const uint64_t d = nvn::guest_call(c, dimension, {c.x[0]});  // {int32 width, int32 height} in x0
         const int32_t w = int32_t(uint32_t(d)), h = int32_t(uint32_t(d >> 32));
-        if (w > 0 && h > 0 && w <= 8192 && h <= 8192) size = std::min(size, picture_bytes(w, h, align));
+        if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+            width = w;
+            height = h;
+            size = std::min(size, picture_bytes(w, h, align));
+        }
     }
     call(c, real);
     static int logged = 0;
     if (logged++ < 8) log("jpeg: Decode %llu bytes (buffer %llu) at %llx: result %#x", (unsigned long long)size,
                           (unsigned long long)buffer, (unsigned long long)pixels, uint32_t(c.x[0]));
-    if (pixels && size && uint32_t(c.x[0]) == 0) textures_written(pixels, size);
+    if (pixels && size && uint32_t(c.x[0]) == 0) {
+        textures_written(pixels, size);
+        const auto observer = jpeg_observer.load(std::memory_order_acquire);
+        if (observer && height > 0 && size == picture_bytes(width, height, align))
+            observer(return_address, reinterpret_cast<const uint8_t*>(pixels), uint32_t(width), uint32_t(height), size / height);
+    }
 }
 
 }  // namespace
+
+void set_cpu_jpeg_observer(CpuJpegObserver observer) {
+    jpeg_observer.store(observer, std::memory_order_release);
+}
 
 NX_HLE("_ZN2nn5image11JpegEncoder12SetPixelDataEPKvNS0_11PixelFormatERKNS0_9DimensionEi", SetPixelData);
 NX_HLE("_ZN2nn5image11JpegDecoder6DecodeEPvmi", Decode);

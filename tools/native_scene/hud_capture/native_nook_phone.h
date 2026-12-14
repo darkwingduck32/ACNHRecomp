@@ -1,12 +1,19 @@
 #pragma once
 
 #include "native_road_picker.h"
+#include "native_camera_guide.h"
 #include "phone_atlas_layout.h"
+
+#include <span>
 
 namespace native_nook_phone {
 using namespace native_road_picker;
 namespace atlas = native_scene::phone_atlas;
+#if __has_include("live_nook_phone_catalog.h")
 #include "live_nook_phone_catalog.h"
+#else
+inline constexpr uint32_t atlas_texture = atlas::runtime_texture;
+#endif
 
 struct Picture {
     Bounds bounds{};
@@ -71,11 +78,105 @@ inline std::optional<std::array<uint8_t, 3>> picture_color(U pane) {
     return std::array<uint8_t, 3>{rgba[0], rgba[1], rgba[2]};
 }
 
-inline void observe(U pane) {
+struct WipePicture {
+    Picture picture;
+    Bounds tint{1, 1, 1, 1};
+    atlas::Cell cell{};
+};
+
+struct DeviceWipe {
+    U frame{}, root{};
+    WipePicture background, effect, icon;
+};
+
+inline std::array<DeviceWipe, phones.size()> device_wipes;
+
+inline Bounds wipe_tint(U pane) {
+    const auto authored = picture_color(pane);
+    Bounds color{1, 1, 1, 1};
+    if (authored) {
+        for (size_t i = 0; i < authored->size(); ++i) {
+            const float value = (*authored)[i] / 255.f;
+            color[i] = value <= .0031308f ? 12.92f * value : 1.055f * std::pow(value, 1.f / 2.4f) - .055f;
+        }
+    }
+    return color;
+}
+
+inline std::optional<unsigned> wipe_texture(U pane, std::span<const std::string_view> textures) {
+    const auto material = read<U>(pane + 0xd8);
+    const auto maps = read<U>(material + 0x18);
+    const auto record = read<U>(read<U>(maps + 8) + 0x10);
+    if (read<uint32_t>(record) != 0x49545242) return {};
+    const auto address = read<U>(record + 0x60);
+    const auto length = read<uint16_t>(address);
+    std::array<char, 48> name{};
+    if (!length || length >= name.size() || !read_metadata(name.data(), address + 2, length + 1) || name[length])
+        return {};
+    const auto index = std::ranges::find(textures, std::string_view(name.data(), length));
+    return index == textures.end() ? std::nullopt : std::optional{unsigned(index - textures.begin())};
+}
+
+inline bool observe_wipe(U frame, U pane, std::string_view name) {
+    U group{}, root{};
+    const auto size = read<std::array<float, 2>>(pane + 0x50);
+    const bool background = name == "P_Base_00" && size == std::array{2940.f, 2272.f};
+    const bool effect = name == "P_Ef_04" && size == std::array{300.f, 300.f};
+    const bool icon = name == "P_Icon_00" && size == std::array{180.f, 180.f};
+    if (background) group = parent(pane);
+    else if (icon) group = parent(ancestor(pane, {"N_Loop_00", "N_Center_00"}));
+    else if (!effect) return false;
+    if (effect) root = parent(pane);
+    else {
+        const auto group_name = pane_name(group);
+        const auto in_out = group_name.name();
+        if (in_out != "N_InOut_00" && in_out != "N_InOut_01") return false;
+        root = parent(group);
+    }
+    if (pane_name(root).name() != "RootPane") return false;
+    auto cell = atlas::wipe_solid;
+    if (effect || icon) {
+        const auto index = effect ? wipe_texture(pane, atlas::wipe_effects) : wipe_texture(pane, atlas::wipe_icons);
+        if (!index) return false;
+        cell = effect ? atlas::wipe_effect(*index) : atlas::wipe_icon(*index);
+    }
+    const auto alpha = read<uint8_t>(pane + 0x5a);
+    if (!alpha) return true;
+    for (U active = pane; active; active = parent(active)) {
+        if (!(read<uint8_t>(active + 0x58) & 1)) return true;
+        if (active == root) break;
+    }
+    auto bounds = background ? std::optional<Bounds>{} : solved_bounds(pane);
+    if (background) {
+        const auto matrix = read<std::array<float, 12>>(pane + 0x70);
+        if (!std::ranges::all_of(matrix, [](float value) { return std::isfinite(value); })) return true;
+        const float x = .5f + matrix[3] / 1920.f;
+        const float y = .5f - matrix[7] / 1080.f;
+        const float half_x = (std::abs(matrix[0]) * size[0] + std::abs(matrix[1]) * size[1]) / 3840.f;
+        const float half_y = (std::abs(matrix[4]) * size[0] + std::abs(matrix[5]) * size[1]) / 2160.f;
+        if (!(half_x > 0.f && half_y > 0.f)) return true;
+        bounds = Bounds{x - half_x, y - half_y, x + half_x, y + half_y};
+    }
+    if (!bounds) return true;
+    const WipePicture picture{{*bounds, alpha}, wipe_tint(pane), cell};
+    std::lock_guard lock(phone_mutex);
+    auto& wipe = device_wipes[frame % device_wipes.size()];
+    if (wipe.frame > frame) return true;
+    if (wipe.frame != frame) wipe = DeviceWipe{frame, root};
+    if (wipe.root != root) return true;
+    if (background) wipe.background = picture;
+    else if (effect) wipe.effect = picture;
+    else wipe.icon = picture;
+    return true;
+}
+
+inline void observe(U pane, U module_base) {
     const U frame = native_capture::frame();
     if (!pane || !observing(frame)) return;
     const auto label = pane_name(pane);
     const auto name = label.name();
+    native_camera_guide::observe(frame, pane, name, module_base);
+    if ((name == "P_Base_00" || name == "P_Icon_00" || name == "P_Ef_04") && observe_wipe(frame, pane, name)) return;
     const auto text = std::ranges::find(text_panes, name);
     const auto type = std::ranges::find(app_types, name);
     U root = 0, button = 0;
@@ -142,14 +243,63 @@ inline void observe(U pane) {
     }
 }
 
-inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+struct Result {
+    uint32_t available = 0;
+    int focused_app = -1;
+    uint8_t opacity = 0;
+};
+
+inline void append_wipe(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     if (!observing(frame)) return;
+    DeviceWipe wipe;
+    {
+        std::lock_guard lock(phone_mutex);
+        wipe = device_wipes[frame % device_wipes.size()];
+    }
+    if (wipe.frame != frame || !wipe.background.picture) return;
+    const auto begin = sprites.size();
+    for (const auto* layer : {&wipe.background, &wipe.effect, &wipe.icon}) {
+        const auto& picture = layer->picture;
+        if (!picture) continue;
+        const auto& rect = picture.bounds;
+        const Bounds clipped{std::max(rect[0], 0.f), std::max(rect[1], 0.f),
+                             std::min(rect[2], 1.f), std::min(rect[3], 1.f)};
+        if (clipped[0] >= clipped[2] || clipped[1] >= clipped[3]) continue;
+        NativeSceneLiveSprite sprite{atlas_texture};
+        const auto uv = atlas::uv(layer->cell);
+        std::ranges::copy(layer->tint, sprite.rgba);
+        sprite.rgba[3] *= picture.alpha / 255.f;
+        for (size_t i = 0; i < clipped.size(); ++i) {
+            const auto axis = i % 2;
+            sprite.rect[i] = clipped[i];
+            sprite.uv[i] = std::lerp(uv[axis], uv[axis + 2],
+                                     (clipped[i] - rect[axis]) / (rect[axis + 2] - rect[axis]));
+        }
+        sprites.push_back(sprite);
+    }
+    if (sprites.size() != begin)
+        std::fprintf(stderr, "native scene live NookPhone wipe: frame %llu opacity %u icon %u effect %u\n",
+                     static_cast<unsigned long long>(frame), unsigned(wipe.background.picture.alpha),
+                     unsigned(wipe.icon.picture.alpha), unsigned(wipe.effect.picture.alpha));
+}
+
+inline void report(U frame, const std::optional<Result>& phone) {
+    if (phone)
+        std::fprintf(stderr, "native scene live NookPhone: frame %llu available %05x focus %d opacity %u\n",
+                     static_cast<unsigned long long>(frame), phone->available, phone->focused_app,
+                     unsigned(phone->opacity));
+}
+
+inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+    native_camera_guide::append(frame, sprites);
+    if (!observing(frame)) return {};
     Phone phone;
     {
         std::lock_guard lock(phone_mutex);
         phone = phones[frame % phones.size()];
     }
-    if (phone.frame != frame || !phone.shell || !phone.scissor) return;
+    if (phone.frame != frame || !phone.shell || !phone.scissor) return {};
+    Result result{0, -1, phone.shell.alpha};
     const Bounds screen{0, 0, 1, 1};
     const auto sprite = [&](uint32_t slot, Bounds rect, Bounds source, const Bounds& rgba, const Bounds& clip) {
         const Bounds clipped{std::max({rect[0], clip[0], 0.f}), std::max({rect[1], clip[1], 0.f}),
@@ -235,6 +385,8 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         auto icon = app.icon;
         if (app.focused) background.alpha = icon.alpha = phone.shell.alpha;
         const auto index = static_cast<unsigned>(app.artwork + (app.artwork == 12 && app.recipe_plus ? 1 : 0));
+        result.available |= 1u << index;
+        if (app.focused) result.focused_app = static_cast<int>(index);
         paint(background, atlas::tile, color(*app.color), *phone.scissor);
         paint(icon, atlas::icon(index), white, *phone.scissor);
         paint(app.notification, app.notification_read ? atlas::notice : atlas::unread, white, *phone.scissor);
@@ -252,6 +404,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     append_labels(frame, 0, -1, sprites, [&](const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
         sprite(native_road_picker::atlas_texture, rect, uv, rgba, screen);
     });
+    return result;
 }
 
 }

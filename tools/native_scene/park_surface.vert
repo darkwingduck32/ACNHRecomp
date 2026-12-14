@@ -3,7 +3,18 @@
 
 #include "vertex_skinning.glsl"
 
+#ifdef NATIVE_SCENE_INDOOR_SKYLIGHT
+layout(location = 5) in vec2 texcoord_coverage;
+layout(location = 11) in vec4 vertex_color;
+layout(location = 6) out vec2 skylight_position;
+layout(location = 7) out vec3 skylight_tint;
+#elif defined(NATIVE_SCENE_INDOOR_LIGHT_MASK)
+layout(location = 5) in vec2 texcoord_coverage;
+layout(location = 11) in uint light_mask_uv;
+layout(location = 6) out vec2 surface_light_mask_uv;
+#else
 layout(location = 5) in vec3 texcoord_coverage;
+#endif
 layout(location = 9) in vec3 local_normal;
 layout(location = 10) in vec4 local_tangent;
 
@@ -33,6 +44,13 @@ void main() {
     gl_Position = transform_clip_position(camera.camera_rows, bent_world);
     original_z = posed.z;
     surface_uv = texcoord_coverage.xy;
+#ifdef NATIVE_SCENE_INDOOR_SKYLIGHT
+    // The original skylight projection uses the world position before the Drum bend.
+    skylight_position = vec2(posed.x, fma(camera.drum.z, camera.drum.y, posed.z));
+    skylight_tint = vertex_color.rgb;
+#elif defined(NATIVE_SCENE_INDOOR_LIGHT_MASK)
+    surface_light_mask_uv = unpackHalf2x16(light_mask_uv);
+#endif
 
     float angle = radians((posed.z + camera.drum.y) * camera.drum.x) / 160.0;
     surface_normal = bend_direction(posed_direction(local_normal), cos(angle), sin(angle));

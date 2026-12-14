@@ -1,19 +1,31 @@
 #pragma once
 
+#include "../home_room_probe_scene.h"
+#include "../room_probe_scene.h"
 #include "../indoor_lighting.h"
+#include "../model_capture/indoor_local_lights_source.h"
+#include "../terrain_material/ocean_wave_source.h"
 #include "../indoor_surface_environment.h"
 #include "../model_capture/room_probe_source.h"
 #include "../room_shade_projection.h"
+#include "../room_shadow_camera.h"
 #include "live_render.h"
 #include "live_window.h"
 #include "native_drum_capture.h"
 #include "outdoor_lighting.h"
 #include "surface_emission_motion.h"
+#include "../plant_wind.h"
+#include "../terrain_material/field_grass_wind.h"
 
 #if __has_include("native_sky_source.h")
 #include "native_sky_source.h"
 #else
 #include "../sky_capture/native_sky_source.h"
+#endif
+#if __has_include("native_waterfall_source.h")
+#include "native_waterfall_source.h"
+#else
+#include "../terrain_material/native_waterfall_source.h"
 #endif
 
 #if __has_include("native_scene_tone_source.h")
@@ -64,6 +76,9 @@
 #ifdef NX_COMPILED_NATIVE_LIVE_FOREGROUND
 #include "native_foreground_live.h"
 #endif
+#if __has_include("native_field_plant_wind.h")
+#include "native_field_plant_wind.h"
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_GRASS
 #include "native_grass_live.h"
 #endif
@@ -72,6 +87,9 @@
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_ROOM
 #include "native_room_live.h"
+#if defined(NX_COMPILED_NATIVE_HOME_ROOM_PROBE) && defined(NX_LIVE_FURNITURE)
+#include "../model_capture/native_home_room_probe_layout.h"
+#endif
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_CLOCK
 #include "native_clock_live.h"
@@ -82,8 +100,27 @@
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
 #include "native_road_picker.h"
-#if __has_include("live_nook_phone_catalog.h")
+#if __has_include("native_tool_ring.h") && __has_include("native_menu_art.h")
+#include "native_tool_ring.h"
+#endif
+#if __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
+#include "native_home_storage.h"
+#endif
+#if __has_include("native_wardrobe.h") && __has_include("native_home_storage.h")
+#include "native_wardrobe.h"
+#define NX_NATIVE_WARDROBE_ROOM 1
+#endif
+#if __has_include("native_nook_phone.h")
 #include "native_nook_phone.h"
+#endif
+#if __has_include("native_critterpedia.h")
+#include "native_critterpedia.h"
+#endif
+#if __has_include("native_nook_miles.h")
+#include "native_nook_miles.h"
+#endif
+#if __has_include("native_passport.h")
+#include "native_passport.h"
 #endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #include "native_reaction_wheel.h"
@@ -95,6 +132,10 @@
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #include "native_dialogue_choices.h"
 #include "native_pockets.h"
+#if __has_include("native_diy_recipes.h")
+#include "native_diy_recipes.h"
+#define NX_NATIVE_WORKBENCH_HUD 1
+#endif
 #if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
 #include "native_bell.h"
 #endif
@@ -102,6 +143,14 @@
 
 #ifdef NX_COMPILED_NATIVE_PRESENT
 #include "present_feed.h"
+#if defined(NX_NATIVE_WARDROBE_ROOM) && defined(NX_LIVE_EQUIPMENT_ASSETS)
+#include "../player_capture/menu_preview_guest.h"
+#define NX_NATIVE_WARDROBE_PREVIEW 1
+#endif
+#endif
+
+#if defined(NX_NATIVE_WARDROBE_ROOM) || defined(NX_NATIVE_WORKBENCH_HUD)
+#define NX_NATIVE_MODAL_ROOM_HUD 1
 #endif
 
 #include <algorithm>
@@ -132,34 +181,103 @@ struct TextOverlays {
 
     void report(U frame) const {
         const auto id = static_cast<unsigned long long>(frame);
-        if (choices)
+        if (choices && choices->observed_frame == frame)
             std::fprintf(stderr, "native scene dialogue choices: frame %llu options %u focus %d\n",
                          id, choices->count, choices->focused);
-        if (pockets)
+        if (pockets && pockets->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets: frame %llu slots %u occupied %010llx equipped %010llx focus %d item %016llx qty %u\n",
                          id, pockets->capacity, static_cast<unsigned long long>(pockets->occupied),
                          static_cast<unsigned long long>(pockets->equipped), pockets->focused,
                          static_cast<unsigned long long>(pockets->item ? native_dialogue::page_key(*pockets->item) : 0),
                          pockets->quantity);
-        if (actions)
+        if (pockets && pockets->observed_frame == frame && pockets->wallet_amount)
+            std::fprintf(stderr, "native scene pockets wallet: frame %llu amount %016llx focused %u\n", id,
+                         static_cast<unsigned long long>(native_dialogue::page_key(*pockets->wallet_amount)),
+                         pockets->wallet_focused ? 1u : 0u);
+        if (pockets && pockets->observed_frame == frame) {
+            if (pockets->clothing_focused)
+                std::fprintf(stderr, "native scene pockets clothing button: frame %llu focused\n", id);
+            if (const auto& clothing = pockets->clothing)
+                std::fprintf(stderr, "native scene pockets clothing: frame %llu wearing %x icons %x focus %d item %016llx prompt %016llx\n",
+                    id, clothing->wearing, clothing->icons, clothing->focused, static_cast<unsigned long long>(clothing->item),
+                    static_cast<unsigned long long>(clothing->prompt));
+        }
+        if (actions && actions->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets actions: frame %llu options %u focus %d label %016llx\n",
                          id, actions->count, actions->focused, static_cast<unsigned long long>(actions->label_key));
     }
 };
 
-inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSprite>& sprites, bool market = false) {
     TextOverlays ui;
     native_dialogue::append(frame, sprites);
 #if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
-    native_bell::append(frame, sprites);
+    if (!market || !native_pockets::pocket_art_enabled()) native_bell::append(frame, sprites);
 #endif
-    ui.choices = native_dialogue_choices::append(frame, sprites);
+    ui.choices = native_dialogue_choices::append(frame, sprites, native_dialogue_choices::Menu::dialogue, market);
     ui.pockets = native_pockets::append(frame, sprites);
     if (ui.pockets)
         ui.actions = native_dialogue_choices::append(frame, sprites, native_dialogue_choices::Menu::item_actions);
     return ui;
 }
 #endif
+
+struct ApplicationOverlays {
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+    std::optional<native_nook_phone::Result> phone;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+    std::optional<native_critterpedia::Result> critterpedia;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+    std::optional<native_nook_miles::Result> miles;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+    std::optional<native_passport::Result> passport;
+#endif
+
+    void report([[maybe_unused]] U frame) const {
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::report(frame, phone);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+        native_critterpedia::report(frame, critterpedia);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+        native_nook_miles::report(frame, miles);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+        native_passport::report(frame, passport);
+#endif
+    }
+};
+
+inline ApplicationOverlays append_application_overlays([[maybe_unused]] U frame,
+                                                        [[maybe_unused]] std::vector<NativeSceneLiveSprite>& sprites) {
+    ApplicationOverlays result;
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_tool_ring.h") && __has_include("native_menu_art.h")
+    native_tool_ring::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
+    native_home_storage::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_wardrobe.h") && __has_include("native_home_storage.h")
+    native_wardrobe::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+    result.phone = native_nook_phone::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+    result.critterpedia = native_critterpedia::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+    result.miles = native_nook_miles::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+    result.passport = native_passport::append(frame, sprites);
+#endif
+    return result;
+}
 
 struct TerrainSection {
     uint32_t mesh;
@@ -230,6 +348,22 @@ inline bool grass_requested() {
 inline bool grass_edge_requested() {
     static const bool value = [] {
         const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_GRASS_EDGE");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return value;
+}
+
+inline bool park_ground_light_requested() {
+    static const bool value = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_PARK_GROUND_LIGHT");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return value;
+}
+
+inline bool park_shadow_zone_requested() {
+    static const bool value = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_PARK_SHADOW_ZONE");
         return setting && std::string_view(setting) == "1";
     }();
     return value;
@@ -314,10 +448,20 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::ParkProbeSkyState>& park_probe_sky = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkProbeSurfaceState>& park_probe_surface = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::ParkFacadeControls>& park_facade_controls = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::ParkGroundLight>& park_ground_light = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::ParkShadowZone>& park_shadow_zone = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::IndoorLighting>& indoor_lighting = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::IndoorSurfaceEnvironment>& indoor_surface = std::nullopt,
                     [[maybe_unused]] std::optional<native_scene::RoomProbeFrame> room_probe = std::nullopt,
-                    [[maybe_unused]] const std::optional<native_scene::RoomShadeProjection>& room_shade = std::nullopt) {
+                    [[maybe_unused]] const std::optional<native_scene::RoomShadeProjection>& room_shade = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::RoomShadowCamera>& room_shadow_camera = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::HomeRoomProbeScene> home_room_probe = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::RoomProbeScene> room_probe_scene = std::nullopt,
+                    [[maybe_unused]] const std::optional<std::array<float, 4>>& waterfall_flow = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::IndoorLocalLights> indoor_local_lights = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::OceanWaves>& ocean_waves = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::PlantWindFrame> plant_wind = std::nullopt,
+                    [[maybe_unused]] const std::optional<native_scene::FieldGrassWind>& field_grass_wind = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
@@ -326,7 +470,10 @@ struct Channel {
                                                          std::move(emission_motion), entrance, park_sky, park_clouds,
                                                          scene_tone, moon, park_probe_sky, park_probe_surface,
                                                          park_facade_controls, std::move(particle_motion), indoor_lighting,
-                                                         indoor_surface, std::move(room_probe), room_shade}, digest);
+                                                         indoor_surface, std::move(room_probe), room_shade, room_shadow_camera,
+                                                         std::move(home_room_probe), park_ground_light, park_shadow_zone,
+                                                         std::move(room_probe_scene), waterfall_flow, std::move(indoor_local_lights),
+                                                         ocean_waves, std::move(plant_wind), field_grass_wind}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1052,15 +1199,26 @@ struct FramePublication {
         }
         if (record) {
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
-            if (native_room_live::enabled() && native_room_live::has_room(frame_id)) {
+            bool workbench = false;
+#if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_NATIVE_WORKBENCH_HUD)
+            workbench = native_presentation::external_scene_requested() && native_diy_recipes::workbench_active(frame_id);
+#endif
+            if (workbench || (native_room_live::enabled() && native_room_live::has_room(frame_id))) {
                 try {
-                    publish_room(cpu.x[2] == 0 ? cpu.x[0] : 0);
+                    std::optional<native_scene::RoomShadowCamera> room_shadow_camera;
+#ifdef NX_COMPILED_NATIVE_ROOM_SHADOW_CAMERA
+                    room_shadow_camera = native_scene::room_shadow_guest::finish_primary(frame_id, cpu, base);
+#endif
+                    publish_room(cpu.x[2] == 0 ? cpu.x[0] : 0, room_shadow_camera, workbench);
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "native scene live room rejected: %s\n", error.what());
                 }
                 record = {};
                 return;
             }
+#ifdef NX_LIVE_FURNITURE
+            native_room_live::leave_greenhouse_probe();
+#endif
 #endif
             if (drum_requested()) {
                 deformation = read_deformation(base);
@@ -1103,16 +1261,56 @@ struct FramePublication {
     }
 
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
-    void publish_room(U active_renderer) {
+    void publish_room(U active_renderer, std::optional<native_scene::RoomShadowCamera> room_shadow_camera, bool workbench) {
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
+        static std::atomic<uint64_t> published_extent{};
+#endif
+        bool app_view = workbench;
+#ifdef NX_NATIVE_WARDROBE_PREVIEW
+        // The title submits room and preview groups separately. Let the
+        // preview group publish this HUD before the room can seal the frame.
+        const bool app_visible = native_presentation::external_scene_requested() && native_wardrobe::preview_panel(frame_id);
+        const auto preview = app_visible ? native_menu_preview::wardrobe_camera(active_renderer) : std::nullopt;
+        if (app_visible && !preview) return;
+        app_view |= preview.has_value();
+#endif
         Mat34 view;
         Mat44 camera;
         {
-            std::lock_guard lock(record->mutex);
+            std::unique_lock lock(record->mutex);
             if (record->sealed.load(std::memory_order_relaxed)) return;
-            record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
-            if (!record->view || !projection || record->failed)
+            if (!record->view || !projection || record->failed || app_view) {
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
+                // This UI continues evaluating while the title suspends the room camera.
+                const auto hud_extent = published_extent.load(std::memory_order_acquire);
+                bool hud_visible = workbench;
+#ifdef NX_NATIVE_WARDROBE_ROOM
+                hud_visible |= native_wardrobe::active(frame_id);
+#endif
+                if (!record->failed && hud_extent && hud_visible) {
+                    record->sealed.store(true, std::memory_order_relaxed);
+                    lock.unlock();
+                    std::optional<native_scene::MenuModelPreview> menu_preview;
+#ifdef NX_NATIVE_WARDROBE_PREVIEW
+                    if (preview) {
+                        menu_preview = native_menu_preview::wardrobe_model(
+                            frame_id, module_base, view_projection(preview->view, preview->projection));
+                        if (menu_preview)
+                            std::fprintf(stderr, "native scene menu model preview frame=%llu instances=%zu bones=%zu\n",
+                                         static_cast<unsigned long long>(frame_id), menu_preview->instances.size(),
+                                         menu_preview->bone_palette.size());
+                    }
+#endif
+                    if (publish_hud(uint32_t(hud_extent >> 32), uint32_t(hud_extent), std::move(menu_preview))) return;
+                    lock.lock();
+                    record->sealed.store(false, std::memory_order_relaxed);
+                }
+#endif
                 throw std::runtime_error("the room camera was unavailable at the scene pass");
+            }
+            // An offscreen group can arrive before the room camera resumes after a menu.
+            record->sealed.store(true, std::memory_order_relaxed);
             view = *record->view;
             camera = view_projection(view, projection->matrix);
         }
@@ -1139,8 +1337,15 @@ struct FramePublication {
         if (native_hud_live::enabled())
             if (auto overlay = native_hud_live::compose(frame_id)) sprites = std::move(*overlay);
 #endif
+        const auto apps = append_application_overlays(frame_id, sprites);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
-        const auto ui = append_text_overlays(frame_id, sprites);
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, sprites);
+#endif
+        const auto ui = append_text_overlays(frame_id, sprites, room.facility.starts_with("IdrMarket"));
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, sprites);
 #endif
         std::vector<float> foliage;
         const auto player_instances = instances.size() - room_instances;
@@ -1150,8 +1355,16 @@ struct FramePublication {
         if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
 #endif
         const auto indoor_lighting = native_scene::read_indoor_lighting(module_base, read_metadata);
+        if (room_shadow_camera && (!indoor_lighting || !native_scene::room_shadow_matches_direction(
+                *room_shadow_camera, indoor_lighting->lights.direction)))
+            room_shadow_camera.reset();
         const auto indoor_surface = indoor_lighting ? native_scene::read_indoor_surface_environment(module_base, read_metadata)
                                                     : std::nullopt;
+        std::optional<native_scene::IndoorLocalLights> local_lights;
+        if (indoor_surface && (room.facility == "IdrMuseumEnt02" || room.facility == "IdrMuseumEnt03")) {
+            const auto scene = native_grass::outdoor_scene(module_base, read_metadata);
+            local_lights = native_scene::read_indoor_local_lights(module_base, scene, read_metadata);
+        }
         if (room.probe && indoor_surface) {
             const auto eye = native_scene::fish2_probe_eye(native_grass::outdoor_scene(module_base, read_metadata), read_metadata);
             if (eye) room.probe->eye = *eye;
@@ -1160,12 +1373,27 @@ struct FramePublication {
         std::optional<native_scene::RoomShadeProjection> room_shade;
         if (indoor_surface && room.facility == "IdrMuseumInsect_0")
             room_shade = native_scene::read_room_shade_projection(module_base, active_renderer, read_metadata);
+        std::optional<native_scene::RoomProbeScene> greenhouse_probe;
+#ifdef NX_LIVE_FURNITURE
+        greenhouse_probe = native_room_live::publish_greenhouse_probe(room, indoor_surface);
+#endif
+        std::optional<native_scene::HomeRoomProbeScene> home_room_probe;
+#if defined(NX_COMPILED_NATIVE_HOME_ROOM_PROBE) && defined(NX_LIVE_FURNITURE)
+        if (room.facility.empty() && !room.probe)
+            home_room_probe = native_room_live::publish_home_room_probe(frame_id, indoor_lighting, indoor_surface);
+#endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, {}, palette_offsets, bones,
                                               {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
                                               std::move(emission_motion), std::move(particle_motion),
-                                              {}, {}, {}, {}, {}, {}, {}, {}, indoor_lighting, indoor_surface,
-                                              std::move(room.probe), room_shade);
+                                              {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, indoor_lighting, indoor_surface,
+                                              std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe),
+                                              std::move(greenhouse_probe), {}, std::move(local_lights));
         published = status == NATIVE_SCENE_LIVE_OK;
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
+        if (published)
+            published_extent.store(uint64_t(width) << 32 | height, std::memory_order_release);
+#endif
+        if (published) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
 #endif
@@ -1183,6 +1411,47 @@ struct FramePublication {
     }
 #endif
 
+    bool publish_hud([[maybe_unused]] uint32_t view_width = 0,
+                     [[maybe_unused]] uint32_t view_height = 0,
+                     [[maybe_unused]] std::optional<native_scene::MenuModelPreview> menu_preview = std::nullopt) {
+#if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
+        if (!native_presentation::external_scene_requested()) return false;
+        native_scene::TypedSceneFrame hud{.id = frame_id, .width = view_width ? view_width : width,
+                                           .height = view_height ? view_height : height, .camera = {}};
+        const auto apps = append_application_overlays(frame_id, hud.sprites);
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, hud.sprites);
+#endif
+#endif
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+        const auto text = hud.sprites.empty() ? TextOverlays{} : append_text_overlays(frame_id, hud.sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, hud.sprites);
+#endif
+#ifdef NX_NATIVE_WARDROBE_ROOM
+        if (hud.sprites.empty()) native_wardrobe::append_cleared_background(frame_id, hud.sprites);
+#endif
+        // Publish only when the title evaluated a supported application this frame.
+        if (hud.sprites.empty()) return false;
+        const auto count = hud.sprites.size();
+        hud.hud_only = true;
+        hud.menu_preview = std::move(menu_preview);
+        published = native_presentation::frames.publish(std::move(hud), native_player_live::actor_catalog_sha256) ==
+                    NATIVE_SCENE_LIVE_OK;
+        if (published) {
+            apps.report(frame_id);
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+            text.report(frame_id);
+#endif
+            std::fprintf(stderr, "native scene live HUD: frame %llu sprites %zu\n",
+                         static_cast<unsigned long long>(frame_id), count);
+        }
+#endif
+        return published;
+    }
+
     void seal(bool producer_only = false) {
         const auto started = Clock::now();
         if (grass_requested() && !grass) {
@@ -1198,11 +1467,16 @@ struct FramePublication {
         uint32_t enrolled = 0, catalog_nodes = 0;
         unsigned projection_sources = 0;
         {
-            std::lock_guard lock(record->mutex);
+            std::unique_lock lock(record->mutex);
             if (record->sealed.load(std::memory_order_relaxed))
                 return;
             record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
+            if (producer_only && !record->view && projection && !record->failed && !record->instance_count) {
+                lock.unlock();
+                if (publish_hud()) return;
+                lock.lock();
+            }
             if (!record->view || !projection || (drum_requested() && !deformation) || record->failed ||
                 record->instance_count > NATIVE_SCENE_LIVE_MAX_INSTANCES) {
                 std::fprintf(stderr, "native scene live: incomplete terrain frame %llu "
@@ -1275,6 +1549,11 @@ struct FramePublication {
             }
         }
 #endif
+#ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
+        const bool live_shore = stream_shoreline();
+#else
+        constexpr bool live_shore = false;
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_FIELD_MAP
         field_terrain::Result field;
         if (native_field_grid::enabled() && live_mode() == LiveMode::terrain) {
@@ -1282,7 +1561,7 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_RIVER
             if (native_water_live::enabled()) river = native_scene_extras::river_mesh;
 #endif
-            field = field_terrain::append(frame_id, instances, river, &foliage_v);
+            field = field_terrain::append(frame_id, instances, river, &foliage_v, deformation ? &camera : nullptr, live_shore);
             if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
             if (field.fences) {
                 static bool reported_fences = false;
@@ -1314,7 +1593,6 @@ struct FramePublication {
 #endif
 #ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
         uint32_t layout_revision = 0;
-        const bool live_shore = stream_shoreline();
         if (live_shore && live_mode() == LiveMode::terrain && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES) {
             layout_revision = publish_island_layout(frame_id);
             if (layout_revision) {
@@ -1323,8 +1601,6 @@ struct FramePublication {
                 if (!palette_offsets.empty()) palette_offsets.push_back(UINT32_MAX);
             }
         }
-#else
-        constexpr bool live_shore = false;
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_SHORE
         if (const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_SHORE");
@@ -1363,7 +1639,8 @@ struct FramePublication {
             const auto before = instances.size();
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v,
-                native_furniture_source::winter_plant_reference);
+                native_furniture_source::winter_plant_reference, native_furniture_source::world_item_reference,
+                native_furniture_source::excavation_reference, native_furniture_source::crop_reference);
 #else
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v);
 #endif
@@ -1390,7 +1667,8 @@ struct FramePublication {
 #endif
             const auto night = motion ? native_sky_source::read_night_selector(outdoor_scene, read_metadata) : std::nullopt;
             const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones,
-                                                        motion, night.value_or(0.f), &foliage_v);
+                                                        motion, night.value_or(0.f), &foliage_v,
+                                                        grass ? grass->season : .5f);
             if (field.objects) {
                 if (bones.empty()) palette_offsets.clear();
                 std::fprintf(stderr, "native scene live field models: frame %llu objects %zu instances %zu skinned %zu\n",
@@ -1431,10 +1709,8 @@ struct FramePublication {
                          static_cast<unsigned long long>(frame_id), unsigned(appended));
         }
 #endif
+        const auto apps = append_application_overlays(frame_id, sprites);
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
-#if __has_include("live_nook_phone_catalog.h")
-        native_nook_phone::append(frame_id, sprites);
-#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #if __has_include("live_reaction_list_catalog.h")
         if (!native_reaction_list::append(frame_id, sprites))
@@ -1444,7 +1720,23 @@ struct FramePublication {
         const auto road_picker = native_road_picker::append(frame_id, sprites, grass ? grass->season : 0.f);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, sprites);
+#endif
         const auto ui = append_text_overlays(frame_id, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_STREAM_LAYOUT) && defined(NX_COMPILED_NATIVE_LIVE_MINIMAP)
+        if (stream_minimap()) {
+            if (const auto map = native_full_map::window(frame_id)) {
+                if (!layout_revision) layout_revision = publish_island_layout(frame_id);
+                const auto revision = layout_revision ? layout_revision :
+                    last_island_layout_revision.load(std::memory_order_relaxed);
+                if (revision) append_full_island_map(revision, *map, sprites);
+            }
+        }
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, sprites);
 #endif
         std::vector<native_scene::ParticleMaterialMotion> particle_motion;
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
@@ -1473,10 +1765,18 @@ struct FramePublication {
         std::optional<native_scene::ParkProbeSkyState> park_probe_sky;
         std::optional<native_scene::ParkProbeSurfaceState> park_probe_surface;
         std::optional<native_scene::ParkFacadeControls> park_facade_controls;
+        std::optional<native_scene::ParkGroundLight> park_ground_light;
+        std::optional<native_scene::ParkShadowZone> park_shadow_zone;
+        std::optional<std::array<float, 4>> waterfall_flow;
+        std::optional<native_scene::OceanWaves> ocean_waves;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
             const auto scene = outdoor_scene;
+            if (live_mode() == LiveMode::terrain) {
+                waterfall_flow = native_waterfall::read_flow(scene, read_metadata);
+                ocean_waves = native_scene::read_ocean_waves(scene, read_metadata);
+            }
             park_sky = native_sky_source::read_park_sky_atmosphere(module_base, scene, read_metadata);
             if (park_sky) {
                 sky = park_sky->scatter;
@@ -1486,6 +1786,10 @@ struct FramePublication {
                     if (park_probe_sky) {
                         park_probe_surface = native_sky_source::read_park_probe_surface(scene, read_metadata);
                         park_facade_controls = native_sky_source::read_park_facade_controls(scene, read_metadata);
+                        if (park_probe_surface && lighting && park_ground_light_requested())
+                            park_ground_light = native_sky_source::read_park_ground_light(scene, read_metadata);
+                        if (park_probe_surface && lighting && park_shadow_zone_requested())
+                            park_shadow_zone = native_sky_source::read_park_shadow_zone(scene, read_metadata);
                     }
                 }
             } else if (const auto input = native_sky_source::read(scene, read_metadata)) {
@@ -1504,12 +1808,23 @@ struct FramePublication {
             }
         }
 #endif
+        std::optional<native_scene::PlantWindFrame> plant_wind;
+        std::optional<native_scene::FieldGrassWind> field_grass_wind;
+        if (!instances.empty() && live_mode() == LiveMode::terrain)
+            field_grass_wind = native_scene::read_field_grass_wind(outdoor_scene, read_metadata);
+#if __has_include("native_field_plant_wind.h")
+        if (!instances.empty() && live_mode() == LiveMode::terrain)
+            plant_wind = native_field_plant_wind::snapshot(frame_id, outdoor_scene);
+#endif
         const auto status = channel().publish(frame_id, width, height, camera, instances, deformation,
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
                                               std::move(emission_motion), std::move(particle_motion),
                                               entrance, park_sky, park_clouds, scene_tone, moon,
-                                              park_probe_sky, park_probe_surface, park_facade_controls);
+                                              park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone,
+                                              {}, {}, {}, {}, {}, {}, {}, waterfall_flow, {}, ocean_waves,
+                                              std::move(plant_wind), field_grass_wind);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
+        if (status == NATIVE_SCENE_LIVE_OK) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);
 #endif

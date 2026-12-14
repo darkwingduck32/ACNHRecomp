@@ -2,11 +2,11 @@
 
 The Windows viewer presents typed scene frames from a matching asset catalog. The game source supplies camera matrices, transforms, and material inputs. The viewer owns Vulkan submission and presentation.
 
+[Feature roadmap and running work log](../../docs/NATIVE_RENDERER_ROADMAP.md)
+
 ## Build on Windows
 
 Use Visual Studio, CMake, Vulkan headers, and `glslang` or `glslangValidator`. Set `VULKAN_SDK` or supply the locations with `NATIVE_SCENE_VULKAN_INCLUDE` and `NATIVE_SCENE_GLSLANG`.
-
-Each viewer pass maps to its GLSL sources and generated modules. [Shader inventory](SHADERS.md)
 
 ```powershell
 $build = 'private/native-viewer-build'

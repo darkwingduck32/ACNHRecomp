@@ -252,9 +252,16 @@ void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const P
 }
 
 void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene) const {
+    record_face(command, layer, draw_scene, BackgroundClear::transparent_black);
+}
+
+void ParkProbeCube::record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene,
+                                BackgroundClear background) const {
     if (!command || layer >= park_probe_face_count || !draw_scene)
         throw std::invalid_argument("invalid Park probe face");
-    const VkClearValue clear[]{VkClearValue{}, {.depthStencil = {1.f, 0}}};
+    const float background_alpha = background == BackgroundClear::opaque_black ? 1.f : 0.f;
+    const VkClearValue clear[]{VkClearValue{.color = {.float32 = {0.f, 0.f, 0.f, background_alpha}}},
+                               {.depthStencil = {1.f, 0}}};
     const VkRenderPassBeginInfo begin{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = pass_, .framebuffer = framebuffers_[layer], .renderArea = {{0, 0}, face_extent},
         .clearValueCount = 2, .pClearValues = clear};

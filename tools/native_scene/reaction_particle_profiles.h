@@ -20,10 +20,14 @@ inline constexpr uint64_t festivale_paper_model = 0x7666a6d7, festivale_paper_te
 inline constexpr uint32_t festivale_paper_model_index = 8;
 inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
 inline constexpr float max_uv_sway_degrees = 10.f;
-inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_cast_ordinal = 0xb0, fishing_wait_ordinal = 0xb1;
+
+inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_bite_ordinal = 0xa9, fishing_large_catch_ordinal = 0xaa;
+inline constexpr uint32_t fishing_normal_catch_ordinal = 0xab, fishing_nibble_ordinal = 0xac;
+inline constexpr uint32_t fishing_small_catch_ordinal = 0xad, fishing_tiny_catch_ordinal = 0xae;
+inline constexpr uint32_t fishing_fight_ordinal = 0xaf, fishing_cast_ordinal = 0xb0, fishing_wait_ordinal = 0xb1;
 
 inline constexpr bool fishing_ordinal(uint32_t ordinal) {
-    return ordinal == fishing_drip_ordinal || ordinal == fishing_cast_ordinal || ordinal == fishing_wait_ordinal;
+    return ordinal == fishing_drip_ordinal || (ordinal >= fishing_bite_ordinal && ordinal <= fishing_wait_ordinal);
 }
 
 inline constexpr bool reaction_ordinal(uint32_t ordinal) {
@@ -94,6 +98,7 @@ struct AuthoredBillboard {
     std::optional<ScareLayer> scare{};
     float depth_offset{};
     bool thought_cloud{};
+
     std::optional<FishingParticle> fishing{};
     float fishing_surface_offset{};
     std::optional<AngryLayer> angry{};
@@ -142,12 +147,24 @@ inline constexpr Emitter fishing_droplets(uint32_t material, uint32_t program, b
                 .opacity_mask = true, .damped_motion = damped_motion, .fishing = FishingParticle::droplet}};
 }
 
-inline constexpr Emitter fishing_ring(uint32_t program, uint64_t texture, uint32_t color_keys, float offset) {
-    return {.material = 0, .primitive = no_binding, .primary = texture, .secondary = 0x2041f8bc,
+inline constexpr uint64_t fishing_ring_texture = 0x22358290, fishing_ring_noise = 0x2041f8bc;
+inline constexpr uint64_t fishing_nibble_noise = 0x7d9a8421;
+
+inline constexpr Emitter fishing_ring(uint32_t material, uint32_t program, uint64_t texture, uint32_t color_keys,
+                                      float offset, uint64_t noise = fishing_ring_noise) {
+    return {.material = material, .primitive = no_binding, .primary = texture, .secondary = noise,
             .authored_billboard = AuthoredBillboard{
                 .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
                 .scale_keys = 2, .alpha_keys = 4, .pattern = BillboardPattern::fixed, .color_keys = color_keys,
                 .sampling = 0, .opacity_mask = true, .fishing = FishingParticle::ring, .fishing_surface_offset = offset}};
+}
+
+inline constexpr Emitter fishing_splash(uint32_t material, uint32_t program, uint32_t sampling = 0x0101) {
+    return {.material = material, .primitive = no_binding, .primary = 0x7eaa7482, .secondary = 0x1be03f71,
+            .authored_billboard = AuthoredBillboard{
+                .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
+                .scale_keys = 6, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
+                .sampling = sampling, .fishing = FishingParticle::splash}};
 }
 
 inline constexpr Emitter cheerful_note(uint32_t material, uint32_t program, uint64_t texture) {
@@ -510,18 +527,38 @@ inline constexpr std::array effects{
         angry_steam_start, angry_steam(0x31c, 3), angry_steam_start, angry_steam(0x31e, 3),
     }}},
     Effect{"Mnp_AngrySmokeLow", 0x3ac, 5, 2, {{angry_steam_start, angry_steam(0x31d, 5)}}},
+    Effect{"Fish_FishPreHit", fishing_nibble_ordinal, 2, 2, {{
+        fishing_ring(0, 0xa, fishing_ring_texture, 2, .2f, fishing_nibble_noise),
+        fishing_ring(1, 0x7, fishing_ring_texture, 3, .2f, fishing_nibble_noise),
+    }}},
+    Effect{"Fish_FishHit", fishing_bite_ordinal, 2, 3, {{
+        {}, fishing_splash(0, 0x59d), fishing_ring(1, 0xf0, fishing_ring_texture, 3, .3f),
+    }}},
+    Effect{"Fish_FishLarge", fishing_large_catch_ordinal, 1, 8, {{
+        {}, {}, {}, {}, {}, {}, {}, fishing_droplets(0, 0x32b, false),
+    }}},
+    Effect{"Fish_FishNormally", fishing_normal_catch_ordinal, 2, 7, {{
+        {}, {}, {}, {}, {}, fishing_splash(0, 0x503, 0x0201), fishing_droplets(1, 0x32b, false),
+    }}},
+    Effect{"Fish_FishSmall", fishing_small_catch_ordinal, 2, 5, {{
+        {}, {}, {}, fishing_splash(0, 0x503, 0x0201), fishing_droplets(1, 0x32b, false),
+    }}},
+    Effect{"Fish_FishSSmall", fishing_tiny_catch_ordinal, 1, 4, {{
+        {}, {}, {}, fishing_droplets(0, 0x32b, false),
+    }}},
+    Effect{"Fish_FloatFight", fishing_fight_ordinal, 3, 3, {{
+        fishing_ring(0, 0x8, fishing_ring_texture, 3, .3f),
+        fishing_splash(1, 0x4c9),
+        fishing_droplets(2, 0x32a, false),
+    }}},
     Effect{"Fish_FloatIn", fishing_cast_ordinal, 3, 3, {{
-        fishing_ring(9, 0x22358290, 3, .3f),
-        {.material = 1, .primitive = no_binding, .primary = 0x7eaa7482, .secondary = 0x1be03f71,
-         .authored_billboard = AuthoredBillboard{
-             .program = 0x4ca, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
-             .scale_keys = 6, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
-             .sampling = 0x0101, .fishing = FishingParticle::splash}},
+        fishing_ring(0, 0x9, fishing_ring_texture, 3, .3f),
+        fishing_splash(1, 0x4ca),
         fishing_droplets(2, 0x32a, false),
     }}},
     Effect{"Fish_BackDripping", fishing_drip_ordinal, 1, 1, {{fishing_droplets(0, 0x206, true)}}},
     Effect{"Fish_FloatInWait", fishing_wait_ordinal, 1, 4, {{
-        {}, {}, {}, fishing_ring(0xb, 0x0a2be061, 4, .6f),
+        {}, {}, {}, fishing_ring(0, 0xb, 0x0a2be061, 4, .6f),
     }}},
 };
 

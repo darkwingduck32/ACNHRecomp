@@ -9,11 +9,22 @@ layout(push_constant) uniform Material {
     uint wisp_subtract;
     float wisp_rim_power;
     float wisp_intensity;
+#elif defined(NATIVE_SCENE_VIEW_GLASS)
+    layout(offset = 96) float glass_exponent;
+    float glass_gain;
+    float glass_alpha_scale;
 #elif defined(NATIVE_SCENE_SOFT_DEPTH)
     layout(offset = 96) float fade_range;
     float alpha_reference;
     uint color_mode;
     float effect_control;
+#elif defined(NATIVE_SCENE_WATERFALL)
+    layout(offset = 96) vec4 flow_offset;
+#elif defined(NATIVE_SCENE_UNDERWATER_RING)
+    layout(offset = 96) float alpha_cutoff;
+    uint secondary_color;
+    float secondary_alpha;
+    uint texture_offsets;
 #else
 #ifdef NATIVE_SCENE_INDEXED_SURFACE
     layout(offset = 96) uint surface_index;
@@ -46,18 +57,11 @@ vec3 world_irradiance(vec3 normal) {
            sun * (0.2 + max(dot(normal, direction), 0.0));
 }
 
-vec3 surface_normal(vec3 world) {
-    vec3 normal = cross(dFdy(world), dFdx(world));
-    return normal * inversesqrt(max(dot(normal, normal), 1e-20));
-}
-
-vec3 light_surface_color(vec3 display, vec3 normal) {
-    return linear_to_display(display_to_linear(display) * world_irradiance(normal));
-}
-
 vec3 light_surface(vec3 display, vec3 world) {
     if (material.lights.w == 0u) return display;
-    return light_surface_color(display, surface_normal(world));
+    vec3 normal = cross(dFdy(world), dFdx(world));
+    normal *= inversesqrt(max(dot(normal, normal), 1e-20));
+    return linear_to_display(display_to_linear(display) * world_irradiance(normal));
 }
 
 vec3 light_ground(vec3 linear) {

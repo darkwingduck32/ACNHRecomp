@@ -6,6 +6,7 @@
 #include "native_face_binding_probe.h"
 #include "native_face_normal_probe.h"
 #include "../museum_rooms.h"
+#include "../held_item_family.h"
 
 #include <cmath>
 #include <cstdio>
@@ -92,6 +93,19 @@ template<class T>
 inline T value_at(U base, U offset = 0) {
     T value{};
     return base && read_metadata(&value, base + offset, sizeof(value)) ? value : T{};
+}
+
+inline uint32_t snapshot_equipment_handle(U component, U offset) {
+    const auto slot = value_at<U>(component, offset);
+    const auto selection = value_at<uint32_t>(slot, 0x10) & 1u;
+    const auto field = offset == 0xbe10 ? 0x1c + 0x14 * selection : 0x28 + 0x20 * selection;
+    return value_at<uint32_t>(slot, field);
+}
+
+inline U snapshot_actor(U table, uint32_t handle) {
+    const U actor = handle ? value_at<U>(table, 8ull * (handle >> 20)) : 0;
+    return actor && value_at<uint32_t>(actor, 0x230) == handle && !(value_at<uint32_t>(actor, 0x248) & 2u) ?
+        actor : 0;
 }
 
 struct Owner {
@@ -248,6 +262,29 @@ struct FramePoses {
 inline std::mutex poses_lock;
 inline std::array<FramePoses, 3> poses;
 
+inline constexpr U menu_preview_actor_type = 0x4806828;
+struct PreviewOwner {
+    U frame{};
+    Owner owner{};
+    bool conflicting{};
+};
+inline std::array<PreviewOwner, 3> preview_owners;
+
+inline void observe_preview_owner(U frame, U actor, U component, U body, U assembly) {
+    const auto handle = value_at<uint32_t>(actor, 0x230);
+    if (!handle || value_at<U>(actor, 0x60) != component || value_at<U>(actor, 0x68) != body ||
+        value_at<U>(component, 0x1150) != assembly) return;
+    const Owner owner{actor, actor, component, body, assembly, handle, handle};
+    std::lock_guard guard(poses_lock);
+    auto& lane = preview_owners[frame % preview_owners.size()];
+    if (lane.frame > frame) return;
+    if (lane.frame == frame) {
+        lane.conflicting |= lane.owner != owner;
+        return;
+    }
+    lane = {frame, owner};
+}
+
 inline void observe(U frame, uint32_t part, const Owner& owner, U model, U base) {
     Pose fresh;
     const auto& spec = actor_parts[part];
@@ -282,7 +319,12 @@ inline void observe_root(U component, U body, U assembly, U base) {
     if (!enabled() || !component || !body || !assembly) return;
     const U frame = native_capture::frame();
     if (!native_capture::live::frame_window().contains(frame)) return;
-    const U type = value_at<U>(value_at<U>(component, 0x48)) - base;
+    const U actor = value_at<U>(component, 0x48);
+    const U type = value_at<U>(actor) - base;
+    if (type == menu_preview_actor_type) {
+        observe_preview_owner(frame, actor, component, body, assembly);
+        return;
+    }
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
     observe_clothing_root(frame, assembly, base, type);
     if (type == hair_type) observe_hair_root(frame, component, body, assembly, base);
@@ -399,7 +441,8 @@ inline bool streamed(const EquippedSlot& slot) {
 }
 
 inline bool matches(std::string_view name, const EquippedSlot& slot) {
-    return name.starts_with(slot.model_prefix) || (slot.kind == AssetKind::held_tool && name == "Main");
+    return name.starts_with(slot.model_prefix) ||
+           (slot.kind == AssetKind::held_tool && (name == "Main" || native_scene::authored_umbrella(name)));
 }
 
 struct EquipmentPose {
@@ -724,22 +767,26 @@ inline void append_equipment(U frame, U base, std::vector<NativeSceneLiveInstanc
 
 inline void append_socks(U frame, U base, const Pose& body, uint8_t skin,
                          const NativeSceneLiveInstance& instance, uint32_t palette,
-                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
+                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets,
+                         const native_player_capture::Resident* subject = nullptr) {
     constexpr U slot = 0xbdf8, actor_type = 0x4984f58;
     if (!clothing_enabled() || palette == rigid || instances.size() >= NATIVE_SCENE_LIVE_MAX_INSTANCES ||
         !value_at<U>(body.owner.component, slot)) return;
-    const auto [table, resident, handle] = resident_zero(base);
+    const auto [table, resident, handle] = subject ? *subject : resident_zero(base);
     if (resident != body.owner.resident || handle != body.owner.resident_handle) return;
-    const uint32_t equipped = equipment_handle(body.owner.component, slot);
+    const auto equipped_handle = [&] {
+        return subject ? snapshot_equipment_handle(body.owner.component, slot) : equipment_handle(body.owner.component, slot);
+    };
+    const uint32_t equipped = equipped_handle();
     uint32_t item = 0;
     if (equipped) {
-        const U actor = live_actor(table, equipped);
+        const U actor = subject ? snapshot_actor(table, equipped) : live_actor(table, equipped);
         if (!actor || value_at<U>(actor) != base + actor_type ||
             !read_metadata(&item, value_at<U>(actor, 0x228), sizeof(item)) || item > 0xffffu) return;
         if (item == 0xfffeu) item = 0;
         if (item >= 0xfffdu) return;
     }
-    if (equipment_handle(body.owner.component, slot) != equipped || native_capture::frame() != frame) return;
+    if (equipped_handle() != equipped || native_capture::frame() != frame) return;
     const auto reference = native_furniture_source::socks_reference(static_cast<uint16_t>(item), skin);
     if (!reference) return;
     auto part = instance;
@@ -795,6 +842,43 @@ inline std::optional<uint32_t> hair_coverage(U model, U selector, std::string_vi
     return bits;
 }
 
+inline std::optional<HairPose> read_hair_pose(U frame, const Owner& owner) {
+    const auto component = owner.component;
+    const auto assembly = owner.assembly;
+    const U slots = value_at<U>(component, 0x1180);
+    if (!slots) return {};
+    const U color = value_at<U>(slots), scalp = value_at<U>(slots, 2 * sizeof(U));
+    const auto hair_leaf = static_cast<uint16_t>(color), scalp_leaf = static_cast<uint16_t>(scalp);
+    const auto count = value_at<int32_t>(assembly, 0x30);
+    const auto leaf = hair_leaf < count ? hair_leaf : scalp_leaf;
+    if (count <= leaf || count > 32) return {};
+    const U model = value_at<U>(value_at<U>(value_at<U>(assembly, 0x38), U(leaf) * sizeof(U)));
+    const auto model_label = model_name(model);
+    if (!model_label.view().starts_with("PlayerHair")) return {};
+    HairPose fresh;
+    fresh.equipment.frame = frame;
+    fresh.equipment.model = model;
+    fresh.equipment.owner = owner;
+    if (hair_leaf == leaf && hair_parameter(model, color, "mHair", "const_color0", fresh.color)) {
+        const U selector = value_at<U>(slots, 5 * sizeof(U));
+        const auto coverage = hair_coverage(model, selector, "mHair");
+        if (static_cast<uint16_t>(selector) != leaf || !valid_hair_color(fresh.color) || !coverage) return {};
+        fresh.coverage = *coverage;
+    }
+    std::array<std::array<float, 4>, 2> scalp_colors{};
+    if (scalp_leaf == leaf && hair_parameter(model, scalp, "mHairSkin", "const_color0", scalp_colors[0])) {
+        const U secondary = value_at<U>(slots, 4 * sizeof(U)), selector = value_at<U>(slots, 6 * sizeof(U));
+        const auto coverage = hair_coverage(model, selector, "mHairSkin");
+        if (static_cast<uint16_t>(secondary) != leaf || static_cast<uint16_t>(selector) != leaf || !coverage ||
+            !hair_parameter(model, secondary, "mHairSkin", "const_color2", scalp_colors[1]) ||
+            !std::ranges::all_of(scalp_colors, valid_hair_color)) return {};
+        fresh.scalp_colors = scalp_colors;
+        fresh.coverage |= *coverage << 4;
+    }
+    if (!fresh.coverage || !read_equipment_bones(fresh.equipment, model)) return {};
+    return fresh;
+}
+
 inline void observe_hair_root(U frame, U component, U body, U assembly, U base) {
     if (!clothing_enabled()) return;
     const auto [table, resident, handle] = resident_zero(base);
@@ -804,47 +888,16 @@ inline void observe_hair_root(U frame, U component, U body, U assembly, U base) 
     const U actor = live_actor(table, equipped);
     if (!actor || value_at<U>(actor, 0x60) != component || value_at<U>(actor, 0x68) != body ||
         value_at<U>(component, 0x1150) != assembly) return;
-
-    const U slots = value_at<U>(component, 0x1180);
-    if (!slots) return;
-    const U color = value_at<U>(slots), scalp = value_at<U>(slots, 2 * sizeof(U));
-    const auto hair_leaf = static_cast<uint16_t>(color), scalp_leaf = static_cast<uint16_t>(scalp);
-    const auto count = value_at<int32_t>(assembly, 0x30);
-    const auto leaf = hair_leaf < count ? hair_leaf : scalp_leaf;
-    if (count <= leaf || count > 32) return;
-    const U model = value_at<U>(value_at<U>(value_at<U>(assembly, 0x38), U(leaf) * sizeof(U)));
-    const auto model_label = model_name(model);
-    if (!model_label.view().starts_with("PlayerHair")) return;
-    HairPose fresh;
-    fresh.equipment.frame = frame;
-    fresh.equipment.model = model;
-    fresh.equipment.owner = {resident, actor, component, body, assembly, handle, equipped};
-    if (hair_leaf == leaf && hair_parameter(model, color, "mHair", "const_color0", fresh.color)) {
-        const U selector = value_at<U>(slots, 5 * sizeof(U));
-        const auto coverage = hair_coverage(model, selector, "mHair");
-        if (static_cast<uint16_t>(selector) != leaf || !valid_hair_color(fresh.color) || !coverage) return;
-        fresh.coverage = *coverage;
-    }
-    std::array<std::array<float, 4>, 2> scalp_colors{};
-    if (scalp_leaf == leaf && hair_parameter(model, scalp, "mHairSkin", "const_color0", scalp_colors[0])) {
-        const U secondary = value_at<U>(slots, 4 * sizeof(U)), selector = value_at<U>(slots, 6 * sizeof(U));
-        const auto coverage = hair_coverage(model, selector, "mHairSkin");
-        if (static_cast<uint16_t>(secondary) != leaf || static_cast<uint16_t>(selector) != leaf || !coverage ||
-            !hair_parameter(model, secondary, "mHairSkin", "const_color2", scalp_colors[1]) ||
-            !std::ranges::all_of(scalp_colors, valid_hair_color)) return;
-        fresh.scalp_colors = scalp_colors;
-        fresh.coverage |= *coverage << 4;
-    }
-    if (!fresh.coverage || !read_equipment_bones(fresh.equipment, model)) return;
-    if (native_capture::frame() != frame || equipment_handle(player, hair_slot) != equipped) return;
+    const auto fresh = read_hair_pose(frame, {resident, actor, component, body, assembly, handle, equipped});
+    if (!fresh || native_capture::frame() != frame || equipment_handle(player, hair_slot) != equipped) return;
     std::lock_guard guard(poses_lock);
     auto& lane = hair_frames[frame % hair_frames.size()];
     if (lane.pose.equipment.frame > frame) return;
-    if (lane.pose.equipment.frame == frame && lane.pose != fresh) {
+    if (lane.pose.equipment.frame == frame && lane.pose != *fresh) {
         lane.conflict = frame;
         return;
     }
-    lane.pose = fresh;
+    lane.pose = *fresh;
 }
 
 inline void append_hair(U frame, U base, const Owner& resident, std::vector<NativeSceneLiveInstance>& instances,
@@ -953,11 +1006,15 @@ inline void append_face_details(const Pose& body, uint32_t palette,
 }
 
 inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveInstance& instance, uint32_t palette,
-                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets) {
+                         std::vector<NativeSceneLiveInstance>& instances, std::vector<uint32_t>& offsets,
+                         std::optional<uint8_t> iris_selector = {}) {
     if (!native_furniture_source::enabled() || palette == rigid) return;
-    const auto iris = native_iris_probe::current(body.owner.actor, body.owner.actor_handle, body.owner.component);
+    if (!iris_selector) {
+        const auto iris = native_iris_probe::current(body.owner.actor, body.owner.actor_handle, body.owner.component);
+        if (iris.actor) iris_selector = iris.selector;
+    }
     for (unsigned kind = 0; kind < 2 && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES; ++kind) {
-        if (kind == 0 && (!iris.actor || iris.selector > 255)) continue;
+        if (kind == 0 && !iris_selector) continue;
         const auto albedo = native_face_binding_probe::current(body.model, kind, true);
         const auto mix = native_face_mix_probe::current(body.model, kind, true);
         if (!albedo.material || albedo.material != mix.material) continue;
@@ -973,7 +1030,7 @@ inline void append_faces(const Pose& body, uint8_t skin, const NativeSceneLiveIn
         const uint64_t normal_digest = normal.material == albedo.material &&
             native_face_normal_probe::suffix(normal.name.data(), kind == 0) == suffix ? normal.digest : 0;
         const auto expression = std::string(material) + "_" + std::string(suffix);
-        const auto selectors = static_cast<uint32_t>(skin) | ((kind ? 0u : iris.selector) << 8);
+        const auto selectors = static_cast<uint32_t>(skin) | ((kind ? 0u : iris_selector.value_or(0)) << 8);
         const auto reference = native_furniture_source::face_reference(expression, selectors, albedo.digest,
                                                                       mix.digest, normal_digest);
         if (!reference) continue;

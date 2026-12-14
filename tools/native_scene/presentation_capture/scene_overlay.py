@@ -7,7 +7,7 @@ import shutil
 
 from ..house_capture import overlay as house
 from ..hud_capture import bell_glyphs, dialogue_overlay, glyph_probe, minimap_overlay, road_picker_overlay, overlay as hud
-from ..model_capture import overlay as room
+from ..model_capture import home_room_probe_overlay, overlay as room, probe_volume_overlay
 from ..player_capture import overlay as player
 from ..reference_capture import overlay as terrain
 from ..reference_capture import field_map_overlay
@@ -17,12 +17,15 @@ from ..water_capture import overlay as river
 from . import overlay as presentation
 
 
-def generate(game, generated, catalog, output, *, live_field=False, live_field_from=None):
+def generate(game, generated, catalog, output, *, live_field=False, live_field_from=None, live_home_probe=False,
+             live_greenhouse_probe=False):
     private = terrain.ROOT / 'private'
     catalog, output = catalog.resolve(), output.resolve()
     if not catalog.is_relative_to(private) or not output.is_relative_to(private) or output.exists():
         raise ValueError('Use an existing private catalog and a new private overlay directory')
     meta = json.loads((catalog / 'live-player-assets.json').read_text(encoding='ascii'))
+    if live_greenhouse_probe and not (meta.get('stream_facilities') or 'facilities' in meta or 'facility' in meta):
+        raise ValueError('The greenhouse probe requires live facility scene publication')
     main = game / 'exefs/main'
     analysis = game / 'analysis/main.bin'
     terrain.generate(main, analysis, generated, output, live_terrain_romfs=game / 'romfs',
@@ -59,9 +62,12 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         minimap_overlay.generate(main, analysis, generated, output, live=True)
         shutil.copyfile(catalog / 'live_minimap_catalog.h', output / 'live_minimap_catalog.h')
     if 'road_picker' in meta:
+        phone_apps = bool(meta.get('road_picker', {}).get('runtime')) and 'dialogue' in meta
         road_picker_overlay.install(main, analysis, generated, output, catalog,
-                                  hud_text='hud_text' in meta, nook_phone='nook_phone' in meta,
-                                  reaction_wheel='reaction_wheel' in meta, reaction_list='reaction_list' in meta)
+                                  hud_text='hud_text' in meta,
+                                  nook_phone=any(key in meta for key in ('nook_phone', 'hud_text', 'dialogue')),
+                                  reaction_wheel='reaction_wheel' in meta, reaction_list='reaction_list' in meta,
+                                  critterpedia=phone_apps, nook_miles=phone_apps)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)
         bell_glyphs.build(game / 'romfs', catalog, meta['texture_count'])
@@ -71,9 +77,14 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
                           live_house='house' in meta, live_clock='clock_texture' in meta,
                           live_minimap='minimap_texture' in meta, live_foreground='foreground' in meta,
                           live_room=live_models, live_road_picker='road_picker' in meta, live_dialogue='dialogue' in meta)
+    terrain.bind_presentation_headers(output)
     stream_field = meta.get('stream_terrain') and 'shoreline_fingerprint' not in meta
     if live_field or live_field_from is not None or stream_field:
         field_map_overlay.install(main, analysis, generated, output, game / 'romfs', live_field_from, meta)
+    if live_home_probe and (meta.get('stream_rooms') or 'room' in meta):
+        home_room_probe_overlay.install(output, game, generated)
+    if live_greenhouse_probe:
+        probe_volume_overlay.install(output, game, generated)
 
 
 def main():
@@ -85,10 +96,15 @@ def main():
     parser.add_argument('--live-field', action='store_true', help='Read terrain and exterior acres from the running game')
     parser.add_argument('--live-field-from', type=Path,
                         help='Enable the live grid and validate a prebuilt shoreline against this copied save')
+    parser.add_argument('--live-home-probe', action='store_true',
+                        help='Publish evaluated home cube inputs when live furniture discovery is composed')
+    parser.add_argument('--live-greenhouse-probe', action='store_true',
+                        help='Observe evaluated greenhouse cube faces for the live facility renderer')
     args = parser.parse_args()
     try:
         generate(args.game, args.generated_main, args.catalog, args.output,
-                 live_field=args.live_field, live_field_from=args.live_field_from)
+                 live_field=args.live_field, live_field_from=args.live_field_from,
+                 live_home_probe=args.live_home_probe, live_greenhouse_probe=args.live_greenhouse_probe)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

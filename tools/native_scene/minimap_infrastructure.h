@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace native_scene::minimap {
@@ -44,12 +45,20 @@ constexpr uint32_t marker_texture(Icon icon, uint32_t type = 0) {
     return marker_count - 2 + index - static_cast<uint32_t>(Icon::villager_house);
 }
 
-constexpr std::optional<uint32_t> marker_type(Icon icon, std::string_view texture) {
+constexpr std::optional<uint32_t> marker_type(Icon icon, std::string_view texture, bool large = false) {
     const auto index = static_cast<uint32_t>(icon);
     if (index >= marker_art.size() || index == 0) return std::nullopt;
     const auto& [part, stem, count] = marker_art[index];
-    if (!texture.starts_with(stem)) return std::nullopt;
-    texture.remove_prefix(stem.size());
+    if (large) {
+        if (!texture.starts_with("FullMapIcon")) return std::nullopt;
+        texture.remove_prefix(std::string_view("FullMapIcon").size());
+        const auto suffix = stem.substr(std::string_view("MiniMapIcon").size());
+        if (!texture.starts_with(suffix)) return std::nullopt;
+        texture.remove_prefix(suffix.size());
+    } else {
+        if (!texture.starts_with(stem)) return std::nullopt;
+        texture.remove_prefix(stem.size());
+    }
     if (texture.size() != 4 || texture.front() != '0' || !texture.ends_with("^t") ||
         texture[1] < '0' || uint32_t(texture[1] - '0') >= count) return std::nullopt;
     return uint32_t(texture[1] - '0');
@@ -102,6 +111,36 @@ constexpr std::array<float, 4> window_uv(uint32_t map_pos) {
     return {1.f / atlas_width, float(y) / atlas_height,
             float(1 + window_profiles[map_pos].width) / atlas_width, float(y + window_height) / atlas_height};
 }
+
+// Preserve the wire UVs used by mini map producers. The viewer resolves them to
+// these atlas cells once it has both presentations of the current island.
+inline constexpr int full_map_extent = 512;
+inline constexpr int island_atlas_width = full_map_extent + 2;
+inline constexpr int island_atlas_height = atlas_height + full_map_extent + 2;
+inline constexpr std::array<float, 4> full_map_window{0, 0, .5f, .5f};
+
+constexpr bool is_full_map_window(std::span<const float, 4> uv) {
+    return uv[0] >= 0.f && uv[1] >= 0.f && uv[2] <= .5f && uv[3] <= .5f &&
+           uv[0] < uv[2] && uv[1] < uv[3];
+}
+
+constexpr std::array<float, 4> island_atlas_window_uv(uint32_t map_pos) {
+    const auto y = map_pos * atlas_stride + 1;
+    return {1.f / island_atlas_width, float(y) / island_atlas_height,
+            float(1 + window_profiles[map_pos].width) / island_atlas_width,
+            float(y + window_height) / island_atlas_height};
+}
+
+constexpr std::array<float, 4> island_atlas_full_uv() {
+    return {1.f / island_atlas_width, float(atlas_height + 1) / island_atlas_height,
+            float(1 + full_map_extent) / island_atlas_width,
+            float(atlas_height + 1 + full_map_extent) / island_atlas_height};
+}
+
+inline constexpr uint32_t full_marker_offset = marker_count;
+enum class FullMapArt : uint32_t {
+    background = 2 * marker_count, sea_pattern, resident_panel, selected_place, cursor, side_cursor, end
+};
 
 inline std::optional<std::array<float, 4>> window_rectangle(uint32_t map_pos, std::array<float, 2> outer,
         std::array<float, 2> anchor, std::array<float, 2> size, std::array<float, 2> capture) {

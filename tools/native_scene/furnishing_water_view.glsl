@@ -7,6 +7,13 @@ layout(set = 2, binding = 2, std140) uniform WaterView {
     vec4 eye;
     vec4 layer_origin;
     vec4 impact;
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+    vec4 screen_right;
+    vec4 screen_down;
+    vec4 ocean_waves[4]; // Two rows per layer: origin/scale, then rotation/strength.
+    vec4 ocean_base_uv;
+    vec4 ocean_base_controls;
+#endif
 } view;
 
 float water_scene_thickness(vec2 uv, float depth) {

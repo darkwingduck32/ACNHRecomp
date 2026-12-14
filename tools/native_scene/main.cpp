@@ -95,7 +95,7 @@ void render_stream_frame(const std::filesystem::path& catalog, const std::filesy
             OffscreenRenderer renderer(assets.width, assets.height, assets.meshes, assets.textures,
                                         {.frustum_culling = cull, .shadows = shadows});
             const auto rendered = renderer.render(frame.camera, frame.instances, frame.deformation, frame.bone_palette,
-                                                  frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.id,
+                                                  frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.world_id,
                                                   frame.surface_emission_motion, frame.entrance, frame.park_sky,
                                                   frame.park_clouds, frame.scene_tone, frame.moon);
             write_ppm(output, rendered);
@@ -124,7 +124,7 @@ void profile_stream(const std::filesystem::path& catalog, const std::filesystem:
     for (uint32_t i = 0; i < frames.count(); ++i) {
         const auto& frame = frames.current();
         const auto report = renderer.render(frame.camera, frame.instances, frame.deformation, frame.bone_palette,
-                                            frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.id,
+                                            frame.grass, frame.sprites, frame.grass_edge, frame.lighting, frame.world_id,
                                             frame.surface_emission_motion, frame.entrance, frame.park_sky,
                                             frame.park_clouds, frame.scene_tone, frame.moon).report;
         std::cout << frame.id << ',' << report.draws << ',' << report.culled_instances << ',' << report.triangles << ','

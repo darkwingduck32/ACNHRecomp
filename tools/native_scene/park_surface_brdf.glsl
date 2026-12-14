@@ -59,13 +59,20 @@ struct ParkDirectional {
 };
 
 ParkDirectional park_directional(vec3 mapped_n, vec3 light_n, vec3 to_viewer, vec3 to_light,
-                                  vec3 irradiance, vec3 fresnel0, float roughness, ParkOcclusion ao) {
+                                  vec3 irradiance, vec3 fresnel0, float roughness, ParkOcclusion ao
+#ifdef NATIVE_SCENE_INDOOR_LIGHT_MASK
+                                  , float fresnel_weight
+#endif
+                                  ) {
     vec3 h = normalize(to_viewer + to_light);
     float ndotv = park_saturate(dot(mapped_n, to_viewer));
     float ndotl = park_saturate(dot(light_n, to_light));
     float ndoth = park_saturate(dot(light_n, h));
     float f = pow(1.0 - park_saturate(dot(h, to_light)), 5.0);
     vec3 fresnel = clamp(f + fresnel0 * (1.0 - f), 0.0, 1.0);
+#ifdef NATIVE_SCENE_INDOOR_LIGHT_MASK
+    fresnel *= fresnel_weight;
+#endif
     float k = 0.5 * roughness * roughness;
     float a4 = roughness * roughness * roughness * roughness;
     float distribution_base = fma(ndoth * ndoth, a4 - 1.0, 1.0);

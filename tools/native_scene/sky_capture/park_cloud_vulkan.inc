@@ -29,16 +29,24 @@ static std::array<ParkCloudState::Row, 3> park_cloud_camera_model(
 
 void OffscreenRenderer::Impl::register_park_clouds(const ParkCloudAsset& asset) {
     if (park_cloud_.pipeline.handle) throw std::logic_error("CloudVR is already registered");
-    if (std::ranges::any_of(asset.fingerprints, [](uint64_t value) { return value == 0; }))
+    const auto zero = [](uint64_t value) { return value == 0; };
+    if (std::ranges::any_of(asset.fingerprints, zero) ||
+        asset.weather_seeds.size() != asset.weather_seed_fingerprints.size() ||
+        std::ranges::any_of(asset.weather_seed_fingerprints, zero))
         throw std::invalid_argument("missing CloudVR texture identities");
-    VkDeviceSize texture_bytes{};
-    for (const auto& texture : asset.textures) {
-        if (!texture.width || !texture.height || texture.width > 1024 || texture.height > 1024 ||
-            texture.srgb || texture.bc5_signed || texture.rgba.size() != texture_payload_bytes(texture) ||
-            !valid_texture_mips(texture))
-            throw std::invalid_argument("invalid CloudVR texture");
-        texture_bytes += texture_storage_bytes(texture);
-    }
+    const auto checked_texture_bytes = [](std::span<const Texture> textures) {
+        VkDeviceSize bytes{};
+        for (const auto& texture : textures) {
+            if (!texture.width || !texture.height || texture.width > 1024 || texture.height > 1024 ||
+                texture.srgb || texture.bc5_signed || texture.rgba.size() != texture_payload_bytes(texture) ||
+                !valid_texture_mips(texture))
+                throw std::invalid_argument("invalid CloudVR texture");
+            bytes += texture_storage_bytes(texture);
+        }
+        return bytes;
+    };
+    const auto texture_bytes = checked_texture_bytes(asset.textures);
+    const auto weather_bytes = checked_texture_bytes(asset.weather_seeds);
     for (const auto& geometry : asset.geometry) {
         if (geometry.vertices.empty() || geometry.vertices.size() > 65536 || geometry.indices.empty() ||
             geometry.indices.size() > 65536 || geometry.indices.size() % 3 ||
@@ -52,8 +60,13 @@ void OffscreenRenderer::Impl::register_park_clouds(const ParkCloudAsset& asset) 
     wait_for_submission();
     check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (CloudVR)");
     try {
-        upload_texture_images(asset.textures, park_cloud_.textures, texture_bytes);
         auto& gpu = park_cloud_;
+        upload_texture_images(asset.textures, gpu.textures, texture_bytes);
+        if (weather_bytes) {
+            check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (CloudVR weather)");
+            gpu.weather_seeds.resize(asset.weather_seeds.size());
+            upload_texture_images(asset.weather_seeds, gpu.weather_seeds, weather_bytes);
+        }
         const auto upload = [&](Buffer& buffer, std::span<const std::byte> source, VkBufferUsageFlags use) {
             create_buffer(buffer, source.size_bytes(), use);
             void* mapping{};
@@ -124,10 +137,37 @@ void OffscreenRenderer::Impl::register_park_clouds(const ParkCloudAsset& asset) 
         }
         create_park_cloud_pipeline();
         gpu.fingerprints = asset.fingerprints;
+        gpu.clamp_v = asset.clamp_v;
+        gpu.weather_seed_fingerprints = asset.weather_seed_fingerprints;
     } catch (...) {
         destroy_park_clouds();
         throw;
     }
+}
+
+std::optional<size_t> OffscreenRenderer::Impl::ready_park_cloud_seed(const std::optional<ParkCloudState>& cloud) const {
+    if (!cloud || !park_cloud_.pipeline.handle) return std::nullopt;
+    return park_cloud_seed_index(*cloud, park_cloud_.fingerprints, park_cloud_.weather_seed_fingerprints);
+}
+
+void OffscreenRenderer::Impl::select_park_cloud_seed(size_t seed) {
+    auto& gpu = park_cloud_;
+    if (seed == gpu.active_seed) return;
+
+    // Rendering has retired the previous submission before changing the shared sets.
+    const auto& image = seed ? gpu.weather_seeds[seed - 1] : gpu.textures[park_cloud_weather_slot];
+    std::array<VkDescriptorImageInfo, park_cloud_names.size()> views{};
+    std::array<VkWriteDescriptorSet, park_cloud_names.size()> writes{};
+    for (size_t model = 0; model < writes.size(); ++model) {
+        views[model] = {gpu.samplers[gpu.clamp_v[model][park_cloud_weather_slot]], image.view,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[model] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = gpu.descriptors[model],
+            .dstBinding = park_cloud_weather_slot + 1, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &views[model]};
+    }
+    vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    if (probe_cloud_) probe_cloud_->update_seed(gpu.descriptors);
+    gpu.active_seed = seed;
 }
 
 void OffscreenRenderer::Impl::create_park_cloud_pipeline() {
@@ -212,6 +252,7 @@ void OffscreenRenderer::Impl::destroy_park_clouds() {
     for (auto sampler : gpu.samplers)
         if (sampler) vkDestroySampler(device_, sampler, nullptr);
     for (const auto& texture : gpu.textures) destroy_image(texture);
+    for (const auto& texture : gpu.weather_seeds) destroy_image(texture);
     for (const auto& mesh : gpu.geometry) {
         destroy_buffer(mesh.vertices);
         destroy_buffer(mesh.indices);

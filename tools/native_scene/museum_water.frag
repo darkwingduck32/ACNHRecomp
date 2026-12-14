@@ -1,6 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "display_color.glsl"
+#include "park_surface_probe.glsl"
+
+#define NATIVE_SCENE_INDOOR_SET 1
+#include "park_indoor_scene.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D first_normal;
 layout(set = 2, binding = 0) uniform sampler2D opaque_color;
@@ -46,9 +50,29 @@ void main() {
 
     vec2 screen_uv = gl_FragCoord.xy * view.inverse_extent;
     vec2 distortion = vec2(dot(view.screen_right.xyz, surface), dot(view.screen_down.xyz, surface));
+    // Stock scales the vertical refraction offset by the scene aspect ratio.
+    distortion.y *= view.inverse_extent.y / view.inverse_extent.x;
     vec3 opaque = display_to_linear(texture(opaque_color, clamp(screen_uv - distortion * material.optics.x, 0.0, 1.0)).rgb);
-    // A unit diffuse probe preserves the two authored colors until the room's environment,
-    // projected light and scene fog are available as direct inputs.
     vec3 shaded = material.color0.rgb + material.color1.rgb;
+    if (scene.probe_controls.z != 0.0) {
+        // Water uses the normal's alternate azimuth for the material tint and its ordinary azimuth
+        // for diffuse irradiance. Both retain the same polar coordinate and the original mip.
+        float horizontal = length(surface.xz);
+        float cosine = horizontal > 1e-7 ? surface.z / horizontal : 0.0;
+        vec2 diffuse_uv = park_probe_coordinates(vec3(surface.x, surface.y, -surface.z));
+        vec2 tint_uv = vec2(park_probe_acos(cosine) *
+                            (surface.z < 0.0 ? 0.15915493667 : -0.15915493667), diffuse_uv.y);
+        vec3 diffuse = textureLod(room_probe_atlas, tint_uv, 4.0).rgb * material.color0.rgb + material.color1.rgb;
+        vec3 environment = textureLod(room_probe_atlas, diffuse_uv, 4.0).rgb * scene.probe_eye_gain.w;
+        vec3 hemisphere = mix(scene.hemisphere_bottom.rgb, scene.hemisphere_top.rgb, surface.y * 0.5 + 0.5);
+        float ndotv = 1.0 - grazing;
+        vec3 reflected = fma(vec3(2.0 * ndotv), surface, -sight);
+        vec3 specular = park_sample_specular_probe(room_probe_atlas, reflected, material.fresnel.z) * scene.probe_eye_gain.w;
+        float roughness = fma(material.optics.w, 0.9, 0.1);
+        float k = roughness * roughness * 0.5;
+        float visibility = ndotv / fma(ndotv, 1.0 - k, k);
+        // The remaining stock edge, depth and fog lobes need separate live inputs.
+        shaded = diffuse * (hemisphere + environment) + specular * (visibility * visibility);
+    }
     color = vec4(linear_to_display(mix(opaque, shaded, coverage)), coverage);
 }

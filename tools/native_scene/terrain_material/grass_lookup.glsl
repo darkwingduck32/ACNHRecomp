@@ -11,25 +11,18 @@ vec4 grass_material_uvs(vec3 world, vec4 u_projection, vec4 v_projection,
     return vec4(uv0, uv1);
 }
 
-struct GrassMix {
-    float grade_u;
-    float edge_mask;
-};
-
 // Mix binds a linear UNORM view with repeat addressing.
-GrassMix grass_mix_inputs(sampler2D mixture, vec4 uv) {
-    float detail = textureLod(mixture, uv.zw, 0.0).r;
-    vec2 mask_and_grade = textureLod(mixture, uv.xy, 0.0).ga;
-    return GrassMix(detail * mask_and_grade.y, mask_and_grade.x);
+vec2 grass_mix_inputs(sampler2D mixture, vec4 uv) {
+    // Stock location 8 carries SRT1 to Mix.R, and location 0 carries SRT0 to Mix.A.
+    float red = textureLod(mixture, uv.zw, 0.0).r;
+    vec2 green_alpha = textureLod(mixture, uv.xy, 0.0).ga;
+    return vec2(red * green_alpha.y, green_alpha.x);
 }
 
-// The gradation atlases bind sRGB views, so filtering operates on decoded color.
-vec3 grass_atlas_color(sampler2D atlas, float u, float season_v) {
-    return textureLod(atlas, vec2(u, season_v), 0.0).rgb;
-}
-
+// Gradation binds an SRGB view with clamp-to-edge addressing so filtering
+// operates on decoded color.
 vec3 grass_base_level(sampler2D mixture, sampler2D gradation, vec4 uv, float season_v) {
-    return grass_atlas_color(gradation, grass_mix_inputs(mixture, uv).grade_u, season_v);
+    return textureLod(gradation, vec2(grass_mix_inputs(mixture, uv).x, season_v), 0.0).rgb;
 }
 
 #endif

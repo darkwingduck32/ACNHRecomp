@@ -2,10 +2,12 @@
 
 #include "model_capture/furniture_source.h"
 #include "particle_material_motion.h"
+#include "terrain_material/grass_scene.h"
 
 #include <nx/runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <span>
 #include <vector>
@@ -51,6 +53,8 @@ struct ParticlePlacement {
     Vector billboard_scale;
     float roll;
     bool billboard;
+    bool view_aligned_model{};
+    bool direction_aligned_model{};
     Vector billboard_direction{};
     Vector billboard_stretch{};
     float origin_y{}, uv_roll{}, origin_x{};
@@ -93,15 +97,16 @@ struct BillboardCurve {
     }
 };
 
-inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count, bool signed_x = false) {
+inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count, uint32_t signed_components = 0) {
     if (!count || count > curve.keys.size()) return false;
     const auto keys = std::span(curve.keys).first(count);
     if (!read(keys.data(), address, keys.size_bytes())) return false;
     float previous_time = -1.f;
     for (const auto& key : keys) {
-        const auto nonnegative = std::span(key).subspan(signed_x ? 1 : 0);
-        if (key[3] <= previous_time || key[3] > 1.f || !std::isfinite(key[0]) ||
-            !std::ranges::all_of(nonnegative, [](float v) { return std::isfinite(v) && v >= 0; })) return false;
+        if (key[3] <= previous_time || key[3] > 1.f || !std::ranges::all_of(key, [](float v) { return std::isfinite(v); }))
+            return false;
+        for (size_t lane = 0; lane < key.size(); ++lane)
+            if (key[lane] < 0.f && !(signed_components & (1u << lane))) return false;
         previous_time = key[3];
     }
     curve.count = count;
@@ -279,7 +284,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (profile.oops && *profile.oops != OopsLayer::triangle) {
         const bool rebound = *profile.oops == OopsLayer::rebounding_star;
         if (nx::ld<uint32_t>(resource + 0x74) != (rebound ? 2u : 1u) ||
-            !read_billboard_curve(resource + 0x680, result.star_mask_curve, rebound ? 2u : 1u, true) ||
+            !read_billboard_curve(resource + 0x680, result.star_mask_curve, rebound ? 2u : 1u, 1u) ||
             nx::ld<float>(resource + 0x540) != .02f) return std::nullopt;
         for (const auto& layer : std::span(result.star_mask_curve.keys).first(result.star_mask_curve.count))
             if (layer[0] != -.1f || layer[1] > .1f || layer[2] != .7f) return std::nullopt;
@@ -1087,8 +1092,7 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
                 item.model[4 * row + axis] = axes[row][axis] * model_scale[axis];
             }
-            item.model[4 * row + 3] = position;
-            if (water_ring) {
+            item.model[4 * row + 3] = position;            if (water_ring) {
                 item.model[4 * row] = basis[row][0] * item.billboard_scale[0];
                 item.model[4 * row + 1] = -basis[row][2] * item.billboard_scale[1];
                 item.model[4 * row + 2] = basis[row][1];
@@ -1101,6 +1105,316 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
             (!playback || std::ranges::all_of(item.billboard_scale, valid_component)))
             output[accepted++] = item;
     }
+    return accepted;
+}
+
+struct LeafFieldInputs {
+    std::array<float, 88> field;
+    Vector gravity, wind;
+    float drag;
+};
+
+inline Address emitter_uniform_block(Address emitter, size_t binding) {
+    const auto wrapper = nx::ld<Address>(emitter + 0x240);
+    const auto pool = wrapper ? nx::ld<Address>(wrapper + 0x20) : 0;
+    const auto cpu = pool ? nx::ld<Address>(pool + 0x1a0) : 0;
+    return cpu ? cpu + nx::ld<Address>(wrapper + binding) : 0;
+}
+
+inline std::optional<LeafFieldInputs> read_leaf_field_inputs(Address emitter) {
+    constexpr Address vfx_owner_global = nx::kModuleBase + 0x4abd8f8;
+    Address owner_pointer{}, owner{}, system{};
+    std::array<uint32_t, 49> controls{};
+    LeafFieldInputs inputs{};
+    // The game's view packer copies this System vector into the compute view buffer.
+    if (!read(&owner_pointer, vfx_owner_global, sizeof(owner_pointer)) ||
+        !read(&owner, owner_pointer, sizeof(owner)) || !owner ||
+        !read(&system, owner + 0x18, sizeof(system)) || !system ||
+        !read(inputs.wind.data(), system + 0x90, sizeof(inputs.wind)) ||
+        !read(controls.data(), emitter_uniform_block(emitter, 0x28), sizeof(controls)) ||
+        !read(inputs.field.data(), emitter_uniform_block(emitter, 0x40), sizeof(inputs.field))) return {};
+    // Restrict the proof to the evaluated world-space leaf variant with no optional forces.
+    if ((controls[21] & ~1u) != 0x49802 || controls[23] || inputs.field[12] != 0.f ||
+        inputs.field[13] != 1.f || inputs.field[15] != 0.f ||
+        !std::ranges::all_of(inputs.field, [](float value) { return std::isfinite(value); }) ||
+        !std::ranges::all_of(inputs.wind, [](float value) { return std::isfinite(value); })) return {};
+    const float gravity_strength = std::bit_cast<float>(controls[47]);
+    for (size_t axis = 0; axis < 3; ++axis)
+        inputs.gravity[axis] = std::bit_cast<float>(controls[44 + axis]) * gravity_strength;
+    inputs.drag = std::abs(std::bit_cast<float>(controls[48]));
+    if (!(inputs.drag > 0.f && inputs.drag <= 1.f) ||
+        !std::ranges::all_of(inputs.gravity, [](float value) { return std::isfinite(value); })) return {};
+    for (size_t component = 0; component < 4; ++component)
+        if (!(inputs.field[3] * inputs.field[4 + component] > 0.f)) return {};
+    return inputs;
+}
+
+struct LeafSimulationParticle {
+    Attribute birth_position{}, birth_velocity{}, seed{};
+    Vector position{}, velocity{};
+    float age{};
+};
+
+struct LeafSimulationEmitter {
+    Address emitter{};
+    uint64_t frame{};
+    std::array<LeafSimulationParticle, emitter_limit> particles{};
+    size_t count{};
+};
+
+inline std::mutex leaf_simulation_lock;
+inline std::array<LeafSimulationEmitter, 16> leaf_simulations;
+
+inline std::optional<Vector> leaf_local_wind(const std::array<Attribute, 3>& basis, const Vector& wind) {
+    const Vector row_x{basis[0][0], basis[0][1], basis[0][2]};
+    const Vector row_y{basis[1][0], basis[1][1], basis[1][2]};
+    const Vector row_z{basis[2][0], basis[2][1], basis[2][2]};
+    const std::array cofactors{cross(row_y, row_z), cross(row_z, row_x), cross(row_x, row_y)};
+    const float determinant = dot(row_x, cofactors[0]);
+    if (!std::isfinite(determinant) || std::abs(determinant) < 1.e-8f) return {};
+    Vector local{};
+    for (size_t axis = 0; axis < 3; ++axis)
+        local[axis] = (cofactors[0][axis] * wind[0] + cofactors[1][axis] * wind[1] +
+                       cofactors[2][axis] * wind[2]) / determinant;
+    return local;
+}
+
+inline std::optional<LeafSimulationParticle> update_leaf_position(
+    std::span<const LeafSimulationParticle> previous, const LeafFieldInputs& inputs, const Attribute& position,
+    const Attribute& birth, const Attribute& seed, const std::array<Attribute, 3>& basis, float elapsed, float dt, float scale) {
+    LeafSimulationParticle particle{position, birth, seed,
+                                    {position[0], position[1], position[2]}, {birth[0], birth[1], birth[2]}, elapsed};
+    float first_tick = std::fmod(elapsed, dt);
+    if (elapsed >= dt) {
+        const auto past = std::ranges::find_if(previous, [&](const LeafSimulationParticle& item) {
+            return item.birth_position == position && item.birth_velocity == birth && item.seed == seed;
+        });
+        if (past != previous.end() && past->age <= elapsed) {
+            if (past->age == elapsed) return *past;
+            first_tick = past->age + dt;
+            particle.position = past->position;
+            particle.velocity = past->velocity;
+        }
+    }
+    const auto local_wind = leaf_local_wind(basis, inputs.wind);
+    if (!local_wind) return {};
+    const auto& field = inputs.field;
+    constexpr float full_circle = 6.283184051513671875f;
+    const float drag = std::pow(inputs.drag, dt);
+    const float gust_gain = field[85] > 0.f ? std::fma(seed[0], -field[84] * field[85], field[84]) : field[84];
+    // Resume short missed histories with the latest measured wind. Normal source updates apply one tick.
+    const float missed_ticks = (elapsed - first_tick) / dt;
+    if (!(missed_ticks >= 0.f && missed_ticks <= 120.f)) return {};
+    const auto steps = static_cast<uint32_t>(missed_ticks) + 1;
+    for (uint32_t step = 0; step < steps; ++step) {
+        const float tick = first_tick + float(step) * dt;
+        const float gust = field[86] > 0.f ? gust_gain * std::min(tick / field[86], 1.f) : gust_gain;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const float phase = std::fma(field[3], seed[axis], tick);
+            float old_wave{}, new_wave{};
+            for (size_t octave = 0; octave < 4; ++octave) {
+                const float rate = full_circle / (field[3] * field[4 + octave]);
+                old_wave = std::fma(std::sin(phase * rate), field[8 + octave], old_wave);
+                new_wave = std::fma(std::sin((phase + dt) * rate), field[8 + octave], new_wave);
+            }
+            particle.position[axis] = std::fma(scale, particle.velocity[axis] * dt, particle.position[axis]);
+            particle.position[axis] = std::fma(field[axis], new_wave - old_wave, particle.position[axis]);
+            particle.position[axis] += (*local_wind)[axis] * gust;
+            particle.velocity[axis] = std::fma(particle.velocity[axis], drag, inputs.gravity[axis] * dt);
+        }
+    }
+    return particle;
+}
+
+inline std::optional<float> leaf_palette_row(Address emitter) {
+    // The game uses the environment object's explicit row when present, and the outdoor calendar otherwise.
+    const auto wrapper = nx::ld<Address>(emitter + 0x240);
+    const auto environment = wrapper ? nx::ld<Address>(wrapper + 0x10) : 0;
+    Address override_row{};
+    float row{};
+    if (environment && read(&override_row, environment + 0x970, sizeof(override_row)) &&
+        read(&row, override_row, sizeof(row)) && std::isfinite(row)) return row;
+    const auto scene = native_grass::outdoor_scene(nx::kModuleBase, read);
+    if (!scene || !read(&row, scene + 0x598, sizeof(row)) || !(row >= 0.f && row <= 1.f)) return {};
+    return row;
+}
+
+struct LeafAtlasPattern {
+    uint32_t count{};
+    std::array<uint32_t, 32> cells;
+    std::array<float, 2> extent;
+
+    std::array<float, 2> offsets(float seed, uint32_t columns) const {
+        const float phase = seed - std::floor(seed);
+        const uint32_t cell = cells[count ? std::min(uint32_t(phase * count), count - 1) : 0];
+        return {extent[0] * (cell % columns), extent[1] * (cell / columns)};
+    }
+};
+
+inline bool read_leaf_atlas_pattern(Address uniforms, size_t sequence_offset, size_t grid_offset,
+                                    const std::array<float, 2>& grid, LeafAtlasPattern& pattern) {
+    float count{};
+    Attribute extent{};
+    if (!read(&count, uniforms + sequence_offset, sizeof(count)) ||
+        !(count >= 0.f && count <= float(pattern.cells.size())) || count != std::trunc(count) ||
+        !read(extent.data(), uniforms + grid_offset, sizeof(extent)) ||
+        !std::isfinite(extent[0]) || !std::isfinite(extent[1]) ||
+        std::array{extent[2], extent[3]} != grid) return false;
+    pattern.count = uint32_t(count);
+    const auto cells = std::span(pattern.cells).first(std::max(pattern.count, 1u));
+    if (!read(cells.data(), uniforms + sequence_offset + sizeof(Attribute), cells.size_bytes()) ||
+        !std::ranges::all_of(cells, [](uint32_t cell) { return cell < 32; })) return false;
+    pattern.extent = {extent[0] / grid[0], extent[1] / grid[1]};
+    return true;
+}
+
+inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_particles::Effect& effect,
+                                 uint32_t mesh, std::span<ParticlePlacement> output) {
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    const auto count = std::min({size_t(nx::ld<uint32_t>(emitter + 0x28)), output.size(), emitter_limit});
+    if (!resource || !count || nx::ld<uint32_t>(resource + 0x954) != effect.program ||
+        nx::ld<uint64_t>(resource + 0x910) != native_scene::tree_leaf_particles::model_id ||
+        nx::ld<uint64_t>(resource + 0xa40) != effect.albedo || nx::ld<uint64_t>(resource + 0xa60) != effect.normal ||
+        nx::ld<uint64_t>(resource + 0xa80) != effect.palette || nx::ld<uint32_t>(resource + 0x70) != effect.scale_keys)
+        return 0;
+    const auto flags = nx::ld<uint32_t>(resource + 0x50);
+    const auto angular = read_billboard_angular_motion(resource, flags);
+    BillboardCurve growth{};
+    const Attribute uv_scale{1.f, 1.f, 0.f, 0.f};
+    const std::array grid{float(effect.columns), float(effect.rows)};
+    if (!angular || flags & ~0x70881u ||
+        nx::ld<Attribute>(resource + 0x2e0) != uv_scale || nx::ld<Attribute>(resource + 0x330) != uv_scale ||
+        nx::ld<std::array<float, 2>>(resource + 0x308) != grid || nx::ld<std::array<float, 2>>(resource + 0x358) != grid ||
+        !read_billboard_curve(resource + 0x600, growth, effect.scale_keys))
+        return 0;
+
+    const auto slot = nx::ld<uint32_t>(emitter + 0x30);
+    if (slot >= 3) return 0;
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * slot);
+    std::array<Attribute, 7> dynamic{};
+    if (!read(dynamic.data(), buffer, sizeof(dynamic))) return 0;
+    const float age = dynamic[2][0], brightness = nx::ld<float>(resource + 0x3b0);
+    const auto tint = nx::ld<Attribute>(resource + 0x9f0);
+    const float opacity = nx::ld<float>(resource + 0x440);
+    const auto finite = [](const auto& values) {
+        return std::ranges::all_of(values, [](float value) { return std::isfinite(value); });
+    };
+    if (!std::isfinite(age) || !(brightness >= 0.f && brightness <= 4.f) || !(opacity >= 0.f && opacity <= 1.f) ||
+        !finite(tint) || !finite(dynamic[0]) || !finite(dynamic[3]))
+        return 0;
+    std::optional<float> palette_row;
+    float palette_bias{};
+    LeafAtlasPattern pigment_atlas{}, normal_atlas{};
+    bool separate_atlas_seeds{};
+    if (effect.palette != no_binding) {
+        const auto uniforms = emitter_uniform_block(emitter, 0x28);
+        uint32_t palette_flags{};
+        if (!uniforms || !read(&palette_flags, uniforms + 0x54, sizeof(palette_flags)) ||
+            !read_leaf_atlas_pattern(uniforms, 0x110, 0x300, grid, pigment_atlas) ||
+            !read_leaf_atlas_pattern(uniforms, 0x1a0, 0x350, grid, normal_atlas)) return 0;
+        separate_atlas_seeds = !(palette_flags & 1u);
+        palette_row = leaf_palette_row(emitter);
+        palette_bias = nx::ld<float>(resource + 0x4c0) * dynamic[1][0] * brightness;
+        if (!palette_row || !std::isfinite(palette_bias)) return 0;
+    }
+
+    std::array<Attribute, emitter_limit> position, birth, scale, seed, rotation, uv, basis_x, basis_y, basis_z;
+    if (!read_attributes(emitter, 0x1d0, {position.data(), count}) ||
+        !read_attributes(emitter, 0x1d8, {birth.data(), count}) ||
+        !read_attributes(emitter, 0x1e8, {scale.data(), count}) ||
+        !read_attributes(emitter, 0x1f0, {seed.data(), count}) ||
+        !read_attributes(emitter, 0x1f8, {rotation.data(), count}) ||
+        !read_particle_uv_offsets(emitter, {uv.data(), count}))
+        return 0;
+    // Use the renderer-facing local position with the matching birth lifetime.
+    std::array<Attribute, emitter_limit> stepped;
+    if (!read_attributes(emitter, 0xc8, {stepped.data(), count})) return 0;
+    const std::array local_basis{dynamic[4], dynamic[5], dynamic[6]};
+    const bool world = nx::ld<Address>(emitter + 0x108) || nx::ld<Address>(emitter + 0x110) ||
+                       nx::ld<Address>(emitter + 0x118);
+    if (world && (!read_attributes(emitter, 0x108, {basis_x.data(), count}) ||
+                  !read_attributes(emitter, 0x110, {basis_y.data(), count}) ||
+                  !read_attributes(emitter, 0x118, {basis_z.data(), count})))
+        return 0;
+
+    const float dt = dynamic[2][2];
+    const auto field = world && dt == 1.f && nx::ld<uint32_t>(resource + 0x958) == 0x15
+        ? read_leaf_field_inputs(emitter) : std::nullopt;
+    std::unique_lock simulation_guard(leaf_simulation_lock, std::defer_lock);
+    LeafSimulationEmitter* previous{};
+    LeafSimulationEmitter simulation{};
+    std::span<const LeafSimulationParticle> history;
+    if (field) {
+        simulation_guard.lock();
+        const auto prior = std::ranges::find(leaf_simulations, emitter, &LeafSimulationEmitter::emitter);
+        previous = prior != leaf_simulations.end() ? &*prior
+            : &*std::ranges::min_element(leaf_simulations, {}, &LeafSimulationEmitter::frame);
+        if (previous->emitter == emitter)
+            history = std::span(previous->particles).first(previous->count);
+        simulation.emitter = emitter;
+        simulation.frame = nx::g_frame.load(std::memory_order_relaxed);
+    }
+
+    size_t accepted{};
+    for (size_t i = 0; i < count; ++i) {
+        const float elapsed = age - birth[i][3], lifetime = std::trunc(position[i][3]);
+        if (!std::isfinite(lifetime) || !(elapsed >= 0.f && elapsed < lifetime) || !finite(uv[i]) ||
+            stepped[i][3] != position[i][3] ||
+            !std::ranges::all_of(seed[i], [](float value) { return value >= 0.f && value <= 1.f; }))
+            continue;
+        const auto& basis = world ? std::array{basis_x[i], basis_y[i], basis_z[i]} : local_basis;
+        if (field) {
+            if (const auto state = update_leaf_position(history, *field, position[i], birth[i], seed[i],
+                                                        basis, elapsed, dt, scale[i][3])) {
+                simulation.particles[simulation.count++] = *state;
+                std::ranges::copy(state->position, stepped[i].begin());
+                static const bool trace = std::getenv("NX_TREE_LEAF_WITNESS") != nullptr;
+                if (trace && i == 0)
+                    std::fprintf(stderr, "leaf falling frame=%llu age=%.3f wind=%.6f/%.6f/%.6f xyz=%.6f/%.6f/%.6f\n",
+                                 static_cast<unsigned long long>(simulation.frame), elapsed, field->wind[0],
+                                 field->wind[1], field->wind[2], stepped[i][0], stepped[i][1], stepped[i][2]);
+            }
+        }
+        const auto axes = rotated_billboard_axes(angular->rotation(rotation[i], seed[i], elapsed));
+        const std::array rotated{axes[0], axes[1], cross(axes[0], axes[1])};
+        std::array<Vector, 3> unit{};
+        for (size_t axis = 0; axis < unit.size(); ++axis)
+            unit[axis] = unit_axis({basis[0][axis], basis[1][axis], basis[2][axis]});
+
+        const auto shape = growth.evaluate(elapsed / lifetime);
+        const Vector model_scale{shape[0] * scale[i][0] * dynamic[3][1], shape[2] * scale[i][2] * dynamic[3][3],
+                                 shape[1] * scale[i][1] * dynamic[3][2]};
+        ParticlePlacement item{.mesh = mesh, .effect = UINT32_MAX};
+        for (size_t row = 0; row < unit.size(); ++row) {
+            const Vector unit_row{unit[0][row], unit[1][row], unit[2][row]};
+            item.model[4 * row + 3] = basis[row][3];
+            for (size_t axis = 0; axis < unit.size(); ++axis) {
+                item.model[4 * row + 3] += basis[row][axis] * stepped[i][axis];
+                item.model[4 * row + axis] = dot(unit_row, rotated[axis]) * model_scale[axis];
+            }
+            item.rgba[row] = tint[row] * dynamic[0][row] * brightness;
+        }
+        item.rgba[3] = 1.f;
+        auto& material = item.material_motion.emplace();
+        material.primary_uv = {1.f / grid[0], 1.f / grid[1],
+                               .5f - .5f / grid[0] + uv[i][0], .5f - .5f / grid[1] + uv[i][1]};
+        if (palette_row) {
+            // The palette shader uses the packed tile sequences and custom U lanes from the live emitter.
+            const float pigment_seed = separate_atlas_seeds ? 7.34549f * seed[i][0] : seed[i][0];
+            const float normal_seed = separate_atlas_seeds ? 1.23456f * seed[i][1] : seed[i][0];
+            const auto pigment = pigment_atlas.offsets(flags & 0x80u ? pigment_seed : 0.f, effect.columns);
+            const auto normal = normal_atlas.offsets(flags & 0x800u ? normal_seed : 0.f, effect.columns);
+            material.primary_uv = {pigment_atlas.extent[0], pigment_atlas.extent[1], uv[i][0] - pigment[0], pigment[1]};
+            material.secondary_uv = {normal_atlas.extent[0], normal_atlas.extent[1], uv[i][1] + normal[0], normal[1]};
+            material.texture_mix = {palette_bias, *palette_row, 0.f, 0.f};
+        }
+        material.opacity[2] = std::clamp(dynamic[0][3] * opacity, 0.f, 1.f);
+        material.opacity[3] = std::clamp(dynamic[3][0], 0.f, 1.f);
+        if (finite(item.model) && finite(item.rgba) && finite(material.opacity) &&
+            material.opacity[2] > 0.f && material.opacity[3] > 0.f)
+            output[accepted++] = item;
+    }
+    if (previous) *previous = simulation;
     return accepted;
 }
 
@@ -1190,6 +1504,174 @@ inline void observe_wisp_flame(Address set, uint64_t frame) {
     if (std::ranges::all_of(item.model, [](float value) { return std::isfinite(value); }) &&
         std::ranges::all_of(item.rgba, [](float value) { return std::isfinite(value) && value >= 0.f; }))
         publish(frame, {&item, 1}, set);
+}
+
+inline size_t sample_watering_spray(Address emitter, uint32_t mesh, std::span<ParticlePlacement> output) {
+    using namespace native_scene::watering_particles;
+    constexpr size_t max_births = 256;
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    if (!resource || !count || count > max_births || active >= 3 ||
+        nx::ld<uint32_t>(resource + 0x954) != program || nx::ld<uint64_t>(resource + 0xa40) != mask ||
+        nx::ld<uint32_t>(resource + 0x60) || nx::ld<uint32_t>(resource + 0x64) != 1 ||
+        nx::ld<uint32_t>(resource + 0x70) != 5 || nx::ld<float>(resource + 0x90) != 0.f) return 0;
+
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
+    std::array<Attribute, 4> dynamic{};
+    std::array<Attribute, max_births> positions, velocities, scales, row_x, row_y, row_z, custom;
+    BillboardCurve growth;
+    if (!read(dynamic.data(), buffer, sizeof(dynamic)) ||
+        !read_billboard_curve(resource + 0x600, growth, 5) ||
+        !read_attributes(emitter, 0x1d0, std::span(positions).first(count)) ||
+        !read_attributes(emitter, 0x1d8, std::span(velocities).first(count)) ||
+        !read_attributes(emitter, 0x1e8, std::span(scales).first(count)) ||
+        !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
+        !read_attributes(emitter, 0x110, std::span(row_y).first(count)) ||
+        !read_attributes(emitter, 0x118, std::span(row_z).first(count)) ||
+        !read_particle_uv_offsets(emitter, std::span(custom).first(count))) return 0;
+
+    const auto gravity = nx::ld<Attribute>(resource + 0xb0);
+    const auto drag = nx::ld<float>(resource + 0xc0);
+    const auto atlas = nx::ld<Attribute>(resource + 0x300);
+    const auto offset_scale = nx::ld<float>(resource + 0x2e0);
+    const auto origin = nx::ld<Vector>(resource + 0xd0);
+    const auto brightness = nx::ld<float>(resource + 0x3b0);
+    const auto primary = nx::ld<Vector>(resource + 0x3c0);
+    const auto secondary = nx::ld<Vector>(resource + 0x4c0);
+    const auto alpha = nx::ld<float>(resource + 0x440) * dynamic[0][3];
+    const float now = dynamic[2][0], step = dynamic[2][3], emitter_alpha = dynamic[3][0];
+    const auto finite = [](float v) { return std::isfinite(v) && std::abs(v) < 100000.f; };
+    if (!(drag > 0.f && drag <= 1.f && step >= 0.f && step <= 1.f) || !finite(now) ||
+        !(atlas[0] > 0.f && atlas[1] > 0.f && atlas[2] > 0.f && atlas[3] > 0.f) ||
+        !std::ranges::all_of(gravity, finite) || !std::ranges::all_of(atlas, finite) ||
+        !(alpha >= 0.f && alpha <= 1.f && emitter_alpha >= 0.f && emitter_alpha <= 1.f)) return 0;
+
+    size_t written{};
+    for (size_t i = 0; i < count && written < output.size(); ++i) {
+        const auto life = std::trunc(positions[i][3]);
+        const float elapsed = now - velocities[i][3];
+        if (!(elapsed >= 0.f && elapsed < life && life <= 600.f)) continue;
+        const std::array rows{row_x[i], row_y[i], row_z[i]};
+        DampedMotion motion{{}, drag, 0.f};
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto length = std::hypot(rows[0][axis], rows[1][axis], rows[2][axis]);
+            if (length > 0.f)
+                motion.acceleration[axis] = gravity[3] *
+                    (gravity[0] * rows[0][axis] + gravity[1] * rows[1][axis] + gravity[2] * rows[2][axis]) / length;
+        }
+        const auto before = motion.displacement(velocities[i], elapsed);
+        const auto after = motion.displacement(velocities[i], elapsed + step);
+        const auto size = growth.evaluate(elapsed / life);
+        ParticlePlacement spray{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()), .billboard = true};
+        spray.billboard_scale = {.5f * size[0] * scales[i][0] * dynamic[3][1],
+                                 .5f * size[1] * scales[i][1] * dynamic[3][2], 1.f};
+        spray.origin_x = origin[0];
+        spray.origin_y = origin[1];
+        spray.view_offset = .5f * origin[2];
+        auto& shading = spray.material_motion.emplace();
+        shading.primary_uv = {atlas[0] / atlas[2], atlas[1] / atlas[3], custom[i][0] * offset_scale, 0.f};
+        shading.opacity = {1.f, 0.f, alpha, emitter_alpha};
+        for (size_t row = 0; row < rows.size(); ++row) {
+            spray.rgba[row] = primary[row] * dynamic[0][row] * brightness;
+            shading.texture_mix[row] = secondary[row] * dynamic[1][row] * brightness;
+            auto& center = spray.model[4 * row + 3];
+            center = rows[row][3];
+            for (size_t axis = 0; axis < 3; ++axis) {
+                center += rows[row][axis] * std::fma(after[axis], scales[i][3], positions[i][axis]);
+                spray.billboard_direction[row] += rows[row][axis] * (after[axis] - before[axis]);
+            }
+        }
+        spray.rgba[3] = 1.f;
+        if (std::ranges::all_of(spray.model, finite) && std::ranges::all_of(spray.rgba, finite) &&
+            std::ranges::all_of(spray.billboard_direction, finite) && std::ranges::all_of(shading.texture_mix, finite) &&
+            std::ranges::all_of(shading.primary_uv, finite) && spray.billboard_scale[0] > 0.f &&
+            spray.billboard_scale[1] > 0.f && std::ranges::all_of(spray.billboard_scale, finite))
+            output[written++] = spray;
+    }
+    return written;
+}
+
+inline void observe_watering_spray(Address set, uint64_t frame) {
+    const auto emitter = nx::ld<Address>(set + 0x160);
+    const auto mesh = native_furniture_source::reaction_reference(native_scene::watering_particles::name, 0);
+    std::array<ParticlePlacement, max_particles> spray;
+    const auto count = mesh && emitter ? sample_watering_spray(emitter, *mesh, spray) : 0;
+    for (auto& particle : std::span(spray).first(count)) particle.emitter_source = set;
+    publish(frame, std::span(spray).first(count), set);
+}
+
+inline void observe_watering_damp(Address set, uint64_t frame) {
+    using namespace native_scene::watering_particles;
+    const auto mesh = native_furniture_source::reaction_reference(damp_name, 0);
+    if (!mesh) return;
+    Address emitter = nx::ld<Address>(set + 0x160);
+    Address resource{};
+    for (size_t index = 0; emitter && index < 2; ++index) {
+        resource = nx::ld<Address>(emitter + 0xa0);
+        if (resource && nx::ld<uint32_t>(resource + 0x954) == damp_program &&
+            nx::ld<uint64_t>(resource + 0x910) == damp_model)
+            break;
+        resource = 0;
+        emitter = nx::ld<Address>(emitter + 0x80);
+    }
+    if (!resource) {
+        publish(frame, {}, set);
+        return;
+    }
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    if (!count) {
+        publish(frame, {}, set);
+        return;
+    }
+    if (count > max_particles || active >= 3 || nx::ld<uint32_t>(resource + 0x64) != 2 ||
+        nx::ld<float>(resource + 0x90) != 0.f) return;
+    std::array<Attribute, 4> uniform{};
+    std::array<Attribute, max_particles> position, birth, scale, row_x, row_y, row_z;
+    BillboardCurve growth;
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+    if (!read(uniform.data(), buffer, sizeof(uniform)) || !read_billboard_curve(resource + 0x600, growth, 2) ||
+        !read_attributes(emitter, 0xc8, std::span(position).first(count)) ||
+        !read_attributes(emitter, 0xd0, std::span(birth).first(count)) ||
+        !read_attributes(emitter, 0xe0, std::span(scale).first(count)) ||
+        !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
+        !read_attributes(emitter, 0x110, std::span(row_y).first(count)) ||
+        !read_attributes(emitter, 0x118, std::span(row_z).first(count))) return;
+    const auto radial = nx::ld<Attribute>(resource + 0x680);
+    const auto alpha = nx::ld<float>(resource + 0x440) * uniform[0][3];
+    const auto fade = uniform[3][0];
+    if (!(alpha >= 0.f && alpha <= 1.f && fade >= 0.f && fade <= 1.f) ||
+        !std::isfinite(radial[0]) || !(radial[1] > 0.f && radial[1] < 10.f)) return;
+    std::array<ParticlePlacement, max_particles> patches;
+    size_t used{};
+    for (size_t index = 0; index < count; ++index) {
+        const float age = uniform[2][0] - birth[index][3];
+        const float life = std::trunc(position[index][3]);
+        if (!(age >= 0.f && age < life && life <= 600.f)) continue;
+        const auto growth_scale = growth.evaluate(age / life);
+        const std::array rows{row_x[index], row_y[index], row_z[index]};
+        ParticlePlacement patch{.mesh = *mesh, .effect = UINT32_MAX, .rgba = {0.f, 0.f, 0.f, alpha},
+                                .billboard = true, .emitter_source = set};
+        auto& state = patch.material_motion.emplace();
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto& row = rows[axis];
+            auto center = row[3];
+            for (size_t term = 0; term < 3; ++term) center += row[term] * position[index][term];
+            state.primary_uv[axis] = patch.model[4 * axis + 3] = center;
+            patch.billboard_scale[axis] = growth_scale[axis] * scale[index][axis] * uniform[3][axis + 1];
+        }
+        state.primary_uv[3] = patch.billboard_scale[0];
+        state.opacity = {radial[1], radial[0], 1.f, fade};
+        if (std::ranges::all_of(patch.billboard_scale, [](float value) { return value > 0.f && value < 100.f; }) &&
+            std::ranges::all_of(state.primary_uv, [](float value) { return std::isfinite(value); }))
+            patches[used++] = patch;
+    }
+    publish(frame, std::span(patches).first(used), set);
+    static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
+    if (trace && used)
+        std::fprintf(stderr, "live watering damp frame=%llu count=%zu fade=%.6f\n",
+                     static_cast<unsigned long long>(frame), used, fade);
 }
 
 inline void observe_festivale_paper(Address set, uint64_t frame) {
@@ -1358,26 +1840,32 @@ inline void observe_chimney(Address emitter, uint64_t frame) {
     publish(frame, std::span(particles).first(accepted), emitter);
 }
 
-inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
+inline std::optional<ParticlePlacement> sample_flame(Address emitter, const native_scene::furnishing_flame::Effect& effect) {
+    namespace flame = native_scene::furnishing_flame;
     if (!emitter || nx::ld<uint32_t>(emitter + 0x28) != 1) return {};
     const auto resource = nx::ld<Address>(emitter + 0xa0);
-    if (!resource || nx::ld<uint32_t>(resource + 0x954) != 0x36e ||
-        nx::ld<uint64_t>(resource + 0xa40) != 0xf0e60638 || nx::ld<uint64_t>(resource + 0xa60) != 0xdaf30f86 ||
-        nx::ld<uint64_t>(resource + 0xa80) != 0x27ca5299) return {};
+    if (!resource || nx::ld<uint32_t>(resource + 0x954) != effect.program ||
+        nx::ld<uint64_t>(resource + 0xa40) != effect.silhouette_id ||
+        nx::ld<uint64_t>(resource + 0xa60) != flame::noise_id || nx::ld<uint64_t>(resource + 0xa80) != flame::palette_id) return {};
     Attribute position{}, velocity{}, scale{};
     std::array<Attribute, 4> columns{};
+    const bool outdoor = effect.style != flame::Style::fireplace;
     if (!read_attributes(emitter, 0x1d0, {&position, 1}) || !read_attributes(emitter, 0x1d8, {&velocity, 1}) ||
         !read_attributes(emitter, 0x1e8, {&scale, 1}) || !read(columns.data(), emitter + 0x3d0, sizeof(columns)) ||
-        !std::ranges::all_of(std::span(position).first<3>(), [](float value) { return value == 0.f; }) ||
-        !std::ranges::all_of(std::span(velocity).first<3>(), [](float value) { return value == 0.f; })) return {};
+        !std::ranges::all_of(position, [](float value) { return std::isfinite(value); }) ||
+        !std::ranges::all_of(velocity, [](float value) { return std::isfinite(value); }) ||
+        !std::isfinite(scale[3])) return {};
+    const Vector local_velocity{velocity[0], velocity[1], velocity[2]};
+    const Vector local_position{position[0], position[1], position[2]};
+    if (!outdoor && (local_position != Vector{} || local_velocity != Vector{})) return {};
     const auto age = nx::ld<float>(emitter + 0x44) - velocity[3];
-    if (!std::isfinite(position[3]) || !(age >= 0.f && age < position[3])) return {};
+    if (!(age >= 0.f && age < position[3])) return {};
     const auto period = nx::ld<uint32_t>(resource + 0x92c);
     const auto secondary_period = nx::ld<uint32_t>(resource + 0x934);
     const auto flicker_period = nx::ld<float>(resource + 0xe8);
     const auto scroll = nx::ld<float>(resource + 0x314);
     if (!period || !secondary_period || !(flicker_period > 0.f) || !std::isfinite(scroll)) return {};
-    static const auto mesh = native_furniture_source::fireplace_reference();
+    const auto mesh = native_furniture_source::flame_reference(effect);
     if (!mesh) return {};
     const auto cycle = [](float value) { return value - std::floor(value); };
     ParticlePlacement placement{.mesh = *mesh, .effect = static_cast<uint32_t>(effects.size()),
@@ -1392,18 +1880,133 @@ inline std::optional<ParticlePlacement> sample_fireplace(Address emitter) {
         if (!std::isfinite(columns[3][row])) return {};
         placement.model[4 * row + 3] = columns[3][row];
     }
+    if (outdoor) {
+        const auto active = nx::ld<uint32_t>(emitter + 0x30);
+        if (active >= 3) return {};
+        const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+        Attribute strength{};
+        if (!buffer || !read(strength.data(), buffer + 0x30, sizeof(strength)) ||
+            !(strength[0] >= 0.f && strength[0] <= 1.f)) return {};
+        const float flicker = 1.f - 0.05f * (1.f + std::cos(placement.rgba[3] * 2.f * std::numbers::pi_v<float>));
+        placement.rgba[3] = strength[0] * flicker;
+        placement.billboard = true;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (!(strength[1 + axis] > 0.f && strength[1 + axis] <= 10.f)) return {};
+            placement.billboard_scale[axis] = .5f * scale[axis] * strength[1 + axis];
+        }
+        for (size_t row = 0; row < 3; ++row) {
+            // The steady outdoor emitter has full drag after its first step.
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const float shift = local_position[axis] + (age > 0.f ? scale[3] * local_velocity[axis] : 0.f);
+                placement.model[4 * row + 3] = std::fma(columns[axis][row], shift, placement.model[4 * row + 3]);
+                placement.billboard_direction[row] = std::fma(columns[axis][row], local_velocity[axis],
+                                                              placement.billboard_direction[row]);
+            }
+        }
+        if (placement.billboard_direction == Vector{}) placement.billboard_direction = {0.f, 1.f, 0.f};
+        if (!std::ranges::all_of(placement.model, [](float x) { return std::isfinite(x); })) return {};
+    }
     return placement;
 }
 
 }  // namespace native_reaction_particles
 
 #include "furnishing_flow_source.h"
+#include "fountain_effects_source.h"
+#include "river_ripples_source.h"
+#include "swimming_wake_source.h"
+#include "fire_ignition_source.h"
+#include "fire_smoke_source.h"
+#include "field_burst_source.h"
+#include "flower_contact_source.h"
+#include "shovel_contact_source.h"
+#include "shovel_opening_source.h"
+#include "rain_weather_source.h"
+#include "surface_splash_source.h"
 
 namespace native_reaction_particles {
 
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (const auto* flower = native_scene::flower_contact::find(ordinal)) {
+        observe_flower_contact(set, *flower, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == native_scene::rain_weather::ordinal) {
+        observe_rain_weather(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == rain_splash_ordinal) {
+        observe_surface_splash(set, nx::g_frame.load(std::memory_order_relaxed), rain_splash);
+        return;
+    }
+    if (const auto* opening = native_scene::shovel_opening::find(ordinal)) {
+        observe_shovel_opening(set, *opening, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (const auto* contact = native_scene::shovel_contact::find(ordinal)) {
+        observe_shovel_contact(set, *contact, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    const auto& bursts = native_scene::field_bursts::profiles;
+    if (ordinal >= bursts.front().ordinal && ordinal <= bursts.back().ordinal) {
+        const auto burst = std::ranges::find(bursts, ordinal, &native_scene::field_bursts::Profile::ordinal);
+        if (burst != bursts.end()) {
+            observe_field_burst(set, *burst, nx::g_frame.load(std::memory_order_relaxed));
+            return;
+        }
+    }
+    if (ordinal == native_scene::watering_particles::ordinal) {
+        observe_watering_spray(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == native_scene::watering_particles::damp_ordinal ||
+        ordinal == native_scene::watering_particles::special_damp_ordinal) {
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        observe_watering_damp(set, frame);
+        const auto& splash = ordinal == native_scene::watering_particles::damp_ordinal ? watering_splash : special_watering_splash;
+        observe_surface_splash(set, frame, splash);
+        return;
+    }
+    if (ordinal == native_scene::watering_particles::water_splash_ordinal) {
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        observe_surface_splash(set, frame, river_watering_sprite);
+        observe_surface_splash(set, frame, river_watering_ring);
+        return;
+    }
+    namespace swim = native_scene::swimming_wake;
+    if (ordinal >= swim::effects.front().ordinal && ordinal <= swim::effects.back().ordinal) {
+        const auto effect = std::ranges::find(swim::effects, ordinal, &swim::Effect::ordinal);
+        if (effect != swim::effects.end()) {
+            observe_swimming_wake(set, *effect);
+            return;
+        }
+    }
+    namespace ripples = native_scene::river_ripples;
+    if (ordinal >= ripples::effects.front().ordinal && ordinal <= ripples::effects.back().ordinal) {
+        observe_river_ripple(set, ripples::effects[ordinal - ripples::effects.front().ordinal]);
+        return;
+    }
+    namespace leaves = native_scene::tree_leaf_particles;
+    if (ordinal >= leaves::effects.front().ordinal && ordinal <= leaves::effects.back().ordinal) {
+        const auto effect = std::ranges::find(leaves::effects, ordinal, &leaves::Effect::ordinal);
+        if (effect != leaves::effects.end()) {
+            std::array<ParticlePlacement, emitter_limit> placements;
+            const auto mesh = native_furniture_source::reaction_reference(effect->name, 0);
+            const auto emitter = nx::ld<Address>(set + 0x160);
+            const auto count = mesh && emitter ? sample_tree_leaves(emitter, *effect, *mesh, placements) : 0;
+            for (auto& leaf : std::span(placements).first(count)) leaf.emitter_source = set;
+            const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+            publish(frame, std::span(placements).first(count), set);
+            return;
+        }
+    }
+    for (const auto& effect : native_scene::fountain_effects::effects) {
+        if (ordinal != effect.ordinal) continue;
+        observe_fountain(set, effect);
+        return;
+    }
     if (ordinal == native_scene::wisp_flame::ordinal) {
         observe_wisp_flame(set, nx::g_frame.load(std::memory_order_relaxed));
         return;
@@ -1421,9 +2024,25 @@ inline void observe(Address set) {
         observe_chimney(nx::ld<Address>(set + 0x160), nx::g_frame.load(std::memory_order_relaxed));
         return;
     }
-    if (ordinal == 373) {
-        if (const auto flame = sample_fireplace(nx::ld<Address>(set + 0x160)))
-            publish(nx::g_frame.load(std::memory_order_relaxed), {&*flame, 1});
+    const auto flame_effect = std::ranges::find(native_scene::furnishing_flame::effects, ordinal,
+                                                &native_scene::furnishing_flame::Effect::ordinal);
+    if (std::ranges::find(native_scene::fire_smoke::sets, ordinal) != native_scene::fire_smoke::sets.end()) {
+        observe_outdoor_fire(set, flame_effect != native_scene::furnishing_flame::effects.end() ? &*flame_effect : nullptr,
+                             native_scene::fire_ignition::program(ordinal));
+        return;
+    }
+    if (flame_effect != native_scene::furnishing_flame::effects.end()) {
+        auto emitter = nx::ld<Address>(set + 0x160);
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        for (size_t i = 0; emitter && i < 16; ++i) {
+            if (auto flame = sample_flame(emitter, *flame_effect)) {
+                flame->emitter_source = set;
+                publish(frame, {&*flame, 1}, set);
+                return;
+            }
+            emitter = nx::ld<Address>(emitter + 0x80);
+        }
+        publish(frame, {}, set);
         return;
     }
     const bool reaction = reaction_ordinal(ordinal);
@@ -1512,8 +2131,8 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                    std::vector<native_scene::ParticleMaterialMotion>* particle_motion = nullptr) {
     if (!native_furniture_source::enabled()) return;
     std::lock_guard guard(capture_lock);
-    if (frame != observed_frame || !observed_count || instances.size() >= limit) return;
-    const auto count = std::min(observed_count, limit - instances.size());
+    if ((frame != observed_frame && frame != rain_frame) || instances.size() >= limit) return;
+    const auto count = frame == observed_frame ? std::min(observed_count, limit - instances.size()) : 0;
     const auto right = unit_axis({camera[0], camera[1], camera[2]});
     // The Vulkan projection flips the view's vertical axis.
     const auto up = unit_axis({-camera[4], -camera[5], -camera[6]});
@@ -1533,7 +2152,18 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         instance.mesh = particle.mesh;
         std::ranges::copy(particle.rgba, instance.rgba);
         std::ranges::copy(particle.model, instance.model);
-        if (particle.billboard_rotation) {
+        if (particle.view_aligned_model) {
+            for (size_t row = 0; row < 3; ++row) {
+                const Vector basis{right[row], up[row], facing[row]};
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    const Vector local{particle.model[axis], particle.model[4 + axis], particle.model[8 + axis]};
+                    instance.model[4 * row + axis] = dot(basis, local);
+                }
+                const Vector offset{particle.origin_x, particle.origin_y, particle.view_offset};
+                const Vector world_axes{instance.model[4 * row], instance.model[4 * row + 1], instance.model[4 * row + 2]};
+                instance.model[4 * row + 3] += dot(world_axes, offset);
+            }
+        } else if (particle.billboard_rotation) {
             const auto axes = rotated_billboard_axes(*particle.billboard_rotation);
             const auto normal = cross(axes[0], axes[1]);
             float perspective_scale = 1.f;
@@ -1555,6 +2185,21 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row + 1] = dot(axes[1], view) * particle.billboard_scale[1] * perspective_scale;
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
                 instance.model[4 * row + 3] += dot(normal, view) * particle.view_offset;
+            }
+            if (particle.billboard_stretch != Vector{}) {
+                const auto direction = unit_axis(particle.billboard_stretch);
+                const auto& size = particle.billboard_scale;
+                const float radius = std::hypot(size[0], size[1]) * perspective_scale;
+                if (radius > 0.f) {
+                    const Vector x{instance.model[0], instance.model[4], instance.model[8]};
+                    const Vector y{instance.model[1], instance.model[5], instance.model[9]};
+                    const float along_x = dot(x, direction) / radius;
+                    const float along_y = dot(y, direction) / radius;
+                    for (size_t row = 0; row < 3; ++row) {
+                        instance.model[row * 4] += along_x * particle.billboard_stretch[row];
+                        instance.model[row * 4 + 1] += along_y * particle.billboard_stretch[row];
+                    }
+                }
             }
         } else if (particle.billboard) {
             float perspective_scale = 1.f;
@@ -1578,6 +2223,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             const auto perpendicular = unit_axis(cross(direction, facing));
             const auto& billboard_up = perpendicular != Vector{} ? direction : up;
             const auto& billboard_right = perpendicular != Vector{} ? perpendicular : right;
+            const auto mesh_forward = particle.direction_aligned_model ? cross(billboard_right, billboard_up) : facing;
             const float cosine = particle.roll ? std::cos(particle.roll) : 1.f;
             const float sine = particle.roll ? std::sin(particle.roll) : 0.f;
             const float uv_cosine = particle.uv_roll ? std::cos(particle.uv_roll) : 1.f;
@@ -1589,7 +2235,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                                 particle.billboard_scale[1] * perspective_scale;
                 instance.model[4 * row] = x * uv_cosine + y * uv_sine;
                 instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
-                instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
+                instance.model[4 * row + 2] = mesh_forward[row] * particle.billboard_scale[2];
                 instance.model[4 * row + 3] += x * particle.origin_x + y * particle.origin_y +
                                                 facing[row] * particle.view_offset;
             }
@@ -1638,6 +2284,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             if (material_masks[i])
                 std::fprintf(stderr, "live reaction effect %.*s frame=%llu materials=%x\n", int(effects[i].name.size()),
                              effects[i].name.data(), static_cast<unsigned long long>(frame), material_masks[i]);
+    if (drum) append_rain_weather(frame, right, up, instances, limit);
 }
 
 }  // namespace native_reaction_particles

@@ -37,6 +37,29 @@ inline std::optional<native_scene::ParkProbeSurfaceState> read_park_probe_surfac
     return native_scene::valid_park_probe_surface(state) ? std::optional{state} : std::nullopt;
 }
 
+// The case-D Common packer copies the ground color at main+0x1531624 into Common[73].
+// Wearable vertex variants consume RGB, leaving the fourth source lane out of the wire payload.
+template<class Reader>
+inline std::optional<native_scene::ParkGroundLight> read_park_ground_light(uint64_t scene, const Reader& read) {
+    native_scene::ParkGroundLight state{};
+    if (!scene || !read(state.color.data(), scene + 0x6a4, sizeof(state.color)) ||
+        !native_scene::valid_park_ground_light(state))
+        return std::nullopt;
+    return state;
+}
+
+// The case-D packer copies these evaluated fields to Common[87].xz and Common[66].yz.
+template<class Reader>
+inline std::optional<native_scene::ParkShadowZone> read_park_shadow_zone(uint64_t scene, const Reader& read) {
+    native_scene::ParkShadowZone zone{};
+    if (!scene || !read(&zone.center_xz[0], scene + 0x754, sizeof(float)) ||
+        !read(&zone.center_xz[1], scene + 0x75c, sizeof(float)) ||
+        !read(&zone.radius, scene + 0x640, sizeof(float)) || !read(&zone.fade, scene + 0x644, sizeof(float)) ||
+        !native_scene::valid_park_shadow_zone(zone))
+        return std::nullopt;
+    return zone;
+}
+
 // The same Common packer supplies the facade inputs at rows 10, 17, 65, 72, 75, 76 and 77.
 template<class Reader>
 inline std::optional<native_scene::ParkFacadeControls> read_park_facade_controls(uint64_t scene, const Reader& read) {

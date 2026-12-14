@@ -66,6 +66,7 @@ class WaterSurface(IntEnum):
     RIVER = 1
     OCEAN = 2
     WATERFALL = 3
+    OCEAN_TRANSLUCENT = 4
 
 
 @dataclass(frozen=True)
@@ -182,10 +183,14 @@ def write_snapshot(path: Path, scene: Scene) -> None:
     alpha_blend_meshes = [i for i, mesh in enumerate(scene.meshes) if mesh.alpha_blend]
     coverage_meshes = {}
     for i, mesh in enumerate(scene.meshes):
-        if not mesh.vertex_coverage and not mesh.front_faces_only:
+        translucent_ocean = mesh.water == WaterSurface.OCEAN_TRANSLUCENT
+        if not mesh.vertex_coverage and not mesh.front_faces_only and not translucent_ocean:
             continue
-        if (mesh.texture is None or mesh.alpha_cutoff is None or len(mesh.vertex_coverage) != len(mesh.positions) or
-                any(not 0 <= value <= 4 for value in mesh.vertex_coverage)):
+        if (not translucent_ocean and (mesh.texture is None or mesh.alpha_cutoff is None)):
+            raise ValueError('vertex coverage requires a masked color material or translucent ocean')
+        maximum = 1 if translucent_ocean else 4
+        if (len(mesh.vertex_coverage) != len(mesh.positions) or
+                any(not 0 <= value <= maximum for value in mesh.vertex_coverage)):
             raise ValueError('invalid vertex coverage mesh')
         coverage_meshes[i] = float_bytes(mesh.vertex_coverage, len(mesh.positions), 'vertex coverage')
     for i in alpha_blend_meshes:

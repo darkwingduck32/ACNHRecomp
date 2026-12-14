@@ -14,6 +14,7 @@
 
 #include <nx/game.h>
 #include <nx/guest.h>
+#include <nx/keyboard_input.h>
 #include <nx/runtime.h>
 
 #include "config.h"
@@ -295,6 +296,7 @@ void GetMouseStates(CPU& c) {
 // into characters with nn::hid::GetKeyCode), the keys stop driving the pad (platform_sdl.cpp); a key that types and
 // is not turned into a character within kTypingProbeMs means the text entry has closed.
 std::mutex g_kbd_lock;
+std::atomic<plat::KeyboardInputReader> g_external_keyboard{};
 uint64_t g_kbd_mods = 0;
 uint8_t g_kbd_keys[32] = {};
 std::atomic<bool> g_typing{false};
@@ -317,6 +319,14 @@ void GetKeyboardState(CPU& c) {
     out->modifiers = uint32_t(g_kbd_mods);
     out->attributes = 1;
     std::memcpy(out->keys, g_kbd_keys, sizeof out->keys);
+    if (const auto reader = g_external_keyboard.load(std::memory_order_acquire)) {
+        std::array<uint8_t, 32> keys{};
+        uint32_t modifiers{};
+        if (reader(c.x[30], modifiers, keys)) {
+            out->modifiers = modifiers;
+            std::memcpy(out->keys, keys.data(), keys.size());
+        }
+    }
 }
 
 const char* const kGetKeyCodeName =
@@ -655,6 +665,10 @@ NX_HLE("_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19Si
 }  // namespace nx
 
 namespace nx::plat {
+
+void set_keyboard_input_reader(KeyboardInputReader reader) {
+    g_external_keyboard.store(reader, std::memory_order_release);
+}
 
 void set_keyboard(uint64_t modifiers, const uint8_t keys[32]) {
     std::lock_guard lk(g_kbd_lock);

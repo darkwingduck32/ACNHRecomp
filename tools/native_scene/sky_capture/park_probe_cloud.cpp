@@ -49,6 +49,16 @@ ParkProbeCloud::ParkProbeCloud(VkPhysicalDevice physical, VkDevice device, VkRen
 
 ParkProbeCloud::~ParkProbeCloud() { release(); }
 
+void ParkProbeCloud::update_seed(const std::array<VkDescriptorSet, park_cloud_names.size()>& sets) const {
+    constexpr auto binding = park_cloud_weather_slot + 1;
+    std::array<VkCopyDescriptorSet, park_cloud_names.size()> copies{};
+    for (size_t model = 0; model < copies.size(); ++model) {
+        copies[model] = {.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, .srcSet = sets[model], .srcBinding = binding,
+            .dstSet = descriptors_[model], .dstBinding = binding, .descriptorCount = 1};
+    }
+    vkUpdateDescriptorSets(device_, 0, nullptr, static_cast<uint32_t>(copies.size()), copies.data());
+}
+
 void ParkProbeCloud::create_descriptors(VkPhysicalDevice physical) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physical, &properties);

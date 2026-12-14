@@ -19,11 +19,16 @@ public:
             complete_.reset();
             active_slot_.reset();
         }
-        if (!frame || !assets_ready || frame == complete_) {
+        if (!frame || !assets_ready) {
             building_.reset();
             return std::nullopt;
         }
-        if (building_ != frame) {
+        // Freeze the light bank while this view and caster set are being recorded.
+        if (building_ && (building_->room_identity != frame->room_identity ||
+            building_->eye != frame->eye || building_->placements != frame->placements))
+            building_.reset();
+        if (!building_) {
+            if (frame == complete_) return std::nullopt;
             building_ = frame;
             next_face_ = 0;
         }
@@ -44,6 +49,7 @@ public:
         next_slot_ = 1 - work.slot;
     }
 
+    const RoomProbeFrame& building() const { return *building_; }
     std::optional<uint32_t> active_slot() const { return active_slot_; }
     bool initialized(uint32_t slot) const { return initialized_[slot]; }
 

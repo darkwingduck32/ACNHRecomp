@@ -1,6 +1,7 @@
 #pragma once
 
 #include "windows_channel.h"
+#include "viewer_keyboard.h"
 
 #include <cstdint>
 #include <optional>
@@ -51,8 +52,9 @@ inline DWORD owner(LONG64 value) { return DWORD(uint64_t(value) >> 32); }
 class Writer {
 public:
     explicit Writer(std::wstring_view name) : box_(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
-        PAGE_READWRITE, 0, sizeof(LONG64), (win32_channel::prefix(name) + L".input").c_str())) {
-        if (!box_) throw std::runtime_error("cannot create native viewer input channel");
+        PAGE_READWRITE, 0, sizeof(LONG64), (win32_channel::prefix(name) + L".input").c_str())),
+        keyboard_(name, true) {
+        if (!box_ || !keyboard_) throw std::runtime_error("cannot create native viewer input channel");
         const LONG64 previous = box_.read();
         if (const DWORD pid = owner(previous)) {
             const win32_channel::Handle process(OpenProcess(SYNCHRONIZE, FALSE, pid));
@@ -60,10 +62,29 @@ public:
                 throw std::runtime_error("native viewer input channel is already in use");
         }
         if (!box_.replace(previous, identity_)) throw std::runtime_error("native viewer input channel is already in use");
+        keyboard_.publish(hid_);
     }
-    ~Writer() { box_.write(0); }
+    ~Writer() {
+        keyboard_.publish({});
+        box_.write(0);
+    }
 
-    bool key(WPARAM key, bool down) {
+    bool key(WPARAM key, bool down, LPARAM physical = 0) {
+        if (hid_.editing) {
+            const auto usage = viewer_keyboard::usb_usage(key, physical);
+            if (!usage) return false;
+            auto& row = hid_.keys[usage / 8];
+            const unsigned mask = 1u << (usage % 8);
+            const auto next = uint8_t(down ? row | mask : row & ~mask);
+            if (next == row) return true;
+            row = next;
+            const auto modifiers = hid_.keys[0xe0 / 8];
+            hid_.modifiers = ((modifiers & 0x11) ? 1u : 0u) | ((modifiers & 0x22) ? 2u : 0u) |
+                ((modifiers & 0x04) ? 4u : 0u) | ((modifiers & 0x40) ? 8u : 0u) |
+                ((modifiers & 0x88) ? 16u : 0u);
+            keyboard_.publish(hid_);
+            return true;
+        }
         const uint32_t bit = key_bit(key);
         if (!bit) return false;
         const auto next = down ? state_ | bit : state_ & ~bit;
@@ -77,10 +98,23 @@ public:
     void clear() {
         state_ = 0;
         box_.write(identity_);
+        hid_.keys.fill(0);
+        hid_.modifiers = 0;
+        keyboard_.publish(hid_);
+    }
+
+    bool editing() const { return hid_.editing; }
+
+    void editing(bool active) {
+        if (hid_.editing == active) return;
+        hid_.editing = active;
+        clear();
     }
 
 private:
     win32_channel::AtomicMailbox box_;
+    viewer_keyboard::Mailbox keyboard_;
+    viewer_keyboard::State hid_{.owner = GetCurrentProcessId()};
     const LONG64 identity_ = LONG64(uint64_t(GetCurrentProcessId()) << 32);
     uint32_t state_{};
 };

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "evaluated_environment_bank.h"
+
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -36,33 +38,10 @@ inline bool valid_outdoor_lighting(const OutdoorLighting& light) {
 // evaluated palette, after clock, weather and override blending.
 template<class Reader>
 std::optional<OutdoorLighting> read_environment_lighting(uint64_t base, const Reader& read) {
-    if (!base) return std::nullopt;
-    const auto value = [&read]<class T>(uint64_t address) -> T {
-        T result{};
-        return address && read(&result, address, sizeof(result)) ? result : T{};
-    };
-    const auto pointer = [&](uint64_t address) { return value.template operator()<uint64_t>(address); };
-    const auto outer = pointer(base + 0x4ab2200);
-    const auto services = outer ? pointer(outer) : 0;
-    const auto environment = services ? pointer(services + 0x58) : 0;
-    const auto bank = environment ? pointer(environment + 0xe88) : 0;
-    if (!bank) return std::nullopt;
-    const auto count = value.template operator()<uint32_t>(bank + 0x4f20);
-    const auto entries = pointer(bank + 0x4f28);
-    const auto objects = pointer(bank + 0x4f38);
-    if (!count || count > 4096 || !entries || !objects) return std::nullopt;
-    const auto light = [&](uint64_t id_slot) {
-        const auto slot = pointer(base + id_slot);
-        const auto id_address = slot ? pointer(slot) : 0;
-        int16_t id{};
-        if (!id_address || !read(&id, id_address, sizeof(id)) || id < 0 || uint32_t(id) >= count)
-            return uint64_t{0};
-        const auto entry = value.template operator()<std::array<uint16_t, 2>>(entries + 4 * id);
-        // The ID table and sparse object table have different capacities.
-        return entry[1] && entry[0] < 4096 ? pointer(objects + 8 * entry[0]) : 0;
-    };
-    const auto direct = light(0x4abdc40);
-    const auto hemisphere = light(0x4abd930);
+    const auto bank = read_evaluated_environment_bank(base, read);
+    if (!bank) return {};
+    const auto direct = bank->object(base + 0x4abdc40, read);
+    const auto hemisphere = bank->object(base + 0x4abd930, read);
     if (!direct || !hemisphere) return std::nullopt;
 
     OutdoorLighting result{};

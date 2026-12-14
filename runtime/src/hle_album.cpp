@@ -8,14 +8,21 @@
 // GPU image holds here: the image is read back at the next present (nvn_screenshot.cpp). Other memory is saved as is.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <mutex>
 #include <string>
+#include <string_view>
 
 #include <nx/runtime.h>
 
 #include "hle_ldn.h"
 #include "platform.h"
 #include "save_storage.h"
+
+#ifdef _WIN32
+#include "../../tools/native_scene/album_capture_channel.h"
+#endif
 
 namespace nx {
 namespace nvn {
@@ -58,6 +65,8 @@ void SaveScreenshot(CPU& c) {
         c.x[0] = 0;
         return;
     }
+    static std::mutex capture_lock;
+    std::lock_guard guard(capture_lock);
     const std::time_t t = std::time(nullptr);
     char stamp[32];
     std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
@@ -68,6 +77,22 @@ void SaveScreenshot(CPU& c) {
     same = stem == last ? same + 1 : 1;
     last = stem;
     if (same > 1) stem += "_" + std::to_string(same);
+#ifdef _WIN32
+    const auto* account_only = std::getenv("NX_NATIVE_SCENE_ACCOUNT_ONLY");
+    if (const auto* channel = _wgetenv(L"NX_NATIVE_SCENE_CHANNEL");
+        channel && *channel && account_only && std::string_view(account_only) == "1") {
+        const auto frame = g_frame.load(std::memory_order_relaxed);
+        bool queued = false;
+        try {
+            native_scene::album_capture::Channel album(channel, false);
+            queued = album.publish(frame, plat::data_root() + "/screenshots/" + stem + ".png");
+        } catch (const std::invalid_argument&) {
+        }
+        log("album: native photo source=%llu queued=%d", static_cast<unsigned long long>(frame), queued);
+        c.x[0] = 0;
+        return;
+    }
+#endif
     if (const uint64_t texture = texture_at_memory(data))
         nvn::album_capture(texture, stem);
     else

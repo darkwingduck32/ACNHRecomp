@@ -14,14 +14,9 @@ void main() {
     if (material.front_faces_only != 0u && !gl_FrontFacing)
         discard;
 
-    if (material.alpha_cutoff >= 0.0) {
-        float coverage = textureLod(opacity, uv, 0.0).r;
-        if (coverage < material.alpha_cutoff)
-            discard;
-    }
-
-    float shade = textureLod(grayscale, uv, 0.0).r;
-    vec3 albedo = textureLod(gradation, vec2(shade, foliage_v), 0.0).rgb;
-    vec3 display = linear_to_display(light_ground(albedo));
-    color = vec4(display * instance_color.rgb, 1.0);
+    if (material.alpha_cutoff >= 0 && textureLod(opacity, uv, 0.0).r < material.alpha_cutoff)
+        discard;
+    float gray = textureLod(grayscale, uv, 0.0).r;
+    vec3 linear = textureLod(gradation, vec2(gray, foliage_v), 0.0).rgb;
+    color = vec4(linear_to_display(light_ground(linear)) * instance_color.rgb, 1.0);
 }

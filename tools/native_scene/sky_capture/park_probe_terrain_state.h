@@ -24,6 +24,7 @@ struct ParkProbeTerrainInputs {
     const std::optional<GrassParameters>& grass;
     const std::optional<DrumParameters>& deformation;
     const std::optional<HouseEntranceEnvironment>& entrance;
+    std::optional<ParkGroundLight> ground_light{};
 };
 
 namespace park_probe_terrain_state {

@@ -1,4 +1,6 @@
+#include "album_capture_channel.h"
 #include "design_channel.h"
+#include "furnishing_visibility.h"
 #include "island_layout_channel.h"
 #include "live_assets_channel.h"
 #include "live_channel.h"
@@ -16,6 +18,25 @@ constexpr std::string_view wrong = "ffffffffffffffffffffffffffffffffffffffffffff
 
 void require(bool value, const char* error) {
     if (!value) throw std::runtime_error(error);
+}
+
+void check_furnishing_visibility() {
+    namespace visibility = furnishing_visibility;
+    constexpr uint32_t asset = asset_channel::dynamic_bit | 512u;
+    const auto masked = visibility::reference(asset, 5);
+    require(masked && visibility::asset_index(*masked) == 512 && visibility::mask(*masked) == 5,
+            "furnishing visibility changed the registered asset ID");
+    require(visibility::visible(5, 0) && !visibility::visible(5, 1) && visibility::visible(5, 2) &&
+            !visibility::visible(5, UINT32_MAX), "furnishing visibility tested the wrong original section");
+    require(visibility::asset_index(asset) == 512 && !visibility::mask(asset) && visibility::visible(0, 1),
+            "unmasked references stopped retaining all sections");
+    require(!visibility::reference(asset, 0) && !visibility::reference(asset, 16) &&
+            !visibility::reference(asset | shore_contact::anchor_bit, 5),
+            "invalid or conflicting furnishing visibility was packed");
+    require(!shore_contact::pending(*masked) &&
+            !visibility::tagged(island_layout::shoreline_tag | 1u) &&
+            !visibility::tagged(asset | shore_contact::anchor_bit | shore_contact::water_bit),
+            "furnishing visibility overlaps a shoreline reference");
 }
 
 template <class F> void rejects(F action, const char* error) {
@@ -45,6 +66,24 @@ void check_island_layout(const std::wstring& name) {
     require(writer.publish(layout) == 3, "shoreline edit did not advance the layout");
     const auto latest = reader.updated(1);
     require(latest && latest->revision == 3 && latest->layout == layout, "latest island revision was not coherent");
+}
+
+void check_album_capture(const std::wstring& name) {
+    album_capture::Channel viewer(name, true);
+    album_capture::Channel title(name, false);
+    const std::string path = "H:/screenshots/Island.png";
+    require(!viewer.take() && !title.publish(0, path), "invalid photo request entered the album queue");
+    for (uint64_t i = 1; i <= 8; ++i)
+        require(title.publish(i, path + std::to_string(i)), "photo request was lost");
+    require(!title.publish(9, path), "full photo queue replaced an unread request");
+    for (uint64_t i = 1; i <= 8; ++i) {
+        const auto request = viewer.take();
+        require(request && request->frame == i && request->path.data() == path + std::to_string(i),
+                "photo request changed across the album channel");
+    }
+    require(!viewer.take() && title.publish(9, path), "album queue did not reuse a consumed slot");
+    const auto reused = viewer.take();
+    require(reused && reused->frame == 9, "album queue reused the wrong slot");
 }
 
 void check_design(const std::wstring& name) {
@@ -117,6 +156,51 @@ void check_face_archive_hint(const std::wstring& name) {
             "an empty normal digest failed to resolve the older expression");
 }
 
+void check_room_archive_registry(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto key = name + L"-room-archives";
+    Registry assets(key, true);
+    Registry reader(key, false, RegistryUse::room_archives);
+    require(reader.size() == 0, "archive reader attached to the scene asset registry");
+    Registry opened(key, true, RegistryUse::room_archives);
+    Asset cue;
+    cue.kind = Kind::room_archive;
+    cue.item_id = 1510;
+    require(Asset::assign(cue.archive, "RoomMdlFloor6x6"), "valid room archive name rejected");
+    cue.model = cue.archive;
+    require(!assets.enroll(cue) && opened.enroll(cue) == dynamic_bit && reader.at(0) == cue,
+            "opening a room archive altered the scene asset registry");
+    require(opened.enroll(cue) == dynamic_bit && reader.size() == 1, "duplicate archive open in one frame was queued");
+    cue.item_id = 1720;
+    require(opened.enroll(cue) == (dynamic_bit | 1) && reader.at(1) == cue,
+            "reopening an archive on a later frame did not publish a fresh cue");
+    cue.item_id = 0;
+    require(!opened.enroll(cue) && assets.size() == 0, "untimed cue entered an asset registry");
+
+    cue.item_id = 1724;
+    Asset::assign(cue.archive, "TopsTexTopTshirtsHHellofr0");
+    cue.model = cue.archive;
+    require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::resident &&
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 2) && reader.size() == 3 && reader.at(2) == cue,
+            "resident archive cue did not join the room archive channel");
+    Asset::assign(cue.archive, "NpcNmlCat00");
+    cue.model = cue.archive;
+    require(!opened.enroll(cue), "an unrelated model entered the loading archive registry");
+    Asset::assign(cue.archive, "ToolAnimation10300");
+    cue.model = cue.archive;
+    require(!opened.enroll(cue), "a game-only tool animation entered the loading archive registry");
+    Asset::assign(cue.archive, "Layout_DIYRecipeIcon_FtrWashstandBowl");
+    cue.model = cue.archive;
+    require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::menu &&
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 3) && reader.at(3) == cue,
+            "an opened menu icon did not reach the existing loading archive channel");
+    Asset::assign(cue.archive, "UmbrellaVinyl0");
+    cue.model = cue.archive;
+    require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::resident &&
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 4) && reader.at(4) == cue,
+            "an opened umbrella did not join the resident archive queue");
+}
+
 void check_paged_asset_registry(const std::wstring& name) {
     using namespace asset_channel;
     const auto key = name + L"-asset-pages";
@@ -154,6 +238,18 @@ void check_paged_asset_registry(const std::wstring& name) {
     require(id == (dynamic_bit | (2 * page_capacity + 17)), "a late expression failed to register");
     require(Asset::assign(face.body, "PlayerEyeBite00") && writer.enroll(face) == id,
             "a different search hint duplicated an expression on a later page");
+
+    Asset crop;
+    crop.kind = Kind::rooted_crop;
+    crop.bone_count = 1;
+    Asset::assign(crop.archive, "PltVgtPumpkin");
+    Asset::assign(crop.model, "PltVgtPumpkin3Lv2");
+    const auto crop_slot = reader.size();
+    require(writer.enroll(crop) == (dynamic_bit | crop_slot) && reader.at(crop_slot) == crop,
+            "the evaluated crop growth model did not reach the viewer");
+    Asset::assign(crop.archive, "PltVgtCarrot");
+    require(!writer.enroll(crop), "a crop model registered against the wrong archive");
+
     Asset particle;
     particle.kind = Kind::reaction_particle;
     particle.bone_count = 1;
@@ -165,6 +261,10 @@ void check_paged_asset_registry(const std::wstring& name) {
         require(!particle.valid(), "unknown mapped Joy material was accepted");
         particle.item_id = 0;
     }
+    require(Asset::assign(particle.model, "Env_RainSplash"), "fixture rain splash name was rejected");
+    const auto splash_slot = reader.size();
+    require(writer.enroll(particle) == (dynamic_bit | splash_slot) && reader.at(splash_slot) == particle,
+            "the producer and viewer did not share the rain splash registration");
     rejects([&] { (void)reader.at(reader.size()); }, "an unpublished asset resolved to a valid entry");
 }
 
@@ -206,6 +306,52 @@ void check_npc_face_mask(const std::wstring& name) {
     require(registry.enroll(face) == (dynamic_bit | 2u), "Wisp retained the asset ID when the Mix binding changed");
     face.item_id = 0;
     require(!registry.enroll(face), "Wisp's body back accepted a facial Mix binding");
+}
+
+void check_villager_mouth_bindings(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto channel = name + L"-villager-mouth";
+    Registry writer(channel, true);
+    Registry reader(channel, false);
+    Asset legacy;
+    legacy.kind = Kind::villager;
+    legacy.bone_count = 45;
+    legacy.item_id = 3;
+    require(Asset::assign(legacy.archive, "NpcNmlCat05") && Asset::assign(legacy.model, "NpcNmlCat05"),
+            "ordinary villager identifier was rejected");
+    require(writer.enroll(legacy) == dynamic_bit, "old ordinary neutral registration was rejected");
+    legacy.body_digest = 0x1d500;
+    require(writer.enroll(legacy) == (dynamic_bit | 1u) && !reader.at(1).villager_mouth_bindings(),
+            "old ordinary albedo-only registration did not round trip");
+
+    auto mouth = legacy;
+    VillagerMouthBindings bindings{0x1d500, 0x20380, 0x26380};
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 2u) &&
+            reader.at(2).villager_mouth_bindings() == bindings,
+            "the three evaluated mouth bindings did not round trip");
+    require(writer.enroll(mouth) == (dynamic_bit | 2u), "the same mouth bindings changed registration");
+    bindings.normal += 8;
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 3u),
+            "a different mouth normal reused a registration");
+    bindings.mix += 8;
+    require(mouth.assign_villager_mouth_bindings(bindings) && writer.enroll(mouth) == (dynamic_bit | 4u),
+            "a different mouth Mix reused a registration");
+    auto malformed = mouth;
+    malformed.fabric_digest |= uint64_t{1} << 54;
+    require(!writer.enroll(malformed), "reserved mouth binding bits were accepted");
+    malformed.fabric_digest = mouth.fabric_digest & (VillagerMouthBindings::offset_limit - 1);
+    require(!writer.enroll(malformed), "an incomplete mouth binding was accepted");
+    malformed = mouth;
+    malformed.body = {};
+    require(!writer.enroll(malformed), "packed mouth bindings were accepted without the tag");
+    malformed = mouth;
+    Asset::assign(malformed.archive, "NpcSpGstB");
+    Asset::assign(malformed.model, "NpcSpGstB");
+    require(!writer.enroll(malformed), "Wisp accepted the ordinary mouth bindings");
+    bindings.mix = VillagerMouthBindings::offset_limit;
+    require(!mouth.assign_villager_mouth_bindings(bindings), "out-of-range mouth offset was assigned");
+    bindings.mix = bindings.normal;
+    require(!mouth.assign_villager_mouth_bindings(bindings), "one BRTI was assigned to two mouth slots");
 }
 
 void check_input(const std::wstring& name) {
@@ -272,12 +418,16 @@ void check_status(const std::wstring& name) {
 
 int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
+    check_furnishing_visibility();
     check_island_layout(name);
+    check_album_capture(name);
     check_design(name);
     check_face_archive_hint(name);
+    check_room_archive_registry(name);
     check_paged_asset_registry(name);
     check_legacy_asset_registry(name);
     check_npc_face_mask(name);
+    check_villager_mouth_bindings(name);
     check_input(name);
     check_status(name);
     require(_wputenv_s(L"NX_NATIVE_SCENE_LIVE_LIBRARY", L"") == 0 &&

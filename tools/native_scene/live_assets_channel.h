@@ -1,12 +1,32 @@
 #pragma once
 
+#include "furnishing_flame.h"
+#include "fire_smoke.h"
+#include "fire_ignition.h"
+#include "field_bursts.h"
+#include "shovel_contact.h"
+#include "shovel_opening.h"
+#include "shore_contact_reference.h"
+#include "watering_particles.h"
+#include "rain_weather.h"
+#include "fountain_effects.h"
+#include "held_item_family.h"
+
+#include "animated_texture_binding.h"
+
 #include "windows_channel.h"
 #include "field_model_names.h"
+#include "hud_capture/menu_icon_key.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "rooted_crops.h"
 #include "television_program.h"
+#include "tree_leaf_particles.h"
+#include "flower_contact.h"
+#include "river_ripples.h"
+#include "swimming_wake.h"
 
 #include <array>
 #include <cstdint>
@@ -28,7 +48,6 @@ inline constexpr std::string_view design_easel = "FtrMydesignEasel";
 inline constexpr std::string_view ground_design_archive = "FldUnitRoadMyDesign";
 inline constexpr std::string_view ground_design_model = "RoadMyDesign0A_0";
 inline constexpr std::string_view face_paint_shape = "Paint__mPaint";
-inline constexpr std::string_view fireplace_effect = "Ftr_Fireplace";
 inline constexpr uint32_t house_curtain_attachment = UINT32_MAX;
 inline constexpr uint32_t house_snow_attachment = UINT32_MAX - 1;
 inline constexpr uint32_t max_house_curtain_bones = 10;
@@ -39,8 +58,10 @@ enum class Kind : uint32_t {
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
     television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
-    museum_exhibit = 30,
+    museum_exhibit = 30, animated_texture = 31, room_archive = 32, rooted_crop = 33,
 };
+
+enum class RegistryUse { scene_assets, room_archives };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
     if (!archive.starts_with("Fence") || archive.size() < 6) return false;
@@ -121,6 +142,10 @@ inline bool room_shell_model(std::string_view name) {
              name.starts_with("RoomMdlStairs") || name.starts_with("RoomMdlEntrance")));
 }
 
+inline bool room_archive_priority(std::string_view name) {
+    return room_shell_model(name) || name == "RoomMdlEnv" || name.starts_with("RoomTex");
+}
+
 inline bool npc_species(std::string_view name) {
     return name.size() >= 3 && name[0] >= 'A' && name[0] <= 'Z' &&
            name[1] >= 'a' && name[1] <= 'z' && name[2] >= 'a' && name[2] <= 'z';
@@ -143,6 +168,21 @@ inline bool npc_body_model(std::string_view name) {
 inline bool npc_face_mix_mask(std::string_view name, uint32_t shape) {
     return name == "NpcSpGstB" && (shape == 2 || shape == 3);
 }
+
+struct VillagerMouthBindings {
+    static constexpr uint32_t offset_bits = 27;
+    static constexpr uint32_t offset_limit = 1u << offset_bits;
+    static constexpr std::string_view tag = "mMouth";
+
+    uint32_t albedo{}, normal{}, mix{};
+
+    bool valid() const {
+        return albedo && normal && mix && albedo < offset_limit && normal < offset_limit && mix < offset_limit &&
+               albedo != normal && albedo != mix && normal != mix;
+    }
+
+    bool operator==(const VillagerMouthBindings&) const = default;
+};
 
 inline bool villager_outfit_model(std::string_view name) {
     constexpr std::string_view prefix = "NpcNmlTops";
@@ -180,6 +220,21 @@ inline bool outfit_texture_archive(std::string_view name) {
     return name.starts_with("TopsTex") || name.starts_with("BottomsTex") || name.starts_with("SocksTex");
 }
 
+enum class ArchiveLoadPriority { none, menu, furnishing, resident, room };
+
+inline ArchiveLoadPriority loading_archive_priority(std::string_view name) {
+    if (room_archive_priority(name)) return ArchiveLoadPriority::room;
+    if (menu_icon::archive_key(name)) return ArchiveLoadPriority::menu;
+    const bool tool_model = name.starts_with("Tool") && !name.starts_with("ToolAnimation");
+    if (name == "PlayerBody" || outfit_texture_archive(name) || face_texture_archive(name, true) ||
+        face_texture_archive(name, false) || name.starts_with("PlayerHair") || name.starts_with("PlayerTops") ||
+        name.starts_with("PlayerBottoms") || name.starts_with("Cap") || name.starts_with("Shoes") ||
+        name.starts_with("Bag") || name.starts_with("Accessory") || tool_model || authored_umbrella(name))
+        return ArchiveLoadPriority::resident;
+    if (name.starts_with("Ftr") && !name.ends_with("_pbc")) return ArchiveLoadPriority::furnishing;
+    return ArchiveLoadPriority::none;
+}
+
 inline constexpr std::array display_materials{
     OutfitMaterial{"FurnitureTops", "mTops", "mTops_Alb", "mTops_OP"},
     OutfitMaterial{"FurnitureBottoms", "mBottoms", "mBottoms_Alb", "mBottoms_OP"},
@@ -199,7 +254,7 @@ inline const OutfitMaterial* clothing_display_model(std::string_view name) {
 
 inline bool npc_attachment_model(std::string_view name) {
     return (name.size() > 4 && (name.starts_with("Tool") || name.starts_with("Cap"))) ||
-           (name.size() > 9 && name.starts_with("Accessory"));
+           (name.size() > 9 && name.starts_with("Accessory")) || authored_umbrella(name);
 }
 
 struct Asset;
@@ -212,6 +267,10 @@ struct Asset {
     uint32_t item_id{};
     uint64_t body_digest{}, fabric_digest{};
 
+    AnimatedTextureBinding animated_binding() const {
+        return {item_id & 0xffffu, item_id >> 16, body_digest};
+    }
+
     static std::string_view name(const std::array<char, 64>& field) {
         return {field.data(), static_cast<size_t>(std::ranges::find(field, '\0') - field.begin())};
     }
@@ -223,11 +282,41 @@ struct Asset {
         return true;
     }
 
+    // Tagged ordinary mouth: item_id is the shape, body is "mMouth", fabric is empty.
+    // BRTI offsets relative to the model record are Alb in body_digest and Nrm
+    // (bits 0-26) plus Mix (bits 27-53) in fabric_digest. Bits 54-63 are zero.
+    // Untagged villager records still carry an optional Alb and the Wisp Mix mask.
+    std::optional<VillagerMouthBindings> villager_mouth_bindings() const {
+        constexpr auto bits = VillagerMouthBindings::offset_bits;
+        constexpr auto limit = VillagerMouthBindings::offset_limit;
+        if (kind != Kind::villager || !villager_model(name(model)) || name(body) != VillagerMouthBindings::tag ||
+            fabric.front() || body_digest >= limit || (fabric_digest >> (2 * bits))) return {};
+        const VillagerMouthBindings bindings{static_cast<uint32_t>(body_digest),
+            static_cast<uint32_t>(fabric_digest & (limit - 1)), static_cast<uint32_t>(fabric_digest >> bits)};
+        return bindings.valid() ? std::optional{bindings} : std::nullopt;
+    }
+
+    bool assign_villager_mouth_bindings(const VillagerMouthBindings& bindings) {
+        if (kind != Kind::villager || !villager_model(name(model)) || !bindings.valid()) return false;
+        assign(body, VillagerMouthBindings::tag);
+        fabric = {};
+        body_digest = bindings.albedo;
+        fabric_digest = bindings.normal | (uint64_t(bindings.mix) << VillagerMouthBindings::offset_bits);
+        return true;
+    }
+
     bool valid() const {
+        if (kind == Kind::room_archive)
+            return archive == model && valid_name(name(archive)) &&
+                   loading_archive_priority(name(archive)) != ArchiveLoadPriority::none &&
+                   item_id && !bone_count && !body.front() && !fabric.front() && !body_digest && !fabric_digest;
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const auto museum = kind == Kind::field ? museum_rooms::archive(name(model)) : std::string_view{};
         const bool supported_kind = (kind == Kind::furniture && !item_id) ||
+                                    (kind == Kind::animated_texture && name(archive) == name(model) &&
+                                     !body.front() && !fabric.front() && fabric_digest && fabric_digest <= dynamic_bit &&
+                                     valid_animated_texture_binding(name(model), animated_binding())) ||
                                     (kind == Kind::television && name(archive) == name(model) &&
                                      television_program::model(name(model)) && bone_count && bone_count <= 256 &&
                                      item_id && item_id <= television_program::max_frames &&
@@ -266,17 +355,37 @@ struct Asset {
                                     (kind == Kind::reaction_particle && bone_count == 1 && name(archive) == "Park_Static" &&
                                      !body.front() && !fabric.front() && !fabric_digest &&
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
-                                                       furnishing_flow::supports(name(model), item_id))) ||
+                                                       (!item_id && tree_leaf_particles::named(name(model))) ||
+                                                       (!item_id && flower_contact::find(name(model))) ||
+                                                       (!item_id && name(model) == fire_smoke::asset) ||
+                                                       (!item_id && name(model) == fire_ignition::asset) ||
+                                                       (!item_id && field_bursts::named(name(model))) ||
+                                                       (!item_id && shovel_contact::find(name(model))) ||
+                                                       shovel_opening::material(name(model), item_id) ||
+                                                       (!item_id && name(model) == watering_particles::name) ||
+                                                       (!item_id && name(model) == watering_particles::damp_name) ||
+                                                       (item_id == 1 && (name(model) == watering_particles::damp_name ||
+                                                                         name(model) == watering_particles::special_damp_name)) ||
+                                                       (item_id <= 1 && name(model) == watering_particles::water_splash_name) ||
+                                                       (!item_id && name(model) == rain_weather::name) ||
+                                                       (!item_id && name(model) == "Env_RainSplash") ||
+                                                       river_ripples::supports(name(model), item_id) ||
+                                                       swimming_wake::supports(name(model), item_id) ||
+                                                       furnishing_flow::supports(name(model), item_id) ||
+                                                       fountain_effects::supports(name(model), item_id))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&
                                        body_digest && body_digest != reaction_particles::no_binding))) ||
                                     (kind == Kind::fireplace && !item_id && bone_count == 1 && name(archive) == "Park_Static" &&
-                                     name(model) == fireplace_effect && !body.front() && !fabric.front() &&
+                                     furnishing_flame::named(name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::fence_snow && !item_id && bone_count == 1 &&
                                      fence_snow_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::winter_plant && !item_id && bone_count == 1 &&
                                      winter_plant_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
+                                     !body_digest && !fabric_digest) ||
+                                    (kind == Kind::rooted_crop && !item_id && bone_count == 1 &&
+                                     rooted_crop_archive(name(model)) == name(archive) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::museum_exhibit && item_id && bone_count <= 256 &&
                                      name(archive) == museum_exhibits::archive_for_model(name(model)) &&
@@ -310,9 +419,10 @@ struct Asset {
                                        name(body).size() == 24 && !fabric.front()))) ||
                                     (kind == Kind::villager && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && npc_body_model(name(model)) &&
-                                     !body.front() && !fabric.front() && body_digest < (1u << 27) &&
-                                     (!fabric_digest || (body_digest && fabric_digest < (1u << 27) &&
-                                                         npc_face_mix_mask(name(model), item_id)))) ||
+                                     (villager_mouth_bindings() ||
+                                      (!body.front() && !fabric.front() && body_digest < VillagerMouthBindings::offset_limit &&
+                                       (!fabric_digest || (body_digest && fabric_digest < VillagerMouthBindings::offset_limit &&
+                                                           npc_face_mix_mask(name(model), item_id)))))) ||
                                     (kind == Kind::villager_outfit && item_id <= 0xffu && bone_count <= 256 &&
                                      name(archive) == name(model) && !body.front() && !fabric.front() && body_digest &&
                                      ((villager_outfit_model(name(model)) && fabric_digest) || special_outfit_model(name(model)))) ||
@@ -391,8 +501,8 @@ struct Shared {
 
 class Registry {
 public:
-    Registry(std::wstring_view channel, bool publisher)
-        : prefix_(win32_channel::prefix(channel)), publisher_(publisher) {
+    Registry(std::wstring_view channel, bool publisher, RegistryUse use = RegistryUse::scene_assets)
+        : prefix_(win32_channel::prefix(channel)), publisher_(publisher), use_(use) {
         if (publisher_) first_ = map<Shared>(key(), true);
     }
     Registry(const Registry&) = delete;
@@ -401,13 +511,13 @@ public:
     // Single publisher, serialized by its scene source. Entries are immutable
     // once committed. Retaining them makes late viewer attachment safe.
     std::optional<uint32_t> enroll(const Asset& asset) {
-        if (!publisher_ || !asset.valid()) return {};
+        if (!publisher_ || !valid_entry(asset)) return {};
         const auto hash = registration_hash(asset);
         const auto [first, last] = registrations_.equal_range(hash);
         for (auto it = first; it != last; ++it)
             if (entry(it->second).same_registration(asset)) return dynamic_bit | it->second;
         const auto count = size();
-        if (count == dynamic_bit - 1) return {};
+        if (count >= shore_contact::asset_id_limit) return {};
         auto& slot = entry(count);
         registrations_.emplace(hash, count);
         slot = asset;
@@ -418,7 +528,7 @@ public:
     uint32_t size() {
         if (!first_) {
             first_ = map<Shared>(key(), false);
-            if (!first_) {
+            if (!first_ && use_ == RegistryUse::scene_assets) {
                 first_ = map<Shared>(prefix_ + L".assets-v2", false);
                 legacy_ = bool(first_);
             }
@@ -433,7 +543,7 @@ public:
     Asset at(uint32_t index) {
         if (index >= size()) throw std::out_of_range("missing live asset registration");
         const auto asset = entry(index);
-        if (!asset.valid()) throw std::invalid_argument("invalid live asset registration");
+        if (!valid_entry(asset)) throw std::invalid_argument("invalid live asset registration");
         return asset;
     }
 
@@ -461,7 +571,13 @@ private:
         return mapping;
     }
 
-    std::wstring key() const { return prefix_ + L".assets-v3"; }
+    bool valid_entry(const Asset& asset) const {
+        return (use_ == RegistryUse::room_archives) == (asset.kind == Kind::room_archive) && asset.valid();
+    }
+
+    std::wstring key() const {
+        return prefix_ + (use_ == RegistryUse::room_archives ? L".room-archives-v1" : L".assets-v3");
+    }
 
     Asset& entry(uint32_t index) {
         if (index < page_capacity) return first_->view->assets[index];
@@ -499,6 +615,7 @@ private:
 
     std::wstring prefix_;
     bool publisher_;
+    RegistryUse use_;
     bool legacy_{};
     std::unique_ptr<Mapping<Shared>> first_;
     std::unordered_map<uint32_t, std::unique_ptr<Mapping<AssetPage>>> pages_;

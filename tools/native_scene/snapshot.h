@@ -1,16 +1,25 @@
 #pragma once
 
+#include "furnishing_texture_motion.h"
+
+#include "furnishing_flame.h"
+#include "fountain_effects.h"
+#include "plant_wind.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace native_scene {
+
+struct ShorelineFoamClip;
 
 struct DrumParameters {
     std::array<float, 4> wave;  // X frequency, X amplitude, Z frequency, Z amplitude.
@@ -30,17 +39,25 @@ struct Texture {
     bool clamp_v{};  // Repeat U, clamp V and W.
     bool bc1{};  // rgba holds the original unsigned color blocks.
     bool bc7{};
+    bool bc4{};  // rgba holds unsigned red blocks.
     bool operator==(const Texture&) const = default;
+};
+
+struct CameraFilter {
+    uint32_t texture;
+    uint32_t preset;
 };
 
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
 inline uint32_t texture_block_bytes(const Texture& texture) {
-    return texture.bc5_signed || texture.bc7 ? 16 : texture.bc1 ? 8 : 0;
+    return texture.bc5_signed || texture.bc7 ? 16 : (texture.bc1 || texture.bc4) ? 8 : 0;
 }
 
 inline bool valid_texture_encoding(const Texture& texture) {
-    return texture.bc5_signed ? (!texture.srgb && !texture.bc1 && !texture.bc7) : !(texture.bc1 && texture.bc7);
+    const unsigned encodings = unsigned(texture.bc1) + unsigned(texture.bc4) + unsigned(texture.bc5_signed) +
+                               unsigned(texture.bc7);
+    return encodings <= 1 && (!texture.srgb || !(texture.bc4 || texture.bc5_signed));
 }
 
 inline uint64_t texture_payload_bytes(const Texture& texture, uint64_t width, uint64_t height) {
@@ -81,6 +98,7 @@ struct GrassTextures {
 struct FoliageTextures {
     uint32_t gray, gradient;
     std::optional<uint32_t> opacity;
+    bool authored_shadow_mips{};
     bool operator==(const FoliageTextures&) const = default;
 };
 
@@ -109,8 +127,17 @@ inline bool valid_foliage_textures(const FoliageTextures& ids, std::span<const T
     const auto plain = [&](uint32_t id) {
         return id < textures.size() && !textures[id].srgb && !textures[id].clamp && !textures[id].bc5_signed;
     };
+    if (ids.authored_shadow_mips) {
+        if (!ids.opacity || *ids.opacity == ids.gray || !plain(*ids.opacity)) return false;
+        const auto& opacity = textures[*ids.opacity];
+        if (opacity.repeat_v || opacity.clamp_v || texture_block_bytes(opacity) || !opacity.anisotropic_4x ||
+            opacity.lower_mips.empty() ||
+            opacity.lower_mips.size() + 1 != std::bit_width(std::max(opacity.width, opacity.height)) ||
+            !valid_texture_mips(opacity))
+            return false;
+    }
     return plain(ids.gray) && (!ids.opacity || plain(*ids.opacity)) && ids.gradient < textures.size() &&
-           textures[ids.gradient].srgb && textures[ids.gradient].clamp && textures[ids.gradient].repeat_v &&
+           textures[ids.gradient].srgb && textures[ids.gradient].clamp &&
            !textures[ids.gradient].bc5_signed;
 }
 
@@ -145,7 +172,11 @@ inline bool valid_palette_offset(uint32_t offset, uint32_t joints, std::size_t m
     return joints ? joints <= matrices && offset <= matrices - joints : offset == no_bone_palette;
 }
 
-enum class WaterSurface : uint32_t { none, river, ocean, waterfall };
+enum class WaterSurface : uint32_t { none, river, ocean, waterfall, ocean_translucent };
+
+constexpr bool ocean_surface(WaterSurface water) {
+    return water == WaterSurface::ocean || water == WaterSurface::ocean_translucent;
+}
 
 struct EmissiveMaterial {
     uint32_t mask;
@@ -166,6 +197,8 @@ struct SurfaceEmission {
     bool fog_ignore;
     uint32_t shape = UINT32_MAX;
     std::optional<SurfaceEmissionEdge> edge;
+    std::optional<std::array<float, 3>> alpha_mask_color;
+    std::optional<uint32_t> opacity;
 };
 
 struct ParkGrazingDiffuse {
@@ -179,12 +212,38 @@ struct ParkGrazingDiffuse {
     }
 };
 
+enum class ParkEquipmentProfile : uint8_t { opaque_tool, opaque_wearable, masked_wearable };
+
+struct ParkEquipmentMaterial {
+    ParkEquipmentProfile profile;
+    float edge_width{}, edge_coordinate_brightness{}, edge_specular_width{}, edge_specular_intensity{};
+};
+
 // Authored Park material maps use scene-local texture IDs until upload.
 struct ParkSurfaceMaterial {
+    struct IndoorSkylight {
+        uint32_t texture;
+        std::array<float, 4> uv;
+    };
+
     uint32_t albedo, normal, mix, roughness_channel;
     float dielectric_f0, ambient;
     std::optional<ParkGrazingDiffuse> grazing_diffuse;
     std::optional<float> probe_roughness_floor;
+    std::optional<float> indoor_roughness_scale;
+    bool indoor_probe_required{};
+    std::optional<ParkEquipmentMaterial> equipment;
+    std::optional<uint32_t> opacity;
+    std::optional<float> indoor_environment_intensity;
+    std::optional<IndoorSkylight> indoor_skylight;
+    bool indoor_light_mask{};
+};
+
+struct ParkGrassMaterial {
+    uint32_t normal, mix, gradation, edge_gradation;
+    std::array<std::array<float, 4>, 2> uv_transform;  // Scale U/V and bias U/V after the room projection.
+    float edge_exponent, normal_bias, dielectric_f0, metalness, environment_response, inside_ao_multiply;
+    float edge_width, edge_specular_width, edge_specular_intensity;
 };
 
 struct ResidentFaceMaterial {
@@ -215,6 +274,28 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+struct InlandRiverSurface {
+    std::array<Texture, 2> normals;
+    std::array<float, 3> transmission, day_fog, night_fog;
+    float fog_start, fog_end, fog_alpha;
+};
+
+struct RiverbedMaterial {
+    uint32_t normal, mix, bed, gray;
+    // Each row contains field U/V coefficients and bias. The fourth component is padding.
+    std::array<std::array<float, 4>, 2> gray_uv, bed_uv;
+    std::array<float, 3> tint;
+    float roughness;
+};
+
+struct WaterfallMaterial {
+    uint32_t normal{}, specular{};
+    std::array<std::array<float, 4>, 3> uv{};
+    std::array<float, 4> optics{};  // Indirect scale U/V, roughness, Fresnel reflectance.
+    std::array<float, 4> tone{};
+    std::array<float, 4> deep_color{}, edge_color{}, foam_color{};
+};
+
 struct MuseumWaterMaterial {
     uint32_t second_normal;
     std::array<float, 4> color0, color1;
@@ -234,15 +315,34 @@ struct WispFlameMaterial {
     uint32_t pattern, gradation;
 };
 
-enum class FurnishingImpact { none, ring, splash };
+enum class FurnishingImpact { none, ring, splash, wake, wake_additive };
+constexpr bool water_impact_height(FurnishingImpact impact) {
+    return impact == FurnishingImpact::ring || impact == FurnishingImpact::wake ||
+           impact == FurnishingImpact::wake_additive;
+}
 enum class ReactionWind { ribbon, wisp };
 
-enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite };
+enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke,
+                                 swimming_sheet, swimming_foam, water_spray, field_burst, shovel_stamp, shovel_dust,
+                                 shovel_clump, shovel_palette_clump, shovel_refill_contact, fire_ignition, watering_damp,
+                                 mapped_field_burst };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;
     uint32_t secondary_texture;
-    std::optional<uint32_t> mask_texture;
+    std::optional<uint32_t> mask_texture;  // The season palette for leaf_palette.
+};
+
+struct ViewGlassMaterial {
+    uint32_t normal;
+    float exponent, gain, alpha_scale;
+};
+
+struct FurnishingGradientMaterial {
+    uint32_t normal, mix;
+    std::array<float, 2> indirect_scale;
+    float row, mix_blue_scale;
+    float emission_u_scale, emission_exponent, diffuse_probe_gain, emission_intensity;
 };
 
 struct SoftDepthMaterial {
@@ -252,10 +352,11 @@ struct SoftDepthMaterial {
     std::optional<HouseEntranceMaterial> house_entrance;
     float palette_terminal{-1.f};  // Optical density palette's final gray, blended by instance RGB.
     bool unlit_pigment{};
+    bool water_droplet{};
     float fade_start{};
     std::optional<float> fresnel_alpha_bias;
     bool square_depth_fade{};
-    bool fireplace{};
+    std::optional<furnishing_flame::Style> flame;
     bool chimney_smoke{};
     bool near_surface{};
     bool multiply_tint{};
@@ -264,6 +365,7 @@ struct SoftDepthMaterial {
     std::optional<std::array<float, 3>> normal_billboard_shadow;
     bool furnishing_flow{};
     bool furnishing_shutoff{};
+    std::optional<fountain_effects::Layer> fountain;
     FurnishingImpact furnishing_impact{};
     bool furnishing_steam{};
     std::optional<ReactionWind> reaction_wind;
@@ -272,6 +374,9 @@ struct SoftDepthMaterial {
     std::optional<float> sleep_bubble_warp;
     std::optional<WispFlameMaterial> wisp_flame;
     std::optional<ParticleSurfaceMaterial> particle_surface;
+    std::optional<ViewGlassMaterial> view_glass;
+    bool rain_streak{};
+    bool surface_splash{};
 };
 
 struct Mesh {
@@ -300,11 +405,50 @@ struct Mesh {
     bool room_environment{};
     float aquarium_back_reflectance{};
     bool water_mask{};
+    std::optional<ParkGrassMaterial> park_grass;
+    std::optional<MuseumWaterMaterial> museum_water;
+    std::optional<WaterfallMaterial> waterfall;
+    std::optional<RiverbedMaterial> riverbed;
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
     std::optional<WispMaterial> wisp;
     std::optional<ParkSurfaceMaterial> park_surface;
-    std::optional<MuseumWaterMaterial> museum_water;
+    uint32_t animated_texture_shape = UINT32_MAX;
+    bool animated_texture_unbound{};
+    uint32_t furnishing_shape = UINT32_MAX;
+    FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
+    std::optional<uint32_t> furnishing_opacity;
+    std::optional<FurnishingGradientMaterial> furnishing_gradient;
+    bool casts_directional_shadow{true};
+    bool directional_shadow_only{};
+    bool directional_shadow_fallback{};
+    struct ShorelineFoam {
+        std::optional<uint32_t> indirection, origin, normal;
+        std::array<float, 4> factors{};
+        std::array<float, 3> translation_base{}, translation_scale{};
+        std::shared_ptr<const ShorelineFoamClip> clip;
+        bool wave{};
+    };
+    struct ShorelineFoamVertex {
+        std::array<float, 3> indirection_uv_and_blend;
+        std::array<float, 4> origin_uv_and_indirect_scale;
+    };
+    std::optional<ShorelineFoam> shoreline_foam;
+    std::vector<ShorelineFoamVertex> shoreline_foam_vertices;
+    std::vector<std::array<uint8_t, 4>> vertex_colors;
+    std::vector<std::array<uint16_t, 2>> indoor_light_uv;
+    std::optional<float> underwater_particle_ceiling;
+    struct UnderwaterRing {
+        uint32_t detail_texture;
+        bool shore_cutout{};
+    };
+    std::optional<UnderwaterRing> underwater_ring;
+    std::optional<PlantWindMesh> plant_wind;
+    struct FieldGrass {
+        std::vector<float> pin;
+        bool retract_height;
+    };
+    std::optional<FieldGrass> field_grass;
 };
 
 inline void discard_park_surface(Mesh& mesh) {
@@ -319,10 +463,17 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
-    if (mesh.vertex_coverage.empty())
-        return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value();
+    if (mesh.waterfall) return mesh.vertex_coverage.empty(); // The original vertex color carries opacity.
+    const bool shovel_stamp = mesh.soft_depth && mesh.soft_depth->particle_surface &&
+        mesh.soft_depth->particle_surface->mode == ParticleSurfaceMode::shovel_stamp;
+    if (shovel_stamp || mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam ||
+        (mesh.water == WaterSurface::ocean && !mesh.vertex_coverage.empty()))
+        return mesh.vertex_coverage.size() == mesh.positions.size() &&
+               std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });
+    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
+         mesh.soft_depth->furnishing_impact == FurnishingImpact::wake ||
          mesh.soft_depth->reaction_wind == ReactionWind::wisp);
     if (!mesh.texture || (!mesh.alpha_cutoff && !particle_coverage) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
     for (float value : mesh.vertex_coverage)
@@ -342,7 +493,7 @@ inline bool valid_water_mesh(const Mesh& mesh) {
                !mesh.surface_emission && !mesh.resident_face && !mesh.soft_depth && !mesh.house_window &&
                !mesh.room_environment;
     return mesh.water == WaterSurface::none ||
-           ((mesh.water == WaterSurface::river || mesh.water == WaterSurface::ocean ||
+           ((mesh.water == WaterSurface::river || ocean_surface(mesh.water) ||
              mesh.water == WaterSurface::waterfall) &&
             !mesh.texture && !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && !mesh.joint_count);
 }
@@ -353,6 +504,7 @@ struct Instance {
     std::array<float, 12> model;
     uint32_t palette_offset{no_bone_palette};
     float foliage_v = no_foliage;
+    std::array<float, 4> plant_wind{};
 };
 
 struct Sprite {
@@ -373,6 +525,14 @@ inline bool valid_sprite(const Sprite& sprite, std::size_t textures) {
     return true;
 }
 
+struct OceanBaseWave {
+    std::array<uint32_t, 2> textures;
+    std::array<float, 4> normal_uv;
+    std::array<float, 2> indirect_scale;
+    float translation_v;
+    std::shared_ptr<const ShorelineFoamClip> clip;
+};
+
 struct Scene {
     uint32_t width, height;
     std::array<float, 16> view_projection;
@@ -384,6 +544,8 @@ struct Scene {
     std::optional<GrassParameters> grass;
     std::vector<Sprite> sprites;
     std::optional<GrassEdgeParameters> grass_edge;
+    std::optional<std::array<uint32_t, 2>> ocean_normal_maps{};
+    std::optional<OceanBaseWave> ocean_base_wave{};
 };
 
 Scene load_snapshot(const std::filesystem::path& path);

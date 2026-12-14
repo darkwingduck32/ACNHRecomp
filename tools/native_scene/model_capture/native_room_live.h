@@ -3,9 +3,14 @@
 #include "native_capture.h"
 #include "native_models.h"
 #include "room_probe_source.h"
+#include "greenhouse_room_probe_scene_source.h"
+#include "native_room_probe_visibility.h"
 #include "live_render.h"
 #include "live_window.h"
 #include "surface_emission_motion.h"
+#include "animated_texture_source.h"
+#include "../furnishing_texture_motion.h"
+#include "../furnishing_visibility.h"
 #include "texture_srt.h"
 #if __has_include("park_clouds.h")
 #include "park_clouds.h"
@@ -17,6 +22,9 @@
 #else
 #include "../sky_capture/vr_moon.h"
 #endif
+
+#include "greenhouse_probe_retention.h"
+#include <nx/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -108,6 +116,7 @@ struct AssetPose {
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
     std::optional<float> foliage_v;
+    bool seasonal_foliage{};
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
     bool night_emission{};
     std::optional<PoweredTelevision> television;
@@ -128,6 +137,10 @@ struct VillagerPose {
     std::array<char, 3> species{};
     bool special_outfit{};
 };
+struct GreenhouseProbePose {
+    U scene_heap{}, scene_parent{};
+    native_scene::EvaluatedGreenhouseProbeModel evaluated;
+};
 #endif
 struct Frame {
     U id = UINT64_MAX;
@@ -143,7 +156,9 @@ struct Frame {
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
     std::multimap<U, AssetPose> countdown, facility_water;
     std::map<U, RoomShellPose> room_shells, field_signs;
+    std::map<U, Affine> home_probe_extras;
     std::map<U, VillagerPose> villagers;
+    std::map<U, GreenhouseProbePose> greenhouse_probe;
     U island_heap{};
     bool conflicting_island_heaps{};
 #endif
@@ -168,6 +183,25 @@ inline std::mutex lock;
 inline std::array<Frame, 3> frames;
 #ifdef NX_LIVE_FURNITURE
 inline std::array<std::map<U, AssetPose>, frames.size()> construction_snow_frames;
+inline native_scene::GreenhouseNameboardHistory greenhouse_nameboard_history;
+inline native_scene::GreenhouseBlackVrHistory greenhouse_black_vr_history;
+inline thread_local native_scene::GreenhouseProbeRetention greenhouse_retained;
+inline U greenhouse_heap{}, greenhouse_epoch{};
+
+inline bool greenhouse_probe_enabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_GREENHOUSE_PROBE");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline void leave_greenhouse_probe() {
+    if (!greenhouse_probe_enabled()) return;
+    greenhouse_retained.clear();
+    std::lock_guard guard(lock);
+    greenhouse_heap = 0;
+}
 #endif
 
 inline bool enabled() {
@@ -225,6 +259,43 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
         if (i == 0) transform = world;
     }
     return true;
+}
+
+inline std::optional<GreenhouseProbePose> find_greenhouse_probe_pose(
+    const native_models::EvaluatedModel& evaluated, const native_scene::GreenhouseProbeModel& original,
+    U wrapper, U scene_heap) {
+    const uint32_t candidates = original.opaque_shapes | original.black_ground_shapes | original.window_shapes |
+        native_scene::room_probe_grass_shape_mask(original.archive, original.model);
+    uint16_t count{};
+    if (!scene_heap || !read(count, evaluated.resource + 106) || !count ||
+        count < std::bit_width(candidates))
+        return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, count);
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    // The profiled ROMFS sections use the rigid first-bone transform.
+    if (!visibility || !read_asset_world(evaluated, transform, unused, false)) return {};
+    return GreenhouseProbePose{scene_heap, scene_heap_parent(scene_heap), {&original, visibility->shapes.front(), transform, count}};
+}
+
+inline const std::optional<native_scene::GreenhouseNameboardRoster>& original_greenhouse_nameboards() {
+    static const auto roster = [] {
+        auto result = native_scene::decode_greenhouse_nameboard_roster(nx::read_game_file("Bcsv/MuseumNameboardInfo.bcsv"));
+        return result;
+    }();
+    return roster;
+}
+
+inline std::optional<native_scene::GreenhouseNameboardPose> find_greenhouse_nameboard_pose(
+    const native_models::EvaluatedModel& evaluated, size_t model, U wrapper, U scene_heap) {
+    const auto sphere = native_scene::read_room_probe_nameboard_sphere(evaluated.resource, native_capture::read_metadata);
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, 1);
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    const bool world = read_asset_world(evaluated, transform, unused, false);
+    if (!scene_heap || !sphere || !visibility || !world) return {};
+    return native_scene::GreenhouseNameboardPose{scene_heap, scene_heap_parent(scene_heap),
+                                  {model, visibility->visible(0), transform, *sphere}};
 }
 
 inline std::optional<AssetPose> find_museum_exhibit_pose(const native_models::EvaluatedModel& model, U wrapper, U heap) {
@@ -496,7 +567,7 @@ inline std::optional<float> feather_palette_row(U wrapper) {
     return row;
 }
 
-enum class EmissionAlpha { none, color0, color4 };
+enum class EmissionAlpha { none, color0, color4, alpha_mask };
 
 inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_motion(
     U material, uint32_t shape, std::string_view name, EmissionAlpha alpha) {
@@ -515,9 +586,10 @@ inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_
         std::array<float, 4> color{};
         if (!read_material_parameter(color, parameters->records + 32 * (edge ? 55 : 52), parameters->values,
                                      edge ? "const_color4" : "const_color0", 15, edge ? 260 : 212) ||
-            (!edge && !(color[3] >= 0 && color[3] <= 1)))
+            (alpha == EmissionAlpha::color0 && (!std::isfinite(color[3]) || color[3] > 1.f)))
             return {};
-        intensity *= color[3];
+        // The original RGB program clamps the sampled contribution before applying intensity.
+        intensity *= alpha == EmissionAlpha::color0 ? std::max(color[3], 0.f) : color[3];
     }
     const auto uv = native_scene::axis_aligned_texture_transform(transform);
     if (!uv) return {};
@@ -559,18 +631,38 @@ inline void attach_event_emission_motion(AssetPose& pose, const native_models::E
     }
 }
 
-inline bool emission_color_option(U material, std::string_view expected) {
+inline std::optional<EmissionAlpha> furniture_emission_alpha(U material, bool body) {
     U assignment{}, label{}, keys{}, values{};
     uint32_t count{};
     if (!read(assignment, material + 32) || !assignment || !read(label, assignment) ||
         !material_name(label, "Park_UBER") || !read(values, assignment + 48) || !values ||
-        !read(keys, assignment + 56) || !keys || !read(count, keys + 4) || count > 512) return false;
+        !read(keys, assignment + 56) || !keys || !read(count, keys + 4) || count > 512) return {};
+    U color{}, edge{};
     for (uint32_t i = 0; i < count; ++i) {
-        if (!read(label, keys + 32 + i * 16)) return false;
-        if (material_name(label, "material_emission_color"))
-            return read(label, values + i * sizeof(U)) && material_name(label, expected);
+        if (!read(label, keys + 32 + i * 16)) return {};
+        if (material_name(label, "material_emission_color")) {
+            if (!read(color, values + i * sizeof(U))) return {};
+            if (material_name(color, "3")) return EmissionAlpha::color0;
+            if (!body || !material_name(color, "200")) return {};
+        } else if (body && material_name(label, "enable_emission_edge")) {
+            if (!read(edge, values + i * sizeof(U))) return {};
+        }
+        if (color && edge) break;
     }
-    return false;
+    if (!color) return {};
+    if (material_name(edge, "1")) return EmissionAlpha::color4;
+    if (material_name(edge, "0")) return EmissionAlpha::alpha_mask;
+    return {};
+}
+
+inline std::optional<native_scene::AnimatedTextureBinding> find_animated_texture_binding(
+    const native_models::EvaluatedModel& evaluated, U wrapper) {
+    const auto* profile = native_scene::animated_texture_profile(evaluated.name());
+    if (!profile) return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, profile->section_count);
+    return native_scene::read_animated_texture_binding(*profile, evaluated.resource, wrapper,
+        visibility && visibility->visible(profile->shape), native_capture::read_metadata,
+        native_furniture_source::active_texture, native_furniture_source::texture_fingerprint);
 }
 
 struct FurnitureEmissionSection {
@@ -589,16 +681,16 @@ inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resou
         uint32_t magic{};
         if (!read(material, materials + 0x80 * slot) || !material || !read(magic, material) || magic != 0x54414d46 ||
             !read(label, material + 8)) continue;
-        constexpr std::array<std::string_view, 3> rgb_materials{"mLight", "mBody", "mReBody"};
+        const auto& rgb_materials = native_scene::furnishing_rgb_emission_materials;
         const auto name = std::ranges::find_if(rgb_materials, [&](auto candidate) { return material_name(label, candidate); });
         if (name == rgb_materials.end()) continue;
-        const bool edge = *name == "mReBody" && emission_color_option(material, "200");
-        if (!edge && !emission_color_option(material, "3")) continue;
+        const auto alpha = furniture_emission_alpha(material, *name == "mReBody");
+        if (!alpha) continue;
         for (uint16_t shape = 0; shape < shape_count; ++shape) {
             const U record = shapes + 96 * shape;
             uint16_t binding{};
             if (!read(magic, record) || magic != 0x50485346 || !read(binding, record + 82) || binding != slot) continue;
-            result.push_back({shape, slot, edge ? EmissionAlpha::color4 : EmissionAlpha::color0, *name});
+            result.push_back({shape, slot, *alpha, *name});
         }
     }
     std::ranges::sort(result, {}, &FurnitureEmissionSection::shape);
@@ -638,7 +730,14 @@ inline std::vector<native_scene::SurfaceEmissionMotion> find_furniture_emission_
     return result;
 }
 
-inline std::optional<AssetPose> find_room_environment(const native_models::EvaluatedModel& evaluated, U wrapper) {
+struct RoomEnvironmentMaterialState {
+    MaterialParameters parameters;
+    uint32_t binding{};
+    std::array<float, 4> controls{};
+};
+
+inline std::optional<RoomEnvironmentMaterialState> read_room_environment_material(
+    const native_models::EvaluatedModel& evaluated, U wrapper) {
     U materials{}, name{};
     uint16_t shapes{}, count{};
     if (evaluated.bone_count != 1 || !read(shapes, evaluated.resource + 106) || shapes != 1 ||
@@ -649,11 +748,9 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
     if (!visibility || !visibility->visible(0) || !parameters || parameters->count <= 36 ||
         !read(name, parameters->resource + 8) || !material_name(name, "mEnv")) return {};
 
-    AssetPose pose{};
-    if (!read_asset_world(evaluated, pose.transform, pose.palette, false)) return {};
-    auto& values = pose.instance_parameters;
+    RoomEnvironmentMaterialState state{*parameters};
+    auto& values = state.controls;
     constexpr std::array<std::string_view, 3> keys{"const_float0", "const_float1", "const_float2"};
-    uint32_t binding = 0;
     for (size_t slot = 0; slot < 4; ++slot) {
         const auto texture = native_furniture_source::active_texture(materials, slot);
         std::array<char, 64> label{};
@@ -661,7 +758,7 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
         const auto index = native_scene::room_environment::texture_index(
             native_furniture_source::room_texture_name(name, label));
         if (!index) return {};
-        binding |= uint32_t(*index) << (8 * slot);
+        state.binding |= uint32_t(*index) << (8 * slot);
     }
     for (size_t i = 0; i < keys.size(); ++i) {
         if (!read_material_parameter(values[i], parameters->records + 32 * (34 + i), parameters->values,
@@ -671,9 +768,18 @@ inline std::optional<AssetPose> find_room_environment(const native_models::Evalu
     if (!read_material_parameter(values[3], parameters->records + 32 * 13, parameters->values,
                                  "material_emission_intensity", 12, 52) ||
         !std::isfinite(values[3]) || values[3] < 0) return {};
-    const auto reference = native_furniture_source::room_environment_reference(evaluated.name(), binding);
+    return state;
+}
+
+inline std::optional<AssetPose> find_room_environment(const native_models::EvaluatedModel& evaluated, U wrapper) {
+    const auto state = read_room_environment_material(evaluated, wrapper);
+    if (!state) return {};
+    AssetPose pose{};
+    if (!read_asset_world(evaluated, pose.transform, pose.palette, false)) return {};
+    const auto reference = native_furniture_source::room_environment_reference(evaluated.name(), state->binding);
     if (!reference) return {};
     pose.mesh = *reference;
+    pose.instance_parameters = state->controls;
     return pose;
 }
 
@@ -837,9 +943,31 @@ inline std::vector<AssetPose> find_museum_water(const native_models::EvaluatedMo
     return result;
 }
 
+inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
+    const native_scene::FurnishingTextureMotionProfile& profile, const native_models::EvaluatedModel& model, U wrapper) {
+    U shapes{}, materials{}, label{};
+    uint16_t shape_count{}, material_count{}, slot{};
+    uint32_t magic{};
+    if (model.bone_count != profile.bones || !read(shape_count, model.resource + 106) || shape_count != profile.shapes ||
+        !read(shapes, model.resource + 40) || !shapes || !read(material_count, model.resource + 108) ||
+        !read(materials, wrapper + 0x120) || !materials) return {};
+    const auto shape = shapes + 96 * profile.shape;
+    if (!read(magic, shape) || magic != 0x50485346 || !read(label, shape + 8) ||
+        !material_name(label, profile.section) || !read(slot, shape + 82) || slot >= material_count) return {};
+    const auto parameters = material_parameters(materials + 0x80 * slot);
+    if (!parameters || !read(label, parameters->resource + 8) || !material_name(label, profile.material)) return {};
+    native_scene::TextureSrt transform{};
+    for (uint16_t i = 0; i < parameters->count; ++i) {
+        if (read_material_parameter(transform, parameters->records + 32 * i, parameters->values, "tex_srt0", 30))
+            return native_scene::furnishing_uv_transform(transform, profile.motion);
+    }
+    return {};
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
+    const auto* tree = field ? native_scene::interactive_tree(evaluated.name()) : nullptr;
     uint32_t shape_mask = 0;
     if (field && (native_scene::field_model_visibility(evaluated.name()) ||
                   !native_scene::museum_rooms::archive(evaluated.name()).empty())) {
@@ -848,8 +976,10 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
         const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
         if (!visible || !visible->shapes.front()) return {};
         shape_mask = visible->shapes.front();
+        if (tree && shape_mask == (UINT32_MAX >> (32 - shapes))) shape_mask = 0;
     }
     AssetPose pose{};
+    pose.seasonal_foliage = tree && tree->graded;
     if (evaluated.name() == native_scene::field_feather_model) {
         pose.foliage_v = feather_palette_row(wrapper);
         if (!field || !pose.foliage_v) return {};
@@ -860,9 +990,29 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
+    if (const auto binding = find_animated_texture_binding(evaluated, wrapper))
+        if (const auto animated = native_furniture_source::animated_texture_reference(
+                evaluated.name(), evaluated.bone_count, *reference, *binding)) pose.mesh = *animated;
+    if (!field)
+        if (const auto* profile = native_scene::furnishing_visibility::profile(evaluated.name())) {
+            uint16_t shapes{};
+            if (evaluated.bone_count != profile->bones ||
+                !read(shapes, evaluated.resource + 106) || shapes != profile->shapes) return {};
+            const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, shapes);
+            if (!visibility || !visibility->shapes.front()) return {};
+            const auto mask = visibility->shapes.front();
+            if (mask != (1u << shapes) - 1) {
+                const auto masked = native_scene::furnishing_visibility::reference(pose.mesh, mask);
+                if (!masked) return {};
+                pose.mesh = *masked;
+            }
+        }
     if (shape_mask && native_scene::event_field_model(evaluated.name())) {
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {
+        if (const auto* profile = native_scene::furnishing_texture_motion_profile(evaluated.name()))
+            pose.instance_parameters = find_furnishing_texture_motion(*profile, evaluated, wrapper)
+                .value_or(native_scene::identity_furnishing_uv(profile->motion));
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
         pose.television = television_power(evaluated, wrapper, remakes);
     }
@@ -1191,21 +1341,59 @@ inline std::optional<RoomShellPose> find_surfaces(const native_models::Evaluated
     return pose;
 }
 
-inline U villager_expression(U resource, U material, std::string_view prefix, size_t slot = 0,
-                             bool include_neutral = false) {
-    const U info = native_furniture_source::active_texture(material, slot);
-    if (info <= resource || info - resource >= (1u << 27)) return 0;
+struct VillagerExpressionTexture { uint32_t offset{}; U directory{}; };
+
+inline VillagerExpressionTexture villager_expression_texture(U resource, U info, std::string_view prefix,
+                                                             bool include_neutral) {
+    constexpr auto limit = native_scene::asset_channel::VillagerMouthBindings::offset_limit;
+    if (info <= resource || info - resource >= limit) return {};
     U directory = 0, label = 0;
     uint16_t size = 0;
     std::array<char, 16> name{};
     if (!read(directory, info + 0x68) || directory <= resource ||
         !read(label, info + 0x60) || !read(size, label) || size <= prefix.size() || size >= name.size() ||
-        !native_capture::read_metadata(name.data(), label + 2, size)) return 0;
+        !native_capture::read_metadata(name.data(), label + 2, size)) return {};
     const std::string_view texture(name.data(), size);
-    if (!texture.starts_with(prefix)) return 0;
+    if (!texture.starts_with(prefix)) return {};
     const auto selector = texture.substr(prefix.size());
-    if ((!include_neutral && selector == "0") || selector.find_first_not_of("0123456789") != selector.npos) return 0;
-    return info - resource;
+    if ((!include_neutral && selector == "0") || selector.find_first_not_of("0123456789") != selector.npos) return {};
+    return {static_cast<uint32_t>(info - resource), directory};
+}
+
+inline U villager_expression(U resource, U material, std::string_view prefix, size_t slot = 0,
+                             bool include_neutral = false) {
+    return villager_expression_texture(resource, native_furniture_source::active_texture(material, slot),
+                                       prefix, include_neutral).offset;
+}
+
+inline bool stream_villager_mouth_bindings() {
+    static const bool requested = [] {
+        const auto* setting = std::getenv("NX_NATIVE_SCENE_VILLAGER_MOUTH_BINDINGS");
+        return setting && std::string_view(setting) == "1";
+    }();
+    return requested;
+}
+
+inline std::optional<native_scene::asset_channel::VillagerMouthBindings> villager_mouth_bindings(
+    U resource, U material, U header) {
+    constexpr std::array<std::string_view, 3> roles{"mMouth_Alb.", "mMouth_Nrm.", "mMouth_Mix."};
+    uint8_t texture_count = 0;
+    if (!read(texture_count, header + 157) || texture_count < roles.size()) return {};
+
+    std::array<U, roles.size()> active{};
+    std::array<VillagerExpressionTexture, roles.size()> textures{};
+    for (size_t slot = 0; slot < roles.size(); ++slot) {
+        active[slot] = native_furniture_source::active_texture(material, slot);
+        textures[slot] = villager_expression_texture(resource, active[slot], roles[slot], true);
+        if (!textures[slot].offset || textures[slot].directory != textures[0].directory) return {};
+    }
+    // An evaluated change during the read must leave the legacy request available.
+    for (size_t slot = 0; slot < roles.size(); ++slot)
+        if (active[slot] != native_furniture_source::active_texture(material, slot)) return {};
+
+    const native_scene::asset_channel::VillagerMouthBindings bindings{
+        textures[0].offset, textures[1].offset, textures[2].offset};
+    return bindings.valid() ? std::optional{bindings} : std::nullopt;
 }
 
 inline std::optional<VillagerPose> find_villager_pose(const native_models::EvaluatedModel& model, U wrapper,
@@ -1271,6 +1459,16 @@ inline std::optional<VillagerPose> find_villager_pose(const native_models::Evalu
         }
         const auto neutral = native_furniture_source::villager_reference(model.name(), model.bone_count, index, 0);
         if (!neutral) continue;
+        if (mat == "mMouth" && native_scene::asset_channel::villager_model(model.name()) &&
+            stream_villager_mouth_bindings()) {
+            if (const auto bindings = villager_mouth_bindings(resource, material, header)) {
+                if (const auto request = native_furniture_source::villager_reference(model.name(), model.bone_count,
+                                                                                     index, *bindings)) {
+                    pose.sections.push_back(*request);
+                    continue;
+                }
+            }
+        }
         U color = 0, mix = 0;
         const bool eyes = mat == "mEye";
         const bool mix_mask = native_scene::asset_channel::npc_face_mix_mask(model.name(), index);
@@ -1327,6 +1525,20 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto evaluated = native_models::read(wrapper);
     if (!evaluated) return;
 #ifdef NX_LIVE_FURNITURE
+    if (greenhouse_probe_enabled() && evaluated->name() == native_scene::room_black_vr_model) {
+        if (enabled() && native_furniture_source::stream_facilities() && scene_owner) {
+            // scene_owner verifies the wrapper, component, assembly and live actor handle.
+            const U heap = scene_owner(wrapper, component, assembly, base);
+            const U parent = scene_heap_parent(heap);
+            U actor{};
+            if (parent && read(actor, component + 0x48)) {
+                const auto exact = native_scene::read_evaluated_room_black_vr(base, wrapper, actor, native_capture::read_metadata);
+                std::lock_guard guard(lock);
+                greenhouse_black_vr_history.observe_actor(id, {wrapper, heap, parent, exact});
+            }
+        }
+        return;
+    }
     if (evaluated->name() == native_scene::vr_moon_model) {
         observe_vr_moon(*evaluated, wrapper, id);
         return;
@@ -1381,6 +1593,15 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const bool room_shell_model = !room && enabled() && native_furniture_source::stream_rooms() &&
                                   native_scene::asset_channel::room_shell_model(evaluated->name());
     auto room_shell = room_shell_model ? find_surfaces(*evaluated, wrapper) : std::nullopt;
+    std::optional<Affine> home_probe_extra;
+    const auto name = evaluated->name();
+    if (enabled() && native_furniture_source::stream_rooms() && evaluated->bone_count == 1 &&
+        (name.starts_with("RoomMdlCeling") || name == "RoomMdlEntranceBothCover" || name == "black_vr" ||
+         name == native_scene::room_environment::archive)) {
+        Affine transform{};
+        std::vector<NativeSceneLiveBone> unused;
+        if (read_asset_world(*evaluated, transform, unused, false)) home_probe_extra = transform;
+    }
     auto signs = field_enabled() && evaluated->name().starts_with("Strc") &&
                  (!field || !field->model->visibility.empty()) &&
                  native_furniture_source::has_localized_sign(evaluated->name())
@@ -1397,9 +1618,18 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto shell = stream_facilities ? native_scene::asset_channel::facility_shell(evaluated->name()) : std::string_view{};
     const bool fixture = stream_facilities && (evaluated->name().starts_with("IdrObj") ||
         (!native_scene::museum_rooms::archive(evaluated->name()).empty() && shell.empty()));
-    const U scene_heap = scene_owner && (attachment || facility_actor || facility_shell || !shell.empty() || fixture)
-        ? scene_owner(wrapper, component, assembly, base) : 0;
+    const auto* greenhouse_model = stream_facilities && greenhouse_probe_enabled()
+        ? native_scene::greenhouse_probe_model(evaluated->name()) : nullptr;
+    const auto greenhouse_nameboard = stream_facilities && greenhouse_probe_enabled()
+        ? native_scene::greenhouse_nameboard_model(evaluated->name()) : std::nullopt;
+    const bool needs_heap = attachment || facility_actor || facility_shell ||
+        !shell.empty() || fixture || greenhouse_model || greenhouse_nameboard;
+    const U scene_heap = scene_owner && needs_heap ? scene_owner(wrapper, component, assembly, base) : 0;
     const auto streamed_shell = scene_heap ? shell : std::string_view{};
+    const auto greenhouse_probe = greenhouse_model
+        ? find_greenhouse_probe_pose(*evaluated, *greenhouse_model, wrapper, scene_heap) : std::nullopt;
+    const auto nameboard_pose = greenhouse_nameboard
+        ? find_greenhouse_nameboard_pose(*evaluated, *greenhouse_nameboard, wrapper, scene_heap) : std::nullopt;
     const auto* water = stream_facilities ? native_scene::museum_rooms::water(evaluated->name()) : nullptr;
     std::vector<AssetPose> water_poses;
     if (scene_heap && water) {
@@ -1457,7 +1687,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 aquarium_reflection(*furniture, base);
         }
     }
-    if (!furniture && !villager && !facility_asset && !museum_exhibit && !water && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
+    if (!furniture && !villager && !facility_asset && !museum_exhibit && !water && !room_shell && !home_probe_extra &&
+        !signs && !flag && !easel && !display && !countdown_model && !greenhouse_model && !greenhouse_nameboard &&
         !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -1481,13 +1712,15 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.field_assets.clear();
         construction_snow_frames[id % frames.size()].clear();
         frame.countdown.clear();
-        frame.facility_assets.clear();
         frame.facility_water.clear();
+        frame.facility_assets.clear();
         frame.field_designs.clear();
         frame.placed_designs.clear();
         frame.room_shells.clear();
+        frame.home_probe_extras.clear();
         frame.field_signs.clear();
         frame.villagers.clear();
+        frame.greenhouse_probe.clear();
         frame.island_heap = 0;
         frame.conflicting_island_heaps = false;
 #endif
@@ -1502,6 +1735,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.floor |= native_scene::asset_channel::room_floor(evaluated->name());
         frame.room_shells.insert_or_assign(wrapper, std::move(*room_shell));
     }
+    if (home_probe_extra) frame.home_probe_extras.insert_or_assign(wrapper, std::move(*home_probe_extra));
     if (signs) frame.field_signs.insert_or_assign(wrapper, std::move(*signs));
     if (island_heap) {
         frame.conflicting_island_heaps |= frame.island_heap && frame.island_heap != island_heap;
@@ -1521,6 +1755,16 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
     if (display) frame.placed_designs.insert_or_assign(wrapper, std::move(*display));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
+    if (greenhouse_model) {
+        if (greenhouse_probe) frame.greenhouse_probe.insert_or_assign(wrapper, *greenhouse_probe);
+        else frame.greenhouse_probe.erase(wrapper);
+    }
+    if (greenhouse_nameboard) {
+        if (auto* history = greenhouse_nameboard_history.capture(id)) {
+            if (nameboard_pose) history->boards.insert_or_assign(wrapper, *nameboard_pose);
+            else history->boards.erase(wrapper);
+        }
+    }
     if (!streamed_shell.empty()) {
         frame.set_facility(streamed_shell, scene_heap);
         frame.facility_parent = scene_heap_parent(scene_heap);
@@ -1559,13 +1803,111 @@ struct RoomCounts {
     size_t objects{}, skinned_meshes{};
     std::string_view facility;
     std::optional<native_scene::RoomProbeFrame> probe;
+    std::optional<native_scene::GreenhouseProbeRoomModels> greenhouse_probe;
+    U greenhouse_heap{};
 };
+
+inline native_scene::GreenhouseProbeNameboardFaces greenhouse_probe_nameboards(
+    const native_scene::RoomProbeVolumeFrame& volume, [[maybe_unused]] U heap,
+    [[maybe_unused]] U first_room_frame, [[maybe_unused]] native_scene::GreenhouseProbeWriterEvidence& writers) {
+    native_scene::GreenhouseProbeNameboardFaces result;
+#ifdef NX_LIVE_FURNITURE
+    if (!heap || !first_room_frame) return result;
+    const auto& roster = original_greenhouse_nameboards();
+    std::lock_guard guard(lock);
+    for (size_t face = 0; face < result.size(); ++face) {
+        const auto source_frame = volume.face_source_frames[face];
+        if (source_frame < first_room_frame) continue;
+        const auto& observed = greenhouse_nameboard_history.lookup(source_frame);
+        const bool same_room = observed.owns(source_frame, heap);
+        if (same_room)
+            for (const auto& [wrapper, pose] : observed.boards)
+                if (pose.scene_heap == heap || (observed.room_parent && pose.scene_parent == observed.room_parent))
+                    result[face].push_back(pose.evaluated);
+        if (same_room) {
+            writers.source_frames[face] = source_frame;
+            writers.fixed_writers[face] = observed.fixed_writers;
+            writers.nameboard_writers[face] = roster && native_scene::valid_greenhouse_nameboard_writers(
+                *roster, result[face], volume.faces[face].culling);
+        }
+    }
+#endif
+    return result;
+}
+
+#ifdef NX_LIVE_FURNITURE
+inline std::optional<native_scene::RoomProbeScene> publish_greenhouse_probe(
+    const RoomCounts& room, const std::optional<native_scene::IndoorSurfaceEnvironment>& receiver) {
+    auto& retained = greenhouse_retained;
+    if (!room.greenhouse_probe) {
+        retained.clear();
+        return {};
+    }
+    const auto& observed = *room.greenhouse_probe;
+    const auto evaluation = native_scene::room_probe_volume_publisher().latest_evaluation(
+        observed.source_frame, observed.first_room_frame);
+    const U revision = evaluation ? evaluation->volume.last_source_frame : 0;
+    const auto report = [&](std::string_view status, U reused = 0) {
+        static thread_local U last_room{}, last_revision{}, last_reused{};
+        static thread_local std::string_view last_status;
+        if (last_room == observed.room_identity && last_revision == revision && last_status == status &&
+            last_reused == reused) return;
+        last_room = observed.room_identity;
+        last_revision = revision;
+        last_status = status;
+        last_reused = reused;
+        if (reused) {
+            std::fprintf(stderr, "native greenhouse probe room=%llu revision=%llu status=retained attempted=%llu reason=%.*s\n",
+                static_cast<unsigned long long>(observed.room_identity), static_cast<unsigned long long>(reused),
+                static_cast<unsigned long long>(revision), static_cast<int>(status.size()), status.data());
+        } else {
+            std::fprintf(stderr, "native greenhouse probe room=%llu revision=%llu status=%.*s\n",
+                static_cast<unsigned long long>(observed.room_identity), static_cast<unsigned long long>(revision),
+                static_cast<int>(status.size()), status.data());
+        }
+    };
+    if (!receiver) {
+        retained.clear();
+        report("receiver_lighting");
+        return {};
+    }
+    const auto& eye = receiver->probe_eye_gain;
+    const std::array receiver_eye{eye[0], eye[1], eye[2]};
+    const auto* previous = retained.current(observed.room_identity, observed.source_frame, receiver_eye);
+    if (previous && previous->revision == revision) {
+        report("complete");
+        return *previous;
+    }
+    const auto reject = [&](std::string_view reason) -> std::optional<native_scene::RoomProbeScene> {
+        report(reason, previous ? previous->revision : 0);
+        return previous ? std::optional{*previous} : std::nullopt;
+    };
+    if (!evaluation) return reject("cube_faces");
+    const auto& volume = evaluation->volume;
+    if (receiver_eye != volume.eye) return reject("receiver_probe_eye");
+
+    const auto resources = native_scene::collected_room_probe_resources(*evaluation);
+    if (!resources) return reject("cube_pass_resources");
+    const auto lighting = native_scene::bind_room_probe_resources(*evaluation, *resources);
+    if (!lighting) return reject("cube_face_lighting");
+
+    native_scene::GreenhouseProbeWriterEvidence writers{observed.room_identity};
+    const auto nameboards = greenhouse_probe_nameboards(volume, room.greenhouse_heap, observed.first_room_frame, writers);
+    auto scene = native_scene::make_greenhouse_probe_scene(observed, volume,
+        {resources->first_source_frame, resources->last_source_frame, *lighting}, nameboards, &writers);
+    if (const auto rejection = native_scene::greenhouse_probe_writer_rejection(observed, volume, writers, scene))
+        return reject(*rejection);
+    retained.remember(*scene);
+    report("complete");
+    return scene;
+}
+#endif
 
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
                          std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
                          std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr,
                          [[maybe_unused]] float night_selector = 0.f,
-                         std::vector<float>* foliage_v = nullptr) {
+                         std::vector<float>* foliage_v = nullptr, [[maybe_unused]] float season = .5f) {
     std::array<float, 3> eye{};
     if (view)
         for (size_t col = 0; col < 3; ++col)
@@ -1577,6 +1919,15 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     };
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
+#ifdef NX_LIVE_FURNITURE
+    if (greenhouse_probe_enabled() && frame.id == id && frame.facility_name == native_scene::greenhouse_probe_room) {
+        if (auto* history = greenhouse_nameboard_history.capture(id)) {
+            history->room_heap = view && !frame.conflicting_interiors() ? frame.facility_heap : 0;
+            history->room_parent = history->room_heap ? frame.facility_parent : 0;
+            history->fixed_writers = false;
+        }
+    }
+#endif
     if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
     const auto original_instances = instances.size(), original_offsets = palette_offsets.size(), original_bones = bones.size();
     const auto original_emission = surface_emission ? surface_emission->size() : 0;
@@ -1600,6 +1951,39 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const bool fish2 = view && count.facility == native_scene::fish2_probe_room && frame.facility_heap;
     if (fish2 && frame.facility_heap != probe_heap) probe_epoch = id;
     probe_heap = fish2 ? frame.facility_heap : 0;
+    const bool greenhouse = greenhouse_probe_enabled() && view && count.facility == native_scene::greenhouse_probe_room && frame.facility_heap;
+    if (greenhouse && frame.facility_heap != greenhouse_heap) greenhouse_epoch = id;
+    greenhouse_heap = greenhouse ? frame.facility_heap : 0;
+    if (greenhouse && greenhouse_epoch) {
+        count.greenhouse_heap = greenhouse_heap;
+        auto& observed = count.greenhouse_probe.emplace(native_scene::GreenhouseProbeRoomModels{id, greenhouse_epoch,
+                                                                                               greenhouse_epoch, {}});
+        for (const auto& [wrapper, model] : frame.greenhouse_probe)
+            if (model.scene_heap == frame.facility_heap ||
+                (frame.facility_parent && model.scene_parent == frame.facility_parent))
+                observed.placements.push_back(model.evaluated);
+        if (auto* history = greenhouse_nameboard_history.capture(id))
+            history->fixed_writers = native_scene::valid_greenhouse_fixed_writers(observed.placements);
+        // Only the original evaluated shell from the current active facility heap can own the room.
+        constexpr auto* shell = native_scene::greenhouse_probe_model(native_scene::greenhouse_probe_room);
+        static_assert(shell);
+        std::optional<native_scene::GreenhouseBlackVrRoom> black_room;
+        for (const auto& [wrapper, model] : frame.greenhouse_probe) {
+            if (model.evaluated.original != shell) continue;
+            const auto owner = native_scene::greenhouse_black_vr_room_owner(greenhouse_epoch, wrapper, shell->model,
+                model.evaluated.world_from_model, model.scene_heap, model.scene_parent, frame.facility_heap, frame.facility_parent);
+            if (!owner) continue;
+            if (black_room) {
+                black_room.reset();
+                break;
+            }
+            black_room = owner;
+        }
+        if (black_room) {
+            greenhouse_black_vr_history.observe_room(id, *black_room);
+            observed.black_background = greenhouse_black_vr_history.evidence(id, *black_room);
+        }
+    }
     std::array<native_scene::RoomProbePlacement, native_scene::max_room_probe_placements> room_proxies{};
     size_t proxy_count = 0;
     const auto* shells = view ? (frame.floor ? &frame.room_shells : nullptr) : &frame.field_signs;
@@ -1663,7 +2047,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const auto append_assets = [&](const auto& assets, U island_heap = 0) {
         for (const auto& [wrapper, asset] : assets) {
             if (island_heap && asset.scene_heap != island_heap) continue;
-            if (asset.foliage_v && !foliage_v) continue;
+            const auto grade = asset.seasonal_foliage ? std::optional{season} : asset.foliage_v;
+            if (grade && !foliage_v) continue;
             if (!count.facility.empty()) {
                 // Fixed fixtures can use a sibling allocation heap under the active field scene.
                 const bool belongs = asset.scene_heap == frame.facility_heap ||
@@ -1714,9 +2099,9 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                     std::ranges::sort(std::span(*surface_emission).subspan(first_emission), {},
                                       &native_scene::SurfaceEmissionMotion::shape);
             }
-            if (asset.foliage_v) {
+            if (grade) {
                 foliage_v->resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
-                foliage_v->push_back(*asset.foliage_v);
+                foliage_v->push_back(*grade);
             }
             instances.push_back(instance);
             ++count.objects;

@@ -6,7 +6,13 @@
 #include "../indoor_surface_environment.h"
 #include "../outdoor_lighting.h"
 #include "../room_probe.h"
+#include "../room_probe_scene.h"
+#include "../home_room_probe_scene.h"
 #include "../room_shade_projection.h"
+#include "../indoor_local_lights.h"
+#include "../ocean_waves.h"
+#include "../terrain_material/field_grass_wind.h"
+#include "../room_shadow_camera.h"
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
 #include "../sky_capture/park_clouds.h"
@@ -21,6 +27,12 @@
 #include <cmath>
 
 namespace native_scene {
+
+struct RenderMenuPreview {
+    std::array<float, 16> camera{};
+    std::vector<Instance> instances;
+    std::vector<BoneMatrix> palette;
+};
 
 struct RenderFrameInput {
     uint64_t id{};
@@ -46,6 +58,20 @@ struct RenderFrameInput {
     std::optional<IndoorSurfaceEnvironment> indoor_surface{};
     std::optional<RoomProbeFrame> room_probe{};
     std::optional<RoomShadeProjection> room_shade{};
+    std::optional<RoomShadowCamera> room_shadow_camera{};
+    std::optional<HomeRoomProbeScene> home_room_probe{};
+    std::optional<ParkGroundLight> park_ground_light{};
+    std::optional<ParkShadowZone> park_shadow_zone{};
+    std::optional<RoomProbeScene> greenhouse_probe{};
+    std::optional<std::array<float, 4>> waterfall_flow{};
+    std::optional<IndoorLocalLights> indoor_local_lights{};
+    std::optional<OceanWaves> ocean_waves{};
+    std::optional<PlantWindFrame> plant_wind{};
+    std::optional<FieldGrassWind> field_grass_wind{};
+    std::optional<CameraFilter> camera_filter{};
+    // The presentation ID can advance while the last world state is retained.
+    uint64_t world_id{};
+    std::optional<RenderMenuPreview> menu_preview;
 };
 
 template<size_t N>
@@ -59,7 +85,11 @@ struct MeshUse {
     bool foliage;
     uint32_t surface_emission_shape = UINT32_MAX;
     float aquarium_back_reflectance{};
-    bool particle_surface{};
+    bool particle_material_motion{};
+    uint32_t animated_texture_shape = UINT32_MAX;
+    bool animated_texture_unbound{};
+    FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
+    uint32_t furnishing_shape = UINT32_MAX;
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -68,7 +98,10 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
                           surface_emission_shape(mesh), mesh.aquarium_back_reflectance,
-                          mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()});
+                          mesh.underwater_particle_ceiling.has_value() || mesh.underwater_ring.has_value() ||
+                              (mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()),
+                          mesh.animated_texture_shape, mesh.animated_texture_unbound, mesh.furnishing_uv,
+                          mesh.furnishing_shape});
     return result;
 }
 

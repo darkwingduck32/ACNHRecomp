@@ -1,6 +1,8 @@
 #pragma once
 
 #include "native_dialogue.h"
+#include "native_pockets.h"
+#include "native_shop.h"
 
 namespace native_dialogue_choices {
 using native_dialogue::Page;
@@ -56,10 +58,11 @@ inline void observe(U pane, U base) {
     const U frame = native_capture::frame();
     if (!pane || !native_dialogue::observing(frame)) return;
     const auto type = nx::ld<U>(pane);
-    const bool part = type == base + 0x4a8f128 || type == base + 0x4a88bd8 || type == base + 0x4a75fc8;
-    if (!part && type != base + 0x4a875b8) return;
     const auto opacity = nx::ld<uint8_t>(pane + 0x5a);
     if (!opacity) return;
+    native_shop::observe(frame, pane, type - base, opacity);
+    const bool part = type == base + 0x4a8f128 || type == base + 0x4a88bd8 || type == base + 0x4a75fc8;
+    if (!part && type != base + 0x4a875b8) return;
 
     auto button = pane;
     bool selected = false;
@@ -99,20 +102,22 @@ inline void observe(U pane, U base) {
     }
 }
 
-struct Result { unsigned count; int focused; uint64_t label_key; };
+struct Result { unsigned count; int focused; uint64_t label_key; U observed_frame; };
 
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites,
-                                    Menu menu = Menu::dialogue) {
+                                    Menu menu = Menu::dialogue, bool market = false) {
     if (!native_dialogue::observing(frame)) return {};
+    const bool cabinet = menu == Menu::dialogue && native_shop::append(frame, sprites, market);
+    const bool shop_choices = menu == Menu::dialogue && (cabinet || (market && native_pockets::pocket_art_enabled()));
     Sample sample;
     {
         std::lock_guard guard(choices_mutex);
         const auto& ring = samples[size_t(menu)];
-        const auto& current = ring[frame % ring.size()];
-        if (current.frame != frame || current.conflict || !current.visible) return {};
-        sample = current;
+        const auto* current = native_pockets::latest_pane_sample(ring, frame);
+        if (!current || current->conflict || !current->visible) return {};
+        sample = *current;
     }
-    Result result{0, -1, 0};
+    Result result{0, -1, 0, sample.frame};
     unsigned selected = 0;
     float alpha = 0;
     for (size_t i = 0; i < option_count; ++i) {
@@ -129,15 +134,18 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     if (selected != 1) result.focused = -1;
     else result.label_key = native_dialogue::page_key(*sample.options[size_t(result.focused)].selected);
     const bool actions = menu == Menu::item_actions;
-    const float left = actions ? 733.f : 668.f;
-    const float right = actions ? 1071.f : 1060.f;
-    const float bottom = actions ? 689.f : 494.f;
-    constexpr float row_height = 36;
+    const float left = shop_choices ? 884.f : actions ? 733.f : 668.f;
+    const float right = shop_choices ? 1248.f : actions ? 1071.f : 1060.f;
+    const float bottom = shop_choices ? 480.f : actions ? 689.f : 494.f;
+    const float row_height = shop_choices ? 54.f : 36.f;
     const float top = bottom - 43 - result.count * row_height;
-    native_dialogue::sprite(sprites, {left, top, right, bottom}, native_dialogue::panel_uv, {1, 1, 1, alpha});
-    native_dialogue::label_sprites(sprites, u"Space  Select", left + 24, right - 24, top + 27,
-                                   {.82f, .89f, .91f, alpha});
-    float baseline = top + 62;
+    const bool authored = shop_choices || (actions && native_pockets::pocket_art_enabled());
+    const auto uv = authored ? native_scene::pocket_atlas::uv(native_scene::pocket_atlas::action_panel) : native_dialogue::panel_uv;
+    native_dialogue::sprite(sprites, {left, top, right, bottom}, uv, {1, 1, 1, alpha});
+    if (!shop_choices)
+        native_dialogue::label_sprites(sprites, u"Space  Select", left + 24, right - 24, top + 27,
+                                       authored ? Rect{.36f, .27f, .18f, alpha} : Rect{.82f, .89f, .91f, alpha});
+    float baseline = top + (shop_choices ? 53.f : 62.f);
     // The authored slots run from bottom to top.
     for (size_t i = option_count; i-- > 0;) {
         if (!(sample.visible & (1u << i))) continue;
@@ -145,10 +153,18 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         const auto& page = option.selected ? *option.selected : *option.normal;
         const float opacity = float(option.opacity) / 255.f;
         const bool focused = int(i) == result.focused;
-        const Rect color = focused ? Rect{.59f, .94f, .81f, opacity} : Rect{.89f, .92f, .93f, opacity};
-        if (focused) native_dialogue::label_sprites(sprites, u">", left + 24, left + 46, baseline, color);
+        const Rect normal = authored ? Rect{.36f, .27f, .18f, opacity} : Rect{.89f, .92f, .93f, opacity};
+        const Rect highlight = authored ? Rect{.24f, .16f, .08f, opacity} : Rect{.59f, .94f, .81f, opacity};
+        const Rect color = focused ? highlight : normal;
+        if (focused && authored)
+            native_dialogue::sprite(sprites, {left + 12, baseline - 23, left + 45, baseline + 10},
+                                    native_scene::pocket_atlas::uv(native_scene::pocket_atlas::cursor), {1, 1, 1, opacity});
+        else if (focused)
+            native_dialogue::label_sprites(sprites, u">", left + 24, left + 46, baseline, color);
+        const float scale = shop_choices ? std::min(.84f, (right - left - 71.f) /
+                                              (native_shop::text_width(page, 1.f) + 1.f)) : 1.f;
         native_dialogue::label_sprites(sprites, {page.text.data(), page.reveal.value_or(page.size)},
-                                       left + 48, right - 22, baseline, color);
+                                       left + 48, right - 22, baseline, color, scale);
         baseline += row_height;
     }
     return result;

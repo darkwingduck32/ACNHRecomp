@@ -9287,6 +9287,21 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
     read("CmnDialog", [&](const auto& texture) {
         paint_mirrored_mask(diy::craft_confirm, texture("CmnDialogWinBase^s"));
     });
+    read("LBtnListNumInput", [&](const auto& texture) {
+        const auto corner = texture("Corner_00^s");
+        paint(diy::quantity_picker, [&](float u, float v) {
+            const float x = std::min(u, 1.f - u) / .23f, y = std::min(v, 1.f - v) / .21f;
+            const auto alpha = x < 1.f && y < 1.f ? sample(corner, x, y) : uint8_t{255};
+            return Pixel{255, 255, 255, alpha};
+        });
+    });
+    read("LNumInputArrowBtn", [&](const auto& texture) {
+        const auto arrow = texture("BtnListCenterFrameArrow^s");
+        paint_mask(diy::quantity_up, arrow, {255, 255, 255});
+        paint(diy::quantity_down, [&](float u, float v) {
+            return Pixel{255, 255, 255, sample(arrow, u, 1.f - v)};
+        });
+    });
     const GameLayout cursor_layout(romfs, "LCursor");
     for (const auto& [pane, cell] : std::array{std::pair{"P_Cursor_00", diy::cursor}, std::pair{"P_Side_00", diy::side_cursor}}) {
         const auto cursor = cursor_layout.art(pane, GameLayoutArt::full_map_picture);

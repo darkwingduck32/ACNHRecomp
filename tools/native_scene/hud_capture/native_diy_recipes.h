@@ -5,6 +5,7 @@
 #include "native_menu_art.h"
 #include "native_road_picker.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
@@ -88,19 +89,21 @@ struct Picture {
     explicit operator bool() const { return alpha != 0; }
 };
 
-inline Picture picture(U pane, bool rotated = false) {
+inline Picture picture(U pane, bool rotated = false, bool reflected = false) {
     const auto flags = read<uint32_t>(pane + 0x58);
     const auto opacity = uint8_t(flags >> 16);
     if (!(flags & 1) || !opacity) return {};
     const auto transform = read<std::array<float, 12>>(pane + 0x70);
     const auto size = read<std::array<float, 2>>(pane + 0x50);
+    const float scale_x = reflected ? std::abs(transform[0]) : transform[0];
+    const float scale_y = reflected ? std::abs(transform[5]) : transform[5];
     if (!(size[0] > 0.f && size[1] > 0.f && size[0] <= 1920 && size[1] <= 1080 &&
-          transform[0] > 0.f && transform[5] > 0.f)) return {};
+          scale_x > 0.f && scale_y > 0.f)) return {};
     if (!rotated && (std::abs(transform[1]) >= .001f || std::abs(transform[4]) >= .001f)) return {};
     const auto origin = flags >> 24;
     const float xy = rotated ? transform[1] : 0.f, yx = rotated ? transform[4] : 0.f;
-    const float half_w = (size[0] * transform[0] + size[1] * std::abs(xy)) * .5f;
-    const float half_h = (size[1] * transform[5] + size[0] * std::abs(yx)) * .5f;
+    const float half_w = (size[0] * scale_x + size[1] * std::abs(xy)) * .5f;
+    const float half_h = (size[1] * scale_y + size[0] * std::abs(yx)) * .5f;
     const float local_x = (origin & 3) == 1 ? size[0] * .5f : (origin & 3) == 2 ? -size[0] * .5f : 0.f;
     const float local_y = (origin & 12) == 4 ? -size[1] * .5f : (origin & 12) == 8 ? size[1] * .5f : 0.f;
     const float x = transform[3] + local_x * transform[0] + local_y * xy;
@@ -129,6 +132,16 @@ inline Text text(U pane, Picture picture) {
         std::copy_n(page->text.begin(), result.size, result.units.begin());
     }
     return result;
+}
+
+inline unsigned decimal(const Text& label) {
+    unsigned number = 0;
+    if (label.size > 5) return 0;
+    for (const auto c : label.view()) {
+        if (c < u'0' || c > u'9') return 0;
+        number = number * 10 + unsigned(c - u'0');
+    }
+    return number;
 }
 
 struct Category {
@@ -174,12 +187,24 @@ struct CraftConfirmation {
     int focus = -1;
 };
 
+struct WorkbenchQuantity {
+    Picture panel, picker, action_button, cursor;
+    std::array<Picture, 2> arrows{};
+    std::array<Text, 12> digits{};
+    size_t digit_count{};
+    Text title, heading, hint, materials, action;
+    std::array<Ingredient, 6> ingredients{};
+
+    explicit operator bool() const { return panel && picker; }
+};
+
 struct Workbench {
     U frame{};
     Picture background, panel, preview, preview_capture, action_button;
-    Text title, materials, action, quantity_control, quantity, made;
+    Text title, materials, action, quantity_control, made;
     std::array<Ingredient, 6> ingredients{};
     CraftConfirmation confirm;
+    WorkbenchQuantity quantity;
 };
 
 struct WorkbenchChoice {
@@ -191,6 +216,7 @@ struct WorkbenchChoice {
 inline std::array<Page, 4> pages;
 inline std::array<Workbench, 4> workbenches;
 inline WorkbenchChoice workbench_choice;
+inline std::atomic<U> quantity_observed{};
 inline std::mutex mutex;
 
 inline bool workbench_grid(const Page& page) {
@@ -201,7 +227,7 @@ inline bool workbench_active(U frame) {
     std::lock_guard lock(mutex);
     const auto& bench = workbenches[frame % workbenches.size()];
     const auto& page = pages[frame % pages.size()];
-    return (bench.frame == frame && (bench.background || (bench.panel && bench.preview))) ||
+    return (bench.frame == frame && (bench.background || (bench.panel && bench.preview) || bench.quantity)) ||
            (page.frame == frame && workbench_grid(page));
 }
 
@@ -221,10 +247,67 @@ inline Card* card_for(Page& page, U part) {
     return &card;
 }
 
+inline bool observe_quantity(U frame, U pane, std::string_view name, U picker, U material, bool button) {
+    const auto region = picture(pane, true, picker && name == "W_Frame_00");
+    if (!region) return true;
+    const auto caption = name.starts_with("T_") ? text(pane, region) : Text{};
+    const auto texture = material && name == "P_Icon_00" ?
+        native_menu_art::dynamic_icon(native_menu_art::picture_texture(pane)) : 0;
+    const bool previous = picker && ancestor(pane, "L_Prev_00");
+    const bool next = picker && ancestor(pane, "L_Next_00");
+    const bool roll = picker && decimal(caption) && part(pane, "L_Btn_");
+
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return true;
+    auto& bench = workbenches[frame % workbenches.size()];
+    if (bench.frame != frame) bench = Workbench{.frame = frame};
+    auto& quantity = bench.quantity;
+    if (picker) {
+        if (name == "W_WorkBenchBase_00") {
+            quantity.picker = region;
+            quantity_observed.store(frame, std::memory_order_relaxed);
+        }
+        else if (name == "W_Frame_00" && (previous || next)) quantity.arrows[next ? 1 : 0] = region;
+        else if (roll) {
+            // The title repositions a digit pane for several entries in the same frame.
+            const auto digits = std::span(quantity.digits).first(quantity.digit_count);
+            const bool duplicate = std::ranges::any_of(digits, [&](const Text& value) {
+                return value.view() == caption.view() && value.picture.box == caption.picture.box;
+            });
+            if (!duplicate && quantity.digit_count < quantity.digits.size())
+                quantity.digits[quantity.digit_count++] = caption;
+        }
+    } else if (material) {
+        const auto at = index(material);
+        if (at >= quantity.ingredients.size()) return true;
+        auto& ingredient = quantity.ingredients[at];
+        if (texture) { ingredient.texture = texture; ingredient.thumbnail = region; }
+        else if (name == "T_Name_00") ingredient.name = caption;
+        else if (name == "T_Num_00") ingredient.available = caption;
+        else if (name == "T_NeedNum_00") ingredient.required = caption;
+        else if (name == "T_Slash_00") ingredient.separator = caption;
+        else if (name == "P_NameLine_01") ingredient.rule = region;
+        else if (name == "P_NumBase_00") ingredient.number_background = region;
+    } else if (button) {
+        if (name == "T_Text_01" || name == "T_TextInv_01") quantity.action = caption;
+        else if (name == "P_Capture_00") quantity.action_button = region;
+    } else if (name == "P_Change_01" && read<std::array<float, 2>>(pane + 0x50) == std::array{1814.f, 984.f}) {
+        quantity.panel = region;
+        quantity_observed.store(frame, std::memory_order_relaxed);
+    } else if (name == "P_Cursor_00") quantity.cursor = region;
+    else if (name == "T_Name_00") quantity.title = caption;
+    else if (name == "T_Material_00") quantity.materials = caption;
+    else if (name == "T_Num_00") quantity.heading = caption;
+    else if (name == "T_SetNum_00") quantity.hint = caption;
+    return true;
+}
+
 inline bool observe_workbench(U frame, U pane, std::string_view name) {
     constexpr std::array names{"P_BG_00", "P_Change_01", "P_pict_00", "P_Capture_00", "P_Icon_00", "P_NameLine_01",
                                "T_Name_00", "T_Material_00", "T_Num_00", "T_NeedNum_00", "T_Slash_00", "T_Made_00",
-                               "T_More_01", "T_SetNum_00", "T_Text_00", "T_Text_01", "T_TextInv_01", "W_BaseLoop_00"};
+                               "T_More_01", "T_SetNum_00", "T_Text_00", "T_Text_01", "T_Text_02", "T_Text_03",
+                               "T_TextInv_01", "W_BaseLoop_00", "W_WorkBenchBase_00", "W_Frame_00", "P_NumBase_00",
+                               "P_Cursor_00"};
     if (std::ranges::find(names, name) == names.end()) return false;
     const bool background = (name == "P_BG_00" || name == "P_Change_01" || name == "P_pict_00") &&
         ancestor(pane, "N_InOutBG_00", 4);
@@ -232,14 +315,22 @@ inline bool observe_workbench(U frame, U pane, std::string_view name) {
     const auto info_parent = parent(information);
     const bool info = pane_name(info_parent).view() == "N_InOut_00" &&
         pane_name(parent(info_parent)).view() == "N_Rotate_00";
-    const bool quantity = !info && ((name == "T_More_01" && ancestor(pane, "N_Align_01", 4)) ||
-        ancestor(pane, "L_NumSelectBtn_00") ||
-        ((name == "T_Num_00" || name == "T_SetNum_00") && ancestor(pane, "N_Rotate_00", 4) &&
-         pane_name(parent(pane)).view() == "N_InOut_00"));
+    const bool quantity_control = !info && name == "T_More_01" && ancestor(pane, "N_Align_01", 4);
+    const auto recent_quantity = quantity_observed.load(std::memory_order_relaxed);
+    const bool quantity_marker = name == "W_WorkBenchBase_00" || (name == "P_Change_01" &&
+        read<std::array<float, 2>>(pane + 0x50) == std::array{1814.f, 984.f});
+    if (!info && !background && !quantity_control &&
+        (quantity_marker || (recent_quantity && recent_quantity <= frame && frame - recent_quantity <= 1))) {
+        const auto picker = ancestor(pane, "L_NumSelectBtn_00");
+        const auto body = ancestor(pane, "N_InOut_00");
+        const auto rotate = parent(body);
+        if (picker || (pane_name(rotate).view() == "N_Rotate_00" && pane_name(parent(rotate)).view() == "RootPane"))
+            return observe_quantity(frame, pane, name, picker, part(pane, "L_Material_"), ancestor(pane, "L_CraftBtn_00") != 0);
+    }
     const bool modal = ancestor(pane, "N_Normal_00") &&
         (ancestor(pane, "N_Loop_00", 8) || ancestor(pane, "N_Loop_01", 10) ||
          (name == "P_Capture_00" && ancestor(pane, "N_Scale_00", 2)));
-    if (!background && !info && !quantity && !modal) return false;
+    if (!background && !info && !quantity_control && !modal) return false;
     const auto region = picture(pane, true);
     if (!region) return true;
 
@@ -285,7 +376,6 @@ inline bool observe_workbench(U frame, U pane, std::string_view name) {
     } else if (name == "T_Name_00") bench.title = caption;
     else if (name == "T_Material_00") bench.materials = caption;
     else if (name == "T_More_01") bench.quantity_control = caption;
-    else if (name == "T_Num_00" || name == "T_SetNum_00") bench.quantity = caption;
     else if (name == "T_Made_00") bench.made = caption;
     else if (name == "P_Capture_00" && info) bench.preview_capture = region;
     return true;
@@ -436,7 +526,8 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         }
         if (workbench_choice.frame <= frame && frame - workbench_choice.frame <= 600) choice = workbench_choice;
     }
-    const bool detail = bench.panel && bench.preview;
+    const bool quantity = bool(bench.quantity);
+    const bool detail = quantity || (bench.panel && bench.preview);
     const bool workbench = bench.background || detail || workbench_grid(page);
     if (!workbench && (!page.background || !page.tab_bar)) return;
     constexpr Rect white{1, 1, 1, 1}, ink{.31f, .235f, .155f, 1}, warm{.95f, .71f, .31f, 1};
@@ -493,9 +584,9 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         paint(ingredient.number_background, art::solid, warm);
         if (ingredient.thumbnail) paint(ingredient.thumbnail, {}, white, ingredient.texture);
         label(ingredient.name, .83f);
-        label(ingredient.available, .83f, true);
+        label(ingredient.available, .83f, true, ink, true);
         label(ingredient.separator, .83f, true);
-        label(ingredient.required, .83f);
+        label(ingredient.required, .83f, false, ink, true);
     };
     const auto new_badge = [&](const Card& card) {
         if (!card.new_badge) return;
@@ -510,7 +601,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     };
 
     if (workbench) {
-        auto opacity = std::max({bench.panel.alpha, page.background.alpha, page.cursor.alpha});
+        auto opacity = std::max({bench.panel.alpha, bench.quantity.panel.alpha, page.background.alpha, page.cursor.alpha});
         for (const auto& card : std::span(page.cards).first(page.card_count))
             opacity = std::max({opacity, card.body.alpha, card.thumbnail.alpha});
         const auto background = bench.background ? bench.background : Picture{{0, 0, 1, 1}, opacity};
@@ -519,9 +610,13 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     else paint(page.background, art::background);
     if (detail) {
         constexpr Rect cream{.98f, .94f, .80f, 1}, teal{.03f, .70f, .63f, 1};
-        paint(bench.panel, art::craft_detail, cream);
-        paint(bench.preview, art::craft_preview, {.26f, .24f, .18f, 1.f});
-        const bool recipe_texture = bench.preview_capture && choice.texture && choice.title.view() == bench.title.view();
+        const auto& selected = bench.quantity;
+        const auto& ingredients = quantity ? selected.ingredients : bench.ingredients;
+        const auto& name = quantity ? selected.title : bench.title;
+        constexpr Rect quantity_paper{.96f, .83f, .58f, 1};
+        paint(quantity ? selected.panel : bench.panel, art::craft_detail, quantity ? quantity_paper : cream);
+        if (!quantity) paint(bench.preview, art::craft_preview, {.26f, .24f, .18f, 1.f});
+        const bool recipe_texture = !quantity && bench.preview_capture && choice.texture && choice.title.view() == name.view();
         if (recipe_texture) {
             auto artwork = bench.preview_capture;
             auto& box = artwork.box;
@@ -530,22 +625,56 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
             box = {x - side * (9.f / 32.f), y - side * .5f, x + side * (9.f / 32.f), y + side * .5f};
             paint(artwork, {}, white, choice.texture);
         }
-        auto title = bench.title;
-        if (bench.preview) {
+        auto title = name;
+        if (!quantity && bench.preview) {
             title.picture.box[0] = std::max(title.picture.box[0], bench.preview.box[0] + .035f);
             title.picture.box[2] = std::max(title.picture.box[2], bench.preview.box[2]);
         }
         label(title, 1.2f);
-        label(bench.materials, .92f);
-        for (const auto& ingredient : bench.ingredients) ingredient_row(ingredient);
-        paint(bench.action_button, art::craft_button, teal);
-        label(bench.action, 1.02f, true, white, true);
-        label(bench.made, .72f, true);
-        if (bench.quantity_control.size) {
+        label(quantity ? selected.materials : bench.materials, .92f);
+        for (const auto& ingredient : ingredients) ingredient_row(ingredient);
+        paint(quantity ? selected.action_button : bench.action_button, art::craft_button, teal);
+        label(quantity ? selected.action : bench.action, 1.02f, true, white, true);
+        if (!quantity) label(bench.made, .72f, true);
+        if (!quantity && bench.quantity_control.size) {
             paint(bench.quantity_control.picture, art::craft_quantity, warm);
             label(bench.quantity_control, .81f, true, ink, true);
         }
-        label(bench.quantity, .92f, true);
+        if (quantity) {
+            constexpr Rect picker_color{1.f, .94f, .73f, 1};
+            paint(selected.picker, art::quantity_picker, picker_color);
+            label(selected.heading, 1.18f, false, ink, true);
+            label(selected.hint, .85f);
+            const auto& box = selected.picker.box;
+            const auto center = (box[1] + box[3]) * .5f;
+            const Text* value = nullptr;
+            float distance = (box[3] - box[1]) * .5f;
+            for (const auto& digit : std::span(selected.digits).first(selected.digit_count)) {
+                if (!digit.picture || !decimal(digit)) continue;
+                const auto& digit_box = digit.picture.box;
+                const auto offset = std::abs((digit_box[1] + digit_box[3]) * .5f - center);
+                if (offset >= distance) continue;
+                distance = offset;
+                value = &digit;
+            }
+            if (value) label(*value, 2.02f, true, ink, true);
+            for (size_t i = 0; i < selected.arrows.size(); ++i) {
+                auto arrow = selected.arrows[i];
+                if (!arrow) continue;
+                auto& area = arrow.box;
+                const auto x = (area[0] + area[2]) * .5f, y = i ? area[3] : area[1];
+                const auto w = (area[2] - area[0]) * .17f, h = w * (8.f / 9.f);
+                area = {x - w, y - h, x + w, y + h};
+                paint(arrow, i ? art::quantity_down : art::quantity_up, teal);
+            }
+            paint(selected.cursor, art::cursor);
+            std::fprintf(stderr,
+                "native scene workbench quantity frame=%llu count=%u first=%u/%u second=%u/%u arrows=%u\n",
+                static_cast<unsigned long long>(frame), value ? decimal(*value) : 0,
+                decimal(ingredients[0].available), decimal(ingredients[0].required),
+                decimal(ingredients[1].available), decimal(ingredients[1].required),
+                unsigned(bool(selected.arrows[0])) + unsigned(bool(selected.arrows[1])));
+        }
         const bool confirm_open = bench.confirm.panel && bench.confirm.message.size;
         if (confirm_open) {
             const auto& confirm = bench.confirm;
@@ -579,9 +708,9 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
                 paint({{right - .014f, bottom - .030f, right + .021f, bottom + .032f}, button.alpha}, art::cursor);
             }
         }
-        const auto count = std::ranges::count_if(bench.ingredients, [](const Ingredient& item) { return item.name.size; });
+        const auto count = std::ranges::count_if(ingredients, [](const Ingredient& item) { return item.name.size; });
         uint64_t title_key = 14695981039346656037ull;
-        for (const auto code : bench.title.view()) title_key = (title_key ^ code) * 1099511628211ull;
+        for (const auto code : name.view()) title_key = (title_key ^ code) * 1099511628211ull;
         std::fprintf(stderr, "native scene workbench detail frame=%llu title=%016llx ingredients=%zu art=%08x confirm=%u focus=%d\n",
                      static_cast<unsigned long long>(frame), static_cast<unsigned long long>(title_key),
                      size_t(count), recipe_texture ? choice.texture : 0, unsigned(confirm_open), bench.confirm.focus);

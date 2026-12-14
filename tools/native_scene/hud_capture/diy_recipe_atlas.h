@@ -36,7 +36,9 @@ inline constexpr Cell background{529, 397, 128, 128}, paper{661, 397, 128, 128},
                       favorite{869, 639, 64, 64}, workbench_wood{1, 769, 768, 432},
                       craft_button{773, 769, 142, 120}, craft_quantity{773, 893, 142, 120},
                       craft_confirm{773, 1017, 176, 184}, craft_preview{919, 769, 100, 120},
-                      craft_detail{919, 893, 100, 120}, workbench_card{1, 593, 112, 172};
+                      craft_detail{919, 893, 100, 120}, workbench_card{1, 593, 112, 172},
+                      quantity_picker{117, 593, 128, 144}, quantity_up{251, 593, 64, 32},
+                      quantity_down{251, 631, 64, 32};
 
 constexpr std::array<float, 4> uv(Cell cell) {
     return {float(cell.x) / width, float(cell.y) / height,

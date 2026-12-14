@@ -97,14 +97,20 @@ void test_streamed_texture_sharing() {
         .lower_mips = {red_block, blue_block}, .bc1 = true};
     if (!renderer.supports_streamed_block_texture(compressed)) return;
     uint64_t staged_bytes = 0;
+    size_t submissions = 0;
     bool staged = false;
     for (size_t attempt = 0; attempt < 12 && !staged; ++attempt) {
-        const auto progress = renderer.stage_asset_textures(std::span(&compressed, 1), std::span(&digest, 1), 8);
+        const auto progress = renderer.stage_asset_textures(std::span(&compressed, 1), std::span(&digest, 1), 16);
+        if (progress.submitted_bytes) {
+            require(progress.submitted_bytes == (submissions == 0 ? 16 : 8),
+                    "the streamed BC1 batch failed to pack adjacent mips within the allowance");
+            ++submissions;
+        }
         staged = progress.ready;
         staged_bytes += progress.submitted_bytes;
         renderer.render(identity, instances);
     }
-    require(staged && staged_bytes == 24, "each authored BC1 mip must be uploaded under the slice allowance");
+    require(staged && staged_bytes == 24 && submissions == 2, "streamed BC1 staging lost a mip or used an extra batch");
     auto minified = repeat;
     minified.texcoords = {{0, 0}, {1024, 0}, {0, 1024}};
     const auto compressed_id = renderer.register_asset({.meshes = {repeat, minified}, .textures = {compressed}},
@@ -147,15 +153,17 @@ void test_sliced_asset_texture() {
     const auto expected = renderer.render(identity, std::array{place(ordinary, white, 0, .2f)}).rgba;
     const auto before = renderer.streamed_asset_usage();
     size_t submitted = 0;
+    size_t submissions = 0;
     for (size_t attempt = 0; attempt < 30; ++attempt) {
-        progress = renderer.stage_asset_textures(asset.textures, digests, 24);
-        require(progress.submitted_bytes <= 24, "the staged transfer bypassed its frame allowance");
+        progress = renderer.stage_asset_textures(asset.textures, digests, 32);
+        require(progress.submitted_bytes <= 32, "the staged transfer bypassed its frame allowance");
+        if (progress.submitted_bytes) ++submissions;
         submitted += progress.submitted_bytes;
         if (progress.ready) break;
         require(renderer.render(identity, existing).rgba == existing_pixels,
                 "the private slice changed an existing mesh or texture slot");
     }
-    require(progress.ready && submitted == native_scene::texture_storage_bytes(stripe) &&
+    require(progress.ready && submitted == native_scene::texture_storage_bytes(stripe) && submissions == 6 &&
             renderer.streamed_asset_usage().bytes == before.bytes,
             "the canceled or unpublished slices altered the published cache");
     const auto published = renderer.register_asset(asset, digests);

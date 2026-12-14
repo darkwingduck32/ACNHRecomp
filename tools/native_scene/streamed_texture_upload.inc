@@ -33,8 +33,8 @@ size_t OffscreenRenderer::Impl::upload_texture_slice(const Texture& texture, con
     if (pending && (pending->key != key || pending->complete)) return 0;
     const uint32_t mip = pending ? pending->mip : 0;
     const uint32_t first_row = pending ? pending->row : 0;
-    const auto rows = plan_texture_upload_rows(texture, mip, first_row, budget);
-    if (!rows) return 0;
+    const auto batch = plan_texture_upload_batch(texture, mip, first_row, budget);
+    if (!batch) return 0;
 
     if (!texture_slice_pool_) {
         VkCommandPool pool{};
@@ -58,8 +58,8 @@ size_t OffscreenRenderer::Impl::upload_texture_slice(const Texture& texture, con
         texture_slice_commands_ = commands;
         texture_slice_fence_ = fence;
     }
-    if (texture_slice_capacity_ < rows->byte_count) {
-        const auto capacity = std::bit_ceil(rows->byte_count);
+    if (texture_slice_capacity_ < batch->byte_count) {
+        const auto capacity = std::bit_ceil(batch->byte_count);
         Buffer replacement{};
         void* mapping{};
         try {
@@ -89,8 +89,18 @@ size_t OffscreenRenderer::Impl::upload_texture_slice(const Texture& texture, con
             throw;
         }
     }
-    const auto& pixels = mip ? texture.lower_mips[mip - 1] : texture.rgba;
-    std::memcpy(texture_slice_mapping_, pixels.data() + rows->source_offset, rows->byte_count);
+    auto* staging = static_cast<std::byte*>(texture_slice_mapping_);
+    std::array<VkBufferImageCopy, std::tuple_size_v<decltype(batch->copies)>> regions{};
+    for (uint32_t i = 0; i < batch->copy_count; ++i) {
+        const auto& copy = batch->copies[i];
+        const auto& rows = copy.rows;
+        const auto& pixels = copy.mip ? texture.lower_mips[copy.mip - 1] : texture.rgba;
+        std::memcpy(staging + copy.buffer_offset, pixels.data() + rows.source_offset, rows.byte_count);
+        regions[i] = {.bufferOffset = copy.buffer_offset,
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, copy.mip, 0, 1},
+            .imageOffset = {0, static_cast<int32_t>(rows.texel_y), 0},
+            .imageExtent = {rows.texel_width, rows.texel_height, 1}};
+    }
 
     const auto commands = texture_slice_commands_;
     check(vkResetCommandPool(device_, texture_slice_pool_, 0), "reset streamed texture command pool");
@@ -107,14 +117,10 @@ size_t OffscreenRenderer::Impl::upload_texture_slice(const Texture& texture, con
         vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &ready_for_copy);
     }
-    const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1},
-        .imageOffset = {0, static_cast<int32_t>(rows->texel_y), 0},
-        .imageExtent = {rows->texel_width, rows->texel_height, 1}};
     vkCmdCopyBufferToImage(commands, texture_slice_staging_.handle, image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, batch->copy_count, regions.data());
 
-    const bool complete = rows->mip_complete && mip + 1 == levels;
-    if (complete) {
+    if (batch->complete) {
         const VkImageMemoryBarrier ready_for_sampling{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -129,10 +135,10 @@ size_t OffscreenRenderer::Impl::upload_texture_slice(const Texture& texture, con
         .pCommandBuffers = &commands};
     check(vkQueueSubmit(queue_, 1, &submit, texture_slice_fence_), "submit streamed texture slice");
     texture_slice_in_flight_ = true;
-    pending->complete = complete;
-    pending->mip = rows->mip_complete ? mip + 1 : mip;
-    pending->row = rows->mip_complete ? 0 : rows->next_row;
-    return rows->byte_count;
+    pending->complete = batch->complete;
+    pending->mip = batch->next_mip;
+    pending->row = batch->next_row;
+    return batch->byte_count;
 }
 
 void OffscreenRenderer::Impl::discard_texture_uploads() {

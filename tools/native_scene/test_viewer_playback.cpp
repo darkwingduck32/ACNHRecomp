@@ -385,6 +385,84 @@ void check_texture_upload_rows() {
             "upload accepted a truncated mip payload or out-of-range shift");
 }
 
+void check_texture_upload_batch() {
+    Texture rgba{7, 9, std::vector<uint8_t>(252)};
+    rgba.lower_mips = {std::vector<uint8_t>(48), std::vector<uint8_t>(8), std::vector<uint8_t>(4)};
+    require(!plan_texture_upload_batch(rgba, 0, 0, 0) && !plan_texture_upload_batch(rgba, 0, 0, 27) &&
+            !plan_texture_upload_batch(rgba, 0, 9, 512) && !plan_texture_upload_batch(rgba, 4, 0, 512),
+            "batch accepted an empty budget, partial row, or exhausted cursor");
+    const auto partial = plan_texture_upload_batch(rgba, 0, 2, 59);
+    require(partial && partial->copy_count == 1 && partial->byte_count == 56 &&
+            partial->next_mip == 0 && partial->next_row == 4 && !partial->complete &&
+            partial->copies[0].rows.source_offset == 56 && partial->copies[0].rows.texel_y == 2,
+            "partial base batch did not retain its level and advance by whole rows");
+    const auto boundary = plan_texture_upload_batch(rgba, 0, 8, 39);
+    require(boundary && boundary->copy_count == 1 && boundary->byte_count == 28 &&
+            boundary->next_mip == 1 && boundary->next_row == 0 && !boundary->complete,
+            "finishing the base mip advanced past an unaffordable row");
+    const auto crossing = plan_texture_upload_batch(rgba, 0, 7, 81);
+    require(crossing && crossing->copy_count == 2 && crossing->byte_count == 80 &&
+            crossing->next_mip == 1 && crossing->next_row == 2 && !crossing->complete,
+            "batch did not cross from the base into a partial next mip");
+    const auto& base = crossing->copies[0];
+    const auto& lower = crossing->copies[1];
+    require(base.mip == 0 && base.buffer_offset == 0 && base.rows.source_offset == 196 &&
+            base.rows.texel_y == 7 && base.rows.texel_width == 7 && base.rows.texel_height == 2 &&
+            lower.mip == 1 && lower.buffer_offset == 56 && lower.rows.source_offset == 0 &&
+            lower.rows.texel_y == 0 && lower.rows.texel_width == 3 && lower.rows.texel_height == 2,
+            "RGBA mip crossings mixed up buffer and level offsets");
+    const auto tails = plan_texture_upload_batch(rgba, crossing->next_mip, crossing->next_row, 36);
+    require(tails && tails->copy_count == 3 && tails->byte_count == 36 &&
+            tails->next_mip == 4 && tails->next_row == 0 && tails->complete &&
+            tails->copies[0].rows.source_offset == 24 && tails->copies[1].buffer_offset == 24 &&
+            tails->copies[2].buffer_offset == 32, "RGBA tail batch did not complete its remaining mips");
+
+    constexpr std::pair<bool Texture::*, size_t> compressed[]{
+        {&Texture::bc1, 8}, {&Texture::bc7, 16}, {&Texture::bc5_signed, 16}, {&Texture::bc4, 8},
+    };
+    for (const auto& [encoding, block] : compressed) {
+        Texture texture{7, 10, std::vector<uint8_t>(6 * block)};
+        texture.*encoding = true;
+        texture.lower_mips = {std::vector<uint8_t>(2 * block), std::vector<uint8_t>(block),
+                              std::vector<uint8_t>(block)};
+        require(!plan_texture_upload_batch(texture, 0, 0, 2 * block - 1) &&
+                !plan_texture_upload_batch(texture, 2, 0, block - 1),
+                "compressed batch accepted less than one encoded block row");
+        const auto edge = plan_texture_upload_batch(texture, 0, 2, 3 * block);
+        require(edge && edge->copy_count == 2 && edge->byte_count == 3 * block &&
+                edge->next_mip == 1 && edge->next_row == 1 && !edge->complete,
+                "compressed batch did not cross the odd base-mip edge");
+        const auto& edge_base = edge->copies[0];
+        const auto& edge_lower = edge->copies[1];
+        require(edge_base.mip == 0 && edge_base.rows.source_offset == 4 * block &&
+                edge_base.rows.texel_y == 8 && edge_base.rows.texel_width == 7 && edge_base.rows.texel_height == 2 &&
+                edge_lower.mip == 1 && edge_lower.buffer_offset == 2 * block &&
+                edge_lower.rows.texel_width == 3 && edge_lower.rows.texel_height == 4,
+                "compressed mip crossing did not preserve the edge texels and block alignment");
+        const auto tiny = plan_texture_upload_batch(texture, edge->next_mip, edge->next_row, 3 * block);
+        require(tiny && tiny->copy_count == 3 && tiny->byte_count == 3 * block &&
+                tiny->next_mip == 4 && tiny->next_row == 0 && tiny->complete,
+                "compressed mip tail did not complete in one batch");
+        for (uint32_t copy = 0; copy < tiny->copy_count; ++copy) {
+            const auto& region = tiny->copies[copy];
+            require(region.mip == copy + 1 && region.buffer_offset == copy * block &&
+                    region.rows.byte_count == block && region.rows.source_offset == (copy ? 0 : block) &&
+                    region.rows.mip_complete, "compressed mip offsets were not aligned to separate encoded blocks");
+        }
+    }
+
+    auto malformed = rgba;
+    malformed.lower_mips.back().pop_back();
+    require(!plan_texture_upload_batch(malformed, 0, 0, 28),
+            "batch advanced a valid base row despite a malformed later mip");
+    malformed = rgba;
+    malformed.rgba.push_back(0);
+    require(!plan_texture_upload_batch(malformed, 1, 0, 12), "batch skipped an invalid base payload");
+    malformed = rgba;
+    malformed.lower_mips.emplace_back(4);
+    require(!plan_texture_upload_batch(malformed, 0, 0, 512), "batch accepted mip levels below the one-texel tail");
+}
+
 void check_live_asset_view_demand() {
     struct Request { uint32_t index; bool warm{}; };
     std::deque<Request> scene{{270}, {269}, {348}};
@@ -428,6 +506,7 @@ int main() {
         check_manifest_approach_queue();
         check_background_upload_budget();
         check_texture_upload_rows();
+        check_texture_upload_batch();
         check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {

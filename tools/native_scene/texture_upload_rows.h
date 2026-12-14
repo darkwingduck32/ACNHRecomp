@@ -3,6 +3,7 @@
 #include "snapshot.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,49 @@ inline std::optional<TextureUploadRows> plan_texture_upload_rows(
         .next_row = next_row,
         .mip_complete = next_row == rows,
     };
+}
+
+struct TextureUploadMipRows {
+    TextureUploadRows rows;
+    uint32_t mip;
+    size_t buffer_offset;
+};
+
+struct TextureUploadBatch {
+    std::array<TextureUploadMipRows, 32> copies;
+    uint32_t copy_count, next_mip, next_row;
+    size_t byte_count;
+    bool complete;
+};
+
+inline std::optional<TextureUploadBatch> plan_texture_upload_batch(
+    const Texture& texture, uint32_t mip, uint32_t first_row, size_t byte_budget) {
+    // Validate the entire chain before reporting any progress. The row planner
+    // checks the base payload without multiplying its full image dimensions.
+    if (!byte_budget || !plan_texture_upload_rows(texture, 0, 0, SIZE_MAX) || !valid_texture_mips(texture))
+        return std::nullopt;
+
+    const auto mip_count = 1u + static_cast<uint32_t>(texture.lower_mips.size());
+    TextureUploadBatch batch{};
+    batch.next_mip = mip;
+    batch.next_row = first_row;
+    while (batch.next_mip < mip_count && batch.byte_count < byte_budget) {
+        const auto rows = plan_texture_upload_rows(texture, batch.next_mip, batch.next_row,
+                                                   byte_budget - batch.byte_count);
+        if (!rows) break;
+        // Whole encoded rows in the same image preserve format block alignment.
+        batch.copies[batch.copy_count++] = {*rows, batch.next_mip, batch.byte_count};
+        batch.byte_count += rows->byte_count;
+        if (!rows->mip_complete) {
+            batch.next_row = rows->next_row;
+            break;
+        }
+        ++batch.next_mip;
+        batch.next_row = 0;
+    }
+    if (!batch.copy_count) return std::nullopt;
+    batch.complete = batch.next_mip == mip_count;
+    return batch;
 }
 
 }  // namespace native_scene

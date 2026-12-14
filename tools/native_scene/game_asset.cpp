@@ -6,6 +6,7 @@
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
+#include "field_bursts.h"
 #include "watering_particles.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
@@ -5860,6 +5861,30 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), particle_mip_image(source, true));
     }
 
+    Scene field_burst(const field_bursts::Profile& profile) {
+        const auto emitters = file.emitters(profile.ordinal);
+        if (file.name(profile.ordinal) != profile.name || emitters.empty())
+            throw std::invalid_argument("missing authored field contact emitter");
+        const auto& emitter = emitters.front();
+        const auto& [opacity, unused, extra] = emitter.textures;
+        if (file.emitter_program(emitter) != profile.program || emitter.primitive != reaction_particles::no_binding ||
+            opacity.identifier != profile.texture || opacity.sampling != profile.sampling ||
+            unused.identifier != reaction_particles::no_binding || extra.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected field contact opacity binding");
+        const auto& source = file.texture(opacity.name);
+        if (!particle_opacity_mask(source)) throw std::invalid_argument("invalid field contact opacity encoding");
+        const auto depth = file.reaction_values<2>(emitter, 0x5f0)[1];
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (!(depth > 0.f && cutoff >= 0.f && cutoff < 1.f))
+            throw std::invalid_argument("invalid field contact depth controls");
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = depth, .alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::field_burst, 0}};
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        return particle_surface(std::move(mesh), particle_mip_image(source, profile.sampling == 0x0202));
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -6864,6 +6889,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->fire_smoke_particle();
     if (model == watering_particles::name && !item && !texture)
         return archive_->watering_spray();
+    if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
+        return archive_->field_burst(*profile);
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

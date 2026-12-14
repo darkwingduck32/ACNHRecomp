@@ -2,6 +2,7 @@
 
 #include "furnishing_flame.h"
 #include "fire_smoke.h"
+#include "field_bursts.h"
 #include "watering_particles.h"
 #include "fountain_effects.h"
 
@@ -335,6 +336,7 @@ struct Asset {
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
                                                        (!item_id && tree_leaf_particles::named(name(model))) ||
                                                        (!item_id && name(model) == fire_smoke::asset) ||
+                                                       (!item_id && field_bursts::named(name(model))) ||
                                                        (!item_id && name(model) == watering_particles::name) ||
                                                        river_ripples::supports(name(model), item_id) ||
                                                        swimming_wake::supports(name(model), item_id) ||

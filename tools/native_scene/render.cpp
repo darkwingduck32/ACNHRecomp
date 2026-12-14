@@ -3953,6 +3953,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::swimming_sheet: parameters.color_mode = 39u; break;
                 case ParticleSurfaceMode::swimming_foam: parameters.color_mode = 40u; break;
                 case ParticleSurfaceMode::water_spray: parameters.color_mode = 41u; break;
+                case ParticleSurfaceMode::field_burst: parameters.color_mode = 42u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -5374,6 +5375,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 (!layered && !leaf && !ripple && !swim_sheet && !swim_foam && surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::water_spray &&
+                 surface.mode != ParticleSurfaceMode::field_burst &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
                 !((leaf || swim_sheet) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||

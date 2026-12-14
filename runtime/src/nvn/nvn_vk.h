@@ -379,6 +379,7 @@ bool mask_clear(VkCommandBuffer cb, const Targets& t, uint32_t slot, uint32_t ma
 void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth);
 CmdList* submit_command_list(uint64_t handle);
 bool parallel_plan_on();  // nvn_parallel.cpp (docs/PARALLEL_REPLAY.md)
+bool frame_chunks_enabled();
 void parallel_plan_frame(const std::vector<std::shared_ptr<CmdList>>& lists);  // command_list(), once per handle per submit (kept alive by it)
 void submit_lists_reset();  // at each submit's start (draw_begin_submit)
 
@@ -421,6 +422,7 @@ class VkDeferScope {
 public:
     VkDeferScope();
     ~VkDeferScope();
+    void finish();
     VkDeferScope(const VkDeferScope&) = delete;
     VkDeferScope& operator=(const VkDeferScope&) = delete;
 private:

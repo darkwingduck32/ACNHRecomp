@@ -491,6 +491,34 @@ void check_museum_room_color_pass(const std::filesystem::path& romfs) {
     }
 }
 
+void check_museum_water(const std::filesystem::path& romfs) {
+    constexpr std::string_view aquarium = "IdrMuseumFish2Water00", greenhouse = "IdrMuseumInsect0Water00";
+    struct Fixture {
+        std::string_view archive, model;
+        uint32_t mask, rejected, sections;
+        float refraction;
+    };
+    constexpr Fixture fixtures[]{
+        {"IdrMuseumFish_2", aquarium, 0x19, 0x02, 3, 0.003f},
+        {"IdrMuseumInsect_0", greenhouse, 0x02, 0x01, 1, 0.f},
+    };
+    for (const auto& [archive, model, mask, rejected, sections, refraction] : fixtures) {
+        const native_scene::GameAssetArchive source(romfs, archive);
+        const auto water = source.field_model(model, 1, {}, {}, mask);
+        if (!water || water->scene.meshes.size() != sections || water->scene.textures.size() != 2 ||
+            source.field_model(model, 1, {}, {}, rejected))
+            throw std::runtime_error("The museum water path lost its authored section selection");
+        for (const auto& texture : water->scene.textures)
+            if (!texture.bc5_signed || texture.srgb || texture.clamp || texture.lower_mips.size() < 7)
+                throw std::runtime_error("Museum water lost the signed repeating normal mip chain");
+        for (const auto& mesh : water->scene.meshes)
+            if (!mesh.texture || !mesh.museum_water || !mesh.front_faces_only || !native_scene::valid_vertex_coverage(mesh) ||
+                mesh.museum_water->refraction != refraction ||
+                mesh.museum_water->second_normal == *mesh.texture)
+                throw std::runtime_error("Museum water lost the separate authored normals or refraction");
+    }
+}
+
 void check_common_park_furniture(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -2510,6 +2538,7 @@ int main(int argc, char** argv) {
             check_park_facade_admission(argv[1]);
             check_common_park_exteriors(argv[1]);
             check_museum_room_color_pass(argv[1]);
+            check_museum_water(argv[1]);
             check_common_park_furniture(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_probe_terrain(argv[1]);

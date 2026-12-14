@@ -141,7 +141,7 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
-    std::multimap<U, AssetPose> countdown;
+    std::multimap<U, AssetPose> countdown, facility_water;
     std::map<U, RoomShellPose> room_shells, field_signs;
     std::map<U, VillagerPose> villagers;
     U island_heap{};
@@ -776,6 +776,67 @@ inline std::optional<PoweredTelevision> television_power(const native_models::Ev
     return {};
 }
 
+inline std::array<float, 4> museum_water_offsets(U material) {
+    constexpr std::array<float, 4> identity{1, 1, 1, 1};
+    const auto parameters = material_parameters(material);
+    native_scene::TextureSrt first{}, second{};
+    if (!parameters || parameters->count <= 64 ||
+        !read_material_parameter(first, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
+        !read_material_parameter(second, parameters->records + 32 * 64, parameters->values, "tex_srt1", 30, 412))
+        return identity;
+    const auto uv0 = native_scene::axis_aligned_texture_transform(first);
+    const auto uv1 = native_scene::axis_aligned_texture_transform(second);
+    if (!uv0 || !uv1 || (*uv0)[0] != 1.f || (*uv0)[1] != 1.f || (*uv1)[0] != 1.f || (*uv1)[1] != 1.f)
+        return identity;
+    // The material animation changes translation only. The viewer uses one as the zero-offset value.
+    return {1.f + (*uv0)[2], 1.f + (*uv0)[3], 1.f + (*uv1)[2], 1.f + (*uv1)[3]};
+}
+
+inline std::vector<AssetPose> find_museum_water(const native_models::EvaluatedModel& model, U wrapper, U heap,
+                                              const native_scene::museum_rooms::Water& water) {
+    uint16_t shape_count{};
+    U shapes{};
+    if (model.bone_count != 1 || !read(shape_count, model.resource + 106) || !shape_count || shape_count > 32 ||
+        !read(shapes, model.resource + 40) || !shapes) return {};
+    const auto visible = native_models::read_visibility(wrapper, model.resource, shape_count);
+    const uint32_t active = visible ? visible->shapes.front() & water.shape_mask : 0;
+    if (!active) return {};
+
+    AssetPose root{};
+    if (!read_asset_world(model, root.transform, root.palette, false)) return {};
+    root.scene_heap = heap;
+    root.scene_parent = scene_heap_parent(heap);
+    std::vector<AssetPose> result;
+    auto add = [&](uint32_t mask, std::array<float, 4> offsets) {
+        const auto reference = native_furniture_source::model_reference(water.model, 1, {}, true, mask);
+        if (!reference) return;
+        result.push_back(root);
+        result.back().mesh = *reference;
+        result.back().instance_parameters = offsets;
+    };
+
+    U materials{};
+    uint16_t material_count{};
+    std::array<uint32_t, 64> masks{};
+    if (!read(materials, wrapper + 0x120) || !materials || !read(material_count, model.resource + 108) ||
+        !material_count || material_count > masks.size()) {
+        add(active, {1, 1, 1, 1});
+        return result;
+    }
+    uint32_t ungrouped = 0;
+    for (uint16_t shape = 0; shape < shape_count; ++shape) {
+        const uint32_t bit = 1u << shape;
+        if (!(active & bit)) continue;
+        uint16_t material{};
+        if (!read(material, shapes + 96 * shape + 82) || material >= material_count) ungrouped |= bit;
+        else masks[material] |= bit;
+    }
+    for (uint16_t material = 0; material < material_count; ++material)
+        if (masks[material]) add(masks[material], museum_water_offsets(materials + 0x80 * material));
+    if (ungrouped) add(ungrouped, {1, 1, 1, 1});
+    return result;
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
@@ -1339,7 +1400,11 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const U scene_heap = scene_owner && (attachment || facility_actor || facility_shell || !shell.empty() || fixture)
         ? scene_owner(wrapper, component, assembly, base) : 0;
     const auto streamed_shell = scene_heap ? shell : std::string_view{};
-    if (scene_heap && (!streamed_shell.empty() || fixture)) {
+    const auto* water = stream_facilities ? native_scene::museum_rooms::water(evaluated->name()) : nullptr;
+    std::vector<AssetPose> water_poses;
+    if (scene_heap && water) {
+        water_poses = find_museum_water(*evaluated, wrapper, scene_heap, *water);
+    } else if (scene_heap && (!streamed_shell.empty() || fixture)) {
         facility_asset = find_asset_pose(*evaluated, wrapper, true);
         if (facility_asset) {
             facility_asset->scene_heap = scene_heap;
@@ -1392,7 +1457,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 aquarium_reflection(*furniture, base);
         }
     }
-    if (!furniture && !villager && !facility_asset && !museum_exhibit && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
+    if (!furniture && !villager && !facility_asset && !museum_exhibit && !water && !room_shell && !signs && !flag && !easel && !display && !countdown_model &&
         !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -1417,6 +1482,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         construction_snow_frames[id % frames.size()].clear();
         frame.countdown.clear();
         frame.facility_assets.clear();
+        frame.facility_water.clear();
         frame.field_designs.clear();
         frame.placed_designs.clear();
         frame.room_shells.clear();
@@ -1458,6 +1524,10 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (!streamed_shell.empty()) {
         frame.set_facility(streamed_shell, scene_heap);
         frame.facility_parent = scene_heap_parent(scene_heap);
+    }
+    if (water) {
+        frame.facility_water.erase(wrapper);
+        for (auto& pose : water_poses) frame.facility_water.emplace(wrapper, std::move(pose));
     }
     if (facility_asset)
         frame.facility_assets.insert_or_assign(wrapper, std::move(*facility_asset));
@@ -1653,7 +1723,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
         return true;
     };
-    if (!append_assets(dynamic) || (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown) ||
+    if (!append_assets(dynamic) || (view && !count.facility.empty() && !append_assets(frame.facility_water)) ||
+        (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown) ||
         !append_assets(construction_snow_frames[id % frames.size()]))) ||
         (!view && frame.island_heap && !frame.conflicting_island_heaps &&
          !append_assets(frame.furniture, frame.island_heap)) ||

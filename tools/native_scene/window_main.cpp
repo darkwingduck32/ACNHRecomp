@@ -519,6 +519,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     }
     if (report.park_surface_draws)
         std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
+    if (report.museum_water_draws)
+        std::cout << "live museum water draws=" << report.museum_water_draws << " source=" << input.id << '\n';
     if (stages && report.mapped_particle_draws)
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
     if (report.reflection_atlas_updated)

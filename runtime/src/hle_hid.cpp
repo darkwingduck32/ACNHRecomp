@@ -35,12 +35,13 @@ constexpr uint32_t kStyleFullKey = 1u << 0;
 uint64_t g_sampling = 0;
 
 // Scripted input for automated runs: NX_INPUT="3300:A,3900:A,4200:Down,4300:LUp,4400:T640x360" holds the button (A B X Y
-// L R ZL ZR Plus Minus Up Down Left Right; or tilts the left stick: LUp, LDown, LLeft, LRight; or touches the screen at
-// x, y) for 8 frames from the given frame. M<x>x<y> moves the mouse there (button up) on that frame.
+// L R ZL ZR Plus Minus Up Down Left Right StickL StickR). LUp/LDown/LLeft/LRight and RUp/RDown/RLeft/RRight tilt
+// the sticks. A button, tilt or touch lasts 8 frames. M<x>x<y> moves the mouse there (button up) that frame.
 struct Scripted {
     uint64_t frame;
     uint64_t buttons;
     int32_t lx = 0, ly = 0;  // left stick (LUp, LDown, LLeft, LRight): full tilt
+    int32_t rx = 0, ry = 0;
     bool touch = false;      // T<x>x<y>: a touch at that point of the 1280x720 screen
     bool move = false;       // M<x>x<y>: the mouse moves to that point
     int32_t tx = 0, ty = 0;
@@ -58,12 +59,17 @@ std::vector<Scripted> parse_script(const std::string& s, uint64_t base) {
             std::string b = item.substr(colon + 1);
             uint64_t bits = b == "A" ? kA : b == "B" ? kB : b == "X" ? kX : b == "Y" ? kY : b == "Plus" ? kPlus :
                             b == "Minus" ? kMinus : b == "Up" ? kUp : b == "Down" ? kDown : b == "Left" ? kLeft :
-                            b == "Right" ? kRight : b == "L" ? kL : b == "R" ? kR : b == "ZL" ? kZL : b == "ZR" ? kZR : 0;
+                            b == "Right" ? kRight : b == "L" ? kL : b == "R" ? kR : b == "ZL" ? kZL : b == "ZR" ? kZR :
+                            b == "StickL" ? kStickL : b == "StickR" ? kStickR : 0;
             Scripted sc{base + std::strtoull(item.c_str(), nullptr, 10), bits};
             if (b == "LUp") sc.ly = kStickMax;
             if (b == "LDown") sc.ly = -kStickMax;
             if (b == "LLeft") sc.lx = -kStickMax;
             if (b == "LRight") sc.lx = kStickMax;
+            if (b == "RUp") sc.ry = kStickMax;
+            if (b == "RDown") sc.ry = -kStickMax;
+            if (b == "RLeft") sc.rx = -kStickMax;
+            if (b == "RRight") sc.rx = kStickMax;
             if (b.size() > 1 && b[0] == 'T' && std::sscanf(b.c_str() + 1, "%dx%d", &sc.tx, &sc.ty) == 2) sc.touch = true;
             if (b.size() > 1 && b[0] == 'M' && std::sscanf(b.c_str() + 1, "%dx%d", &sc.tx, &sc.ty) == 2) sc.move = true;
             v.push_back(sc);
@@ -152,12 +158,20 @@ PadState read() {
     last = p.buttons;
     if (g_frame >= g_held_from && g_frame < g_held_until) p.buttons |= g_held_buttons;
     read_pad(p);
-    bool stick = false;  // after the pad: the script's stick wins while it holds it; LUp with LLeft is a diagonal
+    bool left = false, right = false;
+    // Apply each scripted stick independently. Overlapping axes can form a diagonal.
     for (const auto& s : script)
-        if ((s.lx || s.ly) && g_frame >= s.frame && g_frame < s.frame + 8) {
-            if (!stick) p.lx = p.ly = 0, stick = true;
-            if (s.lx) p.lx = s.lx;
-            if (s.ly) p.ly = s.ly;
+        if (g_frame >= s.frame && g_frame < s.frame + 8) {
+            if (s.lx || s.ly) {
+                if (!left) p.lx = p.ly = 0, left = true;
+                if (s.lx) p.lx = s.lx;
+                if (s.ly) p.ly = s.ly;
+            }
+            if (s.rx || s.ry) {
+                if (!right) p.rx = p.ry = 0, right = true;
+                if (s.rx) p.rx = s.rx;
+                if (s.ry) p.ry = s.ry;
+            }
         }
     stick_buttons(p);
     return p;

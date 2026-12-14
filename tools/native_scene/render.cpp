@@ -54,6 +54,7 @@
 #include "ocean_frag_spv.h"
 #include "ocean_fish_frag_spv.h"
 #include "furnishing_water_frag_spv.h"
+#include "museum_water_frag_spv.h"
 #include "furnishing_flow_frag_spv.h"
 #include "furnishing_ring_frag_spv.h"
 #include "furnishing_splash_frag_spv.h"
@@ -470,6 +471,8 @@ struct MeshOffsets {
     VkDescriptorSet wisp_maps{};
     VkDescriptorSet particle_maps{};
     std::optional<ParkSurfaceBinding> park_surface;
+    std::optional<MuseumWaterMaterial> museum_water;
+    VkDescriptorSet museum_water_set{};
 };
 
 using TexturedVertex = std::array<float, 3>;
@@ -492,7 +495,7 @@ enum class MaterialPass {
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    mapped_particle, depth_biased_particle
+    mapped_particle, depth_biased_particle, museum_water
 };
 
 struct Pipeline {
@@ -712,8 +715,14 @@ struct alignas(16) FurnishingWaterView {
     std::array<float, 2> inverse_extent;
     float orthographic_scale{}, valid{};
     std::array<float, 4> eye, layer_origin, impact;
+    std::array<float, 4> screen_right, screen_down;
 };
-static_assert(sizeof(FurnishingWaterView) == 80 && sizeof(FurnishingWaterConstants) == 24);
+struct alignas(16) MuseumWaterConstants {
+    std::array<std::array<float, 4>, 4> uv_rows;
+    std::array<float, 4> color0, color1, optics, fresnel;
+};
+static_assert(sizeof(FurnishingWaterView) == 112 && offsetof(FurnishingWaterView, screen_right) == 80 &&
+              sizeof(FurnishingWaterConstants) == 24 && sizeof(MuseumWaterConstants) == 128);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
     std::array<float, 2> inverse_extent;
@@ -729,7 +738,6 @@ static_assert(sizeof(SoftDepthConstants) == 16 && offsetof(SoftDepthView, eye) =
 constexpr uint32_t surface_frame_slots = 1;
 constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_faces_only_offset = 108;
 constexpr uint32_t light_offset = 112;
-
 constexpr float outdoor_light_exposure = 0.1f;
 
 LightConstants light_constants(const std::optional<OutdoorLighting>& lighting) {
@@ -883,6 +891,8 @@ private:
     void create_soft_depth_resources();
     void create_furnishing_water_resources();
     void copy_furnishing_water_inputs();
+    void append_museum_water_materials(std::span<MeshOffsets> meshes, std::span<const Texture> textures,
+                                        uint32_t first_texture, uint32_t count);
     void create_shadow_pipelines();
     void create_sky_resources();
     void create_sky_display_pipeline();
@@ -964,6 +974,9 @@ private:
     Pipeline seabed_;
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
+    Pipeline museum_water_;
+    VkDescriptorSetLayout museum_water_layout_{};
+    std::vector<Buffer> museum_water_buffers_;
     Pipeline furnishing_flow_;
     Pipeline furnishing_ring_, furnishing_splash_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
@@ -1299,6 +1312,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(fish_mask_);
         destroy_pipeline(furnishing_water_);
         destroy_pipeline(skinned_furnishing_water_);
+        destroy_pipeline(museum_water_);
         destroy_pipeline(furnishing_flow_);
         destroy_pipeline(furnishing_ring_);
         destroy_pipeline(furnishing_splash_);
@@ -1334,6 +1348,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_image(shadow_depth_);
         for (auto pool : asset_descriptor_pools_)
             vkDestroyDescriptorPool(device_, pool, nullptr);
+        vkDestroyDescriptorSetLayout(device_, museum_water_layout_, nullptr);
+        for (const auto& buffer : museum_water_buffers_) destroy_buffer(buffer);
         vkDestroyDescriptorPool(device_, texture_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, texture_layout_, nullptr);
         vkDestroyDescriptorPool(device_, palette_pool_, nullptr);
@@ -1693,7 +1709,8 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
-        if (mesh.water_mask || mesh.furnishing_water) throw std::invalid_argument("water material requires a streamed asset");
+        if (mesh.water_mask || mesh.furnishing_water || mesh.museum_water)
+            throw std::invalid_argument("water material requires a streamed asset");
         if (mesh.emissive || mesh.surface_emission)
             throw std::invalid_argument("emission material requires a streamed asset");
         if (mesh.resident_face)
@@ -2437,6 +2454,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool furnishing_water = material == MaterialPass::furnishing_water;
+    const bool museum_water = material == MaterialPass::museum_water;
     const bool furnishing_flow = material == MaterialPass::furnishing_flow;
     const bool furnishing_ring = material == MaterialPass::furnishing_ring;
     const bool furnishing_splash = material == MaterialPass::furnishing_splash;
@@ -2446,7 +2464,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool park_surface = material == MaterialPass::park_surface;
-    const bool surface_basis = surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
+    const bool surface_basis = surface_edge || resident_face || furnishing_water || museum_water || furnishing_flow ||
+                               furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
@@ -2458,7 +2477,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
     const bool textured = material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend || seabed ||
-                          surface_emission || resident_face || house_window || room_environment || furnishing_water || wisp || park_surface;
+                          surface_emission || resident_face || house_window || room_environment || furnishing_water ||
+                          museum_water || wisp || park_surface;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -2483,6 +2503,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
+                                     museum_water ? Bytecode(museum_water_frag_spv) :
                                      furnishing_flow ? Bytecode(furnishing_flow_frag_spv) :
                                      furnishing_ring ? Bytecode(furnishing_ring_frag_spv) :
                                      furnishing_splash ? Bytecode(furnishing_splash_frag_spv) :
@@ -2624,8 +2645,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !shadow_apply && !furnishing_ring;
-    depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
-    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
+    depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend && !museum_water;
+    depth.depthCompareOp = (masked || alpha_blend || resident_face || house_window || wisp || park_surface || museum_water) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState rgba{};
     rgba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -2673,6 +2694,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array house_window_layouts{texture_layout_, house_window_layout_};
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                         furnishing_layout_, surface_map_layout_};
+    const std::array museum_water_layouts{texture_layout_, texture_layout_, furnishing_layout_, museum_water_layout_};
     const std::array rings_layouts{texture_layout_, texture_layout_, furnishing_layout_};
     const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
@@ -2706,6 +2728,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (furnishing_water) {
         layout.setLayoutCount = static_cast<uint32_t>(furnishing_layouts.size());
         layout.pSetLayouts = furnishing_layouts.data();
+    } else if (museum_water) {
+        layout.setLayoutCount = static_cast<uint32_t>(museum_water_layouts.size());
+        layout.pSetLayouts = museum_water_layouts.data();
     } else if (furnishing_ring) {
         layout.setLayoutCount = static_cast<uint32_t>(rings_layouts.size());
         layout.pSetLayouts = rings_layouts.data();
@@ -2869,6 +2894,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &room_environment_;
         else if (offsets.furnishing_water)
             selected = offsets.joint_count ? &skinned_furnishing_water_ : &furnishing_water_;
+        else if (offsets.museum_water)
+            selected = &museum_water_;
         else if (offsets.wisp)
             selected = offsets.alpha_blend ? &wisp_inner_ : &wisp_outer_;
         else if (offsets.soft_depth)
@@ -2923,7 +2950,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (selected == &water_fish_ || selected == &ocean_fish_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                         &fish_set_, 0, nullptr);
-            if (offsets.furnishing_water || offsets.water == WaterSurface::ocean || selected == &furnishing_ring_)
+            if (offsets.furnishing_water || offsets.museum_water || offsets.water == WaterSurface::ocean ||
+                selected == &furnishing_ring_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &furnishing_set_, 0, nullptr);
             active = &program;
@@ -3003,6 +3031,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(parameters), &parameters);
         }
+        if (offsets.museum_water)
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                    &offsets.museum_water_set, 0, nullptr);
         if (surface_binding && surface_binding != active_surface_emission) {
             if (!active_surface_emission || active_surface_emission->texture != surface_binding->texture ||
                 active_surface_emission->edge_textures != surface_binding->edge_textures) {
@@ -3103,6 +3134,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                          first_instance + first);
         ++report.draws;
         report.mapped_particle_draws += mapped != nullptr;
+        report.museum_water_draws += offsets.museum_water.has_value();
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
     }
@@ -3166,7 +3198,8 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
     // Water receives shadows as part of the scene.
     for (const Instance& instance : instances) {
         const MeshOffsets& mesh = offsets_[instance.mesh];
-        if (mesh.water != WaterSurface::none || mesh.water_mask || mesh.furnishing_water || mesh.alpha_blend || mesh.room_environment) continue;
+        if (mesh.water != WaterSurface::none || mesh.water_mask || mesh.furnishing_water || mesh.museum_water ||
+            mesh.alpha_blend || mesh.room_environment) continue;
         Bounds local = bounds_[instance.mesh];
         if (mesh.joint_count) local = posed_bounds(local, palette.subspan(instance.palette_offset, mesh.joint_count), true);
         WorldBounds world = affine_bounds(local, instance);
@@ -3657,6 +3690,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     };
     uint32_t vertices = 0, indices = 0;
     uint32_t surface_map_count = 0;
+    uint32_t museum_water_count = 0;
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
         const bool textured = mesh.texture || mesh.foliage;
@@ -3666,7 +3700,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             (mesh.texture && (*mesh.texture >= texture_limit ||
-                             (!resident_materials && asset.textures[*mesh.texture].bc5_signed != bool(mesh.furnishing_water)))) ||
+                             (!resident_materials && asset.textures[*mesh.texture].bc5_signed !=
+                                 (mesh.furnishing_water.has_value() || mesh.museum_water.has_value())))) ||
             (!textured && !mesh.water_mask && (mesh.joint_count || mesh.alpha_cutoff)) ||
             mesh.texcoords.size() != (textured ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.positions, finite<3>) || !std::ranges::all_of(mesh.texcoords, finite<2>) ||
@@ -3765,6 +3800,10 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                (mesh.soft_depth->fireplace &&
                                 (!mesh.soft_depth->unlit_pigment || mesh.soft_depth->fade_range <= 0.f ||
                                  mesh.soft_depth->house_entrance || mesh.soft_depth->square_depth_fade)) ||
+                               (mesh.soft_depth->chimney_smoke &&
+                                (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
+                                 mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
+                                 mesh.soft_depth->near_surface || mesh.soft_depth->fresnel_alpha_bias)) ||
                                (mesh.soft_depth->near_surface &&
                                 (!(mesh.soft_depth->unlit_pigment || mesh.soft_depth->optical_density) ||
                                  mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->fade_start != 0.f ||
@@ -3774,10 +3813,6 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                 (!mesh.soft_depth->unlit_pigment || mesh.joint_count || mesh.soft_depth->house_entrance ||
                                  mesh.soft_depth->fresnel_alpha_bias || mesh.soft_depth->square_depth_fade ||
                                  mesh.soft_depth->fade_start != 0.f || mesh.soft_depth->fireplace)) ||
-                               (mesh.soft_depth->chimney_smoke &&
-                                (mesh.soft_depth->fade_range <= 0.f || mesh.soft_depth->house_entrance ||
-                                 mesh.soft_depth->fireplace || mesh.soft_depth->optical_density ||
-                                 mesh.soft_depth->fresnel_alpha_bias)) ||
                                (mesh.soft_depth->furnishing_shutoff && !mesh.soft_depth->furnishing_flow) ||
                                (mesh.soft_depth->furnishing_flow &&
                                 (mesh.joint_count || !valid_surface_basis(mesh) || mesh.soft_depth->house_entrance ||
@@ -3874,6 +3909,28 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
+        if (mesh.museum_water) {
+            auto water = *mesh.museum_water;
+            const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0.f; };
+            if (resident_materials || !texture || mesh.water != WaterSurface::none || mesh.water_mask ||
+                mesh.alpha_blend || mesh.alpha_cutoff || mesh.room_environment || mesh.emissive || mesh.surface_emission ||
+                mesh.grass || mesh.foliage || mesh.resident_face || mesh.house_window || mesh.soft_depth ||
+                mesh.furnishing_water || mesh.park_surface || mesh.seabed || mesh.wisp || mesh.joint_count ||
+                !valid_surface_basis(mesh) || water.second_normal >= asset.textures.size() ||
+                !asset.textures[water.second_normal].bc5_signed || !finite(water.uv0) || !finite(water.uv1) ||
+                !finite(water.color0) || !finite(water.color1) ||
+                !nonnegative(water.refraction) || !nonnegative(water.normal_base_gain) ||
+                !nonnegative(water.normal_second_gain) || !std::isfinite(water.fog_start) ||
+                !std::isfinite(water.fog_end) || water.fog_start >= water.fog_end ||
+                !(water.fog_alpha >= 0.f && water.fog_alpha <= 1.f) ||
+                !(water.roughness >= 0.f && water.roughness <= 1.f) ||
+                !nonnegative(water.fresnel_power) || !nonnegative(water.fresnel_scale) ||
+                !nonnegative(water.specular_lod) || !nonnegative(water.coverage_multiplier))
+                throw std::invalid_argument("invalid streamed museum water material");
+            water.second_normal += first_texture;
+            offsets.back().museum_water = water;
+            ++museum_water_count;
+        }
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
         offsets.back().seabed = mesh.seabed;
@@ -3991,7 +4048,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
-    const bool surface_basis = surface_map_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
+    const bool surface_basis = surface_map_count || museum_water_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
         return mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     });
     const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
@@ -4035,6 +4092,16 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &surface_map_layout_),
               "vkCreateDescriptorSetLayout (mapped surface textures)");
     }
+    if (museum_water_count && !museum_water_layout_) {
+        const std::array bindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        const VkDescriptorSetLayoutCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
+        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &museum_water_layout_),
+              "vkCreateDescriptorSetLayout (museum water)");
+    }
     for (const auto& mesh : offsets) {
         const bool skin = mesh.joint_count != 0;
         if (mesh.water_mask) {
@@ -4045,6 +4112,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         } else if (mesh.furnishing_water) {
             if (!furnishing_layout_) create_furnishing_water_resources();
             ensure_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
+        } else if (mesh.museum_water) {
+            if (!furnishing_layout_) create_furnishing_water_resources();
+            ensure_pipeline(museum_water_, MaterialPass::museum_water);
         } else if (mesh.water != WaterSurface::none) {
             ensure_pipeline(water_, MaterialPass::water);
             if (mesh.water == WaterSurface::ocean) {
@@ -4133,7 +4203,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
-        if (offset.park_surface || mesh.resident_face || mesh.furnishing_water || mesh.wisp ||
+        if (offset.park_surface || mesh.resident_face || mesh.furnishing_water || mesh.museum_water || mesh.wisp ||
             (mesh.surface_emission && mesh.surface_emission->edge) ||
             (mesh.soft_depth && (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
             auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
@@ -4151,6 +4221,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         append_texture_descriptors(asset.textures);
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
+    if (museum_water_count) append_museum_water_materials(offsets, asset.textures, first_texture, museum_water_count);
     park_surface_grazing_.insert(park_surface_grazing_.end(), park_grazing.begin(), park_grazing.end());
     has_park_surfaces_ |= std::ranges::any_of(offsets, [](const auto& mesh) { return mesh.park_surface.has_value(); });
     if (!surface_emission_materials.empty()) {
@@ -4165,6 +4236,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
                                        house_window_materials.end());
     }
     has_alpha_blend_ |= std::ranges::any_of(offsets, &MeshOffsets::alpha_blend);
+    has_water_ |= std::ranges::any_of(offsets, [](const auto& mesh) { return mesh.water != WaterSurface::none; });
     bounds_.resize(offsets_.size());
     bounds_.insert(bounds_.end(), bounds.begin(), bounds.end());
     skin_bounds_.insert(skin_bounds_.end(), std::make_move_iterator(skin_bounds.begin()),
@@ -4276,6 +4348,67 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
         }
         ++index;
     }
+}
+
+void OffscreenRenderer::Impl::append_museum_water_materials(std::span<MeshOffsets> meshes,
+                                                            std::span<const Texture> textures,
+                                                            uint32_t first_texture, uint32_t count) {
+    const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count},
+                           VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count}};
+    VkDescriptorPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool.maxSets = count;
+    pool.poolSizeCount = static_cast<uint32_t>(sizes.size());
+    pool.pPoolSizes = sizes.data();
+    auto& descriptor_pool = asset_descriptor_pools_.emplace_back();
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptor_pool), "vkCreateDescriptorPool (museum water)");
+
+    const std::vector layouts(count, museum_water_layout_);
+    std::vector<VkDescriptorSet> sets(count);
+    VkDescriptorSetAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocation.descriptorPool = descriptor_pool;
+    allocation.descriptorSetCount = count;
+    allocation.pSetLayouts = layouts.data();
+    check(vkAllocateDescriptorSets(device_, &allocation, sets.data()), "vkAllocateDescriptorSets (museum water)");
+
+    const auto alignment = std::max<VkDeviceSize>(1, properties_.limits.minUniformBufferOffsetAlignment);
+    const auto stride = (sizeof(MuseumWaterConstants) + alignment - 1) / alignment * alignment;
+    auto& constants = museum_water_buffers_.emplace_back();
+    create_buffer(constants, count * stride, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, constants.memory, 0, count * stride, 0, &mapped), "vkMapMemory (museum water)");
+    const auto uv_row = [](const std::array<float, 6>& affine, size_t offset) {
+        return std::array{affine[offset], affine[offset + 1], affine[offset + 2], 0.f};
+    };
+    uint32_t index = 0;
+    for (auto& mesh : meshes) {
+        if (!mesh.museum_water) continue;
+        const auto& water = *mesh.museum_water;
+        const MuseumWaterConstants material{
+            {uv_row(water.uv0, 0), uv_row(water.uv0, 3), uv_row(water.uv1, 0), uv_row(water.uv1, 3)},
+            water.color0, water.color1,
+            {water.refraction, water.normal_base_gain, water.normal_second_gain, water.roughness},
+            {water.fresnel_power, water.fresnel_scale, water.specular_lod, water.coverage_multiplier}
+        };
+        const auto offset = index * stride;
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, &material, sizeof(material));
+        const auto set = sets[index++];
+        mesh.museum_water_set = set;
+        write_texture_descriptor(set, 0, water.second_normal,
+                                 sampler_for(textures[water.second_normal - first_texture]));
+        const VkDescriptorBufferInfo info{constants.handle, offset, sizeof(material)};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &info;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+    vkUnmapMemory(device_, constants.memory);
+    live_asset_bytes_ += count * stride;
 }
 
 uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture) {
@@ -4492,7 +4625,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     auto opaque_count = static_cast<uint32_t>(instances.size());
     uint32_t ring_count = 0, refraction_count = 0;
     const auto refracts = [](const MeshOffsets& mesh) {
-        return mesh.furnishing_water.has_value() || mesh.water == WaterSurface::ocean;
+        return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || mesh.water == WaterSurface::ocean;
     };
     if (has_alpha_blend_ || furnishing_layout_) {
         const auto rigid = constants.without_wave();
@@ -4651,6 +4784,15 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const auto b = phase(55.96751 + 0.008682 * elapsed, 59.076843 - 0.049241 * elapsed,
                              -0.2588190, -0.9659258, 50.0, 70.0);
         view.layer_origin = {a[0], a[1], b[0], b[1]};
+        if (museum_water_.handle) {
+            const auto screen_axis = [&](size_t row) -> std::array<float, 4> {
+                const auto x = camera[row], y = camera[row + 1], z = camera[row + 2];
+                const auto length = std::hypot(x, y, z);
+                return length > 0.f ? std::array{x / length, y / length, z / length, 0.f} : std::array<float, 4>{};
+            };
+            view.screen_right = screen_axis(0);
+            view.screen_down = screen_axis(4);
+        }
         std::memcpy(furnishing_mapping_, &view, sizeof(view));
     }
     upload_instances(instances);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <string_view>
 
 namespace native_scene::museum_rooms {
@@ -94,6 +95,21 @@ inline constexpr auto structures = std::to_array<Structure>({
     {"IdrMuseumInsect2Structure03", "IdrMuseumInsect_2"},
 });
 
+struct Water {
+    std::string_view model, archive;
+    uint32_t shape_mask;
+};
+
+inline constexpr auto waters = std::to_array<Water>({
+    {"IdrMuseumFish2Water00", "IdrMuseumFish_2", 0x19},
+    {"IdrMuseumInsect0Water00", "IdrMuseumInsect_0", 0x02},
+});
+
+inline constexpr const Water* water(std::string_view model) {
+    const auto found = std::ranges::find(waters, model, &Water::model);
+    return found == waters.end() ? nullptr : &*found;
+}
+
 inline constexpr std::string_view shell(std::string_view model) {
     if (!model.starts_with("IdrMuseum")) return {};
     const auto found = std::ranges::find(shells, model);
@@ -115,6 +131,7 @@ inline constexpr bool fossil_display(std::string_view model) {
 inline constexpr std::string_view archive(std::string_view model) {
     if (!model.starts_with("IdrMuseum")) return {};
     if (const auto found = shell(model); !found.empty()) return found;
+    if (const auto* found = water(model)) return found->archive;
     const auto structure = std::ranges::find(structures, model, &Structure::model);
     return structure == structures.end() ? std::string_view{} : structure->archive;
 }

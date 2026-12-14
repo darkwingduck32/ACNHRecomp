@@ -1087,7 +1087,8 @@ inline size_t sample_emitter(Address emitter, const Emitter& binding, uint32_t e
                 if (playback && playback->motion) item.billboard_stretch[row] += basis[row][axis] * stretch[axis];
                 item.model[4 * row + axis] = axes[row][axis] * model_scale[axis];
             }
-            item.model[4 * row + 3] = position;            if (water_ring) {
+            item.model[4 * row + 3] = position;
+            if (water_ring) {
                 item.model[4 * row] = basis[row][0] * item.billboard_scale[0];
                 item.model[4 * row + 1] = -basis[row][2] * item.billboard_scale[1];
                 item.model[4 * row + 2] = basis[row][1];

@@ -6,12 +6,16 @@
 #include <unordered_map>
 
 #include "nvn_draw_state.h"
+#include "nvn_visible_run.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
 namespace nx::nvn {
 
 using namespace nx::vk;
+
+void draw_visible_instances(VkCommandBuffer cb, const Targets& targets, const Cmd& leaf,
+                            std::span<const uint64_t> addresses);
 
 namespace {
 // The lists called during one submit, by handle (PHASE4.md C5): command_list() takes a mutex and walks a map, and a
@@ -29,12 +33,15 @@ uint64_t g_call_gen = 1;
 size_t g_call_used = 0;
 std::vector<std::shared_ptr<CmdList>> g_kept;  // what the submit's lookups returned, alive until it ends
 
+// Command handles are consecutive IDs. Include the low bits so successive handles start in different slots.
+size_t call_hash(uint64_t handle) { return handle * 0x9E3779B97F4A7C15ull >> 40; }
+
 void calls_grow() {
     std::vector<CallSlot> old(g_calls.size() * 2);
     old.swap(g_calls);
     for (const CallSlot& s : old)
         if (s.generation == g_call_gen) {
-            size_t k = (s.handle >> 4) * 0x9E3779B97F4A7C15ull >> 40;
+            size_t k = call_hash(s.handle);
             while (g_calls[k & (g_calls.size() - 1)].generation == g_call_gen) k++;
             g_calls[k & (g_calls.size() - 1)] = s;
         }
@@ -56,7 +63,7 @@ CmdList* submit_command_list(uint64_t handle) {
         return l.get();
     }
     const size_t mask = g_calls.size() - 1;
-    size_t k = (handle >> 4) * 0x9E3779B97F4A7C15ull >> 40;
+    size_t k = call_hash(handle);
     for (;; k++) {
         CallSlot& s = g_calls[k & mask];
         if (s.generation != g_call_gen) break;
@@ -138,27 +145,73 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
     if (skin_lists_on()) skin_list_replayed(list, depth);
     static int live_n = 0;
     if (depth == 0 && live_n <= 0) live_n = live_trace_cmds();
-    for (const Cmd& c : list.cmds) {
+    static const char* tc = std::getenv("NX_TRACE_CMDS");
+    auto before = [&](const Cmd& c, int op_depth) {
         cb = frame_chunk(frame_cb(cb), (*replay::g_stats).done, pass_open());  // part of the submit queued early (PLAN.md R1)
         // NX_TRACE_CMDS=<first draw>: the ops replayed from that draw on (20000), with n, mask and a[0].
-        static const char* tc = std::getenv("NX_TRACE_CMDS");
         static const uint64_t tc_from = tc ? std::strtoull(tc, nullptr, 10) : 0;
         static int tc_n = 0;
-        if ((tc && (*replay::g_stats).done >= tc_from && tc_n++ < 20000) || live_n-- > 0)
+        if ((tc && (*replay::g_stats).done >= tc_from && tc_n++ < 20000) || (live_n > 0 && live_n--))
             log("cmd after draw %llu: op %u n %u mask %x a0 %llx a1 %llx i %d %d %d %d f %g %g %g %g depth %d",
                 (unsigned long long)(*replay::g_stats).done, unsigned(c.op), c.n, c.mask, (unsigned long long)c.a[0],
-                (unsigned long long)c.a[1], c.i[0], c.i[1], c.i[2], c.i[3], c.f[0], c.f[1], c.f[2], c.f[3], depth);
+                (unsigned long long)c.a[1], c.i[0], c.i[1], c.i[2], c.i[3], c.f[0], c.f[1], c.f[2], c.f[3], op_depth);
+    };
+    auto missing_call = [](uint64_t handle) {
+        static uint64_t missing = 0;
+        if (++missing <= 20 || missing % 1000 == 0)
+            log("nvn: called handle %llx is unknown (%llu calls of unknown handles): %s",
+                (unsigned long long)handle, (unsigned long long)missing, explain_handle(handle).c_str());
+    };
+    for (const Cmd& c : list.cmds) {
+        if (visible_call(c)) {
+            Cmd call{Cmd::CallList};
+            call.a[0] = c.a[0];
+            CmdList* leaf = nullptr;
+            const auto addresses = visible_addresses(list, c);
+            if (depth < 8 && addresses.size() > 1 && !tc && live_n <= 0 && !frame_chunks_enabled()) {
+                if (auto* child = submit_command_list(call.a[0]); child && child->cmds.size() == 1) {
+                    const Cmd& draw = child->cmds.front();
+                    if (draw.op == Cmd::DrawElements || draw.op == Cmd::DrawArrays) {
+                        cb = frame_cb(cb);
+                        draw_visible_instances(cb, st, draw, addresses);
+                        continue;
+                    }
+                }
+            }
+            for (uint64_t address : addresses) {
+                const Cmd uniform = visible_uniform(address);
+                before(uniform, depth);
+                replay_cmd(cb, st, uniform, list);
+                before(call, depth);
+                if (depth >= 8) continue;
+                if (!leaf) {
+                    if (auto* child = submit_command_list(call.a[0])) {
+                        if (child->cmds.size() == 1 &&
+                            (child->cmds.front().op == Cmd::DrawElements || child->cmds.front().op == Cmd::DrawArrays))
+                            leaf = child;
+                        else
+                            replay_list(cb, st, *child, depth + 1);
+                    } else {
+                        missing_call(call.a[0]);
+                    }
+                }
+                if (leaf) {
+                    const Cmd& draw = leaf->cmds.front();
+                    before(draw, depth + 1);
+                    replay_cmd(cb, st, draw, *leaf);
+                }
+                cb = frame_cb(cb);
+            }
+            continue;
+        }
+        before(c, depth);
         if (c.op == Cmd::CallList) {
             if (depth < 8) {
                 if (auto l = submit_command_list(c.a[0])) {
                     replay_list(cb, st, *l, depth + 1);
                     cb = frame_cb(cb);  // NX_PIPELINED: the called list may have split the submit
                 } else {
-                    static uint64_t missing = 0;
-                    if (++missing <= 20 || missing % 1000 == 0)
-                        log("nvn: called handle %llx is unknown (%llu calls of unknown handles): %s",
-                            (unsigned long long)c.a[0], (unsigned long long)missing,
-                            explain_handle(c.a[0]).c_str());
+                    missing_call(c.a[0]);
                 }
             }
             continue;

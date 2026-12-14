@@ -102,11 +102,12 @@ void pipeline_skip_allowed(bool allowed);
 // (nvn_pipeline_cache.cpp). pipeline_warm_step, once per submit, compiles them on worker threads as the game loads
 // their shaders, and collects finished compiles.
 struct WarmRec {
-    char vs[24], fs[24];  // shader hashes; fs empty without a fragment stage
+    char vs[24], fs[24];  // graphics hashes, or empty vs and compute hash in fs
     PipelineKey key;      // vs and fs null
 };
 bool warm_load(std::vector<WarmRec>& out);
 void warm_record(const PipelineKey& canonical);  // a pipeline this session built; saved with the cache
+void warm_record_compute(const ShaderInfo& shader);  // an actual dispatch needed this pipeline
 void pipeline_warm_step();
 bool depth_remap();  // NX_CLIP_Z_PATCH: clip z -w..w mapped in the vertex shaders, not by VK_EXT_depth_clip_control
 bool patch_clip_z(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);  // nvn_spirv_clip.cpp

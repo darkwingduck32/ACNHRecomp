@@ -20,7 +20,6 @@ inline constexpr uint64_t festivale_paper_model = 0x7666a6d7, festivale_paper_te
 inline constexpr uint32_t festivale_paper_model_index = 8;
 inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
 inline constexpr float max_uv_sway_degrees = 10.f;
-
 inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_cast_ordinal = 0xb0, fishing_wait_ordinal = 0xb1;
 
 inline constexpr bool fishing_ordinal(uint32_t ordinal) {
@@ -95,7 +94,6 @@ struct AuthoredBillboard {
     std::optional<ScareLayer> scare{};
     float depth_offset{};
     bool thought_cloud{};
-
     std::optional<FishingParticle> fishing{};
     float fishing_surface_offset{};
     std::optional<AngryLayer> angry{};

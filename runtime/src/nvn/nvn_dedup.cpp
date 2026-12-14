@@ -4,13 +4,12 @@
 // inline uniform updates (UpdateUniformBuffer, which invalidates what it overlaps) and compute results (ranges a
 // dispatch writes are read from their written copy, nvn_written.cpp, and invalidated here): a copy made once can
 // serve every later draw of the submit that binds the same bytes.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <memory>
-#include <memory_resource>
+#include <vector>
 
 #include "nvn_draw_state.h"
 
@@ -18,33 +17,112 @@ namespace nx::nvn::replay {
 
 namespace {
 
-struct Entry {
-    uint64_t size = 0, padded = 0;
-    Upload upload;
+struct SourceWrite {
+    uintptr_t address;
+    uint64_t size;
 };
-// By host address; several sizes of one address are rare, so the latest one is kept. Its nodes come from an arena
-// emptied with it at each submit (~2,000 inserts a frame were as many mallocs and frees: ~3% of the replay thread on a
-// Snapdragon 865).
-// Per replaying thread (docs/PARALLEL_REPLAY.md): a worker shares copies within its own segments.
+
+struct Copy {
+    const uint8_t* source = nullptr;
+    uint64_t size = 0, padded = 0;
+    Upload upload{};
+    uint32_t generation = 0, checked = 0;
+};
+
+// Within a submit, most reads repeat and writes concentrate on a few small ranges.
+// Keep the copies in an open-addressed table. Check pending writes on reuse. The
+// page stamps can only rule out overlap: colliding pages still compare exact ranges.
+// Each replay worker resolves and invalidates copies in its own table.
 struct Copies {
-    std::pmr::monotonic_buffer_resource arena{1 << 20};
-    std::pmr::map<const uint8_t*, Entry> map{&arena};
+    static constexpr size_t initial_slots = 1024, max_pending_writes = 2048;
+    static constexpr unsigned page_shift = 12;
+    std::vector<Copy> slots = std::vector<Copy>(initial_slots);
+    size_t occupied = 0;
+    uint32_t generation = 1;
+    std::vector<SourceWrite> writes;
+    std::array<uint32_t, 1024> page_writes{};
+    uint32_t wide_write = 0;
+
+    size_t lookup(const uint8_t* p) const {
+        uint64_t hash = uintptr_t(p);
+        hash ^= hash >> 23;
+        hash *= 0x9e3779b97f4a7c15ull;
+        const size_t mask = slots.size() - 1;
+        size_t index = (hash ^ (hash >> 32)) & mask;
+        while (slots[index].generation == generation && slots[index].source != p)
+            index = (index + 1) & mask;
+        return index;
+    }
+
+    void grow() {
+        std::vector<Copy> previous(slots.size() * 2);
+        slots.swap(previous);
+        for (const Copy& copy : previous)
+            if (copy.generation == generation) slots[lookup(copy.source)] = copy;
+    }
+
+    bool may_overlap(const Copy& copy) const {
+        const uintptr_t start = uintptr_t(copy.source);
+        const uintptr_t first = start >> page_shift, last = (start + copy.size - 1) >> page_shift;
+        if (copy.checked < wide_write || last - first > 4) return true;
+        for (uintptr_t page = first; page <= last; ++page)
+            if (copy.checked < page_writes[page % page_writes.size()]) return true;
+        return false;
+    }
+
+    void validate(Copy& copy) const {
+        if (copy.size && may_overlap(copy)) {
+            const uintptr_t start = uintptr_t(copy.source);
+            for (size_t i = copy.checked; i < writes.size(); ++i) {
+                const SourceWrite& w = writes[i];
+                const bool overlaps = start <= w.address ? w.address - start < copy.size : start - w.address < w.size;
+                if (overlaps) {
+                    copy.size = 0;
+                    break;
+                }
+            }
+        }
+        copy.checked = uint32_t(writes.size());
+    }
+
+    void clear_writes() {
+        writes.clear();
+        page_writes.fill(0);
+        wide_write = 0;
+    }
+
+    void invalidate(uintptr_t address, uint64_t size) {
+        if (!size || !occupied) return;
+        writes.push_back({address, size});
+        const uint32_t serial = uint32_t(writes.size());
+        const uintptr_t first = address >> page_shift, last = (address + size - 1) >> page_shift;
+        if (last - first > 16) {
+            wide_write = serial;
+        } else {
+            for (uintptr_t page = first; page <= last; ++page) page_writes[page % page_writes.size()] = serial;
+        }
+        // Bound the amount of history a single seldom-read address has to check.
+        if (writes.size() == max_pending_writes) {
+            for (Copy& copy : slots) {
+                if (copy.generation != generation) continue;
+                validate(copy);
+                copy.checked = 0;
+            }
+            clear_writes();
+        }
+    }
+
+    void reset() {
+        if (++generation == 0) {
+            std::fill(slots.begin(), slots.end(), Copy{});
+            generation = 1;
+        }
+        occupied = 0;
+        clear_writes();
+    }
 };
 PerThread<Copies> g_cp;
-PerThread<uint64_t> g_saved, g_copied, g_data, g_copies_n, g_big_pads;  // g_data: bytes of guest data among g_copied
-
-// In front of the map (a tree walk per bound buffer of every draw, and most are hits): a slot per address hash with a
-// copy of that address's entry in (*g_cp).map. A slot of the current generation always equals the map's entry: both are
-// written together, dedup_invalidate clears the slot of each entry it erases, dedup_reset starts a new generation.
-struct Front {
-    const uint8_t* p = nullptr;
-    uint64_t generation = 0;
-    Entry entry;
-};
-PerThread<TlsArray<Front, 1024>> g_front;
-PerThread<uint64_t> g_generation{1};
-Front& front_of(const uint8_t* p) { return (*g_front)[(uintptr_t(p) >> 4 ^ uintptr_t(p) >> 14) & 1023]; }
-
+PerThread<uint64_t> g_saved, g_copied, g_data, g_copies_n, g_big_pads;
 }  // namespace
 
 PerThread<uint64_t> g_upload_epoch{1};
@@ -56,50 +134,44 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         std::memset(u.ptr, 0, padded);
         return u;
     }
-    static const bool off = std::getenv("NX_NO_DEDUP") != nullptr;  // bisecting: a fresh copy every time
-    Front& f = front_of(p);
-    const Entry* e = nullptr;
-    if (!off && f.generation == (*g_generation) && f.p == p) {
-        e = &f.entry;  // the map's entry for p
-    } else if (auto it = off ? (*g_cp).map.end() : (*g_cp).map.find(p); it != (*g_cp).map.end()) {
-        f = {p, (*g_generation), it->second};
-        e = &f.entry;
+    static const bool off = std::getenv("NX_NO_DEDUP") != nullptr;
+    Copies& copies = *g_cp;
+    size_t index = copies.lookup(p);
+    Copy& hit = copies.slots[index];
+    if (!off && hit.generation == copies.generation && hit.size == size && hit.padded == padded &&
+        hit.upload.offset % align == 0) {
+        if (hit.checked != copies.writes.size()) copies.validate(hit);
+        if (hit.size) {
+            *g_saved += padded;
+            return hit.upload;
+        }
     }
-    if (e && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
-        (*g_saved) += padded;
-        return e->upload;
-    }
+    const uint32_t generation = copies.generation;
     Upload u = upload_alloc(padded, align);
     std::memcpy(u.ptr, p, size);
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
-    (*g_cp).map[p] = {size, padded, u};
-    f = {p, (*g_generation), {size, padded, u}};
+    // Allocating can retire uploads or wrap the ring, resetting its table.
+    if (generation != copies.generation) index = copies.lookup(p);
+    if (copies.slots[index].generation != copies.generation) {
+        if ((copies.occupied + 1) * 4 >= copies.slots.size() * 3) {
+            copies.grow();
+            index = copies.lookup(p);
+        }
+        ++copies.occupied;
+    }
+    copies.slots[index] = {p, size, padded, u, copies.generation, uint32_t(copies.writes.size())};
     (*g_copied) += padded, (*g_data) += size, (*g_copies_n)++, (*g_big_pads) += padded >= 0x10000;
     return u;
 }
 
 void dedup_reset() {
-    // The map is made again after the arena's release: MSVC's std::map allocates its head node from that arena.
-    Copies& c = *g_cp;
-    std::destroy_at(&c.map);
-    c.arena.release();
-    std::construct_at(&c.map, &c.arena);
-    (*g_generation)++, (*g_upload_epoch)++;
+    g_cp->reset();
+    ++*g_upload_epoch;
 }
 
 void dedup_invalidate(const uint8_t* p, uint64_t size) {
-    (*g_upload_epoch)++;
-    // Entries starting before p may still reach into it: look back over the few that can.
-    auto it = (*g_cp).map.lower_bound(p + size);
-    while (it != (*g_cp).map.begin()) {
-        --it;
-        if (it->first + it->second.size <= p) {
-            if (p - it->first > (64ll << 20)) break;  // nothing larger than 64 MB is copied
-            continue;
-        }
-        if (Front& f = front_of(it->first); f.p == it->first) f.generation = 0;
-        it = (*g_cp).map.erase(it);
-    }
+    ++*g_upload_epoch;
+    g_cp->invalidate(uintptr_t(p), size);
 }
 
 // c[0], the NVN driver's constants, as far as shaders read them (docs/nvn/TRANSLATOR.md): buffer descriptors

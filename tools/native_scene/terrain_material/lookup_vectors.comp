@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "grass_lookup.glsl"
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) uniform sampler2D mixture;
+layout(set = 0, binding = 1) uniform sampler2D gradation;
+layout(set = 0, binding = 2, std140) uniform Parameters {
+    vec4 u_projection;
+    vec4 v_projection;
+    vec4 srt0;
+    vec4 srt1;
+    vec4 offsets;
+} parameters;
+layout(set = 0, binding = 3, std430) readonly buffer Points {
+    vec4 values[];
+} points;
+struct Sample {
+    vec4 uv;
+    vec4 linear_color;
+};
+layout(set = 0, binding = 4, std430) writeonly buffer Samples {
+    Sample values[];
+} samples;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= points.values.length()) return;
+    vec4 point = points.values[index];
+    vec4 uv = grass_material_uvs(point.xyz, parameters.u_projection, parameters.v_projection,
+                                parameters.srt0, parameters.srt1, parameters.offsets);
+    samples.values[index].uv = uv;
+    samples.values[index].linear_color = vec4(grass_base_level(mixture, gradation, uv, point.w), 1.0);
+}

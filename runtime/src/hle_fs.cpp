@@ -127,7 +127,10 @@ struct Dir {
 // took twice their size and each open was a slow lookup. Format: "NXRP", u32 version 1, u32 count, then per file
 // u16 path length, the path ('/' separated, relative to the RomFS), u64 offset, u64 size; the data after.
 struct Pak {
-    FILE* f = nullptr;
+    explicit Pak(FILE* file) : f(file) {}
+    ~Pak() { std::fclose(f); }
+
+    FILE* f;
     std::unordered_map<std::string, std::pair<int64_t, int64_t>> files;  // path -> (offset, size)
     std::unordered_map<std::string, std::vector<DirEntry>> dirs;        // directory ("" the root) -> its entries
 };
@@ -135,8 +138,7 @@ const Pak* pak() {
     static const Pak* p = []() -> const Pak* {
         FILE* f = plat::fopen_utf8(plat::data_root() + "/romfs.pak", "rb");
         if (!f) return nullptr;
-        auto* k = new Pak;
-        k->f = f;
+        auto k = std::make_unique<Pak>(f);
         char magic[4];
         uint32_t version = 0, count = 0;
         if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "NXRP", 4) != 0 || std::fread(&version, 4, 1, f) != 1 ||
@@ -144,6 +146,8 @@ const Pak* pak() {
             log("fs: romfs.pak: not a packed RomFS");
             return nullptr;
         }
+        // Cover the game's ~100,000 files without allocating from an unchecked count in a damaged header.
+        k->files.reserve(std::min<uint32_t>(count, 1u << 17));
         std::set<std::string> seen_dirs;
         for (uint32_t i = 0; i < count; i++) {
             uint16_t len = 0;
@@ -153,7 +157,6 @@ const Pak* pak() {
             path.resize(len);
             if (std::fread(path.data(), 1, len, f) != len || std::fread(&off, 8, 1, f) != 1 || std::fread(&size, 8, 1, f) != 1)
                 return nullptr;
-            k->files[path] = {off, size};
             // Its parent directories, each listed once in its own parent.
             std::string child = path;
             int64_t child_size = size;
@@ -166,9 +169,10 @@ const Pak* pak() {
                 if (parent.empty() || !seen_dirs.insert(parent).second) break;
                 child = parent, child_dir = true;
             }
+            k->files.insert_or_assign(std::move(path), std::pair{off, size});
         }
         log("fs: packed RomFS: %u files from romfs.pak", count);
-        return k;
+        return k.release();
     }();
     return p;
 }

@@ -14,6 +14,7 @@ struct KObject {
     virtual ~KObject() = default;
     virtual bool signaled() const { return false; }
     virtual void consume() {}
+    virtual const void* wait_identity() const { return this; }
 };
 
 struct KThread : KObject {
@@ -46,6 +47,7 @@ struct EventState {
 struct KEvent : KObject {
     std::shared_ptr<EventState> state;
     bool signaled() const override { return state->signaled; }
+    const void* wait_identity() const override { return state.get(); }
 };
 
 struct KSharedMemory : KObject {
@@ -62,6 +64,7 @@ uint32_t handle_add(std::shared_ptr<KObject> o);
 std::shared_ptr<KObject> handle_get(uint32_t h);
 void handle_close(uint32_t h);
 void notify_all();
+void signal_event(EventState& event);
 KThread* self_thread();
 void backtrace(CPU& c);
 uint64_t heap_size();  // svcSetHeapSize's current size

@@ -225,10 +225,29 @@ struct ConstantsBlock {
     Range storage[16];  // all driver_constants reads outside compute
     std::array<uint8_t, 0x1000> bytes;
 };
-constexpr size_t kBlocks = 32;  // more distinct ones in a submit: copied per draw, as before
+constexpr size_t kDriverConstantsBlocks = 32;
 PerThread<std::vector<std::unique_ptr<SupportBlock>>> g_support;
 PerThread<std::vector<std::unique_ptr<ConstantsBlock>>> g_constants;
 PerThread<size_t> g_support_used, g_constants_used;
+PerThread<size_t> g_support_peak;
+PerThread<uint64_t> g_support_fallbacks;
+
+size_t support_capacity() {
+    // Expanded terrain views can exceed the usual number of viewport and render-scale combinations.
+    static const size_t capacity = [] {
+        const char* setting = std::getenv("NX_SUPPORT_BLOCKS");
+        return setting && std::strcmp(setting, "256") == 0 ? size_t{256} : size_t{32};
+    }();
+    return capacity;
+}
+
+bool support_cache_stats_on() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("NX_SUPPORT_CACHE_STATS");
+        return setting && std::strcmp(setting, "1") == 0;
+    }();
+    return enabled;
+}
 
 const SupportBuffer* support_block(float width, float height, const RenderScales& scales) {
     // The last block found first: runs of draws (and the two stages of a draw) ask for the same one.
@@ -241,9 +260,13 @@ const SupportBuffer* support_block(float width, float height, const RenderScales
     if (last < (*g_support_used) && same(last)) return &(*g_support)[last]->sb;
     for (size_t k = 0; k < (*g_support_used); k++)
         if (same(k)) return &(*g_support)[last = k]->sb;
-    if ((*g_support_used) == kBlocks) return nullptr;
+    if (*g_support_used == support_capacity()) {
+        if (support_cache_stats_on()) ++*g_support_fallbacks;
+        return nullptr;
+    }
     if ((*g_support_used) == (*g_support).size()) (*g_support).push_back(std::make_unique<SupportBlock>());
     SupportBlock& b = *(*g_support)[(*g_support_used)++];
+    if (support_cache_stats_on()) *g_support_peak = std::max(*g_support_peak, *g_support_used);
     b.width = width, b.height = height, b.scales = scales;
     last = (*g_support_used) - 1;
     b.sb = support_buffer_defaults();
@@ -265,7 +288,7 @@ const uint8_t* constants_block(ShaderStage stage, int st) {
     if (l < (*g_constants_used) && same(l)) return (*g_constants)[l]->bytes.data();
     for (size_t k = 0; k < (*g_constants_used); k++)
         if (same(k)) return (*g_constants)[l = k]->bytes.data();
-    if ((*g_constants_used) == kBlocks) return nullptr;
+    if ((*g_constants_used) == kDriverConstantsBlocks) return nullptr;
     if ((*g_constants_used) == (*g_constants).size()) (*g_constants).push_back(std::make_unique<ConstantsBlock>());
     ConstantsBlock& b = *(*g_constants)[(*g_constants_used)++];
     b.hw = hw;
@@ -950,6 +973,12 @@ void sets_begin_submit() {
 }
 
 void sets_log() {
+    if (support_cache_stats_on()) {
+        log("nvn: support buffer cache: peak %zu capacity %zu fallbacks %llu",
+            *g_support_peak, support_capacity(), (unsigned long long)*g_support_fallbacks);
+        *g_support_peak = 0;
+        *g_support_fallbacks = 0;
+    }
     if (*g_binds_made + *g_binds_kept)
         log("nvn: descriptor binds: %llu recorded, %llu repeats left out", (unsigned long long)*g_binds_made,
             (unsigned long long)*g_binds_kept);

@@ -46,11 +46,18 @@ vec3 world_irradiance(vec3 normal) {
            sun * (0.2 + max(dot(normal, direction), 0.0));
 }
 
+vec3 surface_normal(vec3 world) {
+    vec3 normal = cross(dFdy(world), dFdx(world));
+    return normal * inversesqrt(max(dot(normal, normal), 1e-20));
+}
+
+vec3 light_surface_color(vec3 display, vec3 normal) {
+    return linear_to_display(display_to_linear(display) * world_irradiance(normal));
+}
+
 vec3 light_surface(vec3 display, vec3 world) {
     if (material.lights.w == 0u) return display;
-    vec3 normal = cross(dFdy(world), dFdx(world));
-    normal *= inversesqrt(max(dot(normal, normal), 1e-20));
-    return linear_to_display(display_to_linear(display) * world_irradiance(normal));
+    return light_surface_color(display, surface_normal(world));
 }
 
 vec3 light_ground(vec3 linear) {

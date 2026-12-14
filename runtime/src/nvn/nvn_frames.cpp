@@ -466,7 +466,7 @@ uint32_t count_dispatches(const CmdList& list, int depth) {
         l.own_dispatches = 0, l.calls.clear();
         for (const Cmd& c : l.cmds) {
             if (c.op == Cmd::DispatchCompute) l.own_dispatches++;
-            if (c.op == Cmd::CallList) l.calls.push_back(c.a[0]);
+            if (c.op == Cmd::CallList) l.calls.insert(l.calls.end(), c.n ? c.n : 1, c.a[0]);
         }
         l.scanned_size = l.cmds.size();
     }
@@ -628,6 +628,8 @@ VkCommandBuffer frame_pass_part(VkCommandBuffer cb) {
     g_stats.chunks++;
     return next_part(*s);
 }
+
+bool frame_chunks_enabled() { return g_chunking; }
 
 VkCommandBuffer frame_chunk(VkCommandBuffer cb, uint64_t draws, bool pass_open) {
     Slot* s = g_current;

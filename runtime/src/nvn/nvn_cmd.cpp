@@ -21,6 +21,8 @@
 
 #include "nvn.h"
 #include "nvn_shaders.h"
+#include "nvn_visible_run.h"
+#include "nvn_vk.h"
 
 namespace nx::nvn {
 
@@ -31,6 +33,9 @@ namespace {
 struct CommandBuffer : Object {
     std::mutex lock;
     std::shared_ptr<CmdList> recording = std::make_shared<CmdList>();
+    uint64_t pending_visible_address = 0;
+    bool visible_bind = false;
+    bool visible_boundary = false;
     // The memory the game hands over (AddCommandMemory / AddControlMemory) and what recording "uses" of it. Engines
     // look at the used amounts right after EndRecording (a list that used nothing is dropped, never submitted) and
     // at the free ones (to add memory in time), so usage grows with the commands recorded, survives EndRecording
@@ -43,6 +48,62 @@ struct CommandBuffer : Object {
 };
 
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
+
+// Only the 3.0.3 recompiler configuration emits these hooks. Verify the pass
+// branch and both call sequences in loaded code before interpreting their binds.
+uint64_t visible_pass_base() {
+    static const uint64_t base = []() -> uint64_t {
+        const char* on = std::getenv("NX_VISIBLE_GROUP");
+        if (!on || std::strcmp(on, "1") || parallel_plan_on() || parallel_replay_on() || g_trace) return 0;
+        if (const char* table = std::getenv("NX_CALL_TABLE"); table && table[0] == '0') return 0;
+        for (const char* debug : {"NX_TRACE_RECORD", "NX_TRACE_SUBMITS", "NX_TRACE_SKINLISTS", "NX_NVN_LISTS"})
+            if (std::getenv(debug)) return 0;
+        const LoadedModule* main = module_at(kModuleBase);
+        if (!main || std::strcmp(main->info->name, "main") || main->info->text_size < 0x3906344) return 0;
+        constexpr std::pair<uint64_t, uint32_t> words[] = {
+            {0x38a6974, 0x14017a5b}, {0x39052e0, 0xd103c3ff}, {0x3906340, 0xd65f03c0},
+            {0x146b320, 0xf9402108}, {0x146b324, 0xd63f0100}, {0x146b3fc, 0xf9400108},
+            {0x146b400, 0xd63f0100}, {0x380e18c, 0xd61f00c0},
+        };
+        for (const auto [offset, word] : words)
+            if (ld<uint32_t>(main->base + offset) != word) return 0;
+        log("nvn: ACNH 3.0.3 pass-four visible runs enabled");
+        return main->base;
+    }();
+    return base;
+}
+
+thread_local uint32_t visible_pass_depth = 0;
+
+void begin_visible_pass(CPU&) {
+    if (visible_pass_base()) ++visible_pass_depth;
+}
+void end_visible_pass(CPU&) {
+    if (visible_pass_depth) --visible_pass_depth;
+}
+NX_HOOK(0x39052e0, begin_visible_pass);
+NX_HOOK(0x3906340, end_visible_pass);
+
+void append_command(CmdList& list, Cmd cmd) {
+    // Keep the dispatch scan up to date while recording.
+    if (list.scanned_size == list.cmds.size()) {
+        if (cmd.op == Cmd::DispatchCompute) ++list.own_dispatches;
+        if (cmd.op == Cmd::CallList) list.calls.push_back(cmd.a[0]);
+        ++list.scanned_size;
+    }
+    list.cmds.push_back(cmd);
+}
+
+void flush_visible_bind(CommandBuffer& cb) {
+    if (!cb.visible_bind) return;
+    append_command(*cb.recording, visible_uniform(cb.pending_visible_address));
+    cb.visible_bind = false;
+}
+
+void visible_boundary(CommandBuffer& cb) {
+    flush_visible_bind(cb);
+    cb.visible_boundary = true;
+}
 
 uint64_t used(uint64_t size, uint64_t base, size_t cmds, uint64_t per) {
     return std::min(base + cmds * per, size > 64 ? size - 64 : 0);
@@ -155,12 +216,14 @@ void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
         cb->recording = std::make_shared<CmdList>();
+        cb->visible_bind = cb->visible_boundary = false;
     }
 }
 
 void AddCommandMemory(CPU& c) {  // (cmd, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
+        visible_boundary(*cb);
         cb->command_size = c.x[3];
         cb->command_base = 0;
         cb->command_memory = command_memory_address(c.x[1], c.x[2]);
@@ -171,6 +234,7 @@ void AddCommandMemory(CPU& c) {  // (cmd, const NVNmemoryPool*, ptrdiff_t offset
 void AddControlMemory(CPU& c) {  // (cmd, void* memory, size_t size)
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
+        visible_boundary(*cb);
         cb->control_size = c.x[2];
         cb->control_base = 0;
     }
@@ -184,8 +248,10 @@ void memory_query(CPU& c) {
         return;
     }
     std::lock_guard lk(cb->lock);
+    visible_boundary(*cb);
     uint64_t size = Command ? cb->command_size : cb->control_size;
-    uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording->cmds.size(),
+    uint64_t u = used(size, Command ? cb->command_base : cb->control_base,
+                      cb->recording->logical_size(),
                       Command ? kCommandBytes : kControlBytes);
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
@@ -208,17 +274,19 @@ void CommandBufferEndRecording(CPU& c) {  // NVNcommandHandle
     const uint64_t cb_guest = c.x[0];
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
-        size_t n = cb->recording->cmds.size() + 1;  // + the end of the list, so even an empty one used something
+        flush_visible_bind(*cb);
+        size_t n = cb->recording->logical_size() + 1;  // count the end of the list too
         start = cb->command_memory + cb->command_base;
         pool = cb->command_pool;
         cb->command_base = used(cb->command_size, cb->command_base, n, kCommandBytes);
         end = std::max(cb->command_memory + cb->command_base, start + 1);
         cb->control_base = used(cb->control_size, cb->control_base, n, kControlBytes);
         list.swap(cb->recording);
+        cb->visible_bind = cb->visible_boundary = false;
     }
     list->epoch = current_epoch();
     g_ends++;
-    g_end_cmds += list->cmds.size();
+    g_end_cmds += list->logical_size();
     uint64_t h = g_next_handle++;
     list->handle = h;
     if (skin_lists_on()) {
@@ -445,6 +513,23 @@ void SetScissor(CPU& c) {
 void CallCommands(CPU& c) {
     uint32_t n = uint32_t(c.x[1]);
     g_calls += n;
+    if (n == 1 && (c.x[30] & 0xfff) == 0x404 && visible_pass_depth && c.x[30] == visible_pass_base() + 0x146b404) {
+        if (auto* cb = get<CommandBuffer>(c.x[0])) {
+            std::lock_guard lock(cb->lock);
+            if (cb->visible_bind) {
+                auto& list = *cb->recording;
+                const uint64_t handle = ld<uint64_t>(c.x[2]);
+                const bool scanned = list.scanned_size == list.cmds.size();
+                append_visible_call(list, handle, cb->pending_visible_address, !cb->visible_boundary);
+                if (scanned) {
+                    list.calls.push_back(handle);
+                    list.scanned_size = list.cmds.size();
+                }
+                cb->visible_bind = cb->visible_boundary = false;
+                return;
+            }
+        }
+    }
     for (uint32_t k = 0; k < n; k++) {
         Cmd cmd{Cmd::CallList};
         cmd.a[0] = as<uint64_t>(c.x[2])[k];
@@ -456,29 +541,38 @@ void CallCommands(CPU& c) {
     }
 }
 
-}  // namespace
-
-void record(uint64_t guest, Cmd cmd, const void* blob, size_t size) {
+void record_impl(uint64_t guest, Cmd cmd, const void* blob, size_t size, bool visible) {
     auto* cb = get<CommandBuffer>(guest);
     if (!cb) {
         g_no_cb++;
         return;
     }
     std::lock_guard lk(cb->lock);
+    flush_visible_bind(*cb);
+    if (visible) {
+        cb->pending_visible_address = cmd.a[0];
+        cb->visible_bind = true;
+        return;
+    }
     if (blob) {
         cmd.blob = uint32_t(cb->recording->blobs.size());
         auto* p = static_cast<const uint8_t*>(blob);
         cb->recording->blobs.emplace_back(p, p + size);
     }
-    CmdList& l = *cb->recording;
-    // count_dispatches' scan (nvn_frames.cpp) kept up here, one compare per command on the recording thread: the
-    // game records its lists again every frame, so the replay thread scanned every command of the frame (~6% of it).
-    if (l.scanned_size == l.cmds.size()) {
-        if (cmd.op == Cmd::DispatchCompute) l.own_dispatches++;
-        if (cmd.op == Cmd::CallList) l.calls.push_back(cmd.a[0]);
-        l.scanned_size++;
-    }
-    l.cmds.push_back(cmd);
+    append_command(*cb->recording, cmd);
+}
+
+}  // namespace
+
+void record(uint64_t guest, Cmd cmd, const void* blob, size_t size) {
+    record_impl(guest, cmd, blob, size, false);
+}
+
+void record_uniform(CPU& cpu, Cmd cmd) {
+    const bool visible = (cpu.x[30] & 0xfff) == 0x328 && visible_pass_depth && cmd.i[0] == 0 &&
+                         cmd.i[1] == 1 && cmd.a[1] == 192 &&
+                         cpu.x[30] == visible_pass_base() + 0x146b328;
+    record_impl(cpu.x[0], cmd, nullptr, 0, visible);
 }
 
 // A handle's list for the traces, without marking it used (which would keep it from being dropped).

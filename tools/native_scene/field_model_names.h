@@ -15,7 +15,6 @@ inline std::string_view winter_plant_family(std::string_view model) {
     return suffix == "Snow" || suffix == "StumpSnow" ? model.substr(0, stage) : std::string_view{};
 }
 
-
 inline constexpr std::string_view countdown_board = "EvtobjCountdownBoard";
 inline constexpr unsigned countdown_sections = 10;
 inline constexpr bool countdown_animated_mask(unsigned shape) { return shape == 0; }

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <string>
 #include <cstring>
 #include <map>
@@ -468,25 +469,42 @@ bool motion_geometry(const Targets& t) {
 // rebuilt every frame or a shared placeholder. So the blocks bound at the same address last frame by a few draws
 // only. Most objects' blocks are made again every frame (a ring): none, 0 (matched by draw order then, checked by
 // motion.comp).
+constexpr uint32_t kObjectBlockUses = 8;  // an object's block: bound by its draws (passes, parts) only
 struct BlockUses {
     uint64_t frame = ~0ull;
     std::unordered_map<uint64_t, uint32_t> cur, prev;
+    struct Hint {
+        uint64_t address = 0;
+        uint32_t* count = nullptr;
+        bool object = false;
+    };
+    // Current count references survive rehashing. Clear hints before rotating the maps each frame.
+    std::array<Hint, 64> hints{};
+
+    bool record(uint64_t address) {
+        Hint& hint = hints[((address >> 8) ^ (address >> 17)) & (hints.size() - 1)];
+        if (hint.address != address) {
+            uint32_t& count = cur[address];
+            auto previous = prev.find(address);
+            hint = {address, &count, previous != prev.end() && previous->second <= kObjectBlockUses};
+        }
+        ++*hint.count;
+        return hint.object;
+    }
 };
 PerThread<BlockUses> g_block_uses;
-constexpr uint32_t kObjectBlockUses = 8;  // an object's block: bound by its draws (passes, parts) only
 
 uint64_t motion_ident(uint64_t index_address = 0) {
     BlockUses& u = *g_block_uses;
     if (u.frame != g_replay_presents) {
+        u.hints = {};
         u.prev.swap(u.cur), u.cur.clear(), u.frame = g_replay_presents;
         if (u.prev.size() > 65536) u.prev.clear();
     }
     uint64_t h = 0xcbf29ce484222325ull;
     bool any = false;
     for (const Range& r : (*g_state).uniforms[0]) {
-        if (!r.address) continue;
-        u.cur[r.address]++;
-        if (auto it = u.prev.find(r.address); it != u.prev.end() && it->second <= kObjectBlockUses)
+        if (r.address && u.record(r.address))
             h = (h ^ r.address) * 0x100000001b3ull, any = true;
     }
     // NX_TAA_IDENT_LOG: one rigid mesh's vertex uniform blocks, each time it is drawn (every 15 s, the first indexed one).
@@ -658,6 +676,7 @@ struct Merge {
 };
 PerThread<Merge> g_merge;
 PerThread<uint64_t> g_merge_runs, g_merge_draws, g_merge_fallbacks, g_merge_quick;
+PerThread<uint64_t> g_visible_spans, g_visible_draws, g_visible_quick;
 PerThread<uint64_t[20]> g_merge_why;  // NX_MERGE_WHY: why fast draws did not extend a run
 
 bool merge_on() {
@@ -1480,6 +1499,12 @@ void draw_begin_submit() {
 uint64_t recorded_draws();
 
 void draw_log_stats() {
+    if (*g_visible_spans) {
+        log("nvn: visible runs: %llu spans, %llu draws, %llu bulk continuations",
+            (unsigned long long)*g_visible_spans, (unsigned long long)*g_visible_draws,
+            (unsigned long long)*g_visible_quick);
+        *g_visible_spans = *g_visible_draws = *g_visible_quick = 0;
+    }
     if (*g_fast_hits + *g_fast_misses)
         log("nvn: draw fast path: %llu of %llu draws (%.1f%%)", (unsigned long long)*g_fast_hits,
             (unsigned long long)(*g_fast_hits + *g_fast_misses),
@@ -1600,6 +1625,40 @@ bool draw_call(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed
         g_draws_by_target[k]++;
     }
     return r;
+}
+
+void draw_visible_instances(VkCommandBuffer cb, const Targets& targets, const Cmd& leaf,
+                            std::span<const uint64_t> addresses) {
+    ++*g_visible_spans;
+    *g_visible_draws += addresses.size();
+    const bool indexed = leaf.op == Cmd::DrawElements;
+    auto& state = *g_state;
+    auto& merge = *g_merge;
+    auto& binding = state.uniforms[0][1];
+    uint32_t limit = 0;
+    for (uint64_t address : addresses) {
+        binding = {address, 192};
+        // A successful quick continuation has already checked the immutable
+        // draw and all the other bindings. Recheck live handles, textures and
+        // GPU writes after binding each address, just as an ordinary draw does.
+        if (merge.on && merge.n < limit && merge.epoch == *g_upload_epoch && prepared_holds(*merge.prep)) {
+            merge.uniforms[0][1] = binding;
+            if (merge_source(merge, 0, binding) && merge.epoch == *g_upload_epoch) {
+                ++merge.n;
+                ++*g_merge_quick;
+                ++*g_visible_quick;
+                ++*g_fast_hits;
+                ++g_stats->done;
+                ++g_stats->total;
+                continue;
+            }
+        }
+        limit = 0;
+        const auto quick = *g_merge_quick;
+        draw_call(cb, targets, leaf.n, indexed, leaf);
+        if (*g_merge_quick != quick && merge.nb == 1 && merge.bank[0] == 1 && !draw_timing())
+            limit = std::min(kMergeMax, 0x10000u / merge.range[0]);
+    }
 }
 
 void draw_timing_submit() {

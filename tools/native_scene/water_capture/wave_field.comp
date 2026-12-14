@@ -1,0 +1,65 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "wave_math.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer History { uint values[]; } history;
+layout(set = 0, binding = 1, std430) readonly buffer Injection { uint values[]; } injection;
+layout(set = 0, binding = 2, std430) buffer Heights { uint values[]; } heights;
+layout(set = 0, binding = 3, std430) writeonly buffer Normals { uint values[]; } normals;
+
+layout(push_constant) uniform WaveParameters {
+    ivec2 extent;
+    ivec2 height_step;
+    ivec2 normal_step;
+    uint repeat_axes;
+    uint toward_zero;
+    float lag;
+    float height_gain;
+    float neighbor_gain;
+    float normal_scale;
+    vec2 normal_span;
+    uint phase;
+} params;
+
+int address(int index, int extent, bool repeat_axis) {
+    if (!repeat_axis)
+        return clamp(index, 0, extent - 1);
+    return (index % extent + extent) % extent;
+}
+
+uint offset_of(ivec2 cell) {
+    int x = address(cell.x, params.extent.x, (params.repeat_axes & 1u) != 0u);
+    int y = address(cell.y, params.extent.y, (params.repeat_axes & 2u) != 0u);
+    return uint(y * params.extent.x + x);
+}
+
+float red_at(ivec2 cell) {
+    uint index = offset_of(cell);
+    return unpackHalf2x16(params.phase == 0u ? history.values[index] : heights.values[index]).r;
+}
+
+uint encode(vec2 value) {
+    if (params.toward_zero != 0u)
+        return packed_half_toward_zero(value);
+    return packHalf2x16(value);
+}
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(cell, params.extent)))
+        return;
+    uint index = uint(cell.y * params.extent.x + cell.x);
+    ivec2 step = params.phase == 0u ? params.height_step : params.normal_step;
+    vec4 edges = vec4(red_at(cell - ivec2(step.x, 0)), red_at(cell + ivec2(step.x, 0)),
+                      red_at(cell - ivec2(0, step.y)), red_at(cell + ivec2(0, step.y)));
+    if (params.phase == 0u) {
+        vec2 prior = unpackHalf2x16(history.values[index]);
+        vec3 weights = vec3(params.lag, params.height_gain, params.neighbor_gain);
+        heights.values[index] = encode(wave_height(prior, unpackHalf2x16(injection.values[index]).r, edges, weights));
+    } else {
+        normals.values[index] = encode(wave_normal(edges, params.normal_scale, params.normal_span));
+    }
+}

@@ -1,16 +1,24 @@
 // A VkPipelineCache kept on disk (<data root>/pipelines_<vendor>_<device>.bin), and the cost of what the replay
 // creates on the fly. Pipelines are compiled the first time a draw needs them, inside the replay: the course's
-// stutters when new objects come in (16-42 ms replays on the RTX 3050). The driver checks the cache header itself
-// (vendor, device, driver build): a stale file is ignored. Saved every 600 presents when it grew.
+// stutters when new objects come in (16-42 ms replays on the RTX 3050). A stale cache is discarded before loading so
+// its size cannot prevent saving fresh pipelines. Saved every 600 presents when it grew.
 // NX_PIPELINE_CACHE=0: no cache (bisecting, or to measure first-run stutter).
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <vector>
 
 #include <atomic>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "nvn_pipeline.h"
 #include "nvn_vk.h"
@@ -32,6 +40,19 @@ uint64_t g_waited = 0, g_waited_ns = 0, g_skipped = 0, g_prewarmed = 0;
 std::unordered_set<uint64_t> g_known;  // hashes of the records in the .keys file or already queued to it
 std::vector<WarmRec> g_new_recs;
 constexpr uint32_t kKeysMagic = 0x314b5750;  // "PWK1"
+constexpr size_t kCacheHeaderSize = 32;
+
+bool compatible_cache_header(FILE* f, const VkPhysicalDeviceProperties& p) {
+    std::array<uint8_t, kCacheHeaderSize> header;
+    if (std::fread(header.data(), 1, header.size(), f) != header.size()) return false;
+    // Vulkan serializes the cache header in little-endian order regardless of the host.
+    const auto word = [&](size_t at) {
+        return uint32_t(header[at]) | (uint32_t(header[at + 1]) << 8) | (uint32_t(header[at + 2]) << 16) |
+               (uint32_t(header[at + 3]) << 24);
+    };
+    return word(0) == header.size() && word(4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && word(8) == p.vendorID &&
+           word(12) == p.deviceID && std::memcmp(header.data() + 16, p.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+}
 
 }  // namespace
 
@@ -46,21 +67,33 @@ VkPipelineCache pipeline_cache() {
     g_path = plat::data_root() + name;
     std::vector<uint8_t> data;
     if (FILE* f = plat::fopen_utf8(g_path, "rb")) {
-        plat::fseek64(f, 0, SEEK_END);
-        int64_t n = plat::ftell64(f);
-        plat::fseek64(f, 0, SEEK_SET);
-        if (n > 0) data.resize(size_t(n)), data.resize(std::fread(data.data(), 1, data.size(), f));
+        if (compatible_cache_header(f, p)) {
+            plat::fseek64(f, 0, SEEK_END);
+            int64_t n = plat::ftell64(f);
+            plat::fseek64(f, 0, SEEK_SET);
+            if (n >= int64_t(kCacheHeaderSize)) {
+                data.resize(size_t(n));
+                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+            }
+        } else {
+            log("nvn/vk: ignored incompatible pipeline cache %s", g_path.c_str());
+        }
         std::fclose(f);
     }
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = data.size();
     ci.pInitialData = data.empty() ? nullptr : data.data();
     if (p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache) != VK_SUCCESS) {
+        data.clear();
         ci.initialDataSize = 0, ci.pInitialData = nullptr;  // a cache the driver refuses: start empty
-        p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache);
+        if (p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache) != VK_SUCCESS) g_cache = VK_NULL_HANDLE;
     }
-    g_saved_size = data.size();
-    log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), data.size());
+    // A driver can silently reject a blob whose header matches. Count only what it actually retained.
+    size_t initial_size = 0;
+    if (g_cache && p_vkGetPipelineCacheData(vk_device(), g_cache, &initial_size, nullptr) == VK_SUCCESS)
+        g_saved_size = initial_size;
+    log("nvn/vk: pipeline cache %s (%zu file bytes supplied, %zu driver bytes after creation)",
+        g_path.c_str(), data.size(), g_saved_size.load());
     return g_cache;
 }
 
@@ -75,12 +108,22 @@ void pipeline_cache_save() {
         if (p_vkGetPipelineCacheData(vk_device(), g_cache, &n, nullptr) == VK_SUCCESS && n > g_saved_size) {
             std::vector<uint8_t> data(n);
             if (p_vkGetPipelineCacheData(vk_device(), g_cache, &n, data.data()) == VK_SUCCESS) {
-                std::string tmp = g_path + ".tmp";
+#ifdef _WIN32
+                const auto pid = _getpid();
+#else
+                const auto pid = getpid();
+#endif
+                const std::string tmp = g_path + "." + std::to_string(pid) + ".tmp";
                 if (FILE* f = plat::fopen_utf8(tmp, "wb")) {
                     bool ok = std::fwrite(data.data(), 1, n, f) == n;
                     ok = std::fclose(f) == 0 && ok;
-                    std::remove(g_path.c_str());
-                    if (ok && std::rename(tmp.c_str(), g_path.c_str()) == 0) g_saved_size = n;
+                    std::error_code error;
+                    if (ok) {
+                        std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(g_path), error);
+                        ok = !error;
+                    }
+                    if (ok) g_saved_size = n;
+                    else std::filesystem::remove(std::filesystem::u8path(tmp), error);
                 }
             }
         }
@@ -124,6 +167,7 @@ bool warm_load(std::vector<WarmRec>& out) {
     bool ok = std::fread(head, 4, 2, f) == 2 && head[0] == kKeysMagic && head[1] == sizeof(WarmRec);
     WarmRec r;
     while (ok && std::fread(&r, sizeof r, 1, f) == 1) {
+        if (!std::memchr(r.vs, 0, sizeof r.vs) || !std::memchr(r.fs, 0, sizeof r.fs)) continue;
         out.push_back(r);
         g_known.insert(rec_hash(r));
     }
@@ -140,6 +184,14 @@ void warm_record(const PipelineKey& k) {
     r.key = k;
     r.key.vs = nullptr, r.key.fs = nullptr;
     if (g_known.size() < 16384 && g_known.insert(rec_hash(r)).second) g_new_recs.push_back(r);  // ~700 bytes each
+}
+
+void warm_record_compute(const ShaderInfo& shader) {
+    WarmRec r;
+    std::memset(&r, 0, sizeof r);
+    if (shader.stage != ShaderStage::Compute || shader.hash.empty() || shader.hash.size() >= sizeof r.fs) return;
+    std::memcpy(r.fs, shader.hash.data(), shader.hash.size());
+    if (g_known.size() < 16384 && g_known.insert(rec_hash(r)).second) g_new_recs.push_back(r);
 }
 
 static void warm_save() {

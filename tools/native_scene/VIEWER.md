@@ -6,6 +6,8 @@ The Windows viewer presents typed scene frames from a matching asset catalog. Th
 
 Use Visual Studio, CMake, Vulkan headers, and `glslang` or `glslangValidator`. Set `VULKAN_SDK` or supply the locations with `NATIVE_SCENE_VULKAN_INCLUDE` and `NATIVE_SCENE_GLSLANG`.
 
+Each viewer pass maps to its GLSL sources and generated modules. [Shader inventory](SHADERS.md)
+
 ```powershell
 $build = 'private/native-viewer-build'
 cmake -S tools/native_scene -B $build -G 'Visual Studio 17 2022' -A x64 -DNATIVE_SCENE_BUILD_VIEWER=ON -DNATIVE_SCENE_BUILD_TESTS=ON

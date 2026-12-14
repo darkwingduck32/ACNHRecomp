@@ -232,7 +232,12 @@ public:
                     std::fill_n(section.rgba, 3, 1.f);
                     if (reflection > 0.f) {
                         for (size_t axis = 0; axis < 3; ++axis) {
-                            const float linear = std::clamp(item.rgba[axis] * reflection, 0.f, 1.f);
+                            float lower_light = item.rgba[axis];
+                            if (frame.indoor_lighting) {
+                                const auto& light = frame.indoor_lighting->lights;
+                                lower_light = light.ground_color[axis] * light.hemisphere_intensity;
+                            }
+                            const float linear = std::clamp(lower_light * reflection, 0.f, 1.f);
                             section.rgba[axis] = linear <= 0.0031308f ? 12.92f * linear :
                                 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
                         }
@@ -295,8 +300,9 @@ private:
         }
         digests.resize(available.size());
         std::erase_if(scene.meshes, [&](const Mesh& mesh) {
-            const auto& water = mesh.furnishing_water;
-            return water && (remap.at(*mesh.texture) == UINT32_MAX || remap.at(water->second_normal) == UINT32_MAX);
+            const auto missing = [&](uint32_t texture) { return remap.at(texture) == UINT32_MAX; };
+            return (mesh.furnishing_water && (missing(*mesh.texture) || missing(mesh.furnishing_water->second_normal))) ||
+                   (mesh.museum_water && (missing(*mesh.texture) || missing(mesh.museum_water->second_normal)));
         });
         for (auto& mesh : scene.meshes) {
             if (mesh.texture) *mesh.texture = remap.at(*mesh.texture);
@@ -304,6 +310,7 @@ private:
                 water->second_normal = remap.at(water->second_normal);
                 if (water->fog_ramp) *water->fog_ramp = remap.at(*water->fog_ramp);
             }
+            if (auto& water = mesh.museum_water) water->second_normal = remap.at(water->second_normal);
             if (mesh.emissive) mesh.emissive->mask = remap.at(mesh.emissive->mask);
             if (mesh.foliage) {
                 mesh.foliage->gray = remap.at(mesh.foliage->gray);

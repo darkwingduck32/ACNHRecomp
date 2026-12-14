@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
+#include <nx/game.h>
 #include <nx/runtime.h>
 
 #include "kernel.h"
@@ -17,6 +19,14 @@
 #include "vblank_rate.h"
 
 namespace nx {
+
+bool game_frame_clock_requested() {
+    static const bool on = [] {
+        const char* setting = std::getenv("NX_GAME_FRAME_PACING");
+        return setting && setting[0] == '1' && std::string_view(game::kInfo.id) == "acnh";
+    }();
+    return on;
+}
 
 // NX_DISPLAY_HZ=<hz> (30..360; study fps-unlock-1710): the host vsync event and the present unit run at <hz> instead of
 // 60. Experimental: Wonder's logic steps one 1/60 s unit per present interval, so above 60 the game runs fast.
@@ -104,8 +114,7 @@ void nv_noop(CPU&) {}
 std::shared_ptr<EventState> g_vsync = std::make_shared<EventState>();
 
 void signal_vsync() {
-    g_vsync->signaled = true;
-    notify_all();
+    signal_event(*g_vsync);
 }
 
 // The display's vblanks as measured at the start (vblank 0: none to tick on, then never asked for again).
@@ -119,6 +128,12 @@ struct Vblanks {
 Vblanks first_vblanks() {
     Vblanks v;
     if (std::getenv("NX_DISPLAY_HZ")) return v;
+    // The guest's clock must not follow a variable-refresh output when the
+    // game itself supplies the interval between new images.
+    if (game_frame_clock_requested()) {
+        log("vi: using the nominal 60 Hz guest clock for single-present pacing");
+        return v;
+    }
     if (const char* e = std::getenv("NX_REAL_VSYNC"); e && e[0] == '0') return v;
     v.generation = plat::display_generation();
     uint64_t t0 = plat::wait_vblank(), t = t0;

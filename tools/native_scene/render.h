@@ -67,6 +67,7 @@ struct RenderReport {
     bool reflection_atlas_updated{};
     uint32_t park_surface_draws{};
     uint32_t mapped_particle_draws{};
+    uint32_t museum_water_draws{};
     std::optional<uint32_t> room_probe_face;
     bool room_probe_atlas_updated{};
     bool room_probe_atlas_ready{};

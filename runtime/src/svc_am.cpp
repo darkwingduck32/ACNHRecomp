@@ -42,8 +42,10 @@ std::shared_ptr<Service> svc(const char* name, std::function<void(Service&)> set
 std::shared_ptr<Service> common_state_getter() {
     return svc("ICommonStateGetter", [](Service& s) {
         s.cmds[0] = [](IpcCtx& c) {  // GetEventHandle
-            applet().message_event->signaled = !applet().messages.empty();
-            c.out_copy.push_back(event_handle(applet().message_event));
+            auto& a = applet();
+            if (a.messages.empty()) a.message_event->signaled = false;
+            else signal_event(*a.message_event);
+            c.out_copy.push_back(event_handle(a.message_event));
             return 0u;
         };
         s.cmds[1] = [](IpcCtx& c) {  // ReceiveMessage
@@ -174,8 +176,8 @@ std::shared_ptr<Service> library_applet(uint32_t applet_id, uint32_t mode) {
                 log("am: library applet 0x%x is not emulated; answering with an empty output", st->id);
             }
             st->out.push_back(make_storage(std::move(out)));
-            st->out_ready->signaled = true;
-            st->done->signaled = true;
+            signal_event(*st->out_ready);
+            signal_event(*st->done);
             return 0u;
         };
         s.cmds[20] = [](IpcCtx&) { return 0u; };  // RequestExit

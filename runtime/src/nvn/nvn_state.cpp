@@ -69,7 +69,7 @@ void BindUniformBuffer(CPU& c) {
     Cmd cmd{Cmd::BindUniformBuffer};
     cmd.i[0] = int32_t(c.x[1]), cmd.i[1] = int32_t(c.x[2]);
     cmd.a[0] = c.x[3], cmd.a[1] = c.x[4];
-    record(c.x[0], cmd);
+    record_uniform(c, cmd);
 }
 
 void BindStorageBuffer(CPU& c) {

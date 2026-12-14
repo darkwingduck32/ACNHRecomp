@@ -215,6 +215,14 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+struct MuseumWaterMaterial {
+    uint32_t second_normal;
+    std::array<float, 4> color0, color1;
+    std::array<float, 6> uv0, uv1;
+    float refraction, normal_base_gain, normal_second_gain, fog_start, fog_end, fog_alpha, roughness;
+    float fresnel_power, fresnel_scale, specular_lod, coverage_multiplier;
+};
+
 struct WispMaterial {
     uint32_t normal;
     std::optional<uint32_t> occlusion;
@@ -296,6 +304,7 @@ struct Mesh {
     bool seabed{};
     std::optional<WispMaterial> wisp;
     std::optional<ParkSurfaceMaterial> park_surface;
+    std::optional<MuseumWaterMaterial> museum_water;
 };
 
 inline void discard_park_surface(Mesh& mesh) {
@@ -310,7 +319,8 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
-    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value();
+    if (mesh.vertex_coverage.empty())
+        return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
          mesh.soft_depth->reaction_wind == ReactionWind::wisp);

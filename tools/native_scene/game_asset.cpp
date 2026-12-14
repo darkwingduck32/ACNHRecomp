@@ -2681,6 +2681,69 @@ public:
         return FurnishingWaterSource{normal, second, ramp, params};
     }
 
+    std::optional<Mesh> museum_water(uint64_t model, uint32_t ordinal) const {
+        if (ordinal >= file_.u16(model + 106)) return {};
+        const auto shape = file_.u64(model + 40) + uint64_t{ordinal} * 96;
+        if (!file_.is(shape, "FSHP") || file_.u8(shape + 90) || file_.u16(shape + 84)) return {};
+        const auto material = material_record(model, shape);
+        if (!material) return {};
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_pass", "xlu_water"}, {"gsys_render_state_mode", "custom"},
+            {"gsys_render_state_display_face", "front"}, {"gsys_render_state_blend_mode", "none"},
+            {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_func", "lequal"},
+            {"gsys_depth_test_write", "false"}, {"gsys_alpha_test_enable", "false"},
+        };
+        if (!std::ranges::all_of(state, [&](const auto& entry) {
+                return render_string(*material, entry.first) == entry.second;
+            })) return {};
+        const auto assignment = file_.u64(*material + 32);
+        // The four authored sections use Park_UBER_All rigid v03400 (7c28eea2bc2c12fa).
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            park_shader_fingerprint(assignment) != 0xd5c61ad968d166f9ull ||
+            sampler_texture(*material, assignment, "_n0", SamplerAddress::repeat) != "mWater_Nrm" ||
+            sampler_texture(*material, assignment, "_ex0", SamplerAddress::repeat) != "mWater_NrmOry") return {};
+
+        const auto texture_transform = [&](std::string_view name) -> std::optional<std::array<float, 6>> {
+            const auto offset = material_parameter(*material, name, 30, sizeof(TextureSrt));
+            const auto uv = axis_aligned_texture_transform(TextureSrt{file_.u32(offset), file_.f32(offset + 4),
+                file_.f32(offset + 8), file_.f32(offset + 12), file_.f32(offset + 16), file_.f32(offset + 20)});
+            if (!uv) return {};
+            return std::array{(*uv)[0], 0.f, (*uv)[2], 0.f, (*uv)[1], (*uv)[3]};
+        };
+        const auto uv0 = texture_transform("tex_srt0"), uv1 = texture_transform("tex_srt1");
+        if (!uv0 || !uv1) return {};
+        const auto rgba = [&](std::string_view name) {
+            const auto offset = material_parameter(*material, name, 15, 16);
+            return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8), file_.f32(offset + 12)};
+        };
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        // Park material vector 18 supplies the Fresnel exponent, scale and reflection mip.
+        const auto coverage = scalar("material_force_alpha") * rgba("gsys_xlu_zprepass_alpha")[0];
+        const MuseumWaterMaterial water{.second_normal = 1, .color0 = rgba("const_color0"), .color1 = rgba("const_color1"),
+            .uv0 = *uv0, .uv1 = *uv1, .refraction = scalar("material_indirect_scale"),
+            .normal_base_gain = scalar("gsys_normalmap2_base_intensity"),
+            .normal_second_gain = scalar("gsys_normalmap2_intensity"), .fog_start = scalar("water_fog_start_depth"),
+            .fog_end = scalar("water_fog_limit_depth"), .fog_alpha = scalar("water_fog_limit_alpha"),
+            .roughness = scalar("material_roughness"), .fresnel_power = scalar("const_float0"),
+            .fresnel_scale = scalar("const_float1"), .specular_lod = 3.f * scalar("const_float2"),
+            .coverage_multiplier = coverage};
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        const auto gain = [](float value) { return std::isfinite(value) && value >= 0.f; };
+        if (!std::ranges::all_of(water.color0, unit) || !std::ranges::all_of(water.color1, unit) ||
+            !unit(water.refraction) || !gain(water.normal_base_gain) || !gain(water.normal_second_gain) ||
+            !unit(water.roughness) || !unit(water.fog_alpha) || !gain(water.fresnel_power) ||
+            !unit(water.fresnel_scale) || !gain(water.specular_lod) || !unit(water.coverage_multiplier) ||
+            !std::isfinite(water.fog_start) || !std::isfinite(water.fog_end) || water.fog_end <= water.fog_start) return {};
+
+        auto mesh = geometry(shape, true);
+        attach_surface_basis(mesh, shape);
+        mesh.texture = 0;
+        mesh.front_faces_only = true;
+        mesh.museum_water = water;
+        return mesh;
+    }
+
     std::optional<EnclosureGlass> enclosure_glass(uint64_t model, const ModelSection& section,
                                                    std::string_view pane) const {
         if (section.material != pane || !section.alpha_blend || section.opacity.empty()) return {};
@@ -6965,6 +7028,29 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, false);
     if (!skeleton) return std::nullopt;
+    if (const auto* water = museum_rooms::water(model)) {
+        if (bones != 1 || sign || !body.archive.empty() || body.fingerprint || !fabric.archive.empty() || fabric.fingerprint)
+            return {};
+        DecodedGameModel result;
+        for (uint32_t visible = shape_mask ? shape_mask & water->shape_mask : water->shape_mask;
+             visible; visible &= visible - 1) {
+            auto surface = file.museum_water(record, std::countr_zero(visible));
+            if (!surface) return {};
+            result.scene.meshes.push_back(std::move(*surface));
+        }
+        if (result.scene.meshes.empty()) return {};
+        for (const auto normal : {"mWater_Nrm", "mWater_NrmOry"}) {
+            const auto sidecar = archive_->name + "_Tex_" + normal;
+            if (!std::filesystem::is_regular_file(archive_->romfs / "Model" / (sidecar + ".Nin_NX_NVN.zs"))) return {};
+            const GameAssetArchive source(archive_->romfs, sidecar);
+            const auto* original = source.archive_->texture(normal);
+            if (!original) return {};
+            auto pixels = decode_surface_normal(*original, true);
+            if (!pixels) return {};
+            result.scene.textures.push_back(std::move(*pixels));
+        }
+        return result;
+    }
     if (swimming_fish_model(model)) {
         if (!body.archive.empty() || body.fingerprint || !fabric.archive.empty() || fabric.fingerprint || sign ||
             (shape_mask && shape_mask != 1)) return std::nullopt;

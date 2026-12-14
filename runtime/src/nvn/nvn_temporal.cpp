@@ -373,6 +373,7 @@ void gpu_wait_game() {
         p_vkDeviceWaitIdle(vk_device());
         return;
     }
+    if (vk_defer_active()) vk_defer_drain();  // a recorded submit may need the queue lock
     std::lock_guard lk(vk_queue_mutex());
     p_vkQueueWaitIdle(vk_queue());
 }
@@ -930,6 +931,8 @@ bool dispatch(const TemporalInputs& in, const TemporalFrame& fr) {
     dd.cameraFovAngleVertical = 2.0f * std::atan(fr.tan_half);
     dd.viewSpaceToMetersFactor = 0.1f;  // the island's grid: 10 units a tile, about a metre
     dd.flags = std::getenv("NX_FSR_DEBUG") ? FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW : 0;
+    // FidelityFX records directly into the command buffer through the device's native entry points.
+    if (vk_defer_active()) vk_defer_drain();
     if (ffxReturnCode_t r = g.fx.dispatch(&g.ctx, &dd.header); r != FFX_API_RETURN_OK) {
         if (g.failed < 5) log("nvn/fsr: ffxDispatch failed (%u)", r);
         return false;
@@ -1061,8 +1064,8 @@ void temporal_motion_draw(VkCommandBuffer cb, VkPipelineLayout layout, const Sha
                 for (uint32_t k = 0; k < n; k++)
                     if (const uint32_t v = at(k); v != restart) r.lo = std::min(r.lo, v), r.hi = std::max(r.hi, v);
             }
-            if (g_index_ranges.size() > 65536) g_index_ranges.clear();  // a bound (a draw's own entry is rescanned)
             lo = r.lo, hi = r.hi;
+            if (g_index_ranges.size() > 65536) g_index_ranges.clear();  // later draws can rescan their own ranges
             if (lo > hi) goto push;
             key = mix(mix(key, index_address), probe);
             lo += uint32_t(counts[1]), hi += uint32_t(counts[1]);  // the vertex offset
@@ -1850,6 +1853,7 @@ void ffx_fg_ui_split(VkCommandBuffer cb, VkImage backbuffer, uint32_t slot) {
 // vectors in GENERAL), and the frame generation set for it.
 void ffx_fg_prepare(const TemporalInputs& in, const TemporalFrame& fr, uint32_t w, uint32_t h) {
     if (!fg.fg_ctx) return;
+    if (vk_defer_active()) vk_defer_drain();
     fg.frame_id++;
     ffxConfigureDescFrameGeneration c{};
     c.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;

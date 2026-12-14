@@ -145,6 +145,14 @@ if(NX_TESTS AND NOT ANDROID)
     add_executable(pacing_test tests/pacing_test.cpp)
     target_include_directories(pacing_test PRIVATE runtime/src runtime/src/nvn)
     add_test(NAME pacing COMMAND pacing_test)
+    add_executable(kernel_sync_test tests/kernel_sync_test.cpp runtime/src/kernel_sync.cpp)
+    target_include_directories(kernel_sync_test PRIVATE runtime/src runtime/include)
+    if(NOT WIN32)
+        find_package(Threads REQUIRED)
+        target_link_libraries(kernel_sync_test PRIVATE Threads::Threads)
+    endif()
+    add_test(NAME kernel_sync COMMAND kernel_sync_test)
+    set_tests_properties(kernel_sync PROPERTIES TIMEOUT 10)
     add_executable(pad_keys_test tests/pad_keys_test.cpp)
     target_include_directories(pad_keys_test PRIVATE runtime/src runtime/include)
     add_test(NAME pad_keys COMMAND pad_keys_test)
@@ -425,6 +433,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/bug_report.cpp
     runtime/src/memory.cpp
     runtime/src/kernel.cpp
+    runtime/src/kernel_sync.cpp
     runtime/src/kernel_watch.cpp
     runtime/src/ipc.cpp
     runtime/src/svc_hid.cpp
@@ -747,6 +756,22 @@ else()
         # main-thread stack (recompiled calls nest deeply); a link map for tools/symbolize.py.
         target_link_options(${NX_GAME} PRIVATE /STACK:67108864 /HIGHENTROPYVA:NO /MAP)
     endif()
+endif()
+
+if(NX_TESTS AND NOT ANDROID AND NX_VULKAN_INCLUDE)
+    add_executable(visible_run_test tests/visible_run_test.cpp)
+    target_include_directories(visible_run_test PRIVATE runtime/include runtime/src runtime/src/nvn "${NX_VULKAN_INCLUDE}")
+    add_test(NAME visible_run COMMAND visible_run_test)
+    add_executable(upload_dedup_test tests/upload_dedup_test.cpp runtime/src/nvn/nvn_dedup.cpp)
+    target_include_directories(upload_dedup_test PRIVATE runtime/include runtime/src runtime/src/nvn "${NX_VULKAN_INCLUDE}")
+    add_test(NAME upload_dedup COMMAND upload_dedup_test)
+    add_executable(pipeline_cache_test tests/pipeline_cache_test.cpp runtime/src/nvn/nvn_pipeline_cache.cpp)
+    target_include_directories(pipeline_cache_test PRIVATE runtime/include runtime/src runtime/src/nvn "${NX_VULKAN_INCLUDE}")
+    find_package(Threads REQUIRED)
+    target_link_libraries(pipeline_cache_test PRIVATE Threads::Threads)
+    foreach(cache_case stale rejected ignored incomplete compute_key)
+        add_test(NAME pipeline_cache_${cache_case} COMMAND pipeline_cache_test ${cache_case})
+    endforeach()
 endif()
 
 # The settings screen (runtime/src/ui): Dear ImGui (NX_IMGUI_DIR, above). Without it the screen is a stub;

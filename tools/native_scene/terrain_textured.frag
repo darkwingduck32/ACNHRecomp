@@ -11,11 +11,24 @@ layout(location = 0) out vec4 color;
 
 void main() {
     vec4 texel = texture(albedo, uv);
-    vec3 lit = light_surface(texel.rgb * instance_color.rgb, light_position);
 #ifdef NATIVE_SCENE_MASK_ALPHA
+    // Compute screen-space derivatives before alpha testing splits the fragment quad.
+    bool has_lighting = material.lights.w != 0u;
+    vec3 normal = vec3(0.0);
+    if (has_lighting)
+        normal = surface_normal(light_position);
+
     if ((material.front_faces_only != 0u && !gl_FrontFacing) ||
         texel.a * clamp(vertex_coverage, 0.0, 1.0) < material.alpha_cutoff)
         discard;
 #endif
-    color = vec4(lit, texel.a * instance_color.a);
+
+    vec4 surface = texel * instance_color;
+#ifdef NATIVE_SCENE_MASK_ALPHA
+    if (has_lighting)
+        surface.rgb = light_surface_color(surface.rgb, normal);
+#else
+    surface.rgb = light_surface(surface.rgb, light_position);
+#endif
+    color = surface;
 }

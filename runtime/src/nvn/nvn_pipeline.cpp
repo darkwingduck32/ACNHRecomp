@@ -641,10 +641,46 @@ VkPipeline compile(PipeBuild& b) {
     return p;
 }
 
+struct ComputeBuild {
+    VkDevice device;
+    VkPipelineCache cache;
+    VkShaderModule module;
+    VkPipelineLayout layout;
+    std::string hash;
+    bool subgroup32;
+};
+
+ComputeBuild prepare_compute(const ShaderInfo* cs, const ProgramLayout& layout) {
+    return {vk_device(), pipeline_cache(), module_of(cs), layout.layout, cs->hash, gpu_require_subgroup32()};
+}
+
+VkPipeline compile_compute(const ComputeBuild& build) {
+    if (!build.module || !build.layout) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = build.module;
+    ci.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    sg.requiredSubgroupSize = 32;
+    if (build.subgroup32) ci.stage.pNext = &sg;
+    ci.layout = build.layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const uint64_t t0 = plat::monotonic_ns();
+    const VkResult made = p_vkCreateComputePipelines(build.device, build.cache, 1, &ci, nullptr, &pipeline);
+    note_pipeline_created(plat::monotonic_ns() - t0, t_worker);
+    if (made != VK_SUCCESS) {
+        log("nvn/vk: compute pipeline for %s failed: VkResult %d", build.hash.c_str(), int(made));
+        return VK_NULL_HANDLE;
+    }
+    return pipeline;
+}
+
 // A compile that runs on a worker thread (prewarm, NX_ASYNC_PIPELINES) or is claimed by the replay thread that
 // needs the result first: whoever moves `state` 0 -> 1 runs it.
 struct PipeTask {
     std::unique_ptr<PipeBuild> build;
+    ComputeBuild compute{};
     std::atomic<int> state{0};  // 0 queued, 1 running, 2 done
     VkPipeline pipeline = VK_NULL_HANDLE;
     uint64_t wanted_ns = 0;  // when a draw first asked for it (replay thread only): 0 = only prewarmed so far
@@ -653,7 +689,7 @@ struct PipeTask {
     void run() {
         int expect = 0;
         if (!state.compare_exchange_strong(expect, 1)) return;
-        VkPipeline p = compile(*build);
+        VkPipeline p = build ? compile(*build) : compile_compute(compute);
         {
             std::lock_guard lk(m);
             pipeline = p;
@@ -957,6 +993,59 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
     return last->second;
 }
 
+namespace {
+
+struct ComputeEntry {
+    VkPipeline ready = VK_NULL_HANDLE;
+    std::shared_ptr<PipeTask> pending;
+};
+
+std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, ComputeEntry>& compute_pipelines() {
+    // Ordered replay owns the lookup. Workers publish only into their PipeTask.
+    static std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, ComputeEntry> cache;
+    return cache;
+}
+
+bool compute_warm_on() {
+    // NX_COMPUTE_PREWARM=1 extends the regular pipeline-key warmup to observed compute dispatches.
+    static const bool on = [] {
+        const char* enabled = std::getenv("NX_COMPUTE_PREWARM");
+        const char* prewarm = std::getenv("NX_PIPE_PREWARM");
+        const char* cache = std::getenv("NX_PIPELINE_CACHE");
+        return enabled && enabled[0] == '1' && !(prewarm && prewarm[0] == '0') && !(cache && cache[0] == '0') &&
+               !std::getenv("NX_NO_COMPUTE") && pool().threads > 0;
+    }();
+    return on;
+}
+
+bool queue_warm_compute(const WarmRec& record) {
+    if (!compute_warm_on() || !record.fs[0]) return true;
+    const ShaderInfo* cs = shader_by_hash(record.fs);
+    if (!cs) return false;  // the game's shader is not registered yet
+    if (cs->stage != ShaderStage::Compute) return true;
+    auto& cache = compute_pipelines();
+    const auto active = std::count_if(cache.begin(), cache.end(), [](const auto& pair) {
+        const auto& task = pair.second.pending;
+        return task && task->state.load() != 2;
+    });
+    if (active >= 2) return false;
+    const ProgramLayout& layout = program_layout({cs});
+    ComputeEntry& entry = cache[{cs, layout.layout}];
+    if (entry.ready || entry.pending) return true;
+    // On replay, where module and layout state already lives. The detached compile worker owns only
+    // these process-lifetime Vulkan handles and the copied hash, never guest memory or ShaderInfo.
+    auto task = std::make_shared<PipeTask>();
+    task->compute = prepare_compute(cs, layout);
+    if (task->compute.module && task->compute.layout) {
+        entry.pending = task;
+        enqueue(task);
+        note_pipeline_prewarmed();
+    }
+    return true;
+}
+
+}  // namespace
+
 // Once per submit (replay thread): collect finished compiles, and start the pipelines of earlier sessions
 // (pipelines_*.keys) whose shaders the game has loaded by now.
 void pipeline_warm_step() {
@@ -988,6 +1077,10 @@ void pipeline_warm_step() {
         size_t i = cursor++ % recs.size();
         if (done[i]) continue;
         WarmRec& r = recs[i];
+        if (!r.vs[0]) {
+            if (queue_warm_compute(r)) done[i] = true, remaining--;
+            continue;
+        }
         const ShaderInfo* vs = shader_by_hash(r.vs);
         const ShaderInfo* fs = r.fs[0] ? shader_by_hash(r.fs) : nullptr;
         if (!vs || (r.fs[0] && !fs)) continue;  // the game has not loaded them yet
@@ -1505,25 +1598,18 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 }
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
-    static std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, VkPipeline> cache;
-    auto& p = cache[{cs, layout.layout}];
-    if (!p) {
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = module_of(cs);
-        ci.stage.pName = "main";
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        sg.requiredSubgroupSize = 32;
-        if (gpu_require_subgroup32()) ci.stage.pNext = &sg;
-        ci.layout = layout.layout;
-        const VkResult made = p_vkCreateComputePipelines(vk_device(), pipeline_cache(), 1, &ci, nullptr, &p);
-        if (made != VK_SUCCESS) {
-            log("nvn/vk: compute pipeline for %s failed: VkResult %d", cs->hash.c_str(), int(made));
-            p = VK_NULL_HANDLE;
-        }
+    ComputeEntry& entry = compute_pipelines()[{cs, layout.layout}];
+    if (entry.ready) return entry.ready;
+    if (entry.pending) {
+        const bool running = entry.pending->state.load() == 1;
+        const uint64_t t0 = running ? plat::monotonic_ns() : 0;
+        entry.ready = entry.pending->wait();  // must finish before this dispatch, including when replay has to run it
+        if (running) note_pipeline_waited(plat::monotonic_ns() - t0);
+        entry.pending.reset();
     }
-    return p;
+    if (!entry.ready) entry.ready = compile_compute(prepare_compute(cs, layout));
+    if (entry.ready && compute_warm_on()) warm_record_compute(*cs);
+    return entry.ready;
 }
 
 VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view) {

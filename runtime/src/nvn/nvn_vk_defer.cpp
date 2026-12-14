@@ -19,6 +19,12 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
+#if defined(_WIN32)
+#include <windows.h>
+#if defined(__cpp_lib_atomic_wait) && __cpp_lib_atomic_wait >= 201907L
+#define NX_VK_RECORDER_ADDRESS_WAIT 1
+#endif
+#endif
 
 #include "nvn_vk.h"
 #include "platform.h"
@@ -42,29 +48,59 @@ uint64_t ring_bytes() {
     static const uint64_t n = [] {
         const char* e = std::getenv("NX_VK_DEFER_RING_KB");
         uint64_t kb = e ? std::strtoull(e, nullptr, 10) : 1024;
-        return std::max<uint64_t>(kb, 256) << 10;
+        return std::clamp<uint64_t>(kb, 256, 1u << 20) << 10;
     }();
     return n;
 }
 #define kRingBytes ring_bytes()
 uint8_t* g_ring = nullptr;
-std::atomic<uint64_t> g_head{0}, g_tail{0};  // bytes written by the replay thread / executed by the recorder
+alignas(64) std::atomic<uint64_t> g_head{0};  // bytes published by replay
+alignas(64) std::atomic<uint64_t> g_tail{0};  // bytes consumed by the recorder
 std::atomic<bool> g_sleeping{false};
 std::mutex g_lock;
 std::condition_variable g_cv;
 thread_local bool t_defer = false;  // this thread is replaying inside a VkDeferScope
 uint64_t g_deferred_calls = 0, g_fallbacks = 0, g_drains = 0;
+bool g_batch_park = false;
+bool g_profile = false;
+
+struct ProducerStats {
+    uint64_t publications = 0;
+    uint64_t notifications = 0;
+    uint64_t samples = 0;
+    uint64_t queue_bytes = 0;
+    uint64_t max_queue_bytes = 0;
+} g_producer_stats;
+
+struct ConsumeStats {
+    uint64_t samples = 0;
+    uint64_t delay_us = 0;
+    uint64_t max_delay_us = 0;
+    uint64_t parked_samples = 0;
+    uint64_t parked_delay_us = 0;
+    uint64_t max_parked_delay_us = 0;
+} g_consume_stats;
+
+#if defined(_WIN32)
+std::atomic<DWORD> g_recorder_id{0};
+uint64_t g_previous_cpu_100ns = 0;
+#endif
+
+constexpr uint32_t kArmed = uint32_t{1} << 31;
+constexpr uint32_t kTimeMask = kArmed - 1;
+uint32_t sample_time_us() { return uint32_t(plat::monotonic_ns() / 1000) & kTimeMask; }
 
 using Exec = void (*)(const uint8_t* payload);
-struct Header {
+struct alignas(8) Header {
     Exec exec;      // null: skip to the start of the ring
     uint32_t size;  // header + payload, 16-byte multiple
+    uint32_t stamp; // sampled publication time, with kArmed set if the recorder had armed its wait
 };
 
 // The real entry points, called by the recorder (or in place).
 struct Real {
 #define X(name) PFN_vk##name name = nullptr;
-    X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdCopyImageToBuffer)
+    X(CmdFillBuffer) X(CmdPipelineBarrier) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdCopyImageToBuffer)
     X(CmdCopyBufferToImage) X(CmdCopyImage) X(CmdCopyBuffer) X(CmdBlitImage) X(CmdBindPipeline)
     X(CmdBindDescriptorSets) X(UpdateDescriptorSets) X(CmdSetViewport) X(CmdSetScissor) X(CmdPushConstants)
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDispatch) X(CmdDispatchIndirect) X(CmdWriteTimestamp) X(CmdResetQueryPool)
@@ -85,68 +121,140 @@ void recorder() {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);  // a performance core, as the replay thread
 #endif
     cpu_profile_register("vk_recorder");
+#if defined(_WIN32)
+    if (g_profile) g_recorder_id.store(GetCurrentThreadId(), std::memory_order_relaxed);
+#endif
+    const int idle_polls = g_batch_park ? 208 : 2000;
     uint64_t tail = g_tail.load(std::memory_order_relaxed);
     for (;;) {
         plat::frame_helper_tick();
         uint64_t head = g_head.load(std::memory_order_acquire);
         if (head == tail) {
             // A short spin (the next call is usually a few hundred ns away), then sleep until notified.
-            for (int k = 0; k < 2000 && head == tail; k++) {
+            for (int k = 0; k < idle_polls && head == tail; k++) {
                 if (k > 200) std::this_thread::yield();
                 head = g_head.load(std::memory_order_acquire);
             }
             if (head == tail) {
-                std::unique_lock lk(g_lock);
-                g_sleeping.store(true, std::memory_order_seq_cst);
-                g_cv.wait(lk, [&] { return g_head.load(std::memory_order_seq_cst) != tail; });
+#if defined(NX_VK_RECORDER_ADDRESS_WAIT)
+                if (g_batch_park) {
+                    // Arm before checking head again. The publisher stores head before checking the arm.
+                    g_sleeping.store(true, std::memory_order_seq_cst);
+                    g_head.wait(tail, std::memory_order_seq_cst);
+                } else
+#endif
+                {
+                    std::unique_lock lk(g_lock);
+                    g_sleeping.store(true, std::memory_order_seq_cst);
+                    g_cv.wait(lk, [&] { return g_head.load(std::memory_order_seq_cst) != tail; });
+                }
                 g_sleeping.store(false, std::memory_order_relaxed);
                 continue;
             }
         }
         while (tail != head) {
             const Header* h = reinterpret_cast<const Header*>(g_ring + tail % kRingBytes);
+            if (g_profile && h->stamp) {
+                const uint64_t delay = (sample_time_us() - (h->stamp & kTimeMask)) & kTimeMask;
+                ++g_consume_stats.samples;
+                g_consume_stats.delay_us += delay;
+                g_consume_stats.max_delay_us = std::max(g_consume_stats.max_delay_us, delay);
+                if (h->stamp & kArmed) {
+                    ++g_consume_stats.parked_samples;
+                    g_consume_stats.parked_delay_us += delay;
+                    g_consume_stats.max_parked_delay_us = std::max(g_consume_stats.max_parked_delay_us, delay);
+                }
+            }
             if (h->exec) h->exec(reinterpret_cast<const uint8_t*>(h + 1));
             tail += h->size;
-            g_tail.store(tail, std::memory_order_release);
+            if (!g_batch_park) g_tail.store(tail, std::memory_order_release);
         }
+        if (g_batch_park) g_tail.store(tail, std::memory_order_release);
         g_cv.notify_all();  // a drain may be waiting
     }
 }
 
 void wake() {
     if (g_sleeping.load(std::memory_order_seq_cst)) {
+        if (g_profile) ++g_producer_stats.notifications;
+#if defined(NX_VK_RECORDER_ADDRESS_WAIT)
+        if (g_batch_park) {
+            g_head.notify_one();
+            return;
+        }
+#endif
         std::lock_guard lk(g_lock);
         g_cv.notify_all();
     }
 }
 
+// Replay owns the write cursor. The recorder only sees the committed prefix via g_head.
+alignas(64) uint64_t g_producer = 0;
+uint64_t g_published = 0, g_observed_tail = 0, g_reserved_size = 0;
+uint64_t g_publish_bytes = 1;
+
+void publish_pending() {
+    if (g_published == g_producer) return;
+    if (g_profile && (++g_producer_stats.publications % 32) == 1) {
+        const uint64_t depth = g_producer - g_tail.load(std::memory_order_acquire);
+        ++g_producer_stats.samples;
+        g_producer_stats.queue_bytes += depth;
+        g_producer_stats.max_queue_bytes = std::max(g_producer_stats.max_queue_bytes, depth);
+        auto* first = reinterpret_cast<Header*>(g_ring + g_published % kRingBytes);
+        const uint32_t armed = g_sleeping.load(std::memory_order_relaxed) ? kArmed : 0;
+        first->stamp = sample_time_us() | armed;
+    }
+    g_published = g_producer;
+    g_head.store(g_published, std::memory_order_seq_cst);
+    wake();
+}
+
+void wait_for_space(uint64_t end) {
+    if (end - g_observed_tail <= kRingBytes) return;
+    publish_pending();
+    while (end - (g_observed_tail = g_tail.load(std::memory_order_acquire)) > kRingBytes)
+        std::this_thread::yield();
+}
+
 // Room for `bytes` of payload; the caller fills it and calls publish(). Never straddles the end of the ring.
-uint8_t* g_reserved = nullptr;
-uint64_t g_reserved_size = 0;
 uint8_t* reserve(Exec exec, size_t bytes) {
     const uint64_t size = (sizeof(Header) + bytes + 15) & ~15ull;
-    uint64_t head = g_head.load(std::memory_order_relaxed);
-    uint64_t at = head % kRingBytes;
-    if (at + size > kRingBytes) {  // skip to the start
-        const uint64_t skip = kRingBytes - at;
-        while (head + skip + size - g_tail.load(std::memory_order_acquire) > kRingBytes) std::this_thread::yield();
-        Header* h = reinterpret_cast<Header*>(g_ring + at);
-        h->exec = nullptr, h->size = uint32_t(skip);
-        head += skip;
-        g_head.store(head, std::memory_order_release);
-        at = 0;
+    const uint64_t capacity = kRingBytes;
+    if (size > capacity) {
+        // Record a pointer to a payload that cannot fit in the ring. The recorder frees it after the call.
+        struct LargeCall { Exec exec; void* payload; };
+        void* payload = ::operator new(bytes);
+        auto* entry = reserve([](const uint8_t* p) {
+            const auto& call = *reinterpret_cast<const LargeCall*>(p);
+            call.exec(static_cast<const uint8_t*>(call.payload));
+            ::operator delete(call.payload);
+        }, sizeof(LargeCall));
+        const LargeCall call{exec, payload};
+        std::memcpy(entry, &call, sizeof(call));
+        return static_cast<uint8_t*>(payload);
     }
-    while (head + size - g_tail.load(std::memory_order_acquire) > kRingBytes) wake(), std::this_thread::yield();
-    Header* h = reinterpret_cast<Header*>(g_ring + at);
-    h->exec = exec, h->size = uint32_t(size);
+    uint64_t offset = (capacity & (capacity - 1)) ? g_producer % capacity : g_producer & (capacity - 1);
+    if (offset + size > capacity) {
+        // Publish padding first so the recorder can free space for a capacity-sized call at offset zero.
+        const uint64_t skip = capacity - offset;
+        wait_for_space(g_producer + skip);
+        auto* padding = reinterpret_cast<Header*>(g_ring + offset);
+        *padding = {nullptr, uint32_t(skip), 0};
+        g_producer += skip;
+        publish_pending();
+        offset = 0;
+    }
+    wait_for_space(g_producer + size);
+    auto* header = reinterpret_cast<Header*>(g_ring + offset);
+    *header = {exec, uint32_t(size), 0};
     g_reserved_size = size;
-    return g_reserved = reinterpret_cast<uint8_t*>(h + 1);
+    return reinterpret_cast<uint8_t*>(header + 1);
 }
 
 void publish() {
-    g_head.store(g_head.load(std::memory_order_relaxed) + g_reserved_size, std::memory_order_seq_cst);
-    g_deferred_calls++;
-    wake();
+    g_producer += g_reserved_size;
+    ++g_deferred_calls;
+    if (g_producer - g_published >= g_publish_bytes) publish_pending();
 }
 
 // A bump allocator over a reserved payload: the call's arguments, then copies of what they point to.
@@ -195,6 +303,8 @@ void enqueue(F fn, Args... args) {
         enqueue(R.name, ARGS_UNPACK ARGS);                            \
     }
 #define ARGS_UNPACK(...) __VA_ARGS__
+SIMPLE(CmdFillBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t data),
+       (cb, b, o, s, data))
 SIMPLE(CmdBindPipeline, (VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p), (cb, bp, p))
 SIMPLE(CmdDraw, (VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi), (cb, vc, ic, fv, fi))
 SIMPLE(CmdDrawIndexed, (VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t fin),
@@ -323,7 +433,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_EndCommandBuffer(VkCommandBuffer cb) {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL W_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
-    bool simple = deferring() && n == 1 && !s->pNext;
+    bool simple = deferring() && async_gpu() && n == 1 && !s->pNext;
     if (!simple) {
         if (t_defer) vk_defer_drain();
         return R.QueueSubmit(q, n, s, f);
@@ -342,6 +452,7 @@ VKAPI_ATTR VkResult VKAPI_CALL W_QueueSubmit(VkQueue q, uint32_t n, const VkSubm
     a->si.pWaitDstStageMask = w.array(s->pWaitDstStageMask, s->waitSemaphoreCount);
     a->si.pSignalSemaphores = w.array(s->pSignalSemaphores, s->signalSemaphoreCount);
     publish();
+    publish_pending();  // the GPU can start while replay prepares the next submission
     return VK_SUCCESS;
 }
 
@@ -580,15 +691,62 @@ bool enabled() {
     return on;
 }
 
+void report_profile() {
+    // The scope has drained and the producer hasn't published new work, so the consumer stats are stable.
+    const auto& producer = g_producer_stats;
+    const auto& consume = g_consume_stats;
+    log("nvn/vk: recorder profile (60 scopes) publications=%llu notifications=%llu"
+        " queue_samples=%llu queue_mean_bytes=%.1f queue_max_bytes=%llu consume_samples=%llu"
+        " consume_mean_us=%.1f consume_max_us=%llu armed_samples=%llu armed_mean_us=%.1f armed_max_us=%llu",
+        (unsigned long long)producer.publications, (unsigned long long)producer.notifications,
+        (unsigned long long)producer.samples, double(producer.queue_bytes) / std::max<uint64_t>(1, producer.samples),
+        (unsigned long long)producer.max_queue_bytes,
+        (unsigned long long)consume.samples, double(consume.delay_us) / std::max<uint64_t>(1, consume.samples),
+        (unsigned long long)consume.max_delay_us, (unsigned long long)consume.parked_samples,
+        double(consume.parked_delay_us) / std::max<uint64_t>(1, consume.parked_samples),
+        (unsigned long long)consume.max_parked_delay_us);
+    g_producer_stats = {};
+    g_consume_stats = {};
+#if defined(_WIN32)
+    const DWORD id = g_recorder_id.load(std::memory_order_relaxed);
+    HANDLE thread = id ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id) : nullptr;
+    if (thread) {
+        FILETIME created, exited, kernel, user;
+        const bool ok = GetThreadTimes(thread, &created, &exited, &kernel, &user) != FALSE;
+        CloseHandle(thread);
+        if (ok) {
+            const uint64_t cpu = (uint64_t(kernel.dwHighDateTime) << 32) + kernel.dwLowDateTime +
+                                 (uint64_t(user.dwHighDateTime) << 32) + user.dwLowDateTime;
+            log("nvn/vk: recorder thread cpu_ms=%.3f (60 scopes)", (cpu - g_previous_cpu_100ns) / 10000.0);
+            g_previous_cpu_100ns = cpu;
+            return;
+        }
+    }
+    log("nvn/vk: recorder thread cpu_ms=unavailable (60 scopes)");
+#endif
+}
+
 }  // namespace
 
 // After the device's functions are loaded: the wrappers take the place of the entry points they cover.
 void vk_defer_install() {
     if (!enabled() || g_ring) return;
+    g_ring = static_cast<uint8_t*>(std::malloc(kRingBytes));
+    if (!g_ring) return;
+    if (const char* profile = std::getenv("NX_VK_DEFER_PROFILE")) g_profile = profile[0] == '1';
+    if (const char* batch = std::getenv("NX_VK_DEFER_BATCH_PARK"); batch && batch[0] == '1') {
+#if defined(NX_VK_RECORDER_ADDRESS_WAIT)
+        g_batch_park = true;
+        g_publish_bytes = 8192;
+        log("nvn/vk: Vulkan recorder uses 8192-byte batches and atomic wait (NX_VK_DEFER_BATCH_PARK=1)");
+#else
+        log("nvn/vk: NX_VK_DEFER_BATCH_PARK requires Windows with C++20 atomic wait");
+#endif
+    }
 #define SWAP(name)                         \
     R.name = p_vk##name;                   \
     if (R.name) p_vk##name = W_##name;
-    SWAP(CmdPipelineBarrier) SWAP(CmdClearColorImage) SWAP(CmdClearDepthStencilImage) SWAP(CmdCopyImageToBuffer)
+    SWAP(CmdFillBuffer) SWAP(CmdPipelineBarrier) SWAP(CmdClearColorImage) SWAP(CmdClearDepthStencilImage) SWAP(CmdCopyImageToBuffer)
     SWAP(CmdCopyBufferToImage) SWAP(CmdCopyImage) SWAP(CmdCopyBuffer) SWAP(CmdBlitImage) SWAP(CmdBindPipeline)
     SWAP(CmdBindDescriptorSets) SWAP(UpdateDescriptorSets) SWAP(CmdSetViewport) SWAP(CmdSetScissor)
     SWAP(CmdPushConstants) SWAP(CmdDraw) SWAP(CmdDrawIndexed) SWAP(CmdDispatch) SWAP(CmdDispatchIndirect)
@@ -600,13 +758,13 @@ void vk_defer_install() {
     SWAP(QueuePresentKHR) SWAP(DestroyImageView) SWAP(DestroyImage) SWAP(DestroyBuffer) SWAP(DestroyFramebuffer)
     SWAP(DestroySampler) SWAP(DestroyPipeline) SWAP(FreeMemory) SWAP(DestroyRenderPass)
 #undef SWAP
-    g_ring = static_cast<uint8_t*>(std::malloc(kRingBytes));
     std::thread(recorder).detach();
     log("nvn/vk: Vulkan recording on its own thread (NX_VK_DEFER=1)");
 }
 
 void vk_defer_drain() {
     if (!g_ring) return;
+    if (t_defer) publish_pending();
     const uint64_t head = g_head.load(std::memory_order_seq_cst);
     if (g_tail.load(std::memory_order_acquire) == head) return;
     g_drains++;
@@ -624,12 +782,17 @@ bool vk_defer_active() { return deferring(); }
 VkDeferScope::VkDeferScope() : on_(g_ring != nullptr) {
     if (on_) t_defer = true;
 }
-VkDeferScope::~VkDeferScope() {
+VkDeferScope::~VkDeferScope() { finish(); }
+
+void VkDeferScope::finish() {
     if (!on_) return;
     vk_defer_drain();
     t_defer = false;
+    on_ = false;
     static uint64_t scopes = 0;
-    if (++scopes % 600 == 0) {
+    ++scopes;
+    if (g_profile && scopes % 60 == 0) report_profile();
+    if (scopes % 600 == 0) {
         log("nvn/vk: deferred Vulkan calls: %.0f per submit, %llu run in place, %.1f drains per submit, %llu failed",
             double(g_deferred_calls) / 600.0, (unsigned long long)g_fallbacks, double(g_drains) / 600.0,
             (unsigned long long)g_async_failures.load());

@@ -129,6 +129,8 @@ bool dlss_create(VkCommandBuffer cb, uint32_t w, uint32_t h, uint32_t dw, uint32
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
                              NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance})
         NVSDK_NGX_Parameter_SetUI(g.params, mode, preset());
+    // NGX records via the native Vulkan entry points, outside the recorder.
+    if (vk_defer_active()) vk_defer_drain();
     if (NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT(cb, 1, 1, &g.feature, g.params, &cp); NVSDK_NGX_FAILED(r)) {
         log("nvn/dlss: the DLSS feature could not be made (%#x) at %ux%u -> %ux%u", unsigned(r), w, h, dw, dh);
         g.feature = nullptr;
@@ -167,6 +169,7 @@ bool dlss_evaluate(const TemporalInputs& in) {
     ep.InMVScaleX = float(g.w), ep.InMVScaleY = float(g.h);  // UV -> pixels
     ep.InPreExposure = 1.0f, ep.InExposureScale = 1.0f;
     ep.InFrameTimeDeltaInMsec = in.frame_ms;
+    if (vk_defer_active()) vk_defer_drain();
     NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(in.cb, g.feature, g.params, &ep);
     if (NVSDK_NGX_FAILED(r)) {
         static int n = 0;

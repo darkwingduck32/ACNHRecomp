@@ -11,153 +11,6 @@ find_program(NATIVE_SCENE_GLSLANG NAMES glslang glslangValidator REQUIRED
           "${CMAKE_CURRENT_SOURCE_DIR}/../../private/third_party/glslang-16.6.0/bin")
 
 set(shader_headers)
-set(lighting_deps "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl")
-foreach(shader IN ITEMS terrain terrain_textured terrain_grass sprite)
-    foreach(stage IN ITEMS vert frag)
-        set(source "${CMAKE_CURRENT_SOURCE_DIR}/${shader}.${stage}")
-        set(header "${CMAKE_CURRENT_BINARY_DIR}/${shader}_${stage}_spv.h")
-        set(shader_defines)
-        set(shader_deps "${source}")
-        if(stage STREQUAL "vert" AND NOT shader STREQUAL "sprite")
-            set(shader_defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
-            list(APPEND shader_deps "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl")
-        endif()
-        if(stage STREQUAL "frag" AND NOT shader STREQUAL "sprite")
-            list(APPEND shader_deps ${lighting_deps})
-        endif()
-        if(shader STREQUAL "terrain_grass")
-            list(APPEND shader_deps "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
-                                   "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl")
-        endif()
-        add_custom_command(OUTPUT "${header}"
-            COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0
-                    ${shader_defines} --vn "${shader}_${stage}_spv" -o "${header}" "${source}"
-            DEPENDS ${shader_deps}
-            VERBATIM)
-        list(APPEND shader_headers "${header}")
-    endforeach()
-endforeach()
-
-set(water_vert "${CMAKE_CURRENT_BINARY_DIR}/water_surface_vert_spv.h")
-set(water_frag "${CMAKE_CURRENT_BINARY_DIR}/water_surface_frag_spv.h")
-add_custom_command(OUTPUT "${water_vert}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_WATER=1
-            --vn water_surface_vert_spv -o "${water_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain.vert" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-    VERBATIM)
-add_custom_command(OUTPUT "${water_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn water_surface_frag_spv
-            -o "${water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${water_vert}" "${water_frag}")
-set(water_fish_frag "${CMAKE_CURRENT_BINARY_DIR}/water_fish_frag_spv.h")
-set(water_fish_depth_vert "${CMAKE_CURRENT_BINARY_DIR}/water_fish_depth_vert_spv.h")
-add_custom_command(OUTPUT "${water_fish_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_WATER_FISH=1
-            --vn water_fish_frag_spv -o "${water_fish_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
-    VERBATIM)
-add_custom_command(OUTPUT "${water_fish_depth_vert}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1
-            -DNATIVE_SCENE_SKINNING=1 -DNATIVE_SCENE_PALETTE_SET=0
-            --vn water_fish_depth_vert_spv -o "${water_fish_depth_vert}" "${CMAKE_CURRENT_SOURCE_DIR}/water_fish_depth.vert"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_fish_depth.vert" "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${water_fish_frag}" "${water_fish_depth_vert}")
-foreach(ocean_shader IN ITEMS ocean ocean_fish)
-    set(header "${CMAKE_CURRENT_BINARY_DIR}/${ocean_shader}_frag_spv.h")
-    set(ocean_defines -DNATIVE_SCENE_OCEAN_REFRACTION=1)
-    if(ocean_shader STREQUAL "ocean_fish")
-        list(APPEND ocean_defines -DNATIVE_SCENE_WATER_FISH=1)
-    endif()
-    add_custom_command(OUTPUT "${header}"
-        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${ocean_defines}
-                --vn "${ocean_shader}_frag_spv" -o "${header}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water_view.glsl" ${lighting_deps}
-        VERBATIM)
-    list(APPEND shader_headers "${header}")
-endforeach()
-set(furnishing_water_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_water_frag_spv.h")
-add_custom_command(OUTPUT "${furnishing_water_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_water_frag_spv
-            -o "${furnishing_water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water.frag" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water_view.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${furnishing_water_frag}")
-
-set(masked_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.frag")
-set(masked_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_masked_frag_spv.h")
-add_custom_command(OUTPUT "${masked_header}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_MASK_ALPHA=1
-            --vn terrain_masked_frag_spv -o "${masked_header}" "${masked_source}"
-    DEPENDS "${masked_source}" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${masked_header}")
-
-set(seabed_frag "${CMAKE_CURRENT_BINARY_DIR}/seabed_frag_spv.h")
-add_custom_command(OUTPUT "${seabed_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn seabed_frag_spv
-            -o "${seabed_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${seabed_frag}")
-
-set(emissive_frag "${CMAKE_CURRENT_BINARY_DIR}/emissive_frag_spv.h")
-add_custom_command(OUTPUT "${emissive_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn emissive_frag_spv
-            -o "${emissive_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/emissive.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/emissive.frag" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${emissive_frag}")
-
-set(surface_emission_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_frag_spv.h")
-add_custom_command(OUTPUT "${surface_emission_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn surface_emission_frag_spv
-            -o "${surface_emission_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${surface_emission_frag}")
-
-set(surface_edge_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_edge_frag_spv.h")
-add_custom_command(OUTPUT "${surface_edge_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_SURFACE_EDGE=1
-            --vn surface_emission_edge_frag_spv -o "${surface_edge_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${surface_edge_frag}")
-
-set(resident_face_frag "${CMAKE_CURRENT_BINARY_DIR}/resident_face_frag_spv.h")
-add_custom_command(OUTPUT "${resident_face_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn resident_face_frag_spv
-            -o "${resident_face_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/resident_face.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resident_face.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${resident_face_frag}")
-
-set(soft_depth_frag "${CMAKE_CURRENT_BINARY_DIR}/soft_depth_frag_spv.h")
-add_custom_command(OUTPUT "${soft_depth_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn soft_depth_frag_spv
-            -o "${soft_depth_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/soft_depth.frag" ${lighting_deps} "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${soft_depth_frag}")
-set(furnishing_flow_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_flow_frag_spv.h")
-add_custom_command(OUTPUT "${furnishing_flow_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_flow_frag_spv
-            -o "${furnishing_flow_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag" "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${furnishing_flow_frag}")
-
 function(compile_native_scene_shader source name)
     cmake_parse_arguments(PARSE_ARGV 2 shader "" "" "DEFINES;INCLUDES")
     set(source "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
@@ -172,31 +25,26 @@ function(compile_native_scene_shader source name)
     set(shader_headers ${shader_headers} "${header}" PARENT_SCOPE)
 endfunction()
 
-compile_native_scene_shader(furnishing_impact.frag furnishing_ring_frag
-    DEFINES NATIVE_SCENE_FURNISHING_RING=1 INCLUDES outdoor_lighting.glsl display_color.glsl furnishing_water_view.glsl)
-compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
-    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
+compile_native_scene_shader(museum_water.frag museum_water_frag INCLUDES display_color.glsl)
 
-compile_native_scene_shader(soft_depth.frag mapped_particle_frag DEFINES NATIVE_SCENE_MAPPED_PARTICLE=1
-    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
-compile_native_scene_shader(soft_depth.frag house_entrance_frag
-    DEFINES NATIVE_SCENE_HOUSE_ENTRANCE=1 INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(wisp.frag wisp_material_frag
-    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(wisp.frag wisp_depth_frag DEFINES NATIVE_SCENE_WISP_DEPTH=1
-    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(depth_biased_particle.vert depth_biased_particle_vert
-    DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
-    INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(wisp_flame.vert wisp_flame_vert DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
-    INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(soft_depth.frag wisp_flame_frag DEFINES NATIVE_SCENE_WISP_FLAME=1
-    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
-compile_native_scene_shader(house_capture/entrance.vert house_entrance_vert
-    DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
-    INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
-compile_native_scene_shader(house_capture/window.frag house_window_frag INCLUDES outdoor_lighting.glsl display_color.glsl)
-compile_native_scene_shader(room_environment.frag room_environment_frag INCLUDES display_color.glsl)
+set(lighting_includes outdoor_lighting.glsl display_color.glsl)
+set(terrain_vertex_includes drum.glsl terrain_material/terrain_transform.glsl)
+set(scene_vertex_includes scene_vertex.glsl ${terrain_vertex_includes})
+set(skinnable_vertex_includes vertex_skinning.glsl ${scene_vertex_includes})
+set(grass_includes terrain_material/grass_frame.glsl terrain_material/grass_lookup.glsl)
+set(drum_define NATIVE_SCENE_STANDALONE_DRUM=1)
+
+compile_native_scene_shader(terrain.vert terrain_vert
+    DEFINES ${drum_define} INCLUDES ${scene_vertex_includes})
+compile_native_scene_shader(terrain.frag terrain_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(terrain_textured.vert terrain_textured_vert
+    DEFINES ${drum_define} INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(terrain_textured.frag terrain_textured_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(terrain_grass.vert terrain_grass_vert
+    DEFINES ${drum_define} INCLUDES ${terrain_vertex_includes} ${grass_includes})
+compile_native_scene_shader(terrain_grass.frag terrain_grass_frag INCLUDES ${lighting_includes} ${grass_includes})
+compile_native_scene_shader(sprite.vert sprite_vert)
+compile_native_scene_shader(sprite.frag sprite_frag)
 compile_native_scene_shader(sky_scatter.comp sky_display_atlas
     DEFINES NATIVE_SCENE_SKY_DISPLAY_ATLAS=1 INCLUDES sky_scatter.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
@@ -212,98 +60,87 @@ compile_native_scene_shader(sky_capture/vr_moon.vert vr_moon_vert INCLUDES sky_c
 compile_native_scene_shader(sky_capture/vr_moon.frag vr_moon_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl sky_capture/vr_moon_uniform.glsl)
 
+compile_native_scene_shader(water_surface.vert water_surface_vert
+    DEFINES ${drum_define} INCLUDES ${scene_vertex_includes})
+compile_native_scene_shader(water_surface.frag water_surface_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(furnishing_water.frag furnishing_water_frag
+    INCLUDES display_color.glsl furnishing_water_view.glsl)
+compile_native_scene_shader(water_surface.frag water_fish_frag
+    DEFINES NATIVE_SCENE_WATER_FISH=1 INCLUDES ${lighting_includes})
+compile_native_scene_shader(seabed.frag seabed_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(water_surface.frag ocean_frag
+    DEFINES NATIVE_SCENE_OCEAN_REFRACTION=1
+    INCLUDES ${lighting_includes} furnishing_water_view.glsl)
+compile_native_scene_shader(water_surface.frag ocean_fish_frag
+    DEFINES NATIVE_SCENE_OCEAN_REFRACTION=1 NATIVE_SCENE_WATER_FISH=1
+    INCLUDES ${lighting_includes} furnishing_water_view.glsl)
+compile_native_scene_shader(water_fish_depth.vert water_fish_depth_vert
+    DEFINES ${drum_define} NATIVE_SCENE_SKINNING=1 NATIVE_SCENE_PALETTE_SET=0 INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(terrain_textured.frag terrain_masked_frag
+    DEFINES NATIVE_SCENE_MASK_ALPHA=1 INCLUDES ${lighting_includes})
+compile_native_scene_shader(emissive.frag emissive_frag INCLUDES display_color.glsl)
+compile_native_scene_shader(surface_emission.frag surface_emission_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(surface_emission.frag surface_emission_edge_frag
+    DEFINES NATIVE_SCENE_SURFACE_EDGE=1 INCLUDES ${lighting_includes})
+compile_native_scene_shader(surface_emission_edge.vert surface_emission_edge_vert
+    DEFINES ${drum_define} INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(surface_emission_edge.vert surface_emission_edge_skinned_vert
+    DEFINES ${drum_define} NATIVE_SCENE_SKINNING=1 INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(resident_face.frag resident_face_frag INCLUDES ${lighting_includes})
+set(soft_depth_includes ${lighting_includes} house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(soft_depth.frag soft_depth_frag
+    INCLUDES ${soft_depth_includes} furnishing_particle_lighting.glsl)
+compile_native_scene_shader(furnishing_flow.frag furnishing_flow_frag
+    INCLUDES ${soft_depth_includes} furnishing_particle_lighting.glsl)
+compile_native_scene_shader(furnishing_impact.frag furnishing_ring_frag
+    DEFINES NATIVE_SCENE_FURNISHING_RING=1 INCLUDES ${lighting_includes} furnishing_water_view.glsl)
+compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
+    INCLUDES ${soft_depth_includes} furnishing_particle_lighting.glsl)
+compile_native_scene_shader(soft_depth.frag mapped_particle_frag DEFINES NATIVE_SCENE_MAPPED_PARTICLE=1
+    INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
+compile_native_scene_shader(soft_depth.frag house_entrance_frag
+    DEFINES NATIVE_SCENE_HOUSE_ENTRANCE=1 INCLUDES ${soft_depth_includes})
+compile_native_scene_shader(wisp.frag wisp_material_frag INCLUDES ${soft_depth_includes})
+compile_native_scene_shader(wisp.frag wisp_depth_frag DEFINES NATIVE_SCENE_WISP_DEPTH=1
+    INCLUDES ${soft_depth_includes})
+compile_native_scene_shader(depth_biased_particle.vert depth_biased_particle_vert
+    DEFINES NATIVE_SCENE_STANDALONE_DRUM=1
+    INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(wisp_flame.vert wisp_flame_vert DEFINES ${drum_define}
+    INCLUDES ${scene_vertex_includes} house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(soft_depth.frag wisp_flame_frag DEFINES NATIVE_SCENE_WISP_FLAME=1
+    INCLUDES ${soft_depth_includes} furnishing_particle_lighting.glsl)
+compile_native_scene_shader(house_capture/entrance.vert house_entrance_vert
+    DEFINES ${drum_define} INCLUDES ${skinnable_vertex_includes} house_capture/soft_depth_view.glsl)
+compile_native_scene_shader(house_capture/window.frag house_window_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(room_environment.frag room_environment_frag INCLUDES display_color.glsl)
+compile_native_scene_shader(terrain_textured.vert terrain_skinned_vert
+    DEFINES ${drum_define} NATIVE_SCENE_SKINNING=1 INCLUDES ${skinnable_vertex_includes})
 
-set(surface_edge_source "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission_edge.vert")
-set(surface_edge_vertex_deps "${CMAKE_CURRENT_SOURCE_DIR}/vertex_skinning.glsl"
-    "${CMAKE_CURRENT_SOURCE_DIR}/scene_vertex.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-    "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/terrain_transform.glsl")
-foreach(name IN ITEMS surface_emission_edge_vert surface_emission_edge_skinned_vert)
-    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
-    set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
-    if(name STREQUAL "surface_emission_edge_skinned_vert")
-        list(APPEND defines -DNATIVE_SCENE_SKINNING=1)
-    endif()
-    add_custom_command(OUTPUT "${header}"
-        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
-                --vn "${name}_spv" -o "${header}" "${surface_edge_source}"
-        DEPENDS "${surface_edge_source}" ${surface_edge_vertex_deps}
-        VERBATIM)
-    list(APPEND shader_headers "${header}")
-endforeach()
+compile_native_scene_shader(shadow_apply.vert shadow_apply_vert)
+compile_native_scene_shader(shadow_apply.frag shadow_apply_frag)
+compile_native_scene_shader(shadow_mask.frag shadow_mask_frag)
+compile_native_scene_shader(shadow_caster.vert shadow_rigid_vert
+    DEFINES ${drum_define} INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(shadow_caster.vert shadow_rigid_mask_vert
+    DEFINES ${drum_define} NATIVE_SCENE_MASK_ALPHA=1 INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(shadow_caster.vert shadow_skin_vert
+    DEFINES ${drum_define} NATIVE_SCENE_SKINNING=1 INCLUDES ${skinnable_vertex_includes})
+compile_native_scene_shader(shadow_caster.vert shadow_skin_mask_vert
+    DEFINES ${drum_define} NATIVE_SCENE_SKINNING=1 NATIVE_SCENE_MASK_ALPHA=1
+    INCLUDES ${skinnable_vertex_includes})
 
-set(skinned_source "${CMAKE_CURRENT_SOURCE_DIR}/terrain_textured.vert")
-set(skinned_header "${CMAKE_CURRENT_BINARY_DIR}/terrain_skinned_vert_spv.h")
-add_custom_command(OUTPUT "${skinned_header}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_SKINNING=1
-            --vn terrain_skinned_vert_spv -o "${skinned_header}" "${skinned_source}"
-    DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-    VERBATIM)
-list(APPEND shader_headers "${skinned_header}")
+compile_native_scene_shader(terrain_foliage.vert terrain_foliage_vert
+    DEFINES ${drum_define} INCLUDES ${scene_vertex_includes})
+compile_native_scene_shader(terrain_foliage.frag terrain_foliage_frag INCLUDES ${lighting_includes})
+compile_native_scene_shader(terrain_grass.frag terrain_grass_detail_frag
+    DEFINES NATIVE_GRASS_NORMAL=1 INCLUDES ${grass_includes} ${lighting_includes})
 
-foreach(shader IN ITEMS shadow_apply.vert shadow_apply.frag shadow_mask.frag
-                        shadow_rigid.vert shadow_rigid_mask.vert shadow_skin.vert shadow_skin_mask.vert)
-    string(REPLACE "." "_" name "${shader}")
-    set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}_spv.h")
-    set(source "${CMAKE_CURRENT_SOURCE_DIR}/${shader}")
-    set(defines)
-    set(deps)
-    if(shader MATCHES "^shadow_(rigid|skin)")
-        set(source "${skinned_source}")
-        set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_SHADOW=1)
-        set(deps "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl")
-        if(shader MATCHES "^shadow_skin")
-            list(APPEND defines -DNATIVE_SCENE_SKINNING=1)
-        endif()
-        if(shader MATCHES "_mask")
-            list(APPEND defines -DNATIVE_SCENE_MASK_ALPHA=1)
-        endif()
-    endif()
-    add_custom_command(OUTPUT "${header}"
-        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines}
-                --vn "${name}_spv" -o "${header}" "${source}"
-        DEPENDS "${source}" ${deps}
-        VERBATIM)
-    list(APPEND shader_headers "${header}")
-endforeach()
-
-set(foliage_vert "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_vert_spv.h")
-set(foliage_frag "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_frag_spv.h")
-add_custom_command(OUTPUT "${foliage_vert}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_FOLIAGE=1
-            --vn terrain_foliage_vert_spv -o "${foliage_vert}" "${skinned_source}"
-    DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-    VERBATIM)
-add_custom_command(OUTPUT "${foliage_frag}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn terrain_foliage_frag_spv
-            -o "${foliage_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag" ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${foliage_vert}" "${foliage_frag}")
-
-set(grass_detail "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_detail_frag_spv.h")
-add_custom_command(OUTPUT "${grass_detail}"
-    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_GRASS_NORMAL=1
-            --vn terrain_grass_detail_frag_spv -o "${grass_detail}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.frag"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.frag"
-            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl"
-            ${lighting_deps}
-    VERBATIM)
-list(APPEND shader_headers "${grass_detail}")
-
-foreach(stage IN ITEMS vert frag)
-    set(grass_edge "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_edge_${stage}_spv.h")
-    add_custom_command(OUTPUT "${grass_edge}"
-        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_GRASS_NORMAL=1 -DNATIVE_GRASS_EDGE=1
-                -DNATIVE_SCENE_STANDALONE_DRUM=1 --vn "terrain_grass_edge_${stage}_spv" -o "${grass_edge}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.${stage}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_grass.${stage}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_frame.glsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/terrain_material/grass_lookup.glsl"
-                ${lighting_deps}
-        VERBATIM)
-    list(APPEND shader_headers "${grass_edge}")
-endforeach()
+set(grass_edge_defines NATIVE_GRASS_NORMAL=1 NATIVE_GRASS_EDGE=1 ${drum_define})
+compile_native_scene_shader(terrain_grass.vert terrain_grass_edge_vert
+    DEFINES ${grass_edge_defines} INCLUDES ${terrain_vertex_includes} ${grass_includes})
+compile_native_scene_shader(terrain_grass.frag terrain_grass_edge_frag
+    DEFINES ${grass_edge_defines} INCLUDES ${grass_includes} ${lighting_includes})
 
 foreach(probe_shader IN ITEMS park_probe_project park_probe_filter park_probe_atmosphere_frag)
     set(probe_stage comp)
@@ -354,15 +191,8 @@ foreach(variant IN ITEMS vert skinned_vert frag)
     list(APPEND shader_headers "${header}")
 endforeach()
 
-foreach(stage vert frag)
-    set(source "${CMAKE_CURRENT_SOURCE_DIR}/sky_capture/room_probe_proxy.${stage}")
-    set(header "${CMAKE_CURRENT_BINARY_DIR}/room_probe_proxy_${stage}_spv.h")
-    add_custom_command(OUTPUT "${header}"
-        COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn "room_probe_proxy_${stage}_spv"
-                -o "${header}" "${source}"
-        DEPENDS "${source}" VERBATIM)
-    list(APPEND shader_headers "${header}")
-endforeach()
+compile_native_scene_shader(sky_capture/room_probe_proxy.vert room_probe_proxy_vert)
+compile_native_scene_shader(sky_capture/room_probe_proxy.frag room_probe_proxy_frag)
 
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
     sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})

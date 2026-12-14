@@ -36,6 +36,7 @@
 namespace nx {
 uint64_t tick_period_ns();  // hle_vi.cpp: the display's measured 60 Hz tick
 void vblank_hold();  // hle_vi.cpp: waits for the vblank before the one the image is due at
+bool game_frame_clock_requested();
 }
 
 namespace nx::nvn {
@@ -863,12 +864,14 @@ bool begin(bool replay = false) {
 struct Timing {
     uint64_t replay_cpu_ns = 0;
     uint64_t submits = 0, replay_ns = 0, encode_ns = 0, fence_ns = 0, submit_ns = 0, present_ns = 0, upload_bytes = 0;
+    bool replay_cpu_unavailable = false;
 } g_timing;
 
 void end_and_wait(VkSemaphore wait, VkSemaphore signal) {
     uint64_t t0 = plat::monotonic_ns();
     gpu_checkpoint(g_cb, "a submit's end");
     p_vkEndCommandBuffer(g_cb);
+    if (vk_defer_active()) vk_defer_drain();
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -910,6 +913,20 @@ bool ab_b(const char* name) {
 }
 namespace {
 
+// Replay telemetry also runs on Windows. Keep the legacy timer's availability for the thermal governor.
+bool replay_thread_cpu_ns(uint64_t& ns) {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return false;
+    const auto ticks = [](FILETIME time) { return uint64_t(time.dwHighDateTime) << 32 | time.dwLowDateTime; };
+    ns = (ticks(kernel) + ticks(user)) * 100;  // FILETIME counts 100 ns units
+    return true;
+#else
+    ns = thread_cpu_ns();
+    return ns != 0;
+#endif
+}
+
 void log_timing(uint64_t frames) {
     auto ms = [&](uint64_t ns) { return double(ns) / 1e6 / double(frames); };
     static uint64_t ab_frames = 0;
@@ -920,7 +937,11 @@ void log_timing(uint64_t frames) {
     last = now;
     const Timing& t = g_timing;
     uint64_t known = t.replay_ns + t.encode_ns + t.fence_ns;
-    log("nvn/vk: per frame over %llu: replay on the CPU %.2f ms of it", (unsigned long long)frames, ms(t.replay_cpu_ns));
+    if (t.submits && !t.replay_cpu_unavailable)
+        log("nvn/vk: per frame over %llu: replay thread CPU %.2f ms (includes split submissions)",
+            (unsigned long long)frames, ms(t.replay_cpu_ns));
+    else if (t.submits)
+        log("nvn/vk: per frame over %llu: replay thread CPU unavailable", (unsigned long long)frames);
     log("nvn/vk: per frame over %llu: %.1f fps, %.1f submits, replay %.2f ms, submit (encode) %.2f ms, fence wait "
         "%.2f ms, other %.2f ms, present %.2f ms, upload %.2f MB%s",
         (unsigned long long)frames, fps, double(t.submits) / double(frames), ms(t.replay_ns), ms(t.encode_ns),
@@ -975,7 +996,8 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     size_t split_after = gpu_profile_on() || zero_draws_on() ? SIZE_MAX : frame_plan_split(lists);
     if (parallel_plan_on()) parallel_plan_frame(lists);  // docs/PARALLEL_REPLAY.md, P0: logged only
     uint64_t t0 = plat::monotonic_ns();
-    const uint64_t cpu0 = thread_cpu_ns();
+    uint64_t cpu0 = 0;
+    const bool have_cpu0 = replay_thread_cpu_ns(cpu0);
     const FrameTimes f0 = frame_times();
     Targets st;
     if (parallel_replay_on()) {  // docs/PARALLEL_REPLAY.md
@@ -992,8 +1014,12 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     const FrameTimes f1 = frame_times();  // the first part's submit and ring waits are not replay time
     g_timing.submits++;
     g_timing.replay_ns += plat::monotonic_ns() - t0 - (f1.encode_ns - f0.encode_ns) - (f1.fence_ns - f0.fence_ns);
-    // the replay thread's own CPU time over the same span: the rest of the replay time it was off the CPU
-    g_timing.replay_cpu_ns += thread_cpu_ns() - cpu0;
+    // This clock measures the replay thread during the replay span, including CPU spent on split submissions.
+    uint64_t cpu1 = 0;
+    if (have_cpu0 && replay_thread_cpu_ns(cpu1) && cpu1 >= cpu0)
+        g_timing.replay_cpu_ns += cpu1 - cpu0;
+    else
+        g_timing.replay_cpu_unavailable = true;
     g_timing.upload_bytes += async ? frame_upload_used() : g_upload_used;
     gpu_profile_mark(g_cb, "end");
     if (async)  // the profile, zero-draw queries and snapshots read this submit's results right below: waited for
@@ -1001,6 +1027,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
                      gpu_profile_on() || zero_draws_on() || debug_snapshots_pending());
     else
         end_and_wait(VK_NULL_HANDLE, VK_NULL_HANDLE);
+    defer.finish();
     draw_end_submit();  // not waited for: snapshots only (the write-backs went with the submit)
     gpu_profile_collect(), zero_draws_collect();
     debug_dump_requested(draw_take_dump_request());  // reads back in a submit of its own, which it waits for
@@ -1272,6 +1299,14 @@ struct PresentParts {
     }
 };
 
+// FIFO keeps the latest image visible between game frames. On the Ally, try
+// pacing the game thread without recording another blit for each refresh.
+bool game_frame_pacing() {
+    if (!game_frame_clock_requested() || !g_fifo.load() || framegen_wanted()) return false;
+    const int hz = plat::display_refresh_hz();
+    return hz == 60 || hz == 120;
+}
+
 // One image to the swapchain: acquired, `record(cb, real)` (recorded first; returns the image to show, and whether it
 // is one of the game's frames: those are counted and dumped), the present pass or the blit of it, the settings screen,
 // the submit and the present.
@@ -1405,7 +1440,7 @@ void present_image(const int32_t* crop, Record&& record) {
     VkPresentTimeGOOGLE when{uint32_t(display_timing_next(real)), 0};
     // On the display's vblank its interval asks for (hle_vi.cpp). Not with AMD frame generation: its swapchain paces
     // the game's frames and its own between them; both holding cost a 60 fps game a third of its frames (40 fps).
-    if (real && !ffx_fg_on()) vblank_hold();
+    if (real && !ffx_fg_on() && !game_frame_pacing()) vblank_hold();
     parts.mark(3);
     if (handed) {
         // The fence is for the image after this one (the repeat) when it is this frame's own.
@@ -1504,7 +1539,8 @@ bool refresh_is_multiple_of_60() {
 
 bool present_vsync_paced() {
     static const bool off = std::getenv("NX_VSYNC_PACING") && std::getenv("NX_VSYNC_PACING")[0] == '0';
-    return !off && g_fifo.load() && !framegen_wanted() && !plat::headless() && refresh_is_multiple_of_60();
+    return !off && g_fifo.load() && !framegen_wanted() && !plat::headless() &&
+           !game_frame_pacing() && refresh_is_multiple_of_60();
 }
 
 // Not before the first picture: the window may still be hidden, and a hidden one's black frames may go by faster.

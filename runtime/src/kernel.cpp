@@ -10,7 +10,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -27,7 +26,6 @@ namespace nx {
 namespace kstate {  // kernel_state.h
 
 std::recursive_mutex g_k;
-std::vector<KThread*> g_sync_waiters;
 std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
 uint32_t g_next_handle = 0x10000;
 std::atomic<uint64_t> g_next_thread_id{0x50};
@@ -65,14 +63,6 @@ void handle_close(uint32_t h) {
     g_handles.erase(h);
 }
 
-// A waitable object changed (event signalled, thread exited...): wake the threads waiting on objects, only them.
-// Mutex, condition variable and address waiters are woken one by one (wake()): one global condition variable woke
-// every waiting thread of the process on each signal (the engine's job system broadcasts all the time).
-void notify_all() {
-    std::lock_guard lk(g_k);
-    for (KThread* t : g_sync_waiters) t->cv.notify_one();
-}
-
 KThread* self_thread() { return t_self; }
 
 uint64_t heap_size() { return g_heap_size; }
@@ -98,8 +88,18 @@ static bool spin_naps() {
 // spinning: let it sleep 0.5 ms (the loop keeps sub-millisecond precision against a 16.6 ms step).
 // Hades only (spin_naps()): Wonder's job loops read the tick legitimately.
 std::atomic<uint64_t> g_tick_calls{0}, g_yield_calls{0}, g_sleep_calls{0};
+static bool cpu_log_enabled() {
+#ifdef __linux__
+    // The /proc CPU report in nvn_queue.cpp consumes these counters only with NX_CPU_LOG.
+    static const bool on = std::getenv("NX_CPU_LOG") != nullptr;
+    return on;
+#else
+    return false;
+#endif
+}
+
 static void hle_get_system_tick(CPU& c) {
-    g_tick_calls.fetch_add(1, std::memory_order_relaxed);
+    if (cpu_log_enabled()) g_tick_calls.fetch_add(1, std::memory_order_relaxed);
     if (KThread* t = spin_naps() ? t_self : nullptr) {
         uint64_t now = plat::monotonic_ns();
         if (now - t->last_tick_call < 20'000) {
@@ -363,58 +363,6 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
     return 0;
 }
 
-static uint32_t svc_wait_synchronization(CPU& c, const uint32_t* handles, int32_t count, int64_t timeout) {
-    std::unique_lock lk(g_k);
-    std::vector<std::shared_ptr<KObject>> objs;
-    for (int i = 0; i < count; i++) {
-        auto o = handle_get(handles[i]);
-        if (!o) {  // invalid handle: usually an event a stubbed service command never handed out
-            static std::set<uint32_t> seen;
-            if (seen.insert(handles[i]).second)
-            {
-                log("svcWaitSynchronization: invalid handle %x (lr %s)", handles[i],
-                    describe(c.x[30]).c_str());
-                backtrace(c);
-            }
-            return 0xE401;
-        }
-        objs.push_back(o);
-    }
-    auto ready = [&]() -> int {
-        for (int i = 0; i < count; i++)
-            if (objs[i]->signaled()) return i;
-        return -1;
-    };
-    auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout < 0 ? 0 : timeout);
-    // A CancelSynchronization that came before this wait is kept until a wait consumes it, in KSynchronizationObject::
-    // Wait's order: a signaled object first, then a zero timeout, then the pending cancel. nn::os::MultiWait (WaitAny
-    // over os::Events) is woken this way when an event is signaled; clearing the flag on entry lost the wakeups that
-    // raced the wait, and the waiter slept with its event set (ACNH's movie player stalled at a random frame).
-    KThread* self = t_self;
-    g_sync_waiters.push_back(self);
-    struct Leave {
-        KThread* t;
-        ~Leave() { remove(g_sync_waiters, t); }
-    } leave{self};
-    for (;;) {
-        int i = ready();
-        if (i >= 0) {
-            c.x[1] = uint32_t(i);
-            objs[i]->consume();
-            return 0;
-        }
-        if (timeout == 0) return 0xEA01;
-        if (self->cancel) {
-            self->cancel = false;
-            return 0xEC01;
-        }
-        if (timeout < 0)
-            self->cv.wait(lk);
-        else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && ready() < 0)
-            return 0xEA01;
-    }
-}
-
 // ---- threads --------------------------------------------------------------------------------------------------
 
 void cpu_profile_register(const char* name);  // cpu_profile.cpp
@@ -429,9 +377,7 @@ static void thread_main(void* p) {
     cpu_profile_register(name);  // NX_CPU_PROFILE (cpu_profile.cpp)
     call(t->ctx, t->entry);
     // Returning from the entry point is like svcExitThread.
-    std::lock_guard lk(g_k);
-    t->exited = true;
-    notify_all();
+    signal_thread_exit(*t);
 }
 
 static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_t sp, int prio, int core) {
@@ -539,19 +485,14 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         }
         case 0x0A: {  // ExitThread
-            {
-                // The lock must be released before the host thread ends: pthread_exit runs no C++ destructors on
-                // macOS, so a lock_guard alive across it kept the kernel locked for good (Wonder, ~frame 50).
-                std::lock_guard lk(g_k);
-                t_self->exited = true;
-                notify_all();
-            }
+            // Release the kernel lock before pthread_exit, which skips C++ destructors on macOS.
+            signal_thread_exit(*t_self);
             plat::exit_thread();
         }
         case 0x0B: {  // SleepThread(ns)
             int64_t ns = int64_t(c.x[0]);
             if (ns > 0) {
-                g_sleep_calls.fetch_add(1, std::memory_order_relaxed);
+                if (cpu_log_enabled()) g_sleep_calls.fetch_add(1, std::memory_order_relaxed);
                 plat::sleep_ns(ns);
                 return;
             }
@@ -559,11 +500,15 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             // each yield is a syscall on a real core (the network thread polls a flag this way and burned a whole
             // core, heating the phone). Past 32 yields in a row (each within 2 ms of the last), every yield sleeps
             // 0.5 ms until the thread does something else for a while.
-            g_yield_calls.fetch_add(1, std::memory_order_relaxed);
+            if (cpu_log_enabled()) g_yield_calls.fetch_add(1, std::memory_order_relaxed);
+            if (!spin_naps()) {
+                plat::yield();
+                return;
+            }
             KThread* t = t_self;
             uint64_t now = plat::monotonic_ns();
             if (now - t->last_yield > 2'000'000) t->yields = 0;
-            if (!spin_naps() || ++t->yields <= 32)
+            if (++t->yields <= 32)
                 plat::yield();
             else
                 plat::sleep_ns(500'000);
@@ -598,9 +543,7 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xE401;
                 break;
             }
-            std::lock_guard lk(g_k);
-            e->state->signaled = true;
-            notify_all();
+            signal_event(*e->state);
             break;
         }
         case 0x12:    // ClearEvent(handle)
@@ -637,13 +580,11 @@ static void svc_impl(CPU& c, uint32_t imm, uint64_t pc) {
             handle_close(uint32_t(c.x[0]));
             break;
         case 0x18:  // WaitSynchronization(out idx, handles x1, count w2, timeout x3)
-            rc = svc_wait_synchronization(c, as<uint32_t>(c.x[1]), int32_t(c.x[2]), int64_t(c.x[3]));
+            rc = wait_synchronization(c, as<uint32_t>(c.x[1]), int32_t(c.x[2]), int64_t(c.x[3]));
             break;
         case 0x19: {  // CancelSynchronization(thread handle)
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[0])));
-            std::lock_guard lk(g_k);
-            if (t) t->cancel = true;
-            notify_all();
+            if (t) cancel_sync_wait(*t);
             break;
         }
         case 0x1A:

@@ -388,6 +388,9 @@ constexpr uint32_t kClearOnce = 1u << 31;
 struct CmdList {
     std::vector<Cmd> cmds;
     std::vector<std::vector<uint8_t>> blobs;
+    std::vector<uint64_t> visible_addresses; // ordered guest uniform addresses, owned by this recording
+    size_t compacted_commands = 0;           // keep guest command memory accounting in logical commands
+    size_t logical_size() const { return cmds.size() + compacted_commands; }
     uint64_t handle = 0;     // its NVNcommandHandle
     uint64_t epoch = 0;      // the texture epoch when its recording ended (nvn_incarnation.cpp): what its draws name
     uint32_t skinned = 0;    // NX_TRACE_SKINLISTS: binds of skinned programs (a vertex input at location 6) in it
@@ -443,6 +446,7 @@ std::string explain_handle(uint64_t handle);             // why a handle has no 
 void command_memory_released(uint64_t gpu, uint64_t size);  // a pool finalized: the lists recorded in it go
 // Appends to the command buffer (guest NVNcommandBuffer*) being recorded; `blob` is copied into the list.
 void record(uint64_t cmdbuf, Cmd cmd, const void* blob = nullptr, size_t size = 0);
+void record_uniform(CPU& cpu, Cmd cmd);
 
 // ---- the GPU (nvn_vk.cpp) -------------------------------------------------------------------------------------
 

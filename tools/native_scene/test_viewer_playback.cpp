@@ -242,6 +242,17 @@ void check_first_view_room_transitions() {
     require(!gate.evaluate(113, home, 0).hold, "a repeated room key failed to reveal after loading");
     gate.note_loading(112);
     require(!gate.needs_readiness(home), "an already seen loading status re-armed the gate");
+
+    LiveFirstViewGate island_gate;
+    require(!island_gate.evaluate(120, outdoor, 0).hold &&
+            !island_gate.evaluate(121, outdoor, 1).hold,
+            "an ordinary live asset change re-armed the island loading gate");
+    island_gate.require_preparation();
+    const auto shoreline_wait = island_gate.evaluate(122, outdoor, 1);
+    require(shoreline_wait.hold && shoreline_wait.started_wait &&
+            !island_gate.source_is_superseded(122), "a new shoreline could not hold the same outdoor view");
+    require(island_gate.evaluate(123, outdoor, 0).finished_wait &&
+            !island_gate.needs_readiness(outdoor), "the prepared shore did not release the outdoor view");
 }
 
 void check_manifest_approach_queue() {

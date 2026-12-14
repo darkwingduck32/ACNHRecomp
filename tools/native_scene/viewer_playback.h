@@ -138,6 +138,8 @@ public:
         preparing_ = true;
     }
 
+    void require_preparation() { preparing_ = true; }
+
     bool needs_readiness(const LiveSceneView& scene) const {
         return preparing_ || (revealed_ && (revealed_->indoors != scene.indoors ||
                                             (scene.room && revealed_->room != scene.room)));

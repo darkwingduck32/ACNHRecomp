@@ -970,10 +970,6 @@ int wmain(int argc, wchar_t** argv) {
                     for (auto& atlas : hud_atlases)
                         if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->collect_view_requests();
-                    if (island_layout) {
-                        island_layout->collect_layout();
-                        island_layout->poll_shoreline(renderer, live_meshes);
-                    }
                     const auto progress = status->sample();
                     if (progress.phase == scene_status::Phase::loading) {
                         first_view.note_loading(progress.frame);
@@ -981,6 +977,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
                     const auto received = performance_counter_ns();
+                    if (island_layout) island_layout->collect_layout();
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
                     const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
@@ -1065,11 +1062,32 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (furniture && !live_title) {
                         const auto scene_view = furniture->scene_view(live_frame);
-                        const bool preparing = first_view.needs_readiness(scene_view);
+                        const bool superseded = first_view.source_is_superseded(live_frame.id);
+                        const bool shoreline_needed = !superseded && island_layout &&
+                                                      island_layout->shoreline_transition_needed(live_frame);
+                        if (shoreline_needed) first_view.require_preparation();
+                        bool preparing = first_view.needs_readiness(scene_view);
                         if (preparing) begin_asset_transition();
                         size_t waiting = 0;
                         size_t manifest_waiting = 0;
-                        if (!first_view.source_is_superseded(live_frame.id)) {
+                        bool shoreline_waiting = false;
+                        if (!superseded) {
+                            if (island_layout) {
+                                if (shoreline_needed) show_status(scene_status::Phase::loading, live_frame.id);
+                                const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, live_frame,
+                                    visible_status == scene_status::Phase::loading);
+                                if (shore.attempted_upload) {
+                                    // Take a fresh scene sample after synchronous transition work.
+                                    live_frame_held = true;
+                                    continue;
+                                }
+                                shoreline_waiting = shore.pending;
+                                if (shoreline_waiting && !preparing) {
+                                    first_view.require_preparation();
+                                    begin_asset_transition();
+                                    preparing = true;
+                                }
+                            }
                             const auto prioritize = [&] {
                                 waiting = furniture->prioritize_view(live_frame, loading_objects);
                                 manifest_waiting = 0;
@@ -1083,7 +1101,7 @@ int wmain(int argc, wchar_t** argv) {
                             const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required);
                             if (preparing && (furniture_uploaded || terrain_uploaded || world_uploaded)) prioritize();
                         }
-                        if (preparing && !first_view.source_is_superseded(live_frame.id) && !scene_view.indoors &&
+                        if (preparing && !superseded && !scene_view.indoors &&
                             live_frame.park_sky && visible_status == scene_status::Phase::loading) {
                             const auto start = performance_counter_ns();
                             std::optional<DrumParameters> drum;
@@ -1108,11 +1126,12 @@ int wmain(int argc, wchar_t** argv) {
                                 continue;
                             }
                         }
-                        const auto decision = first_view.evaluate(live_frame.id, scene_view, waiting + manifest_waiting);
+                        const auto required_assets = waiting + manifest_waiting + shoreline_waiting;
+                        const auto decision = first_view.evaluate(live_frame.id, scene_view, required_assets);
                         if (decision.started_wait)
                             std::cout << "live first view waiting frame=" << live_frame.id
-                                      << " assets=" << waiting + manifest_waiting << " indoors=" << scene_view.indoors
-                                      << " manifest=" << manifest_waiting << std::endl;
+                                      << " assets=" << required_assets << " indoors=" << scene_view.indoors
+                                      << " manifest=" << manifest_waiting << " shoreline=" << shoreline_waiting << std::endl;
                         if (decision.hold) {
                             if (channel_closed && decision.superseded) break;
                             live_frame_held = true;

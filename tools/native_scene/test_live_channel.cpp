@@ -181,8 +181,8 @@ void check_room_archive_registry(const std::wstring& name) {
     Asset::assign(cue.archive, "TopsTexTopTshirtsHHellofr0");
     cue.model = cue.archive;
     require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::resident &&
-            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 2) && reader.at(2) == cue,
-            "observed resident appearance did not reach the separate archive registry");
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 2) && reader.size() == 3 && reader.at(2) == cue,
+            "resident archive cue did not join the room archive channel");
     Asset::assign(cue.archive, "NpcNmlCat00");
     cue.model = cue.archive;
     require(!opened.enroll(cue), "an unrelated model entered the loading archive registry");

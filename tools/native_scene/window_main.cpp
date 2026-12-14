@@ -987,9 +987,13 @@ int wmain(int argc, wchar_t** argv) {
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
-                            const auto bytes = background_uploads.allowance(received);
-                            if (bytes && presenter.transfer_ready()) {
+                            const bool budget_available = background_uploads.allowance(received) != 0;
+                            if (budget_available && presenter.transfer_ready()) {
                                 for (size_t i = 0; i < 3; ++i) {
+                                    // A declined candidate can still spend time on CPU validation.
+                                    const auto start = performance_counter_ns();
+                                    const auto bytes = background_uploads.allowance(start);
+                                    if (!bytes) break;
                                     const auto lane = (next_background + i) % 3;
                                     const auto after = LiveUploadScope::background;
                                     const bool uploaded = lane == 0 ? furniture && furniture->poll(renderer, live_meshes, after, bytes) :
@@ -1005,7 +1009,7 @@ int wmain(int argc, wchar_t** argv) {
                                     next_background = (lane + 1) % 3;
                                     break;
                                 }
-                            } else waiting_for_transfer = bytes != 0;
+                            } else waiting_for_transfer = budget_available;
                         }
                         wait_for_channel(*follow, waiting_for_transfer);
                         continue;

@@ -2,34 +2,45 @@
 
 namespace native_reaction_particles {
 
+enum class SplashContact { rain, watering, river_sprite, river_ring };
+
 struct SurfaceSplashProfile {
     std::string_view name;
     uint32_t layer, program, size_keys;
-    bool watering{};
+    SplashContact contact = SplashContact::rain;
+    uint64_t mask = 0x2fee8951;
 };
 
 inline constexpr uint32_t rain_splash_ordinal = 0x2a;
 inline constexpr SurfaceSplashProfile rain_splash{"Env_RainSplash", 0, 0x43, 4};
-inline constexpr SurfaceSplashProfile watering_splash{native_scene::watering_particles::damp_name, 1, 0x44, 4, true};
-inline constexpr SurfaceSplashProfile special_watering_splash{native_scene::watering_particles::special_damp_name, 1, 0x42, 5, true};
+inline constexpr SurfaceSplashProfile watering_splash{
+    native_scene::watering_particles::damp_name, 1, 0x44, 4, SplashContact::watering};
+inline constexpr SurfaceSplashProfile special_watering_splash{
+    native_scene::watering_particles::special_damp_name, 1, 0x42, 5, SplashContact::watering};
+inline constexpr SurfaceSplashProfile river_watering_sprite{
+    native_scene::watering_particles::water_splash_name, 0,
+    native_scene::watering_particles::water_splash_program, 4, SplashContact::river_sprite};
+inline constexpr SurfaceSplashProfile river_watering_ring{
+    native_scene::watering_particles::water_splash_name, 1, native_scene::watering_particles::water_ring_program,
+    4, SplashContact::river_ring, native_scene::watering_particles::water_ring_mask};
 inline constexpr size_t splash_emitter_capacity = 96;
 
 struct SurfaceSplash {
     float x, z;
     std::array<float, 2> half_size;
-    Vector rotation;
+    std::array<Vector, 2> axes;
     Attribute pigment;
     float origin_y;
     Address emitter_source;
     uint32_t mesh;
-    bool watering;
+    SplashContact contact;
 };
 
 inline std::array<SurfaceSplash, 256> surface_splashes;
 inline size_t surface_splash_count{};
 inline uint64_t surface_splash_frame = UINT64_MAX;
 
-inline void publish_surface_splashes(uint64_t frame, Address set, std::span<const SurfaceSplash> splashes) {
+inline void publish_surface_splashes(uint64_t frame, Address emitter, std::span<const SurfaceSplash> splashes) {
     std::lock_guard guard(capture_lock);
     if (surface_splash_frame != UINT64_MAX && frame < surface_splash_frame) return;
     if (surface_splash_frame != frame) {
@@ -37,7 +48,7 @@ inline void publish_surface_splashes(uint64_t frame, Address set, std::span<cons
         surface_splash_count = 0;
     }
     const auto current = std::span(surface_splashes).first(surface_splash_count);
-    const auto kept = std::ranges::remove(current, set, &SurfaceSplash::emitter_source);
+    const auto kept = std::ranges::remove(current, emitter, &SurfaceSplash::emitter_source);
     surface_splash_count = static_cast<size_t>(kept.begin() - current.begin());
     const auto copied = std::min(splashes.size(), surface_splashes.size() - surface_splash_count);
     std::copy_n(splashes.begin(), copied, surface_splashes.begin() + surface_splash_count);
@@ -52,13 +63,15 @@ inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSpl
     const auto count = nx::ld<uint32_t>(emitter + 0x28);
     const auto active = nx::ld<uint32_t>(emitter + 0x30);
     if (!count) {
-        publish_surface_splashes(frame, set, {});
+        publish_surface_splashes(frame, emitter, {});
         return;
     }
+    const bool ring = profile.contact == SplashContact::river_ring;
+    const auto alpha_keys = ring ? 3u : 2u;
     if (!resource || count > splash_emitter_capacity || active >= 3 ||
         nx::ld<uint32_t>(resource + 0x954) != profile.program || nx::ld<uint32_t>(resource + 0x958) != 0x1e ||
-        nx::ld<uint64_t>(resource + 0xa40) != 0x2fee8951 || nx::ld<uint32_t>(resource + 0x60) != 3 ||
-        nx::ld<uint32_t>(resource + 0x64) != 2 || nx::ld<uint32_t>(resource + 0x70) != profile.size_keys ||
+        nx::ld<uint64_t>(resource + 0xa40) != profile.mask || nx::ld<uint32_t>(resource + 0x60) != (ring ? 0u : 3u) ||
+        nx::ld<uint32_t>(resource + 0x64) != alpha_keys || nx::ld<uint32_t>(resource + 0x70) != profile.size_keys ||
         nx::ld<float>(resource + 0x90) != 0.f || nx::ld<float>(resource + 0xd0) != 0.f ||
         nx::ld<float>(resource + 0xd8) != 0.f) return;
     const auto mesh = native_furniture_source::reaction_reference(profile.name, profile.layer);
@@ -72,13 +85,13 @@ inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSpl
     const auto angular = read_billboard_angular_motion(resource, nx::ld<uint32_t>(resource + 0x50));
     if (!angular || !read(uniform.data(), buffer, sizeof uniform) ||
         !read(palette.data(), resource + 0x3c0, sizeof palette) ||
-        !read_billboard_curve(resource + 0x440, opacity, 2) ||
+        !read_billboard_curve(resource + 0x440, opacity, alpha_keys) ||
         !read_billboard_curve(resource + 0x600, growth, profile.size_keys) ||
         !read_attributes(emitter, 0x1d0, std::span(position).first(count)) ||
         !read_attributes(emitter, 0x1d8, std::span(birth).first(count)) ||
         !read_attributes(emitter, 0x1e8, std::span(scale).first(count)) ||
         !read_attributes(emitter, 0x1f0, std::span(seed).first(count)) ||
-        !read_attributes(emitter, 0xf0, std::span(rotation).first(count)) ||
+        (!ring && !read_attributes(emitter, 0xf0, std::span(rotation).first(count))) ||
         !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
         !read_attributes(emitter, 0x118, std::span(row_z).first(count))) return;
 
@@ -94,7 +107,7 @@ inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSpl
         if (!(age >= 0.f && age < life && life <= 60.f && birth[index][0] == 0.f && birth[index][2] == 0.f &&
               position[index][1] == 0.f && std::ranges::all_of(seed[index], [](float v) { return v >= 0.f && v <= 1.f; })))
             continue;
-        const auto& color = palette[std::min(size_t(seed[index][0] * palette.size()), palette.size() - 1)];
+        const auto& color = ring ? palette.front() : palette[std::min(size_t(seed[index][0] * palette.size()), palette.size() - 1)];
         const auto size = growth.evaluate(age / life);
         const auto& x = row_x[index];
         const auto& z = row_z[index];
@@ -104,20 +117,23 @@ inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSpl
             .z = std::fma(z[0], point[0], std::fma(z[2], point[2], z[3])),
             .half_size = {.5f * size[0] * scale[index][0] * uniform[3][1],
                           .5f * size[1] * scale[index][1] * uniform[3][2]},
-            .rotation = angular->rotation(rotation[index], seed[index], age),
+            // The ring spans the emitter's horizontal X and negative Z axes.
+            .axes = ring ? std::array{unit_axis({x[0], 0.f, z[0]}), unit_axis({-x[2], 0.f, -z[2]})}
+                         : rotated_billboard_axes(angular->rotation(rotation[index], seed[index], age)),
             .pigment = {color[0] * uniform[0][0] * brightness, color[1] * uniform[0][1] * brightness,
                         color[2] * uniform[0][2] * brightness, opacity.evaluate(age / life)[0] * uniform[0][3] * uniform[3][0]},
             .origin_y = origin_y,
-            .emitter_source = set,
+            .emitter_source = emitter,
             .mesh = *mesh,
-            .watering = profile.watering,
+            .contact = profile.contact,
         };
         if (finite(splash.x) && finite(splash.z) && splash.pigment[3] > 0.f &&
             std::ranges::all_of(splash.half_size, [](float value) { return value > 0.f && value < 20.f; }) &&
-            std::ranges::all_of(splash.rotation, finite) && std::ranges::all_of(splash.pigment, finite))
+            std::ranges::all_of(splash.axes[0], finite) && std::ranges::all_of(splash.axes[1], finite) &&
+            std::ranges::all_of(splash.pigment, finite))
             evaluated[used++] = splash;
     }
-    publish_surface_splashes(frame, set, std::span(evaluated).first(used));
+    publish_surface_splashes(frame, emitter, std::span(evaluated).first(used));
 }
 
 template <class Instance, class Receiver>
@@ -129,17 +145,17 @@ inline void append_surface_splashes(uint64_t frame, std::span<const float, 16> c
     const auto up = unit_axis({-camera[4], -camera[5], -camera[6]});
     const auto facing = cross(right, up);
     for (const auto& splash : std::span(surface_splashes).first(surface_splash_count)) {
-        const auto height = receiver(splash.x, splash.z, splash.watering);
+        const auto height = receiver(splash.x, splash.z, splash.contact);
         if (!height) continue;
-        const auto axes = rotated_billboard_axes(splash.rotation);
+        const bool ring = splash.contact == SplashContact::river_ring;
         auto& instance = instances.emplace_back();
         instance.mesh = splash.mesh;
         std::ranges::copy(splash.pigment, instance.rgba);
         const Vector anchor{splash.x, *height, splash.z};
         for (size_t axis = 0; axis < 3; ++axis) {
             const Vector view{right[axis], up[axis], facing[axis]};
-            instance.model[4 * axis] = dot(axes[0], view) * splash.half_size[0];
-            instance.model[4 * axis + 1] = dot(axes[1], view) * splash.half_size[1];
+            instance.model[4 * axis] = (ring ? splash.axes[0][axis] : dot(splash.axes[0], view)) * splash.half_size[0];
+            instance.model[4 * axis + 1] = (ring ? splash.axes[1][axis] : dot(splash.axes[1], view)) * splash.half_size[1];
             instance.model[4 * axis + 3] = anchor[axis] + instance.model[4 * axis + 1] * splash.origin_y;
         }
         if (instances.size() == limit) break;

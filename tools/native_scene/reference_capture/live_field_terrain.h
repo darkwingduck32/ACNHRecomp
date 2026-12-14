@@ -332,8 +332,10 @@ struct Result {
 inline void append_splash_receivers(U frame, const std::array<float, 16>& camera, const Cache& cache,
                                     const Land& transitioning, std::optional<float> water_offset,
                                     std::vector<NativeSceneLiveInstance>& instances) {
+    using native_reaction_particles::SplashContact;
     std::array<size_t, 2> ground_count{}, water_count{};
-    const auto receiver = [&](float x, float z, bool watering) -> std::optional<float> {
+    size_t river_sprites{}, river_rings{};
+    const auto receiver = [&](float x, float z, SplashContact contact) -> std::optional<float> {
         // The published transform describes a flat receiver only for these authored full tiles.
         constexpr float first = origin - spacing / 2;
         if (!(x >= first && z >= first && x < first + width * spacing && z < first + height * spacing))
@@ -343,6 +345,15 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
         const auto index = column * height + row;
         const auto& cell = cache.cells[index];
         if (!cell.model || !cache.decoded_land[index] || transitioning[index]) return {};
+        if (contact == SplashContact::river_sprite || contact == SplashContact::river_ring) {
+            if (!water_offset || !cell.model->river) return {};
+            const bool ring = contact == SplashContact::river_ring;
+            ++(ring ? river_rings : river_sprites);
+            // The river plane extends beneath the banks, which still occlude these draws.
+            constexpr float ring_depth_lift = .01f;
+            return cell.transform[7] + *water_offset + (ring ? ring_depth_lift : 0.f);
+        }
+        const bool watering = contact == SplashContact::watering;
         const auto& terrain = *cell.model->terrain;
         if (terrain.archive == "FldUnit" && terrain.model == "Base_0") {
             ++ground_count[watering];
@@ -362,6 +373,9 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
     if (trace && (ground_count[1] || water_count[1]))
         std::fprintf(stderr, "live watering splash receivers frame=%llu ground=%zu water=%zu\n",
                      static_cast<unsigned long long>(frame), ground_count[1], water_count[1]);
+    if (trace && (river_sprites || river_rings))
+        std::fprintf(stderr, "live watering river receivers frame=%llu sprites=%zu rings=%zu\n",
+                     static_cast<unsigned long long>(frame), river_sprites, river_rings);
 }
 #endif
 

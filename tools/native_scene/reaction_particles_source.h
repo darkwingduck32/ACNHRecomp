@@ -1969,6 +1969,12 @@ inline void observe(Address set) {
         observe_surface_splash(set, frame, splash);
         return;
     }
+    if (ordinal == native_scene::watering_particles::water_splash_ordinal) {
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        observe_surface_splash(set, frame, river_watering_sprite);
+        observe_surface_splash(set, frame, river_watering_ring);
+        return;
+    }
     namespace swim = native_scene::swimming_wake;
     if (ordinal >= swim::effects.front().ordinal && ordinal <= swim::effects.back().ordinal) {
         const auto effect = std::ranges::find(swim::effects, ordinal, &swim::Effect::ordinal);

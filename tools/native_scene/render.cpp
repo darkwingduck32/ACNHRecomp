@@ -4114,7 +4114,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = 36u;
             } else if (active_soft_depth->furnishing_impact == FurnishingImpact::wake_additive) {
                 parameters.color_mode = 37u;
-            } else if (active_soft_depth->water_droplet || active_soft_depth->surface_splash) {
+            } else if (active_soft_depth->water_droplet || (active_soft_depth->surface_splash && !active_soft_depth->unlit_pigment)) {
                 parameters.color_mode = 38u;
             } else if (active_soft_depth->flame) {
                 switch (*active_soft_depth->flame) {
@@ -4207,8 +4207,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             report.watering_damp_draws += end - first;
         if (offsets.soft_depth && offsets.soft_depth->rain_streak)
             report.rain_streak_instances += end - first;
-        if (offsets.soft_depth && offsets.soft_depth->surface_splash)
-            report.surface_splash_instances += end - first;
+        if (offsets.soft_depth && offsets.soft_depth->surface_splash) {
+            auto& count = offsets.soft_depth->unlit_pigment ? report.surface_ring_instances : report.surface_splash_instances;
+            count += end - first;
+        }
         report.underwater_particle_draws += ceiling.has_value();
         report.underwater_ring_draws += ring.has_value();
         report.shore_contact_draws += ring && ring->shore_cutout;

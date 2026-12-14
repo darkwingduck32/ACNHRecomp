@@ -405,16 +405,19 @@ void check_rain_streak(const std::filesystem::path& romfs) {
 
 void check_surface_splash(const std::filesystem::path& romfs) {
     native_scene::GameReactionArchive effects(romfs);
-    constexpr std::array<std::pair<std::string_view, uint32_t>, 3> layers{{
+    constexpr std::array<std::pair<std::string_view, uint32_t>, 5> layers{{
         {"Env_RainSplash", 0}, {"Joro_Damp", 1}, {"Joro_DampSp", 1},
+        {"Joro_WaterSplash", 0}, {"Joro_WaterSplash", 1},
     }};
     for (const auto& [name, layer] : layers) {
+        const bool ring = name == "Joro_WaterSplash" && layer == 1;
         const auto splash = effects.decode(name, layer, 0);
         const auto& mesh = splash.meshes.at(0);
         const auto& mask = splash.textures.at(mesh.texture.value());
         if (!mesh.alpha_blend || !mesh.rigid_wave || mesh.casts_directional_shadow || !mesh.soft_depth ||
-            !mesh.soft_depth->surface_splash || mesh.soft_depth->particle_surface || mesh.indices.size() != 6 ||
-            mask.width != 32 || mask.height != 16 || mask.clamp || mask.srgb || mask.lower_mips.size() != 5 ||
+            !mesh.soft_depth->surface_splash || mesh.soft_depth->unlit_pigment != ring || mesh.soft_depth->particle_surface ||
+            mesh.indices.size() != 6 || mask.width != (ring ? 128u : 32u) || mask.height != (ring ? 128u : 16u) ||
+            mask.clamp != ring || mask.srgb || mask.lower_mips.size() != (ring ? 7u : 5u) ||
             !native_scene::valid_texture_mips(mask))
             throw std::runtime_error("Surface splash lost its shared billboard material or original mip chain");
         uint8_t low = 255, high = 0;

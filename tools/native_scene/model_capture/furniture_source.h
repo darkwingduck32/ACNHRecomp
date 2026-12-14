@@ -189,6 +189,8 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         reaction_reference(native_scene::watering_particles::damp_name, 0);
         reaction_reference(native_scene::watering_particles::damp_name, 1);
         reaction_reference(native_scene::watering_particles::special_damp_name, 1);
+        reaction_reference(native_scene::watering_particles::water_splash_name, 0);
+        reaction_reference(native_scene::watering_particles::water_splash_name, 1);
         reaction_reference(native_scene::rain_weather::name, 0);
         reaction_reference("Env_RainSplash", 0);
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);

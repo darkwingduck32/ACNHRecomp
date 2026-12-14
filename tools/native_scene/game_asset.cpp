@@ -6061,20 +6061,22 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("missing authored surface splash emitter");
         const auto& emitter = emitters[layer];
         const auto& [shape, unused, extra] = emitter.textures;
+        const bool ring = program == watering_particles::water_ring_program;
+        const auto mask = ring ? watering_particles::water_ring_mask : 0x2fee8951ull;
         if (file.emitter_program(emitter) != program || emitter.primitive != reaction_particles::no_binding ||
-            file.emitter_model(emitter) != reaction_particles::no_binding || shape.identifier != 0x2fee8951 ||
-            shape.sampling != 0x0101 || unused.identifier != reaction_particles::no_binding ||
+            file.emitter_model(emitter) != reaction_particles::no_binding || shape.identifier != mask ||
+            shape.sampling != (ring ? 0 : 0x0101) || unused.identifier != reaction_particles::no_binding ||
             extra.identifier != reaction_particles::no_binding)
             throw std::invalid_argument("unexpected authored surface splash material");
         const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
         const auto& source = file.texture(shape.name);
-        if (!(cutoff >= 0.f && cutoff < 1.f) || !particle_opacity_mask(source))
+        if (!(cutoff >= 0.f && cutoff < 1.f) || !(ring ? particle_gray_alpha(source) : particle_opacity_mask(source)))
             throw std::invalid_argument("unexpected authored surface splash opacity");
         auto mesh = particle_quad();
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
-        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff, .surface_splash = true};
-        return particle_surface(std::move(mesh), particle_mip_image(source, false, true));
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff, .unlit_pigment = ring, .surface_splash = true};
+        return particle_surface(std::move(mesh), particle_mip_image(source, ring, true));
     }
 
     Scene field_burst(const field_bursts::Profile& profile) {
@@ -7268,6 +7270,9 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->surface_splash(model, watering_particles::damp_ordinal, item, 0x44);
     if (model == watering_particles::special_damp_name && item == 1 && !texture)
         return archive_->surface_splash(model, watering_particles::special_damp_ordinal, item, 0x42);
+    if (model == watering_particles::water_splash_name && item <= 1 && !texture)
+        return archive_->surface_splash(model, watering_particles::water_splash_ordinal, item,
+            item ? watering_particles::water_ring_program : watering_particles::water_splash_program);
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
         return archive_->field_burst(*profile);
     if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)

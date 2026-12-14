@@ -2009,6 +2009,17 @@ public:
         return mesh;
     }
 
+    std::optional<rigid_bounds::Bounds> mesh_bounds(std::string_view model_name, std::string_view shape_name) const {
+        const auto shape = shape_record(model_record(model_name), shape_name);
+        if (!root_surface(shape) || !file_.u8(shape + 91)) return std::nullopt;
+        const auto stream = attribute_stream<3>(file_.u64(shape + 16), "_p0");
+        const auto first = attribute_at<3>(stream, stream.offset);
+        rigid_bounds::Bounds bounds{first, first};
+        for (uint64_t i = 1; i < stream.count; ++i)
+            rigid_bounds::extend_bounds(bounds, attribute_at<3>(stream, stream.offset + i * stream.stride));
+        return bounds;
+    }
+
     Mesh geometry(uint64_t model, uint64_t shape, bool texcoords, std::string_view uv_attribute = "_u0") const {
         const auto mesh_record = file_.u64(shape + 24);
         const auto mesh_count = file_.u8(shape + 91);
@@ -5100,7 +5111,7 @@ private:
     }
 
     template <size_t Channels>
-    std::vector<std::array<float, Channels>> attributes(uint64_t vertex, std::string_view semantic) const {
+    VertexStream attribute_stream(uint64_t vertex, std::string_view semantic) const {
         const auto stream = vertex_stream(vertex, semantic);
         const auto format = stream.format;
         const bool position_format = format == VertexFormat::float3 || format == VertexFormat::half4;
@@ -5109,7 +5120,22 @@ private:
             format == VertexFormat::unorm16x2 || format == VertexFormat::snorm16x2;
         if (!(Channels == 3 ? position_format : uv_format))
             throw std::invalid_argument("BFRES vertex format does not match its semantic");
-        return attributes<Channels>(stream);
+        return stream;
+    }
+
+    template <size_t Channels>
+    std::array<float, Channels> attribute_at(const VertexStream& stream, uint64_t offset) const {
+        std::array<float, Channels> value;
+        for (uint32_t channel = 0; channel < Channels; ++channel) {
+            value[channel] = component(file_, stream.format, offset, channel);
+            if (!std::isfinite(value[channel])) throw std::invalid_argument("nonfinite BFRES vertex");
+        }
+        return value;
+    }
+
+    template <size_t Channels>
+    std::vector<std::array<float, Channels>> attributes(uint64_t vertex, std::string_view semantic) const {
+        return attributes<Channels>(attribute_stream<Channels>(vertex, semantic));
     }
 
     template <size_t Channels>
@@ -5117,10 +5143,7 @@ private:
         std::vector<std::array<float, Channels>> values(stream.count);
         auto offset = stream.offset;
         for (auto& value : values) {
-            for (uint32_t channel = 0; channel < Channels; ++channel) {
-                value[channel] = component(file_, stream.format, offset, channel);
-                if (!std::isfinite(value[channel])) throw std::invalid_argument("nonfinite BFRES vertex");
-            }
+            value = attribute_at<Channels>(stream, offset);
             offset += stream.stride;
         }
         return values;
@@ -6261,6 +6284,14 @@ Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
 }
 
+std::optional<rigid_bounds::Bounds> GameAssetArchive::mesh_bounds(std::string_view model, std::string_view shape) const {
+    try {
+        return ModelFile(model_member(archive_->members)).mesh_bounds(model, shape);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
 std::optional<RoomProbeProxySource> GameAssetArchive::room_probe_black_vr() const {
     if (archive_->name != "BlackVR") return {};
     try {
@@ -7097,6 +7128,11 @@ static std::optional<Texture> decode_structure_albedo(const TextureRecord* sourc
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }
+}
+
+std::optional<rigid_bounds::Bounds> GameWorldAssets::bounds(const WorldMeshRecipe& recipe) {
+    if (!recipe.bindings.empty()) return std::nullopt;
+    return archive(recipe.archive).mesh_bounds(recipe.model, recipe.shape);
 }
 
 Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {

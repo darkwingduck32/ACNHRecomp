@@ -64,7 +64,7 @@ public:
             return result && commit_result(renderer, meshes, std::move(*result), max_background_bytes);
         };
         if (!background) {
-            if (staged_ && required_result(staged_->result))
+            if (staged_ && transition_ready(staged_->result))
                 return commit_staged(renderer, meshes, max_background_bytes, staging);
             return poll_ready(true);
         }
@@ -119,14 +119,14 @@ public:
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
                 if (!base.range.finished)
-                    demand.add(entry.animated_base, required_upload_placement(frame, instance, loading, base.rigid_bounds));
+                    demand.add(entry.animated_base, required_upload_placement(frame, instance, base.rigid_bounds));
                 if (!entry.range.finished) demand.add(id, false);
                 continue;
             }
             if (entry.range.count) continue;
             const auto role = entry.role;
             const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
-                                  required_upload_placement(frame, instance, loading, entry.rigid_bounds);
+                                  required_upload_placement(frame, instance, entry.rigid_bounds);
             const auto substitute = entry.compatible_view_variant();
             const bool loaded_variant = substitute != missing_asset && entries_[substitute].range.count;
             const bool face_slot = entry.slot == eyes_slot || entry.slot == mouth_slot;
@@ -611,7 +611,7 @@ private:
         bool warm{};
         std::vector<StreamedTextureDigest> texture_digests;
         std::optional<Texture> animated_texture;
-        bool staging_failed{};
+        bool has_upload_bounds{}, staging_failed{};
     };
     struct Range {
         uint32_t first{}, count{};
@@ -1162,7 +1162,7 @@ private:
         }
         auto next = ready_.end();
         for (auto item = ready_.begin(); item != ready_.end(); ++item) {
-            if (visible_only && !required_result(*item)) continue;
+            if (visible_only && !(budget ? required_result(*item) : transition_ready(*item))) continue;
             // Keep a decoded candidate while another asset owns the staging slot.
             if (budget && staged_ && upload_bytes(*item) > *budget) continue;
             if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
@@ -1309,6 +1309,11 @@ private:
         return !result.warm && view_demand_.priority(result.index) == 2;
     }
 
+    bool transition_ready(const Result& result) const {
+        // A finished worker result can arrive after this view was classified by origin.
+        return required_result(result) && (!result.has_upload_bounds || entries_[result.index].rigid_bounds.has_value());
+    }
+
     int upload_priority(const Result& result) const {
         return result.warm ? 0 : 1 + view_demand_.priority(result.index);
     }
@@ -1410,6 +1415,7 @@ private:
                 ? rigid_upload_bounds(result.scene->meshes) : std::nullopt;
             std::lock_guard lock(mutex_);
             if (bounds) decoded_bounds_.emplace_back(result.index, *bounds);
+            result.has_upload_bounds = bounds.has_value();
             ready_.push_back(std::move(result));
         }
     }

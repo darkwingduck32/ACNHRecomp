@@ -165,6 +165,34 @@ void check_signed_resident_faces(const std::filesystem::path& romfs) {
         throw std::runtime_error("Signed resident normal-only expression pair lost its distinct data");
 }
 
+void check_original_mesh_bounds(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive cliff(romfs, "FldUnitCliff");
+    const auto terrain = cliff.mesh_bounds("Cliff0A_0", "Cliff__mCliff");
+    if (!terrain || terrain->lo != std::array{-5.f, -15.f, -5.f} ||
+        terrain->hi != std::array{5.f, -.390625f, 5.f})
+        throw std::runtime_error("Position-only terrain bounds differ from the authored cliff");
+
+    GameWorldAssets world(romfs, true, true);
+    WorldMeshRecipe recipe{
+        .archive = "PltTreeOak", .model = "PltTreeOak4", .shape = "TrunkBottom__mPltTreeOakTrunk",
+        .material = {.color = WorldTextureSource{"missing_bounds_test_archive", "missing_texture"}},
+        .foreground = true,
+    };
+    const auto bounds = world.bounds(recipe);
+    const GameAssetArchive oak(romfs, recipe.archive);
+    const auto mesh = oak.mesh(recipe.model, recipe.shape, false);
+    const auto full = rigid_bounds::local_bounds(mesh.positions);
+    if (!bounds || !full || bounds->lo != full->lo || bounds->hi != full->hi)
+        throw std::runtime_error("Position-only world bounds differ from the authored oak trunk");
+    recipe.bindings.push_back({});
+    if (world.bounds(recipe)) throw std::runtime_error("Position-only bounds admitted an evaluated palette");
+
+    const GameAssetArchive office(romfs, "StrcOfficeA01");
+    if (office.mesh_bounds("StrcOfficeA01", "EntranceParts01_low__mWall"))
+        throw std::runtime_error("Position-only bounds admitted an authored skin stream");
+}
+
 void check_probe_terrain(const std::filesystem::path& romfs) {
     using namespace native_scene;
     const GameAssetArchive source(romfs, "FldEnvMap"), field(romfs, "FldUnit");
@@ -3597,6 +3625,7 @@ int main(int argc, char** argv) {
             check_park_equipment_admission(argv[1]);
             check_park_masked_garments(argv[1]);
             check_park_plaza_admission(argv[1]);
+            check_original_mesh_bounds(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);

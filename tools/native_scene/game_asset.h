@@ -2,6 +2,7 @@
 
 #include "animated_texture_binding.h"
 #include "home_room_probe_scene.h"
+#include "rigid_bounds.h"
 #include "snapshot.h"
 #include "room_probe_visibility.h"
 #include "sky_capture/room_probe_window_asset.h"
@@ -243,6 +244,8 @@ public:
 
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
+    // Local positions for a root-attached unskinned shape, without material or index decoding.
+    std::optional<rigid_bounds::Bounds> mesh_bounds(std::string_view model, std::string_view shape) const;
     std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;
     // BlackVR is an opaque depth-read-only writer outside the Fish2 proxy roster.
     std::optional<RoomProbeProxySource> room_probe_black_vr() const;

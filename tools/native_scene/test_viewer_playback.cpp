@@ -180,20 +180,20 @@ void check_streamed_rigid_bounds() {
     const auto bounds = rigid_upload_bounds(parts);
     require(bounds && bounds->lo == parts[0].positions.front() && bounds->hi == parts[0].positions.back(),
             "shadow-only geometry inflated the upload bounds");
-    require(!required_upload_placement(frame, instance, true, bounds) &&
-            required_upload_placement(frame, instance, false, bounds),
-            "visible off-center geometry missed gameplay promotion or prolonged a loading transition");
+    require(!required_upload_placement(frame, instance, std::nullopt) &&
+            required_upload_placement(frame, instance, bounds),
+            "visible off-center geometry was missed once its original bounds were known");
     instance.model[3] = 0;
-    require(required_upload_placement(frame, instance, true, bounds) &&
-            !required_upload_placement(frame, instance, false, bounds),
-            "an offscreen decoded mesh displaced visible gameplay uploads");
+    require(required_upload_placement(frame, instance, std::nullopt) &&
+            !required_upload_placement(frame, instance, bounds),
+            "an onscreen origin hid the fact that the mesh was offscreen");
 
     frame.deformation = NativeSceneLiveDrum{{0, -6, 0, 0}, {}};
-    require(required_upload_placement(frame, instance, false, bounds),
+    require(required_upload_placement(frame, instance, bounds),
             "Wave displacement was omitted from gameplay upload bounds");
     frame.deformation = NativeSceneLiveDrum{{}, {0, 0, 1, 10}};
     instance.model[3] = -20;
-    require(!required_upload_placement(frame, instance, false, bounds),
+    require(!required_upload_placement(frame, instance, bounds),
             "unbounded deformation bypassed the origin predictor");
     parts[0].joint_count = 1;
     require(!rigid_upload_bounds(parts), "posed geometry was classified from rest positions");

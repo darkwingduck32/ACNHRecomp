@@ -36,6 +36,7 @@ class GameWorldAssets {
 public:
     explicit GameWorldAssets(const std::filesystem::path& romfs, bool park_surfaces = false, bool block_albedo = false)
         : romfs_(romfs), park_surfaces_(park_surfaces), block_albedo_(block_albedo) {}
+    std::optional<rigid_bounds::Bounds> bounds(const WorldMeshRecipe& recipe);
     Scene decode(const WorldMeshRecipe& recipe);
     Scene decode_shadow_companions(const WorldMeshRecipe& recipe);
 

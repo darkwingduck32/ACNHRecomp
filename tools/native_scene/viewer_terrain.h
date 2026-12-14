@@ -20,6 +20,7 @@
 #include <set>
 #include <syncstream>
 #include <thread>
+#include <type_traits>
 #include <variant>
 
 namespace native_scene {
@@ -29,7 +30,8 @@ public:
     LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes,
                 bool world = false, bool park_surfaces = false, bool directional_shadows = false, bool block_albedo = false)
         : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
-          requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces), directional_shadows_(directional_shadows),
+          requested_(resident_.size()), bounds_started_(resident_.size()), world_(world), park_surfaces_(park_surfaces),
+          directional_shadows_(directional_shadows),
           block_albedo_(block_albedo), worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void set_loading(bool loading) {
@@ -38,7 +40,8 @@ public:
         loading_ = loading;
         if (loading) {
             work_.update({}, {});
-            has_near_demand_ = false;
+            pending_bounds_.clear();
+            has_view_demand_ = false;
         }
         changed_.notify_one();
     }
@@ -101,17 +104,22 @@ public:
 
     size_t prepare_view(const TypedSceneFrame& frame) {
         collect_upload_bounds();
-        std::set<uint32_t> waiting;
+        std::set<uint32_t> waiting, inspect;
         std::vector<uint32_t> new_ids;
         for (const auto& instance : frame.instances) {
             const auto id = instance.mesh;
-            if (id >= selected_.size() || !selected_[id] || resident_[id].finished || waiting.contains(id) ||
-                !view_requires_upload(frame, instance)) continue;
+            if (id >= selected_.size() || !selected_[id] || resident_[id].finished || waiting.contains(id)) continue;
+            const bool posed = world_ && !std::get<WorldMeshRecipe>(*selected_[id]).bindings.empty();
+            if (loading_ && !resident_[id].bounds_known && !posed) {
+                inspect.insert(id);
+                continue;
+            }
+            if (!view_requires_upload(frame, instance)) continue;
             waiting.insert(id);
             request(id, new_ids);
         }
-        const auto required = waiting.size();
-        enqueue(new_ids, std::move(waiting));
+        const auto required = waiting.size() + inspect.size();
+        enqueue(new_ids, std::move(waiting), inspect);
         return required;
     }
 
@@ -190,13 +198,15 @@ public:
 private:
     void collect_upload_bounds() {
         std::lock_guard lock(mutex_);
-        for (const auto& [id, bounds] : upload_bounds_updates_)
+        for (const auto& [id, bounds] : upload_bounds_updates_) {
             resident_[id].upload_bounds = bounds;
+            resident_[id].bounds_known = true;
+        }
         upload_bounds_updates_.clear();
     }
 
     bool view_requires_upload(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance) const {
-        return required_upload_placement(frame, instance, loading_, resident_[instance.mesh].upload_bounds);
+        return required_upload_placement(frame, instance, resident_[instance.mesh].upload_bounds);
     }
 
     void request(uint32_t id, std::vector<uint32_t>& new_ids) {
@@ -205,10 +215,15 @@ private:
         new_ids.push_back(id);
     }
 
-    void enqueue(const std::vector<uint32_t>& ids, std::set<uint32_t> visible_ids) {
-        if (ids.empty() && visible_ids.empty() && !has_near_demand_) return;
-        has_near_demand_ = !visible_ids.empty();
+    void enqueue(const std::vector<uint32_t>& ids, std::set<uint32_t> visible_ids,
+                 const std::set<uint32_t>& inspect = {}) {
+        if (ids.empty() && visible_ids.empty() && inspect.empty() && !has_view_demand_) return;
+        has_view_demand_ = !visible_ids.empty() || !inspect.empty();
         std::lock_guard lock(mutex_);
+        // The latest target view replaces queued inspections. Active archive reads can finish.
+        pending_bounds_.clear();
+        for (const auto id : inspect)
+            if (!bounds_started_[id]) pending_bounds_.push_back(id);
         work_.update(ids, std::move(visible_ids));
         changed_.notify_one();
     }
@@ -392,7 +407,7 @@ private:
         uint32_t mesh{UINT32_MAX};
         uint32_t shadow_anchor{UINT32_MAX}, shadow_alias{UINT32_MAX};
         uint32_t shadow_first{}, shadow_count{};
-        bool shadow_fallback{}, finished{};
+        bool shadow_fallback{}, finished{}, bounds_known{};
         std::optional<rigid_bounds::Bounds> upload_bounds;
     };
 
@@ -504,7 +519,10 @@ private:
         return slots;
     }
 
-    std::vector<Decoded> fetch(const std::vector<uint32_t>& ids, std::stop_token stop) const {
+    using BoundsUpdate = std::pair<uint32_t, std::optional<rigid_bounds::Bounds>>;
+
+    template<class Result, class Read>
+    std::vector<Result> read_archives(const std::vector<uint32_t>& ids, std::stop_token stop, Read read) const {
         std::map<std::string_view, std::vector<uint32_t>> archives;
         for (auto id : ids) {
             const auto name = std::visit([](const auto& source) -> std::string_view { return source.archive; }, *selected_[id]);
@@ -513,7 +531,7 @@ private:
         using Group = decltype(archives)::value_type;
         std::vector<const Group*> groups;
         for (const auto& group : archives) groups.push_back(&group);
-        std::vector<std::vector<Decoded>> results(groups.size());
+        std::vector<std::vector<Result>> results(groups.size());
         std::atomic<size_t> next{};
         const auto run = [&] {
             while (!stop.stop_requested()) {
@@ -528,33 +546,18 @@ private:
                         if (stop.stop_requested()) return;
                         const auto& source = *selected_[id];
                         try {
-                            if (world_) {
-                                const auto& recipe = std::get<WorldMeshRecipe>(source);
-                                auto decoded = world_assets.decode(recipe);
-                                auto digests = digest_streamed_textures(decoded.textures);
-                                Scene shadow_companions{};
-                                if (directional_shadows_) {
-                                    try {
-                                        shadow_companions = world_assets.decode_shadow_companions(recipe);
-                                    } catch (const std::invalid_argument& error) {
-                                        std::osyncstream(std::cerr) << "live directional shadow companions unavailable "
-                                                                   << recipe.model << ' ' << error.what() << '\n';
-                                    }
-                                }
-                                results[index].push_back({id, std::move(decoded.meshes.front()), std::move(decoded.textures),
-                                                         std::move(digests), std::move(shadow_companions)});
-                            } else {
-                                const auto& entry = std::get<TerrainSource>(source);
-                                results[index].push_back({id, terrain->mesh(entry.model, entry.shape, entry.uv), {}, {}, {}});
-                            }
+                            results[index].push_back(read(id, source, world_assets, terrain));
                         } catch (const std::exception& error) {
                             const auto model = std::visit([](const auto& entry) -> std::string_view { return entry.model; }, source);
-                            std::osyncstream(std::cerr) << "live " << (world_ ? "world model" : "terrain")
-                                                       << " unavailable slot " << id << ' ' << model << ' ' << error.what() << '\n';
+                            std::osyncstream(std::cerr) << "live " << label()
+                                << (std::is_same_v<Result, BoundsUpdate> ? " bounds unavailable slot " : " unavailable slot ")
+                                << id << ' ' << model << ' ' << error.what() << '\n';
                         }
                     }
                 } catch (const std::exception& error) {
-                    std::osyncstream(std::cerr) << "live " << label() << " unavailable " << archive << ' ' << error.what() << '\n';
+                    std::osyncstream(std::cerr) << "live " << label()
+                        << (std::is_same_v<Result, BoundsUpdate> ? " bounds unavailable " : " unavailable ")
+                        << archive << ' ' << error.what() << '\n';
                 }
             }
         };
@@ -563,9 +566,34 @@ private:
             for (size_t i = 1; i < std::min<size_t>(3, groups.size()); ++i) workers.emplace_back(run);
             run();
         }
-        std::vector<Decoded> ready;
+        std::vector<Result> ready;
         for (auto& group : results)
             ready.insert(ready.end(), std::make_move_iterator(group.begin()), std::make_move_iterator(group.end()));
+        return ready;
+    }
+
+    std::vector<Decoded> fetch(const std::vector<uint32_t>& ids, std::stop_token stop) const {
+        auto ready = read_archives<Decoded>(ids, stop, [&](uint32_t id, const Source& source,
+                GameWorldAssets& world_assets, const std::optional<GameAssetArchive>& terrain) -> Decoded {
+            if (!world_) {
+                const auto& entry = std::get<TerrainSource>(source);
+                return {id, terrain->mesh(entry.model, entry.shape, entry.uv), {}, {}, {}};
+            }
+            const auto& recipe = std::get<WorldMeshRecipe>(source);
+            auto decoded = world_assets.decode(recipe);
+            auto digests = digest_streamed_textures(decoded.textures);
+            Scene shadow_companions{};
+            if (directional_shadows_) {
+                try {
+                    shadow_companions = world_assets.decode_shadow_companions(recipe);
+                } catch (const std::invalid_argument& error) {
+                    std::osyncstream(std::cerr) << "live directional shadow companions unavailable "
+                                               << recipe.model << ' ' << error.what() << '\n';
+                }
+            }
+            return {id, std::move(decoded.meshes.front()), std::move(decoded.textures),
+                    std::move(digests), std::move(shadow_companions)};
+        });
         std::osyncstream(std::cout) << "live " << label() << " decoded " << ready.size() << " requested sections in C++\n";
         if (world_) {
             std::set<std::string_view> foreground;
@@ -583,15 +611,52 @@ private:
         return ready;
     }
 
+    void inspect_bounds(const std::vector<uint32_t>& ids, std::stop_token stop) {
+        std::vector<BoundsUpdate> updates;
+        try {
+            updates = read_archives<BoundsUpdate>(ids, stop, [&](uint32_t id, const Source& source,
+                    GameWorldAssets& world_assets, const std::optional<GameAssetArchive>& terrain) -> BoundsUpdate {
+                if (world_) return {id, world_assets.bounds(std::get<WorldMeshRecipe>(source))};
+                const auto& entry = std::get<TerrainSource>(source);
+                return {id, terrain->mesh_bounds(entry.model, entry.shape)};
+            });
+        } catch (const std::exception& error) {
+            std::osyncstream(std::cerr) << "live " << label() << " bounds unavailable " << error.what() << '\n';
+        }
+        std::set<uint32_t> inspected;
+        size_t bounded = 0;
+        for (const auto& [id, bounds] : updates) {
+            inspected.insert(id);
+            bounded += bounds.has_value();
+        }
+        for (const auto id : ids)
+            if (!inspected.contains(id)) updates.emplace_back(id, std::nullopt);
+        std::osyncstream(std::cout) << "live " << label() << " first view bounds=" << bounded
+                                  << " sources=" << ids.size() << '\n';
+        std::lock_guard lock(mutex_);
+        upload_bounds_updates_.insert(upload_bounds_updates_.end(), updates.begin(), updates.end());
+    }
+
     void decode(std::stop_token stop) {
         while (!stop.stop_requested()) {
             std::vector<uint32_t> ids;
+            bool inspect = false;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return work_.has_work(!loading_); })) return;
-                ids = work_.take([&](uint32_t id) {
-                    return std::visit([](const auto& source) -> std::string_view { return source.archive; }, *selected_[id]);
-                }, !loading_);
+                if (!changed_.wait(lock, stop, [&] { return work_.has_work(!loading_) || !pending_bounds_.empty(); })) return;
+                inspect = !work_.has_work(!loading_);
+                if (inspect) {
+                    ids.swap(pending_bounds_);
+                    for (const auto id : ids) bounds_started_[id] = true;
+                } else {
+                    ids = work_.take([&](uint32_t id) {
+                        return std::visit([](const auto& source) -> std::string_view { return source.archive; }, *selected_[id]);
+                    }, !loading_);
+                }
+            }
+            if (inspect) {
+                inspect_bounds(ids, stop);
+                continue;
             }
             std::vector<Decoded> ready;
             try {
@@ -600,18 +665,19 @@ private:
                 std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
             }
             std::set<uint32_t> decoded;
-            std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> bounds_updates;
+            std::vector<BoundsUpdate> bounds_updates;
             for (auto& result : ready) {
                 decoded.insert(result.id);
                 result.geometry_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
                 result.upload_bytes = result.geometry_bytes;
                 for (const auto& texture : result.textures) result.upload_bytes += texture_storage_bytes(texture);
-                if (const auto bounds = rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1)))
-                    bounds_updates.emplace_back(result.id, *bounds);
+                bounds_updates.emplace_back(result.id, rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1)));
             }
             std::lock_guard lock(mutex_);
             for (const auto id : ids)
                 if (!decoded.contains(id)) failed_.push_back(id);
+            for (const auto& [id, bounds] : bounds_updates) bounds_started_[id] = true;
+            std::erase_if(pending_bounds_, [&](uint32_t id) { return bounds_started_[id]; });
             upload_bounds_updates_.insert(upload_bounds_updates_.end(), bounds_updates.begin(), bounds_updates.end());
             ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
         }
@@ -620,15 +686,15 @@ private:
     std::filesystem::path romfs_;
     std::vector<std::optional<Source>> selected_;
     std::vector<ResidentSection> resident_;
-    std::vector<bool> requested_;
+    std::vector<bool> requested_, bounds_started_;
     const bool world_, park_surfaces_, directional_shadows_, block_albedo_;
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
-    bool has_near_demand_{}, loading_{true};
+    bool has_view_demand_{}, loading_{true};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     LiveManifestQueue work_;
-    std::vector<uint32_t> failed_;
-    std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> upload_bounds_updates_;
+    std::vector<uint32_t> failed_, pending_bounds_;
+    std::vector<BoundsUpdate> upload_bounds_updates_;
     std::deque<Decoded> ready_;
     std::optional<StagedWorld> staged_world_;
     std::jthread worker_;

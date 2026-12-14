@@ -64,9 +64,8 @@ inline bool upload_bounds_in_view(const TypedSceneFrame& frame, const NativeScen
 }
 
 inline bool required_upload_placement(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance,
-                                      bool loading, const std::optional<rigid_bounds::Bounds>& bounds) {
-    // Keep the wider first-view predictor while transition assets are still arriving.
-    return !loading && bounds ? upload_bounds_in_view(frame, instance, *bounds) : near_view(frame, instance);
+                                      const std::optional<rigid_bounds::Bounds>& bounds) {
+    return bounds ? upload_bounds_in_view(frame, instance, *bounds) : near_view(frame, instance);
 }
 
 struct LiveRoomIdentity {

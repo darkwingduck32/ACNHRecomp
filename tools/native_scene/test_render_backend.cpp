@@ -55,6 +55,23 @@ Rgba pixel(const RenderedFrame& frame, std::size_t x, std::size_t y) {
             frame.rgba.at(offset + 2), frame.rgba.at(offset + 3)};
 }
 
+void test_menu_model_preview() {
+    const Mesh triangle{.positions = {{-.35f, -.6f, 0}, {.35f, -.6f, 0}, {0, .6f, 0}}, .indices = {0, 1, 2}};
+    const Texture background{1, 1, {255, 255, 0, 255}};
+    OffscreenRenderer renderer(96, 96, std::span(&triangle, 1), std::span(&background, 1), {.shadows = true});
+    const native_scene::Sprite backdrop{0, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    const std::array world{place(0, green, .4f, .1f)};
+    const std::array model{place(0, red, 0.f, .5f)};
+    auto camera = identity;
+    camera[3] = .4f;
+    const native_scene::MenuPreviewDraw preview{camera, model, {}};
+    const auto frame = renderer.render(identity, world, {}, {}, {}, std::span(&backdrop, 1),
+        {}, {}, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, nullptr, {}, {}, nullptr, {},
+        nullptr, {}, nullptr, {}, {}, &preview);
+    require(frame.report.menu_preview_draws == 1 && pixel(frame, 67, 48) == red && pixel(frame, 24, 48) == yellow,
+            "the independent preview camera or depth changed the HUD or clipped its model");
+}
+
 void test_streamed_texture_sharing() {
     const Mesh repeat{
         .positions = {{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}},
@@ -2348,6 +2365,7 @@ int main() {
         test_texture_alpha_mask();
         test_drum_bending();
         test_resident_skinning();
+        test_menu_model_preview();
         test_grass_material();
         test_water_material();
         test_swimming_fish_water_mask(false);

@@ -155,7 +155,8 @@ public:
         return result;
     }
 
-    size_t prioritize_view(const TypedSceneFrame& frame, bool loading, const LiveUploadView* approaching = nullptr) {
+    size_t prioritize_view(const TypedSceneFrame& frame, bool loading, const LiveUploadView* approaching = nullptr,
+                           bool menu_preview = false) {
         const LiveUploadView current(frame);
         {
             std::lock_guard lock(mutex_);
@@ -166,7 +167,8 @@ public:
         if (!loading && frame.lighting && !frame.indoor_lighting)
             for (const auto id : movement_dust_)
                 if (id != missing_asset && !entries_[id].range.finished) demand.prefer(id);
-        const bool live_skin = !loading && previous_resident_[skin_slot] != missing_asset &&
+        const auto& resident = menu_preview ? preview_resident_ : previous_resident_;
+        const bool live_skin = !loading && resident[skin_slot] != missing_asset &&
             std::ranges::any_of(frame.instances, [&](const auto& instance) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) return false;
             const auto id = furnishing_visibility::asset_index(instance.mesh);
@@ -208,7 +210,7 @@ public:
             const auto substitute = entry.compatible_view_variant();
             const bool loaded_variant = substitute != missing_asset && entries_[substitute].range.count;
             const bool face_slot = entry.slot == eyes_slot || entry.slot == mouth_slot;
-            const auto previous_face = live_skin && face_slot ? previous_resident_[entry.slot] : missing_asset;
+            const auto previous_face = live_skin && face_slot ? resident[entry.slot] : missing_asset;
             const bool loaded_face = previous_face != missing_asset && entries_[previous_face].range.count;
             if (required && !loading && !entry.range.finished) {
                 demand.add(id, !loaded_variant && !loaded_face);
@@ -235,10 +237,11 @@ public:
         return waiting;
     }
 
-    void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes, std::optional<uint32_t> line_mesh) {
-        if (frame.id < last_animated_frame_ || frame.id - last_animated_frame_ > 1)
+    void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes, std::optional<uint32_t> line_mesh,
+                 bool menu_preview = false) {
+        if (!menu_preview && (frame.id < last_animated_frame_ || frame.id - last_animated_frame_ > 1))
             previous_animated_views_.clear();
-        last_animated_frame_ = frame.id;
+        if (!menu_preview) last_animated_frame_ = frame.id;
         animated_views_.clear();
         ResidentParts requested = empty_resident;
         const auto references = std::ranges::count_if(frame.instances, [&](const auto& item) {
@@ -251,11 +254,12 @@ public:
             return true;
         });
         if (!references) {
-            previous_animated_views_.clear();
+            if (!menu_preview) previous_animated_views_.clear();
             return;
         }
         const bool live_skin = requested[skin_slot] != missing_asset;
-        const auto appearance = live_skin ? resident_appearance(requested) : requested;
+        auto& resident = menu_preview ? preview_resident_ : previous_resident_;
+        const auto appearance = live_skin ? resident_appearance(requested, resident) : requested;
         ResidentParts drawn = empty_resident;
         size_t remaining = NATIVE_SCENE_LIVE_MAX_INSTANCES - (frame.instances.size() - references);
         instances_.clear();
@@ -357,11 +361,11 @@ public:
                 }
             }
             if (face_trace_ && entry.slot != no_resident_slot) drawn[entry.slot] = id;
-            if (!entry.last_placement || frame.id > entry.last_placement + 30) {
+            if (!menu_preview && (!entry.last_placement || frame.id > entry.last_placement + 30)) {
                 std::cout << "live asset " << (entry.last_placement ? "reused" : "placed") << " id=" << id
                           << " frame=" << frame.id << std::endl;
             }
-            entry.last_placement = frame.id;
+            if (!menu_preview) entry.last_placement = frame.id;
             const auto visible = furnishing_visibility::mask(item.mesh);
             for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
@@ -428,7 +432,24 @@ public:
         if (!frame.foliage_v.empty()) foliage_.swap(frame.foliage_v);
         surface_emission_motion_.swap(frame.surface_emission_motion);
         particle_material_motion_.swap(frame.particle_material_motion);
-        animated_views_.swap(previous_animated_views_);
+        if (!menu_preview) animated_views_.swap(previous_animated_views_);
+    }
+
+    void resolve_menu_preview(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
+        if (!frame.menu_preview) {
+            preview_resident_ = empty_resident;
+            return;
+        }
+        auto& preview = *frame.menu_preview;
+        TypedSceneFrame model{.id = frame.id, .width = frame.width, .height = frame.height, .camera = preview.camera,
+            .instances = std::move(preview.instances), .palette_offsets = std::move(preview.palette_offsets),
+            .bone_palette = std::move(preview.bone_palette)};
+        collect_view_requests();
+        prioritize_view(model, false, nullptr, true);
+        resolve(model, meshes, std::nullopt, true);
+        preview.instances = std::move(model.instances);
+        preview.palette_offsets = std::move(model.palette_offsets);
+        preview.bone_palette = std::move(model.bone_palette);
     }
 
 private:
@@ -718,18 +739,18 @@ private:
         changed_.notify_all();
     }
 
-    ResidentParts resident_appearance(const ResidentParts& requested) {
+    ResidentParts resident_appearance(const ResidentParts& requested, ResidentParts& previous) {
         const auto loaded = [&](uint32_t id) { return id != missing_asset && entries_[id].range.count != 0; };
-        const auto current_skin = previous_resident_[skin_slot];
+        const auto current_skin = previous[skin_slot];
         if (current_skin != missing_asset && current_skin != requested[skin_slot]) {
             if (!loaded(requested[skin_slot]) || !std::ranges::all_of(requested, [&](uint32_t id) {
                     return id == missing_asset || entries_[id].range.finished;
-                })) return previous_resident_;
-            previous_resident_ = empty_resident;
+                })) return previous;
+            previous = empty_resident;
         }
         for (size_t slot = skin_slot; slot < requested.size(); ++slot)
-            if (loaded(requested[slot])) previous_resident_[slot] = requested[slot];
-        return previous_resident_;
+            if (loaded(requested[slot])) previous[slot] = requested[slot];
+        return previous;
     }
 
     using Bind = GameSkinBinding;
@@ -1724,6 +1745,7 @@ private:
     std::map<ActorSectionKey, uint32_t> villager_sections_;
     std::map<std::tuple<std::array<char, 64>, std::array<char, 64>, uint64_t, uint32_t>, uint32_t> televisions_;
     ResidentParts previous_resident_ = empty_resident;
+    ResidentParts preview_resident_ = empty_resident;
     uint64_t last_animated_frame_{};
     std::vector<PlacedAnimatedView> previous_animated_views_, animated_views_;
     std::vector<NativeSceneLiveInstance> instances_;

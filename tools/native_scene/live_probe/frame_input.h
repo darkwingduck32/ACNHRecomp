@@ -28,6 +28,12 @@
 
 namespace native_scene {
 
+struct RenderMenuPreview {
+    std::array<float, 16> camera{};
+    std::vector<Instance> instances;
+    std::vector<BoneMatrix> palette;
+};
+
 struct RenderFrameInput {
     uint64_t id{};
     std::array<float, 16> camera;
@@ -65,6 +71,7 @@ struct RenderFrameInput {
     std::optional<CameraFilter> camera_filter{};
     // The presentation ID can advance while the last world state is retained.
     uint64_t world_id{};
+    std::optional<RenderMenuPreview> menu_preview;
 };
 
 template<size_t N>

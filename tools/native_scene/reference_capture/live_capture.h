@@ -142,6 +142,10 @@
 
 #ifdef NX_COMPILED_NATIVE_PRESENT
 #include "present_feed.h"
+#if defined(NX_NATIVE_WARDROBE_ROOM) && defined(NX_LIVE_EQUIPMENT_ASSETS)
+#include "../player_capture/menu_preview_guest.h"
+#define NX_NATIVE_WARDROBE_PREVIEW 1
+#endif
 #endif
 
 #include <algorithm>
@@ -1252,6 +1256,15 @@ struct FramePublication {
 #ifdef NX_NATIVE_WARDROBE_ROOM
         static std::atomic<uint64_t> published_extent{};
 #endif
+        bool app_view = false;
+#ifdef NX_NATIVE_WARDROBE_PREVIEW
+        // The title submits room and preview groups separately. Let the
+        // preview group publish this HUD before the room can seal the frame.
+        const bool app_visible = native_presentation::external_scene_requested() && native_wardrobe::preview_panel(frame_id);
+        const auto preview = app_visible ? native_menu_preview::wardrobe_camera(active_renderer) : std::nullopt;
+        if (app_visible && !preview) return;
+        app_view = preview.has_value();
+#endif
         Mat34 view;
         Mat44 camera;
         {
@@ -1259,13 +1272,24 @@ struct FramePublication {
             if (record->sealed.load(std::memory_order_relaxed)) return;
             record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
-            if (!record->view || !projection || record->failed) {
+            if (!record->view || !projection || record->failed || app_view) {
 #ifdef NX_NATIVE_WARDROBE_ROOM
                 // This UI continues evaluating while the title suspends the room camera.
                 const auto hud_extent = published_extent.load(std::memory_order_acquire);
                 if (!record->failed && hud_extent && native_wardrobe::active(frame_id)) {
                     lock.unlock();
-                    if (publish_hud(uint32_t(hud_extent >> 32), uint32_t(hud_extent))) return;
+                    std::optional<native_scene::MenuModelPreview> menu_preview;
+#ifdef NX_NATIVE_WARDROBE_PREVIEW
+                    if (preview) {
+                        menu_preview = native_menu_preview::wardrobe_model(
+                            frame_id, module_base, view_projection(preview->view, preview->projection));
+                        if (menu_preview)
+                            std::fprintf(stderr, "native scene menu model preview frame=%llu instances=%zu bones=%zu\n",
+                                         static_cast<unsigned long long>(frame_id), menu_preview->instances.size(),
+                                         menu_preview->bone_palette.size());
+                    }
+#endif
+                    if (publish_hud(uint32_t(hud_extent >> 32), uint32_t(hud_extent), std::move(menu_preview))) return;
                 }
 #endif
                 throw std::runtime_error("the room camera was unavailable at the scene pass");
@@ -1371,7 +1395,8 @@ struct FramePublication {
 #endif
 
     bool publish_hud([[maybe_unused]] uint32_t view_width = 0,
-                     [[maybe_unused]] uint32_t view_height = 0) {
+                     [[maybe_unused]] uint32_t view_height = 0,
+                     [[maybe_unused]] std::optional<native_scene::MenuModelPreview> menu_preview = std::nullopt) {
 #if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
         if (!native_presentation::external_scene_requested()) return false;
         native_scene::TypedSceneFrame hud{.id = frame_id, .width = view_width ? view_width : width,
@@ -1395,6 +1420,7 @@ struct FramePublication {
         if (hud.sprites.empty()) return false;
         const auto count = hud.sprites.size();
         hud.hud_only = true;
+        hud.menu_preview = std::move(menu_preview);
         published = native_presentation::frames.publish(std::move(hud), native_player_live::actor_catalog_sha256) ==
                     NATIVE_SCENE_LIVE_OK;
         if (published) {

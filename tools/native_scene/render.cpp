@@ -997,7 +997,7 @@ public:
                          const std::array<float, 4>& waterfall_flow,
                          const IndoorLocalLights* indoor_local_lights, const std::optional<OceanWaves>& ocean_waves,
                          const PlantWindFrame* plant_wind, const std::optional<FieldGrassWind>& field_grass_wind,
-                         std::optional<CameraFilter> camera_filter);
+                         std::optional<CameraFilter> camera_filter, const MenuPreviewDraw* menu_preview);
     void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_river_normals(const std::array<Texture, 2>& normals);
@@ -1047,8 +1047,8 @@ private:
     void upload_geometry(std::span<const Mesh> meshes, VkDeviceSize bytes);
     bool grow_upload(Buffer& buffer, void*& mapping, std::uint32_t& used_capacity, std::uint32_t count,
                      std::uint32_t limit, VkDeviceSize element_size, VkBufferUsageFlags usage);
-    void upload_instances(std::span<const Instance> instances);
-    void upload_palette(std::span<const BoneMatrix> palette);
+    void upload_instances(std::span<const Instance> instances, std::span<const Instance> after = {});
+    void upload_palette(std::span<const BoneMatrix> palette, std::span<const BoneMatrix> after = {});
     void upload_surface_emission(std::span<const SurfaceEmissionConstants> materials);
     void upload_furnishing_gradients(std::span<const FurnishingGradientConstants> materials);
     void upload_resident_faces(std::span<const ResidentFaceConstants> materials);
@@ -1192,7 +1192,8 @@ private:
                   const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
                   const std::optional<IndoorSurfaceScene>& indoor_scene, const IndoorLocalLights* indoor_local_lights,
                   uint64_t source_frame, RenderReport& report,
-                  const std::array<float, 4>& waterfall_flow, std::optional<CameraFilter> camera_filter);
+                  const std::array<float, 4>& waterfall_flow, std::optional<CameraFilter> camera_filter,
+                  const MenuPreviewDraw* menu_preview, uint32_t preview_opaque_count);
     void copy_postprocess_color();
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -1245,7 +1246,7 @@ private:
     std::vector<Buffer> waterfall_buffers_;
     Pipeline furnishing_flow_, fountain_jet_;
     Pipeline furnishing_ring_, swimming_wake_, furnishing_splash_;
-    VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{}, postprocess_resume_pass_{};
+    VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{}, postprocess_resume_pass_{}, menu_preview_pass_{};
     VkRenderPass furnishing_ring_pass_{};
     VkFramebuffer furnishing_ring_target_{};
     VkExtent2D furnishing_ring_extent_{};
@@ -1844,6 +1845,7 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyRenderPass(device_, furnishing_prepare_pass_, nullptr);
         vkDestroyRenderPass(device_, furnishing_resume_pass_, nullptr);
         vkDestroyRenderPass(device_, postprocess_resume_pass_, nullptr);
+        vkDestroyRenderPass(device_, menu_preview_pass_, nullptr);
         vkDestroyFramebuffer(device_, furnishing_ring_target_, nullptr);
         vkDestroyRenderPass(device_, furnishing_ring_pass_, nullptr);
         destroy_image(furnishing_color_);
@@ -2347,22 +2349,30 @@ bool OffscreenRenderer::Impl::grow_upload(Buffer& buffer, void*& mapping, std::u
     return true;
 }
 
-void OffscreenRenderer::Impl::upload_instances(std::span<const Instance> instances) {
-    if (instances.empty()) return;
+void OffscreenRenderer::Impl::upload_instances(std::span<const Instance> instances, std::span<const Instance> after) {
+    if (instances.empty() && after.empty()) return;
     constexpr auto limit = std::min<std::uint64_t>(UINT32_MAX, std::numeric_limits<std::size_t>::max() / sizeof(Instance));
-    grow_upload(instances_, instance_mapping_, instance_capacity_, static_cast<std::uint32_t>(instances.size()),
+    if (after.size() > limit || instances.size() > limit - after.size())
+        throw std::invalid_argument("too many native scene instances");
+    grow_upload(instances_, instance_mapping_, instance_capacity_, static_cast<std::uint32_t>(instances.size() + after.size()),
                 static_cast<std::uint32_t>(limit), sizeof(Instance), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-    std::memcpy(instance_mapping_, instances.data(), instances.size_bytes());
+    if (!instances.empty()) std::memcpy(instance_mapping_, instances.data(), instances.size_bytes());
+    if (!after.empty())
+        std::memcpy(static_cast<std::byte*>(instance_mapping_) + instances.size_bytes(), after.data(), after.size_bytes());
 }
 
-void OffscreenRenderer::Impl::upload_palette(std::span<const BoneMatrix> palette) {
-    if (palette.empty()) return;
+void OffscreenRenderer::Impl::upload_palette(std::span<const BoneMatrix> palette, std::span<const BoneMatrix> after) {
+    if (palette.empty() && after.empty()) return;
     const auto limit = std::min<VkDeviceSize>(max_bone_matrices, properties_.limits.maxStorageBufferRange / sizeof(BoneMatrix));
-    if (grow_upload(palette_buffer_, palette_mapping_, palette_capacity_, static_cast<std::uint32_t>(palette.size()),
+    if (after.size() > limit || palette.size() > limit - after.size())
+        throw std::invalid_argument("too many native bone matrices");
+    if (grow_upload(palette_buffer_, palette_mapping_, palette_capacity_, static_cast<std::uint32_t>(palette.size() + after.size()),
                     static_cast<std::uint32_t>(limit), sizeof(BoneMatrix), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
         write_buffer_descriptor(palette_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, palette_buffer_,
                                 VkDeviceSize{palette_capacity_} * sizeof(BoneMatrix));
-    std::memcpy(palette_mapping_, palette.data(), palette.size_bytes());
+    if (!palette.empty()) std::memcpy(palette_mapping_, palette.data(), palette.size_bytes());
+    if (!after.empty())
+        std::memcpy(static_cast<std::byte*>(palette_mapping_) + palette.size_bytes(), after.data(), after.size_bytes());
 }
 
 void OffscreenRenderer::Impl::upload_surface_emission(std::span<const SurfaceEmissionConstants> materials) {
@@ -2926,6 +2936,10 @@ void OffscreenRenderer::Impl::create_targets() {
     check(vkCreateRenderPass(device_, &pass, nullptr, &furnishing_resume_pass_), "vkCreateRenderPass (water resume)");
     depth.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     check(vkCreateRenderPass(device_, &pass, nullptr, &postprocess_resume_pass_), "vkCreateRenderPass (postprocess resume)");
+    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth.stencilLoadOp = material_shadows_ ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depth.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    check(vkCreateRenderPass(device_, &pass, nullptr, &menu_preview_pass_), "vkCreateRenderPass (menu model preview)");
 
     const std::array views{color_.view, depth_.view};
     VkFramebufferCreateInfo framebuffer{};
@@ -4671,7 +4685,8 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const IndoorLocalLights* indoor_local_lights,
                                        uint64_t source_frame,
                                        RenderReport& report, const std::array<float, 4>& waterfall_flow,
-                                       std::optional<CameraFilter> camera_filter) {
+                                       std::optional<CameraFilter> camera_filter,
+                                       const MenuPreviewDraw* menu_preview, uint32_t preview_opaque_count) {
     const auto begin = Clock::now();
     begin_frame_commands();
     // Material receivers have a statically bound depth descriptor, including on a first unlit frame.
@@ -4824,6 +4839,31 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (!sprites.empty())
         draw_sprites(sprites, report);
     vkCmdEndRenderPass(commands_);
+    if (menu_preview && !menu_preview->instances.empty()) {
+        // Keep the title's HUD color and give the evaluated model view its own depth.
+        constexpr auto attachment_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr VkMemoryBarrier preserve{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+        vkCmdPipelineBarrier(commands_, attachment_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             attachment_stages, 0, 1, &preserve, 0, nullptr, 0, nullptr);
+        pass.renderPass = menu_preview_pass_;
+        pass.clearValueCount = static_cast<uint32_t>(clear.size());
+        pass.pClearValues = clear.data();
+        vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+        const VertexConstants preview_camera{menu_preview->camera, {}};
+        const auto first = static_cast<uint32_t>(instances.size());
+        const auto before = report.draws;
+        draw_instances(preview_camera, menu_preview->instances.first(preview_opaque_count), first, {}, {}, {}, report);
+        if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
+        draw_instances(preview_camera, menu_preview->instances.subspan(preview_opaque_count),
+                       first + preview_opaque_count, {}, {}, {}, report);
+        report.menu_preview_draws = report.draws - before;
+        vkCmdEndRenderPass(commands_);
+    }
     if (timestamps_)
         vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2);
 
@@ -6447,7 +6487,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<OceanWaves>& ocean_waves,
                                               const PlantWindFrame* plant_wind,
                                               const std::optional<FieldGrassWind>& field_grass_wind,
-                                              std::optional<CameraFilter> camera_filter) {
+                                              std::optional<CameraFilter> camera_filter, const MenuPreviewDraw* menu_preview) {
     if (!finite(waterfall_flow)) throw std::invalid_argument("invalid waterfall flow");
     if (indoor_local_lights && (!indoor_surface || !valid_indoor_local_lights(*indoor_local_lights)))
         throw std::invalid_argument("invalid native indoor local lights");
@@ -6943,12 +6983,35 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         }
         std::memcpy(furnishing_mapping_, &view, sizeof(view));
     }
-    upload_instances(instances);
+    std::optional<MenuPreviewDraw> ordered_preview;
+    std::vector<Instance> preview_instances;
+    std::span<const BoneMatrix> preview_palette;
+    uint32_t preview_opaque_count = 0;
+    if (menu_preview && !menu_preview->instances.empty()) {
+        preview_palette = menu_preview->palette;
+        if (!finite(menu_preview->camera) || (!preview_palette.empty() && !palette_layout_) ||
+            preview_palette.size() > max_bone_matrices - palette.size() ||
+            !std::ranges::all_of(preview_palette, finite<12>) ||
+            std::ranges::any_of(menu_preview->instances, [&](const Instance& instance) {
+                if (instance.mesh >= offsets_.size() || !finite(instance.rgba) || !finite(instance.model)) return true;
+                const auto& mesh = offsets_[instance.mesh];
+                return mesh.grass || mesh.foliage || mesh.soft_depth || mesh.water != WaterSurface::none ||
+                       !valid_palette_offset(instance.palette_offset, mesh.joint_count, preview_palette.size());
+            })) throw std::invalid_argument("invalid native menu model preview");
+        preview_instances.assign(menu_preview->instances.begin(), menu_preview->instances.end());
+        for (auto& instance : preview_instances)
+            if (instance.palette_offset != UINT32_MAX) instance.palette_offset += static_cast<uint32_t>(palette.size());
+        const auto translucent = std::stable_partition(preview_instances.begin(), preview_instances.end(),
+            [&](const Instance& instance) { return !offsets_[instance.mesh].alpha_blend; });
+        preview_opaque_count = static_cast<uint32_t>(translucent - preview_instances.begin());
+        ordered_preview = MenuPreviewDraw{menu_preview->camera, preview_instances, preview_palette};
+    }
+    upload_instances(instances, preview_instances);
     frame.report.instance_upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - upload_start).count();
-    if (!palette.empty()) {
+    if (!palette.empty() || !preview_palette.empty()) {
         const auto palette_start = Clock::now();
-        upload_palette(palette);
-        frame.report.palette_matrices = static_cast<std::uint32_t>(palette.size());
+        upload_palette(palette, preview_palette);
+        frame.report.palette_matrices = static_cast<std::uint32_t>(palette.size() + preview_palette.size());
         frame.report.palette_upload_ms = std::chrono::duration<double, std::milli>(Clock::now() - palette_start).count();
     }
     frame.report.meshes = static_cast<std::uint32_t>(offsets_.size());
@@ -7013,7 +7076,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                             shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
                                             room_probe, home_room_probe, greenhouse_probe, indoor_scene, indoor_local_lights,
-                                            source_frame, frame.report, waterfall_flow, camera_filter);
+                                            source_frame, frame.report, waterfall_flow, camera_filter,
+                                            ordered_preview ? &*ordered_preview : nullptr, preview_opaque_count);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -7256,12 +7320,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<OceanWaves>& ocean_waves,
                                         const PlantWindFrame* plant_wind,
                                         const std::optional<FieldGrassWind>& field_grass_wind,
-                                        std::optional<CameraFilter> camera_filter) {
+                                        std::optional<CameraFilter> camera_filter, const MenuPreviewDraw* menu_preview) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
                          home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights,
-                         ocean_waves, plant_wind, field_grass_wind, camera_filter);
+                         ocean_waves, plant_wind, field_grass_wind, camera_filter, menu_preview);
 }
 
 RenderReport OffscreenRenderer::render_opaque_hud(std::span<const Sprite> sprites) {

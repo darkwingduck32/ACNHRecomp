@@ -366,6 +366,18 @@ inline bool covers_viewport_with_opaque_texture(const NativeSceneLiveSprite& spr
 
 inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& frame,
                               std::span<const MeshUse> meshes, std::size_t texture_count) {
+    input.menu_preview.reset();
+    if (frame.menu_preview && !frame.menu_preview->instances.empty()) {
+        const auto& preview = *frame.menu_preview;
+        const NativeSceneLivePose preview_pose{preview.palette_offsets.data(), preview.bone_palette.data(),
+                                               static_cast<uint32_t>(preview.bone_palette.size())};
+        const NativeSceneLiveFrameInput preview_parameters{nullptr, &preview_pose, nullptr};
+        RenderFrameInput model;
+        if (!copy_frame_data(model, preview.camera.data(), preview.instances.data(),
+                             static_cast<uint32_t>(preview.instances.size()), meshes, &preview_parameters))
+            throw std::invalid_argument("invalid menu preview model inputs for stream frame " + std::to_string(frame.id));
+        input.menu_preview = RenderMenuPreview{model.camera, std::move(model.instances), std::move(model.bone_palette)};
+    }
     if (frame.hud_only) {
         if (!input.world_id || !copy_sprites(input.sprites, frame.sprites.data(),
                                              static_cast<uint32_t>(frame.sprites.size()), texture_count))

@@ -39,6 +39,13 @@
 
 namespace native_scene {
 
+struct MenuModelPreview {
+    std::array<float, 16> camera{};
+    std::vector<NativeSceneLiveInstance> instances;
+    std::vector<uint32_t> palette_offsets;
+    std::vector<NativeSceneLiveBone> bone_palette;
+};
+
 // Host-owned scene inputs. This carries no graphics commands or device objects.
 struct TypedSceneFrame {
     uint64_t id;
@@ -80,6 +87,7 @@ struct TypedSceneFrame {
     std::optional<PlantWindFrame> plant_wind{};
     std::optional<FieldGrassWind> field_grass_wind{};
     bool hud_only{};
+    std::optional<MenuModelPreview> menu_preview{};
 };
 
 struct FrameStreamInfo {
@@ -137,6 +145,26 @@ inline constexpr uint32_t instance_count_has_plant_wind = 1u << 31;
 inline constexpr uint32_t instance_count_has_field_grass_wind = 1u << 30;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 inline constexpr uint32_t hud_only_bit = 1u << 31;
+inline constexpr uint32_t menu_preview_bit = 1u << 30;
+inline constexpr uint32_t max_preview_instances = 128, max_preview_bones = 4096;
+
+inline bool valid_menu_preview(const MenuModelPreview& preview) {
+    const auto finite = [](float value) { return std::isfinite(value); };
+    return !preview.instances.empty() && preview.instances.size() <= max_preview_instances &&
+           preview.bone_palette.size() <= max_preview_bones &&
+           preview.palette_offsets.size() == preview.instances.size() &&
+           std::ranges::all_of(preview.camera, finite) &&
+           std::ranges::any_of(preview.camera, [](float value) { return value != 0.f; }) &&
+           std::ranges::all_of(preview.instances, [&](const auto& instance) {
+               return std::ranges::all_of(instance.model, finite) && std::ranges::all_of(instance.rgba, finite);
+           }) &&
+           std::ranges::all_of(preview.palette_offsets, [&](uint32_t offset) {
+               return offset == UINT32_MAX || offset < preview.bone_palette.size();
+           }) &&
+           std::ranges::all_of(preview.bone_palette, [&](const auto& bone) {
+               return std::ranges::all_of(bone.model, finite);
+           });
+}
 
 inline bool valid_info(FrameStreamInfo info) {
     return info.width && info.height && info.width <= 4096 && info.height <= 4096 && info.first &&
@@ -522,12 +550,15 @@ public:
         if (frame.hud_only && (flags || instances || bones || frame.plant_wind || frame.field_grass_wind || !overlays ||
                               frame.camera != std::array<float, 16>{}))
             throw std::invalid_argument("HUD-only frame contains world inputs or has no sprites");
+        if (frame.menu_preview && (!overlays || !valid_menu_preview(*frame.menu_preview)))
+            throw std::invalid_argument("invalid menu model preview in typed frame");
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances) | (frame.plant_wind ? instance_count_has_plant_wind : 0) |
                   (frame.field_grass_wind ? instance_count_has_field_grass_wind : 0));
         put(sink_, uint32_t(bones));
-        put(sink_, uint32_t(overlays) | (frame.hud_only ? hud_only_bit : 0));
+        put(sink_, uint32_t(overlays) | (frame.hud_only ? hud_only_bit : 0) |
+                   (frame.menu_preview ? menu_preview_bit : 0));
         put(sink_, frame.camera);
         if (frame.deformation) put(sink_, *frame.deformation);
         if (frame.grass) put(sink_, *frame.grass);
@@ -593,6 +624,15 @@ public:
             put(sink_, frame.field_grass_wind->wind);
             put(sink_, frame.field_grass_wind->height_limits);
         }
+        if (frame.menu_preview) {
+            const auto& preview = *frame.menu_preview;
+            put(sink_, preview.camera);
+            put(sink_, static_cast<uint32_t>(preview.instances.size()));
+            put(sink_, static_cast<uint32_t>(preview.bone_palette.size()));
+            put_many(sink_, std::span(preview.instances));
+            put_many(sink_, std::span(preview.palette_offsets));
+            put_many(sink_, std::span(preview.bone_palette));
+        }
         ++position_;
     }
 
@@ -638,7 +678,8 @@ public:
         const auto instances = instance_word & ~(instance_count_has_plant_wind | instance_count_has_field_grass_wind);
         const auto bones = take<uint32_t>(source_);
         const auto overlay_header = take<uint32_t>(source_);
-        const auto overlays = overlay_header & ~hud_only_bit;
+        const auto overlays = overlay_header & ~(hud_only_bit | menu_preview_bit);
+        const bool has_menu_preview = (overlay_header & menu_preview_bit) != 0;
         frame.hud_only = (overlay_header & hud_only_bit) != 0;
         if (frame.id != info_.first + position_ ||
             (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky |
@@ -807,6 +848,19 @@ public:
             frame.field_grass_wind = FieldGrassWind{take<RoomProbeProcGrassWind>(source_), take<std::array<float, 2>>(source_)};
             if (!valid_field_grass_wind(*frame.field_grass_wind))
                 throw std::invalid_argument("invalid field grass wind input in typed frame");
+        }
+        frame.menu_preview.reset();
+        if (has_menu_preview) {
+            auto& preview = frame.menu_preview.emplace();
+            preview.camera = take<decltype(preview.camera)>(source_);
+            const auto count = take<uint32_t>(source_);
+            const auto bones = take<uint32_t>(source_);
+            if (!overlays || !count || count > max_preview_instances || bones > max_preview_bones)
+                throw std::invalid_argument("invalid menu model preview counts");
+            take_many(source_, preview.instances, count);
+            take_many(source_, preview.palette_offsets, count);
+            take_many(source_, preview.bone_palette, bones);
+            if (!valid_menu_preview(preview)) throw std::invalid_argument("invalid menu model preview");
         }
         if (++position_ == info_.count && source_.peek() != std::char_traits<char>::eof())
             throw std::invalid_argument("trailing data after typed scene stream");

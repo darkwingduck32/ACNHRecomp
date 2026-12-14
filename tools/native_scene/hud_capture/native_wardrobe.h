@@ -170,6 +170,12 @@ inline bool active(U frame) {
     return sample.frame == frame && sample.background.texture;
 }
 
+inline bool preview_panel(U frame) {
+    std::lock_guard lock(mutex);
+    const auto& sample = frames[frame % frames.size()];
+    return sample.frame == frame && sample.background.rgba[3] > 0.f && sample.player_back.texture;
+}
+
 inline void append_cleared_background(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     std::lock_guard lock(mutex);
     const auto& sample = frames[frame % frames.size()];

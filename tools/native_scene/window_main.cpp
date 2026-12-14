@@ -539,7 +539,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (acquire != VK_SUBOPTIMAL_KHR) check(acquire, "vkAcquireNextImageKHR");
     rebuild_needed |= acquire == VK_SUBOPTIMAL_KHR;
     if (stages) stages->image_acquired = performance_counter_ns();
-    const auto report = world_covered
+    const auto preview = input.menu_preview ? std::optional{MenuPreviewDraw{input.menu_preview->camera,
+        input.menu_preview->instances, input.menu_preview->palette}} : std::nullopt;
+    const auto report = world_covered && !preview
         ? renderer.render_opaque_hud(input.sprites)
         : renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting,
@@ -555,7 +557,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.waterfall_flow.value_or(std::array<float, 4>{}),
                                         input.indoor_local_lights ? &*input.indoor_local_lights : nullptr,
                                         input.ocean_waves, input.plant_wind ? &*input.plant_wind : nullptr,
-                                        input.field_grass_wind, input.camera_filter).report;
+                                        input.field_grass_wind, input.camera_filter, preview ? &*preview : nullptr).report;
+    if (report.menu_preview_draws)
+        std::cout << "live menu model preview source=" << input.id << " draws=" << report.menu_preview_draws << '\n';
     if (report.camera_filter_applied)
         std::cout << "live Camera filter resolved source=" << input.id << " preset=" << input.camera_filter->preset << '\n';
     log_outdoor_probe(input.id, report);
@@ -1417,6 +1421,8 @@ int wmain(int argc, wchar_t** argv) {
                         diy_thumbnails->resolve(live_frame);
                         texture_limit = std::max(texture_limit, diy_thumbnails->texture_limit());
                     }
+                    if (furniture) furniture->resolve_menu_preview(live_frame, live_meshes);
+                    else live_frame.menu_preview.reset();
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     const auto& filter = hud_atlases[camera_filter_atlas_index];
                     live_input.camera_filter.reset();

@@ -44,6 +44,35 @@ template<class Test> void require_rejection(Test&& test) {
     throw std::runtime_error("invalid typed frame stream was accepted");
 }
 
+void check_menu_model_preview_stream() {
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    TypedSceneFrame frame{.id = 1, .width = 1280, .height = 720};
+    frame.hud_only = true;
+    frame.sprites.push_back({1, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}});
+    auto& preview = frame.menu_preview.emplace();
+    preview.camera[0] = 2.f;
+    preview.instances.push_back({7, {1, 1, 1, 1}, {}});
+    preview.palette_offsets.push_back(0);
+    preview.bone_palette.push_back({{1, 0, 0, 1.5f, 0, 1, 0, 0, 0, 0, 1, 0}});
+    writer.append(frame);
+    frame.id = 2;
+    frame.menu_preview->palette_offsets[0] = 1;
+    require_rejection([&] { writer.append(frame); });
+    frame.menu_preview.reset();
+    writer.append(frame);
+    writer.finish();
+
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame output{};
+    if (!reader.next(output) || !output.hud_only || !output.instances.empty() ||
+        !output.menu_preview || output.menu_preview->camera[0] != 2.f ||
+        output.menu_preview->instances.front().mesh != 7 ||
+        output.menu_preview->bone_palette.front().model[3] != 1.5f ||
+        !reader.next(output) || output.menu_preview || !output.hud_only)
+        throw std::runtime_error("menu model preview did not round-trip independently from its world frame");
+}
+
 void check_particle_material_stream() {
     std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
     FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
@@ -882,6 +911,7 @@ int main() {
         check_plant_wind_stream();
         check_field_grass_stream();
         check_indoor_lighting_stream();
+        check_menu_model_preview_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -65,6 +65,7 @@ struct RenderOptions {
 };
 
 struct RenderReport {
+    uint32_t menu_preview_draws{};
     std::uint32_t meshes{};
     std::uint32_t instances{};
     std::uint32_t draws{};
@@ -138,6 +139,12 @@ struct RenderedFrame {
     // Tightly packed RGBA8 from the top row down. Empty when read_pixels is disabled.
     std::vector<std::uint8_t> rgba;
     RenderReport report;
+};
+
+struct MenuPreviewDraw {
+    std::array<float, 16> camera{};
+    std::span<const Instance> instances;
+    std::span<const BoneMatrix> palette;
 };
 
 struct GpuRenderTiming {
@@ -280,7 +287,8 @@ public:
                          const std::optional<OceanWaves>& ocean_waves = std::nullopt,
                          const PlantWindFrame* plant_wind = nullptr,
                          const std::optional<FieldGrassWind>& field_grass_wind = std::nullopt,
-                         std::optional<CameraFilter> camera_filter = std::nullopt);
+                         std::optional<CameraFilter> camera_filter = std::nullopt,
+                         const MenuPreviewDraw* menu_preview = nullptr);
     // Render a viewport-covering HUD to the supplied viewer device without advancing the world passes.
     RenderReport render_opaque_hud(std::span<const Sprite> sprites);
     // After a successful frame on a supplied device, provides the renderer-owned

@@ -190,4 +190,9 @@ WorldMeshRecipe read_world_recipe(std::string_view json) {
     return recipe;
 }
 
+std::optional<Scene> GameWorldAssets::waterfall(const GameAssetArchive& falls, std::string_view model,
+                                                std::string_view shape) {
+    return falls.waterfall(model, shape, archive("FldUnit"));
+}
+
 }  // namespace native_scene

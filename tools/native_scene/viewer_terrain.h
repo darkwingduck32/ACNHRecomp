@@ -74,16 +74,20 @@ public:
             }
             while (!ready_.empty()) {
                 const auto fits_budget = [&](const auto& candidate) {
-                    return candidate.upload_bytes <= max_background_bytes - background_bytes;
+                    const bool compatible = world_ || ready.meshes.empty() ||
+                        candidate.mesh.waterfall.has_value() == ready.meshes.front().waterfall.has_value();
+                    return compatible && (required || candidate.upload_bytes <= max_background_bytes - background_bytes);
                 };
                 auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
-                    return work_.required(candidate.id) && (required || fits_budget(candidate));
+                    return work_.required(candidate.id) && fits_budget(candidate);
                 });
                 if (scope == LiveUploadScope::background && item == ready_.end())
                     item = std::ranges::find_if(ready_, fits_budget);
                 if (item == ready_.end()) break;
                 auto& next = *item;
                 filter_unsupported_park(renderer, next);
+                filter_unsupported_waterfall(renderer, next);
+                if (!fits_budget(next)) break;
                 const auto bytes = next.upload_bytes - next.geometry_bytes;
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
                 append_section(ready, world, texture_digests, next);
@@ -265,10 +269,29 @@ private:
         discard_park_surface(section.mesh);
     }
 
+    static void filter_unsupported_waterfall(OffscreenRenderer& renderer, Decoded& section) {
+        auto& mesh = section.mesh;
+        if (!mesh.waterfall || std::ranges::all_of(section.textures, [&](const auto& texture) {
+                return renderer.supports_streamed_block_texture(texture);
+            })) return;
+        mesh.waterfall.reset();
+        mesh.texture.reset();
+        mesh.alpha_blend = false;
+        mesh.texcoords.clear();
+        mesh.vertex_colors.clear();
+        section.textures.clear();
+        section.digests.clear();
+        section.upload_bytes = section.geometry_bytes;
+    }
+
     void append_section(Batch& batch, Scene& world, std::vector<StreamedTextureDigest>& digests, Decoded& section) const {
         batch.ids.push_back(section.id);
         const auto first_texture = static_cast<uint32_t>(world.textures.size());
-        if (section.mesh.texture && world_) *section.mesh.texture += first_texture;
+        if (section.mesh.texture && (world_ || section.mesh.waterfall)) *section.mesh.texture += first_texture;
+        if (auto& water = section.mesh.waterfall) {
+            water->normal += first_texture;
+            water->specular += first_texture;
+        }
         if (auto& park = section.mesh.park_surface) {
             park->albedo += first_texture;
             park->normal += first_texture;
@@ -292,7 +315,7 @@ private:
                         Scene& world, std::span<const StreamedTextureDigest> digests) {
         try {
             uint32_t first;
-            if (world_) {
+            if (world_ || !world.textures.empty()) {
                 world.meshes = std::move(batch.meshes);
                 first = renderer.register_asset(world, digests);
             } else {
@@ -579,6 +602,16 @@ private:
                 GameWorldAssets& world_assets, const std::optional<GameAssetArchive>& terrain) -> Decoded {
             if (!world_) {
                 const auto& entry = std::get<TerrainSource>(source);
+                if (entry.archive == "FldUnitFall") {
+                    try {
+                        if (auto surface = world_assets.waterfall(*terrain, entry.model, entry.shape)) {
+                            auto digests = digest_streamed_textures(surface->textures);
+                            return {id, std::move(surface->meshes.front()), std::move(surface->textures), std::move(digests)};
+                        }
+                    } catch (const std::invalid_argument& error) {
+                        std::osyncstream(std::cerr) << "live waterfall material unavailable " << error.what() << '\n';
+                    }
+                }
                 return {id, terrain->mesh(entry.model, entry.shape, entry.uv), {}, {}, {}};
             }
             const auto& recipe = std::get<WorldMeshRecipe>(source);

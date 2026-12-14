@@ -18,6 +18,11 @@
 #else
 #include "../sky_capture/native_sky_source.h"
 #endif
+#if __has_include("native_waterfall_source.h")
+#include "native_waterfall_source.h"
+#else
+#include "../terrain_material/native_waterfall_source.h"
+#endif
 
 #if __has_include("native_scene_tone_source.h")
 #include "native_scene_tone_source.h"
@@ -344,7 +349,8 @@ struct Channel {
                     [[maybe_unused]] const std::optional<native_scene::RoomShadeProjection>& room_shade = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::RoomShadowCamera>& room_shadow_camera = std::nullopt,
                     [[maybe_unused]] std::optional<native_scene::HomeRoomProbeScene> home_room_probe = std::nullopt,
-                    [[maybe_unused]] std::optional<native_scene::RoomProbeScene> room_probe_scene = std::nullopt) {
+                    [[maybe_unused]] std::optional<native_scene::RoomProbeScene> room_probe_scene = std::nullopt,
+                    [[maybe_unused]] const std::optional<std::array<float, 4>>& waterfall_flow = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
@@ -355,7 +361,7 @@ struct Channel {
                                                          park_facade_controls, std::move(particle_motion), indoor_lighting,
                                                          indoor_surface, std::move(room_probe), room_shade, room_shadow_camera,
                                                          std::move(home_room_probe), park_ground_light, park_shadow_zone,
-                                                         std::move(room_probe_scene)}, digest);
+                                                         std::move(room_probe_scene), waterfall_flow}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1524,10 +1530,13 @@ struct FramePublication {
         std::optional<native_scene::ParkFacadeControls> park_facade_controls;
         std::optional<native_scene::ParkGroundLight> park_ground_light;
         std::optional<native_scene::ParkShadowZone> park_shadow_zone;
+        std::optional<std::array<float, 4>> waterfall_flow;
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::external_scene_requested()) {
             lighting = native_scene::read_outdoor_lighting(module_base, read_metadata);
             const auto scene = outdoor_scene;
+            if (live_mode() == LiveMode::terrain)
+                waterfall_flow = native_waterfall::read_flow(scene, read_metadata);
             park_sky = native_sky_source::read_park_sky_atmosphere(module_base, scene, read_metadata);
             if (park_sky) {
                 sky = park_sky->scatter;
@@ -1563,7 +1572,8 @@ struct FramePublication {
                                               palette_offsets, bones, grass, sprites, foliage_v, digest, grass_edge, lighting, sky,
                                               std::move(emission_motion), std::move(particle_motion),
                                               entrance, park_sky, park_clouds, scene_tone, moon,
-                                              park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone);
+                                              park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone,
+                                              {}, {}, {}, {}, {}, {}, {}, waterfall_flow);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);

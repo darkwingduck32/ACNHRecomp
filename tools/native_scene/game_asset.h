@@ -251,6 +251,8 @@ public:
 
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
+    std::optional<Scene> waterfall(std::string_view model, std::string_view shape,
+                                   const GameAssetArchive& field) const;
     // Local positions for a root-attached unskinned shape, without material or index decoding.
     std::optional<rigid_bounds::Bounds> mesh_bounds(std::string_view model, std::string_view shape) const;
     std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;

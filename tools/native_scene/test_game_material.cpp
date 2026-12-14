@@ -3772,6 +3772,79 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
     }
 }
 
+void check_waterfall(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        std::string_view model, shape;
+        std::array<float, 2> uv;
+        std::array<uint8_t, 4> vertex_color;
+    };
+    constexpr Fixture fixtures[]{
+        {"Fall100_0", "Water_100__mWaterfall", {-1.75f, .861328125f}, {255, 255, 255, 255}},
+        {"Fall204_0", "Water_204__mWaterfall", {0, -.88552507f}, {6, 26, 0, 230}},
+        {"Fall403_0", "Water_403__mWaterfall", {0, 1}, {255, 255, 255, 0}},
+    };
+    constexpr std::array<std::array<float, 4>, 3> transforms{{
+        {1, .23f, -.5f, .77f}, {1, .5f, 0, .5f}, {-1, -.25f, 1, 1},
+    }};
+    constexpr std::array<float, 4> optics{-.05f, -.2f, .07f, .015f};
+    constexpr std::array<float, 4> tone{.8f, -.17f, 1.14f, 1.8f};
+    constexpr std::array<float, 4> deep_color{.005f, .02f, .05f, 1.f};
+    constexpr std::array<float, 4> edge_color{.01f, .15f, .2f, 1.f};
+    constexpr std::array<float, 4> foam_color{.03f, .08f, .16f, 1.f};
+    const GameAssetArchive source(romfs, "FldUnitFall"), field(romfs, "FldUnit");
+    const auto close = [](float a, float b) { return std::abs(a - b) < 1e-6f; };
+    for (const auto& fixture : fixtures) {
+        const auto section = std::string(fixture.model) + "/" + std::string(fixture.shape);
+        const auto result = source.waterfall(fixture.model, fixture.shape, field);
+        if (!result || result->meshes.size() != 1 || result->textures.size() != 3)
+            throw std::runtime_error("Missing original waterfall geometry or texture bindings for " + section);
+        const auto plain = source.mesh(fixture.model, fixture.shape, false);
+        const auto& mesh = result->meshes.front();
+        if (!mesh.waterfall || !mesh.alpha_blend || !mesh.front_faces_only || mesh.casts_directional_shadow ||
+            mesh.water != WaterSurface::none || !valid_vertex_coverage(mesh))
+            throw std::runtime_error("Wrong waterfall drawing state for " + section);
+        if (mesh.positions != plain.positions || mesh.indices != plain.indices ||
+            mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size())
+            throw std::runtime_error("Waterfall lost its original geometry for " + section);
+        if (mesh.texcoords.size() != mesh.positions.size() || mesh.vertex_colors.size() != mesh.positions.size())
+            throw std::runtime_error("Waterfall lost its original UV coordinates or vertex colors for " + section);
+        const auto& uv = mesh.texcoords.front();
+        const auto& color = mesh.vertex_colors.front();
+        if (!std::ranges::equal(uv, fixture.uv, close))
+            throw std::runtime_error("Wrong original waterfall UV for " + section + " (" +
+                std::to_string(uv[0]) + ", " + std::to_string(uv[1]) + ")");
+        if (color != fixture.vertex_color)
+            throw std::runtime_error("Wrong original waterfall color for " + section + " (" +
+                std::to_string(color[0]) + ", " + std::to_string(color[1]) + ", " +
+                std::to_string(color[2]) + ", " + std::to_string(color[3]) + ")");
+        const auto& water = *mesh.waterfall;
+        if (mesh.texture != 0 || water.normal != 1 || water.specular != 2 ||
+            !std::ranges::equal(water.optics, optics, close) || !std::ranges::equal(water.tone, tone, close) ||
+            !std::ranges::equal(water.deep_color, deep_color, close) ||
+            !std::ranges::equal(water.edge_color, edge_color, close) ||
+            !std::ranges::equal(water.foam_color, foam_color, close))
+            throw std::runtime_error("Incorrect authored waterfall sampler or optical controls");
+        for (size_t i = 0; i < transforms.size(); ++i)
+            if (!std::ranges::equal(water.uv[i], transforms[i], close))
+                throw std::runtime_error("Waterfall lost an authored texture transform");
+        size_t bytes = 0;
+        for (size_t i = 0; i < result->textures.size(); ++i) {
+            const auto& texture = result->textures[i];
+            const bool signed_normal = i == water.normal;
+            if (texture.width != 128 || texture.height != 128 || texture.lower_mips.size() != 7 ||
+                texture.bc5_signed != signed_normal || texture.bc4 == signed_normal || texture.srgb ||
+                texture.clamp || texture.repeat_v || texture.clamp_v || !texture.anisotropic_4x ||
+                !valid_texture_mips(texture))
+                throw std::runtime_error("Waterfall lost the original packed formats, mip levels, or sampler state");
+            bytes += texture_storage_bytes(texture);
+        }
+        if (bytes != 43'744) throw std::runtime_error("Unexpected waterfall texture storage");
+    }
+    if (source.waterfall(fixtures[0].model, "River__mRiver2Cliff", field))
+        throw std::runtime_error("The waterfall decoder admitted a neighboring cliff");
+}
+
 void check_shoreline_foam(const std::filesystem::path& romfs) {
     using namespace native_scene;
     ShorelineAcres acres{};
@@ -3932,6 +4005,7 @@ int main(int argc, char** argv) {
             check_diving_creatures(argv[1]);
             check_shoreline_seabed(argv[1]);
             check_shoreline_foam(argv[1]);
+            check_waterfall(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);

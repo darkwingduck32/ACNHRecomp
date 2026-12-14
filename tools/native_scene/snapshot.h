@@ -263,6 +263,14 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+struct WaterfallMaterial {
+    uint32_t normal{}, specular{};
+    std::array<std::array<float, 4>, 3> uv{};
+    std::array<float, 4> optics{};  // Indirect scale U/V, roughness, Fresnel reflectance.
+    std::array<float, 4> tone{};
+    std::array<float, 4> deep_color{}, edge_color{}, foam_color{};
+};
+
 struct MuseumWaterMaterial {
     uint32_t second_normal;
     std::array<float, 4> color0, color1;
@@ -364,6 +372,7 @@ struct Mesh {
     bool water_mask{};
     std::optional<ParkGrassMaterial> park_grass;
     std::optional<MuseumWaterMaterial> museum_water;
+    std::optional<WaterfallMaterial> waterfall;
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
     std::optional<WispMaterial> wisp;
@@ -402,6 +411,7 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
+    if (mesh.waterfall) return mesh.vertex_coverage.empty(); // The original vertex color carries opacity.
     if (mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam)
         return mesh.vertex_coverage.size() == mesh.positions.size() &&
                std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });

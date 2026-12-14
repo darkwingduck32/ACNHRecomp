@@ -321,6 +321,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.park_probe_surface = frame.park_probe_surface;
     input.park_ground_light = frame.park_ground_light;
     input.park_shadow_zone = frame.park_shadow_zone;
+    input.waterfall_flow = frame.waterfall_flow;
     input.park_facade_controls = frame.park_facade_controls;
     input.id = frame.id;
 }

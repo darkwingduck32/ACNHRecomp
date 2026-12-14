@@ -524,7 +524,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.indoor_lighting, input.indoor_surface,
                                         input.home_room_probe ? &*input.home_room_probe : nullptr,
                                         input.park_ground_light, input.room_shade,
-                                        input.greenhouse_probe ? &*input.greenhouse_probe : nullptr).report;
+                                        input.greenhouse_probe ? &*input.greenhouse_probe : nullptr,
+                                        input.waterfall_flow.value_or(std::array<float, 4>{})).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
@@ -549,6 +550,14 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live indoor projected shade draws=" << report.indoor_projected_shade_draws << " source=" << input.id << '\n';
     if (report.museum_water_draws)
         std::cout << "live museum water draws=" << report.museum_water_draws << " source=" << input.id << '\n';
+    if (report.waterfall_draws)
+        std::cout << "live waterfall draws=" << report.waterfall_draws << " source=" << input.id
+                  << " flow=" << input.waterfall_flow.has_value() << '\n';
+    if (report.waterfall_draws && input.waterfall_flow && input.id % 15 == 0) {
+        const auto& offsets = *input.waterfall_flow;
+        std::cout << "live waterfall offsets source=" << input.id << " uv0=" << offsets[0] << ',' << offsets[1]
+                  << " uv1=" << offsets[2] << ',' << offsets[3] << '\n';
+    }
     if (report.park_surface_draws)
         std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
     if (report.park_wearable_draws[0] || report.park_wearable_draws[1] || report.park_masked_wearable_draws || report.park_tool_draws)

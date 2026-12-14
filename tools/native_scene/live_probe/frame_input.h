@@ -54,6 +54,7 @@ struct RenderFrameInput {
     std::optional<ParkGroundLight> park_ground_light{};
     std::optional<ParkShadowZone> park_shadow_zone{};
     std::optional<RoomProbeScene> greenhouse_probe{};
+    std::optional<std::array<float, 4>> waterfall_flow{};
 };
 
 template<size_t N>

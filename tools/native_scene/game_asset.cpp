@@ -580,6 +580,22 @@ std::optional<Texture> decode_surface_normal(const TextureRecord& source, bool a
     return normal;
 }
 
+std::optional<Texture> decode_waterfall_mask(const TextureRecord* source) {
+    if (!source) return {};
+    const auto& [file, info, name] = *source;
+    constexpr uint32_t side = 128, levels = 8;
+    if (file.u32(info + 0x1c) != 0x1d01 || file.u32(info + 0x58) != 0x02020202 ||
+        file.u16(info + 0x18) != 1 || file.u16(info + 0x16) != levels ||
+        file.u32(info + 0x24) != side || file.u32(info + 0x28) != side)
+        return {};
+    Texture result{.width = side, .height = side, .rgba = untile_level(*source, 4, 8).bytes,
+                   .anisotropic_4x = true, .bc4 = true};
+    result.lower_mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level)
+        result.lower_mips.push_back(untile_level(*source, 4, 8, 0, level).bytes);
+    return result;
+}
+
 Texture apply_road_gradient(Texture mix, const Texture& gradient) {
     // The base road material uses the first row of the authored color ramp.
     std::array<std::array<uint8_t, 4>, 256> ramp{};
@@ -1973,6 +1989,74 @@ public:
             for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
         }
         return mesh;
+    }
+
+    std::optional<Mesh> waterfall(std::string_view model_name, std::string_view shape_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, shape_name);
+        const auto material = material_record(model, shape);
+        if (!material || file_.u8(shape + 90) || file_.u8(shape + 91) != 1 ||
+            file_.name(file_.u64(*material + 8)) != "mWaterfall" ||
+            render_string(*material, "gsys_render_state_mode") != "translucent" ||
+            render_string(*material, "gsys_pass") != "xlu_water" || alpha_faces(*material) != BlendFaces::front)
+            return {};
+
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber") return {};
+        // The two stock options differ in game-effect and baking controls. Their waterfall inputs are identical.
+        if (park_shader_fingerprint(assignment) != 0x432826b0c804a903ull &&
+            park_shader_fingerprint(assignment, 396) != 0x99083c629873a678ull) return {};
+        constexpr std::pair<std::string_view, std::string_view> bindings[]{
+            {"_a0", "mWaterfall_Alb"}, {"_ind", "mWaterfall_Alb"}, {"_n0", "mWaterfall_Nrm"},
+            {"_ex0", "mWaterfall_Spc"}, {"_ex1", "mWaterfall_Spc"},
+        };
+        for (const auto& [role, texture] : bindings)
+            if (!linear_anisotropic_sampler(*material, assignment, role, texture, SamplerAddress::repeat, true))
+                return {};
+
+        WaterfallMaterial water{.normal = 1, .specular = 2};
+        constexpr std::array transforms{"tex_srt0", "tex_srt1", "tex_srt2"};
+        for (size_t i = 0; i < transforms.size(); ++i) {
+            const auto at = material_parameter(*material, transforms[i], 30, sizeof(TextureSrt));
+            const TextureSrt srt{file_.u32(at), file_.f32(at + 4), file_.f32(at + 8), file_.f32(at + 12),
+                                 file_.f32(at + 16), file_.f32(at + 20)};
+            const auto rows = vr_moon_texture_transform(srt);
+            // Lane two is rotated by pi. Its authored cross terms round to zero.
+            if (!rows || std::abs((*rows)[0][1]) > 1e-6f || std::abs((*rows)[1][0]) > 1e-6f) return {};
+            water.uv[i] = {(*rows)[0][0], (*rows)[1][1], (*rows)[0][2], (*rows)[1][2]};
+            if (!std::ranges::all_of(water.uv[i], [](float value) { return std::isfinite(value); })) return {};
+        }
+        const auto indirect = material_parameter(*material, "indirect_scale", 13, 8);
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        water.optics = {file_.f32(indirect), file_.f32(indirect + 4),
+                        scalar("material_roughness"), scalar("material_fresnel_offset")};
+        water.tone = {scalar("const_float2"), scalar("const_float3"), scalar("const_float4"), scalar("const_float6")};
+        const auto color = [&](std::string_view name) {
+            const auto at = material_parameter(*material, name, 15, 16);
+            return std::array{file_.f32(at), file_.f32(at + 4), file_.f32(at + 8), file_.f32(at + 12)};
+        };
+        water.deep_color = color("const_color1");
+        water.edge_color = color("const_color0");
+        water.foam_color = color("const_color4");
+        const auto finite = [](const auto& data) {
+            return std::ranges::all_of(data, [](float value) { return std::isfinite(value); });
+        };
+        if (!finite(water.optics) || !finite(water.tone) || !finite(water.deep_color) ||
+            !finite(water.edge_color) || !finite(water.foam_color) ||
+            water.optics[2] < 0.f || water.optics[2] > 1.f || water.optics[3] < 0.f || water.optics[3] > 1.f ||
+            scalar("material_force_alpha") != 1.f ||
+            file_.f32(material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16)) != 1.f) return {};
+
+        auto result = geometry(model, shape, true);
+        attach_surface_basis(result, shape);
+        result.vertex_colors = unorm_vertex_colors(shape, result.positions.size());
+        result.waterfall = water;
+        result.texture = 0;
+        result.alpha_blend = true;
+        result.front_faces_only = true;
+        result.casts_directional_shadow = false;
+        return result;
     }
 
     uint64_t shape_record(uint64_t model, uint32_t ordinal) const {
@@ -4217,10 +4301,10 @@ public:
         return result;
     }
 
-    std::vector<std::array<uint8_t, 4>> lobby_skylight_colors(uint64_t shape, size_t vertices) const {
+    std::vector<std::array<uint8_t, 4>> unorm_vertex_colors(uint64_t shape, size_t vertices) const {
         const auto color = vertex_stream(file_.u64(shape + 16), "_c0");
         if (color.count != vertices || color.format != VertexFormat::unorm8x4)
-            throw std::invalid_argument("unsupported lobby skylight vertex colors");
+            throw std::invalid_argument("unsupported UNORM8 BFRES vertex colors");
         std::vector<std::array<uint8_t, 4>> colors(vertices);
         auto at = color.offset;
         for (auto& vertex : colors) {
@@ -4965,12 +5049,12 @@ private:
         return shader_entry(file_.u64(assignment + 48), file_.u64(assignment + 56), key);
     }
 
-    uint64_t park_shader_fingerprint(uint64_t assignment) const {
+    uint64_t park_shader_fingerprint(uint64_t assignment, uint32_t option_count = 379) const {
         const auto table = file_.u64(assignment + 48), dictionary = file_.u64(assignment + 56);
-        if (!table || !dictionary || file_.u32(dictionary + 4) != 379) return 0;
+        if (!table || !dictionary || file_.u32(dictionary + 4) != option_count) return 0;
         std::vector<uint8_t> options;
         options.reserve(9588);
-        for (uint64_t i = 0; i < 379; ++i) {
+        for (uint64_t i = 0; i < option_count; ++i) {
             for (const auto text : {file_.name(file_.u64(dictionary + 32 + i * 16)), file_.name(file_.u64(table + i * 8))}) {
                 options.insert(options.end(), text.begin(), text.end());
                 options.push_back(0);
@@ -6582,6 +6666,30 @@ size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); 
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
+}
+
+std::optional<Scene> GameAssetArchive::waterfall(std::string_view model, std::string_view shape,
+                                               const GameAssetArchive& field) const {
+    if (archive_->name != "FldUnitFall" || field.archive_->name != "FldUnit" ||
+        !model.starts_with("Fall") || !shape.ends_with("__mWaterfall"))
+        return {};
+
+    auto mesh = ModelFile(model_member(archive_->members)).waterfall(model, shape);
+    if (!mesh) return {};
+    auto base = decode_waterfall_mask(field.archive_->texture("mWaterfall_Alb"));
+    auto specular = decode_waterfall_mask(field.archive_->texture("mWaterfall_Spc"));
+    const auto* normal_source = field.archive_->texture("mWaterfall_Nrm");
+    if (!base || !specular || !normal_source) return {};
+    auto normal = decode_surface_normal(*normal_source, true);
+    if (!normal || normal->width != 128 || normal->height != 128 || normal->lower_mips.size() != 7) return {};
+    normal->anisotropic_4x = true;
+
+    Scene scene{};
+    scene.meshes.push_back(std::move(*mesh));
+    scene.textures.push_back(std::move(*base));
+    scene.textures.push_back(std::move(*normal));
+    scene.textures.push_back(std::move(*specular));
+    return scene;
 }
 
 std::optional<rigid_bounds::Bounds> GameAssetArchive::mesh_bounds(std::string_view model, std::string_view shape) const {
@@ -9757,7 +9865,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         try {
             const auto park = file.park_room_surface(record, section, true);
             if (!park) return;
-            auto colors = park->indoor_skylight ? file.lobby_skylight_colors(section.shape, mesh.positions.size()) :
+            auto colors = park->indoor_skylight ? file.unorm_vertex_colors(section.shape, mesh.positions.size()) :
                                                  std::vector<std::array<uint8_t, 4>>{};
             if (const auto ready = lobby_materials.find(section.material); ready != lobby_materials.end()) {
                 file.attach_surface_basis(mesh, section.shape, true);

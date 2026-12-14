@@ -18,6 +18,8 @@ layout(push_constant) uniform Material {
     float alpha_reference;
     uint color_mode;
     float effect_control;
+#elif defined(NATIVE_SCENE_WATERFALL)
+    layout(offset = 96) vec4 flow_offset;
 #else
 #ifdef NATIVE_SCENE_INDEXED_SURFACE
     layout(offset = 96) uint surface_index;

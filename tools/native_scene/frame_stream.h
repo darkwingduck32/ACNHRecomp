@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <istream>
 #include <optional>
 #include <ostream>
@@ -69,6 +70,7 @@ struct TypedSceneFrame {
     std::optional<ParkGroundLight> park_ground_light{};
     std::optional<ParkShadowZone> park_shadow_zone{};
     std::optional<RoomProbeScene> room_probe_scene{};
+    std::optional<std::array<float, 4>> waterfall_flow{};
 };
 
 struct FrameStreamInfo {
@@ -119,6 +121,7 @@ inline constexpr uint32_t has_extended_home_room_probe = 1u << 26;
 inline constexpr uint32_t has_home_room_probe_material_state = 1u << 27;
 inline constexpr uint32_t has_park_ground_light = 1u << 28;
 inline constexpr uint32_t has_park_shadow_zone = 1u << 29;
+inline constexpr uint32_t has_waterfall_flow = 1u << 30;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -130,6 +133,10 @@ inline bool valid_digest(std::string_view digest) {
     return digest.size() == 64 && std::ranges::all_of(digest, [](char c) {
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
     });
+}
+
+inline bool valid_waterfall_flow(const std::array<float, 4>& flow) {
+    return std::ranges::all_of(flow, [](float value) { return std::isfinite(value); });
 }
 
 inline bool valid_surface_emission_records(std::span<const SurfaceEmissionMotion> records, size_t instances) {
@@ -458,6 +465,7 @@ public:
                                          !valid_park_ground_light(*frame.park_ground_light))) ||
             (frame.park_shadow_zone && (!frame.lighting || !frame.park_probe_surface ||
                                         !valid_park_shadow_zone(*frame.park_shadow_zone))) ||
+            (frame.waterfall_flow && !valid_waterfall_flow(*frame.waterfall_flow)) ||
             (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls))))
             throw std::invalid_argument("typed frame differs from the stream extent, order or array contract");
         const auto* illuminance = room_probe_illuminance(frame);
@@ -488,6 +496,7 @@ public:
                                (home_material_state ? has_home_room_probe_material_state : 0) |
                                (frame.park_ground_light ? has_park_ground_light : 0) |
                                (frame.park_shadow_zone ? has_park_shadow_zone : 0) |
+                               (frame.waterfall_flow ? has_waterfall_flow : 0) |
                                (frame.home_room_probe ? (extended_home_probe ? has_extended_home_room_probe : has_home_room_probe) : 0);
         put(sink_, frame.id);
         put(sink_, flags);
@@ -509,6 +518,7 @@ public:
         if (frame.park_probe_surface) put(sink_, *frame.park_probe_surface);
         if (frame.park_ground_light) put(sink_, *frame.park_ground_light);
         if (frame.park_shadow_zone) put(sink_, *frame.park_shadow_zone);
+        if (frame.waterfall_flow) put(sink_, *frame.waterfall_flow);
         if (frame.park_facade_controls) put(sink_, *frame.park_facade_controls);
         if (frame.indoor_lighting) put(sink_, *frame.indoor_lighting);
         if (frame.indoor_surface) put(sink_, *frame.indoor_surface);
@@ -590,7 +600,7 @@ public:
                        has_room_probe | has_room_shade | has_room_probe_scene | has_room_shadow_camera |
                        has_room_probe_illuminance |
                        has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state |
-                       has_park_ground_light | has_park_shadow_zone)) ||
+                       has_park_ground_light | has_park_shadow_zone | has_waterfall_flow)) ||
             ((flags & (has_home_room_probe | has_extended_home_room_probe)) == (has_home_room_probe | has_extended_home_room_probe)) ||
             ((flags & has_home_room_probe_material_state) && !(flags & has_extended_home_room_probe)) ||
             ((flags & has_room_probe_scene) &&
@@ -640,6 +650,10 @@ public:
         frame.park_shadow_zone = flags & has_park_shadow_zone ? std::optional{take<ParkShadowZone>(source_)} : std::nullopt;
         if (frame.park_shadow_zone && !valid_park_shadow_zone(*frame.park_shadow_zone))
             throw std::invalid_argument("invalid outdoor Park shadow zone in typed frame");
+        frame.waterfall_flow = flags & has_waterfall_flow ? std::optional{take<std::array<float, 4>>(source_)}
+                                                           : std::nullopt;
+        if (frame.waterfall_flow && !valid_waterfall_flow(*frame.waterfall_flow))
+            throw std::invalid_argument("invalid outdoor waterfall flow in typed frame");
         frame.park_facade_controls = flags & has_park_facade_controls ? std::optional{take<ParkFacadeControls>(source_)}
                                                                      : std::nullopt;
         if (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls)))

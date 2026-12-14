@@ -203,6 +203,11 @@ compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag
 compile_native_scene_shader(shoreline_foam.vert shoreline_foam_vert INCLUDES drum.glsl)
 compile_native_scene_shader(shoreline_foam.frag shoreline_foam_frag INCLUDES display_color.glsl)
 
+compile_native_scene_shader(waterfall.vert waterfall_vert
+    INCLUDES scene_vertex.glsl terrain_material/terrain_transform.glsl drum.glsl)
+compile_native_scene_shader(waterfall.frag waterfall_frag
+    INCLUDES outdoor_lighting.glsl display_color.glsl park_surface_brdf.glsl)
+
 compile_native_scene_shader(furnishing_gradient.frag furnishing_gradient_frag
     INCLUDES outdoor_lighting.glsl display_color.glsl)
 

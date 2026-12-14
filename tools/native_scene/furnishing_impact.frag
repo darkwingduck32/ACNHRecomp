@@ -11,9 +11,18 @@ layout(location = 0) out vec4 color;
 #ifdef NATIVE_SCENE_FURNISHING_RING
 #include "furnishing_water_view.glsl"
 layout(location = 3) in vec3 light_position;
+layout(location = 4) in float vertex_coverage;
 
 void main() {
     if (gl_FragCoord.z > texture(opaque_depth, gl_FragCoord.xy * view.impact.xy).r) discard;
+    if (material.color_mode == 36u || material.color_mode == 37u) {
+        vec4 mask = texture(impact_mask, uv + particle.xy);
+        float alpha = clamp(mask.a * vertex_coverage * particle.w, 0.0, 1.0);
+        if (alpha <= material.alpha_reference) discard;
+        float height = material.color_mode == 36u ? mask.r * particle.z : particle.z;
+        color = vec4(height, 0.0, 0.0, alpha);
+        return;
+    }
     vec2 extent = vec2(textureSize(impact_mask, 0));
     vec2 quadrant = 1.0 - abs(2.0 * uv - 1.0);
     if (material.color_mode == 29u || material.color_mode == 30u || material.color_mode == 33u) {

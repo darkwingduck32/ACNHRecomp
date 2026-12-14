@@ -17,6 +17,7 @@
 #include "texture_srt.h"
 #include "tree_leaf_particles.h"
 #include "river_ripples.h"
+#include "swimming_wake.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -741,6 +742,17 @@ public:
 
     uint32_t emitter_program(const ParticleEmitter& emitter) const {
         return file_.u32(emitter.section.data + 0x954);
+    }
+
+    void validate_swimming_wake(const ParticleEmitter& emitter, const swimming_wake::Layer& layer) const {
+        using namespace swimming_wake;
+        const auto resource = emitter.section.data;
+        if (emitter_program(emitter) != layer.program || emitter.primitive != no_binding ||
+            file_.u32(resource + 0x958) != UINT32_MAX || file_.u8(resource + 0x792) != layer.mode ||
+            file_.u64(resource + 0x910) != (layer.model ? wake_model : no_binding) ||
+            emitter.textures[0].identifier != layer.texture || emitter.textures[0].sampling != layer.sampling ||
+            emitter.textures[1].identifier != no_binding || emitter.textures[2].identifier != no_binding)
+            throw std::invalid_argument("unexpected swimming wake emitter bindings");
     }
 
     void validate_river_ripple(const ParticleEmitter& emitter, const river_ripples::Layer& layer) const {
@@ -2277,6 +2289,17 @@ public:
         const auto colors = attributes<4>(color);
         mesh.vertex_coverage.reserve(colors.size());
         for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
+        return mesh;
+    }
+
+    Mesh particle_coverage_mesh(std::string_view model_name, std::string_view shape_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, shape_name);
+        auto mesh = geometry(model, shape, true);
+        const auto coverage = vertex_stream(file_.u64(shape + 16), "_c0");
+        if (coverage.format != VertexFormat::unorm8x4)
+            throw std::invalid_argument("unsupported particle coverage stream");
+        for (const auto& color : attributes<4>(coverage)) mesh.vertex_coverage.push_back(color[3]);
         return mesh;
     }
 
@@ -5812,6 +5835,37 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene swimming_wake_asset(const swimming_wake::Effect& effect, uint32_t layer_index) {
+        using namespace swimming_wake;
+        const auto& layer = effect.layers[layer_index];
+        const auto emitters = file.emitters(effect.ordinal);
+        if (file.name(effect.ordinal) != effect.name || layer.emitter >= emitters.size())
+            throw std::invalid_argument("unexpected swimming wake emitter set");
+        const auto& emitter = emitters[layer.emitter];
+        file.validate_swimming_wake(emitter, layer);
+        auto mesh = layer.model
+            ? ModelFile(file.embedded_model(wake_model_index, wake_model))
+                  .particle_coverage_mesh("ripple01", "loftedSurface1__PrimitiveMap")
+            : particle_quad();
+        const auto origin = file.reaction_values<3>(emitter, 0xd0);
+        const auto uv_scale = file.reaction_values<2>(emitter, 0x2e0);
+        for (auto& position : mesh.positions)
+            for (size_t axis = 0; axis < position.size(); ++axis)
+                position[axis] = (layer.model ? position[axis] : .5f * position[axis]) + .5f * origin[axis];
+        for (auto& uv : mesh.texcoords)
+            for (size_t axis = 0; axis < uv.size(); ++axis)
+                uv[axis] = (uv[axis] - .5f) * uv_scale[axis] + .5f;
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid swimming wake alpha cutoff");
+        mesh.soft_depth = SoftDepthMaterial{
+            .alpha_reference = cutoff, .unlit_pigment = true,
+            .furnishing_impact = layer.model ? FurnishingImpact::wake : FurnishingImpact::wake_additive,
+        };
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        return particle_surface(std::move(mesh), particle_mip_image(file.texture(emitter.textures[0].name), !layer.model));
+    }
+
     Scene sprite(uint32_t ordinal, uint64_t identifier) {
         if (!reaction_particles::reaction_ordinal(ordinal) || !identifier || identifier == reaction_particles::no_binding ||
             !file.name(ordinal).starts_with("Mnp_"))
@@ -6654,6 +6708,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->leaf_particle(*leaf);
     if (const auto* ripple = river_ripples::named(model); ripple && item < ripple->layer_count() && !texture)
         return archive_->river_ripple(*ripple, item);
+    if (const auto* wake = swimming_wake::named(model); wake && item < wake->count && !texture)
+        return archive_->swimming_wake_asset(*wake, item);
     if (model == fire_smoke::asset && !item && !texture)
         return archive_->fire_smoke_particle();
     const auto effect = std::ranges::find(effects, model, &Effect::name);

@@ -5,6 +5,7 @@
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
 #include "furnishing_water_view.glsl"
 layout(set = 2, binding = 0) uniform sampler2D opaque_color;
+layout(set = 2, binding = 3) uniform sampler2D interaction_height;
 layout(set = 2, binding = 4) uniform sampler2D ocean_normal;
 layout(set = 2, binding = 5) uniform sampler2D ocean_normal_ory;
 
@@ -80,6 +81,20 @@ vec3 waterfall_light(float time) {
 }
 
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
+vec2 swimming_wake_slope() {
+    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
+    vec2 dx = vec2(view.impact.x, 0.0), dy = vec2(0.0, view.impact.y);
+    vec2 change = vec2(texture(interaction_height, uv + dx).r - texture(interaction_height, uv - dx).r,
+                       texture(interaction_height, uv + dy).r - texture(interaction_height, uv - dy).r);
+    // Convert the screen-space height differences to slopes on the water plane.
+    vec2 east = dFdx(light_position.xz) * (2.0 * view.impact.x / view.inverse_extent.x);
+    vec2 south = dFdy(light_position.xz) * (2.0 * view.impact.y / view.inverse_extent.y);
+    float determinant = east.x * south.y - east.y * south.x;
+    if (abs(determinant) <= 1e-6) return vec2(0.0);
+    return clamp(vec2(south.y * change.x - east.y * change.y,
+                      east.x * change.y - south.x * change.x) / determinant, -1.0, 1.0);
+}
+
 vec3 through_ocean(vec3 surface, vec2 gradient) {
     vec2 uv = gl_FragCoord.xy * view.inverse_extent;
     float scene_depth = texture(opaque_depth, uv).r;
@@ -138,6 +153,9 @@ void main() {
                ripple(position, vec2(-0.38, 1.12), 103.0 * time, 0.07);
 #endif
     }
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+    if (view.impact.w > 0.0) wave.xy += swimming_wake_slope();
+#endif
     vec3 normal = normalize(vec3(-wave.x, 1.0, -wave.y));
     vec3 up = vec3(0.0, 1.0, 0.0);
     bool lit = material.lights.w != 0u;

@@ -95,15 +95,16 @@ struct BillboardCurve {
     }
 };
 
-inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count, bool signed_x = false) {
+inline bool read_billboard_curve(Address address, BillboardCurve& curve, uint32_t count, uint32_t signed_components = 0) {
     if (!count || count > curve.keys.size()) return false;
     const auto keys = std::span(curve.keys).first(count);
     if (!read(keys.data(), address, keys.size_bytes())) return false;
     float previous_time = -1.f;
     for (const auto& key : keys) {
-        const auto nonnegative = std::span(key).subspan(signed_x ? 1 : 0);
-        if (key[3] <= previous_time || key[3] > 1.f || !std::isfinite(key[0]) ||
-            !std::ranges::all_of(nonnegative, [](float v) { return std::isfinite(v) && v >= 0; })) return false;
+        if (key[3] <= previous_time || key[3] > 1.f || !std::ranges::all_of(key, [](float v) { return std::isfinite(v); }))
+            return false;
+        for (size_t lane = 0; lane < key.size(); ++lane)
+            if (key[lane] < 0.f && !(signed_components & (1u << lane))) return false;
         previous_time = key[3];
     }
     curve.count = count;
@@ -281,7 +282,7 @@ inline std::optional<BillboardPlayback> read_billboard_playback(Address resource
     if (profile.oops && *profile.oops != OopsLayer::triangle) {
         const bool rebound = *profile.oops == OopsLayer::rebounding_star;
         if (nx::ld<uint32_t>(resource + 0x74) != (rebound ? 2u : 1u) ||
-            !read_billboard_curve(resource + 0x680, result.star_mask_curve, rebound ? 2u : 1u, true) ||
+            !read_billboard_curve(resource + 0x680, result.star_mask_curve, rebound ? 2u : 1u, 1u) ||
             nx::ld<float>(resource + 0x540) != .02f) return std::nullopt;
         for (const auto& layer : std::span(result.star_mask_curve.keys).first(result.star_mask_curve.count))
             if (layer[0] != -.1f || layer[1] > .1f || layer[2] != .7f) return std::nullopt;
@@ -1743,6 +1744,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "furnishing_flow_source.h"
 #include "fountain_effects_source.h"
 #include "river_ripples_source.h"
+#include "swimming_wake_source.h"
 #include "fire_smoke_source.h"
 
 namespace native_reaction_particles {
@@ -1750,6 +1752,14 @@ namespace native_reaction_particles {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    namespace swim = native_scene::swimming_wake;
+    if (ordinal >= swim::effects.front().ordinal && ordinal <= swim::effects.back().ordinal) {
+        const auto effect = std::ranges::find(swim::effects, ordinal, &swim::Effect::ordinal);
+        if (effect != swim::effects.end()) {
+            observe_swimming_wake(set, *effect);
+            return;
+        }
+    }
     namespace ripples = native_scene::river_ripples;
     if (ordinal >= ripples::effects.front().ordinal && ordinal <= ripples::effects.back().ordinal) {
         observe_river_ripple(set, ripples::effects[ordinal - ripples::effects.front().ordinal]);

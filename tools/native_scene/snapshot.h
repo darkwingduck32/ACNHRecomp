@@ -291,7 +291,11 @@ struct WispFlameMaterial {
     uint32_t pattern, gradation;
 };
 
-enum class FurnishingImpact { none, ring, splash };
+enum class FurnishingImpact { none, ring, splash, wake, wake_additive };
+constexpr bool water_impact_height(FurnishingImpact impact) {
+    return impact == FurnishingImpact::ring || impact == FurnishingImpact::wake ||
+           impact == FurnishingImpact::wake_additive;
+}
 enum class ReactionWind { ribbon, wisp };
 
 enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke };
@@ -420,6 +424,7 @@ inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
+         mesh.soft_depth->furnishing_impact == FurnishingImpact::wake ||
          mesh.soft_depth->reaction_wind == ReactionWind::wisp);
     if (!mesh.texture || (!mesh.alpha_cutoff && !particle_coverage) || mesh.vertex_coverage.size() != mesh.positions.size()) return false;
     for (float value : mesh.vertex_coverage)

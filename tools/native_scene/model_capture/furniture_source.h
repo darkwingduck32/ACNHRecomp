@@ -155,6 +155,9 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         for (const auto& effect : native_scene::river_ripples::effects)
             for (uint32_t layer = 0; layer < effect.layer_count(); ++layer)
                 reaction_reference(effect.name, layer);
+        for (const auto& effect : native_scene::swimming_wake::effects)
+            for (uint32_t layer = 0; layer < effect.count; ++layer)
+                reaction_reference(effect.name, layer);
         for (const auto& effect : native_scene::furnishing_flow::effects)
             for (uint32_t material = 0; material < native_scene::furnishing_flow::material_count; ++material)
                  if (effect.supports(material)) reaction_reference(effect.name, material);

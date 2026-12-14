@@ -10,6 +10,7 @@
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
 #include "river_ripples.h"
+#include "swimming_wake.h"
 #include "fire_smoke.h"
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
@@ -3753,6 +3754,20 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
                 !primary.clamp || secondary.clamp || !native_scene::valid_texture_mips(primary) ||
                 !native_scene::valid_texture_mips(secondary))
                 throw std::runtime_error("River ripple lost its authored ribbon, glow quad, or texture bindings");
+        }
+    }
+    for (const auto& effect : native_scene::swimming_wake::effects) {
+        for (uint32_t layer = 0; layer < effect.count; ++layer) {
+            const auto wake = reactions.decode(effect.name, layer, 0);
+            const auto& mesh = wake.meshes.at(0);
+            const bool model = effect.layers[layer].model;
+            const auto impact = model ? native_scene::FurnishingImpact::wake : native_scene::FurnishingImpact::wake_additive;
+            if (!mesh.soft_depth || mesh.soft_depth->furnishing_impact != impact || !mesh.rigid_wave ||
+                mesh.casts_directional_shadow || !native_scene::valid_vertex_coverage(mesh) ||
+                mesh.positions.size() != (model ? 96u : 4u) || (model && mesh.vertex_coverage.empty()) ||
+                wake.textures.size() != 1 || wake.textures[0].clamp == model ||
+                !native_scene::valid_texture_mips(wake.textures[0]))
+                throw std::runtime_error("Swimming wake lost its original geometry, coverage, or mask addressing");
         }
     }
     for (uint32_t material = 0; material < 16; ++material) {

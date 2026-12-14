@@ -549,7 +549,7 @@ enum class MaterialPass {
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
-    furnishing_flow, fountain_jet, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
+    furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, museum_water, park_grass, shoreline_foam, waterfall
 };
@@ -1178,7 +1178,7 @@ private:
     VkDescriptorSetLayout waterfall_layout_{};
     std::vector<Buffer> waterfall_buffers_;
     Pipeline furnishing_flow_, fountain_jet_;
-    Pipeline furnishing_ring_, furnishing_splash_;
+    Pipeline furnishing_ring_, swimming_wake_, furnishing_splash_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
     VkRenderPass furnishing_ring_pass_{};
     VkFramebuffer furnishing_ring_target_{};
@@ -1726,6 +1726,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(furnishing_flow_);
         destroy_pipeline(fountain_jet_);
         destroy_pipeline(furnishing_ring_);
+        destroy_pipeline(swimming_wake_);
         destroy_pipeline(furnishing_splash_);
         vkDestroyDescriptorPool(device_, furnishing_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, furnishing_layout_, nullptr);
@@ -3109,7 +3110,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool museum_water = material == MaterialPass::museum_water;
     const bool fountain_jet = material == MaterialPass::fountain_jet;
     const bool furnishing_flow = material == MaterialPass::furnishing_flow || fountain_jet;
-    const bool furnishing_ring = material == MaterialPass::furnishing_ring;
+    const bool swimming_wake = material == MaterialPass::swimming_wake;
+    const bool furnishing_ring = material == MaterialPass::furnishing_ring || swimming_wake;
     const bool furnishing_splash = material == MaterialPass::furnishing_splash;
     const bool wisp_inner = material == MaterialPass::wisp_inner;
     const bool wisp = wisp_inner || material == MaterialPass::wisp_outer;
@@ -3358,7 +3360,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (sprite || alpha_blend) {
         rgba.blendEnable = VK_TRUE;
         rgba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-        rgba.dstColorBlendFactor = emissive || furnishing_ring || wisp_flame || additive_mapped ?
+        rgba.dstColorBlendFactor = emissive || (furnishing_ring && !swimming_wake) || wisp_flame || additive_mapped ?
             VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         rgba.colorBlendOp = VK_BLEND_OP_ADD;
         rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -3366,7 +3368,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         rgba.alphaBlendOp = VK_BLEND_OP_ADD;
         if (furnishing_ring || additive_mapped) {
             rgba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-            rgba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            rgba.dstAlphaBlendFactor = swimming_wake ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
         }
     }
     if (shadow_apply || multiply_tint) {
@@ -3672,7 +3674,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 offsets.soft_depth->oops_star_depth_bias ? &depth_biased_particle_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
                 offsets.soft_depth->furnishing_flow ? (offsets.soft_depth->fountain ? &fountain_jet_ : &furnishing_flow_) :
-                offsets.soft_depth->furnishing_impact == FurnishingImpact::ring ? &furnishing_ring_ :
+                offsets.soft_depth->furnishing_impact == FurnishingImpact::wake ? &swimming_wake_ :
+                water_impact_height(offsets.soft_depth->furnishing_impact) ? &furnishing_ring_ :
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::splash ? &furnishing_splash_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
@@ -3721,7 +3724,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.resident_face)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
                                         &resident_face_set_, 0, nullptr);
-            if ((offsets.soft_depth && selected != &furnishing_ring_) || offsets.wisp)
+            if ((offsets.soft_depth && !water_impact_height(offsets.soft_depth->furnishing_impact)) || offsets.wisp)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &soft_depth_set_, 0, nullptr);
             if (offsets.house_window)
@@ -3737,7 +3740,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &indoor_surface_set_, 0, nullptr);
             if (offsets.furnishing_water || offsets.museum_water || ocean_surface(offsets.water) ||
-                selected == &furnishing_ring_)
+                selected == &furnishing_ring_ || selected == &swimming_wake_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &furnishing_set_, 0, nullptr);
             active = &program;
@@ -3912,6 +3915,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.effect_control = active_soft_depth->surface_cutoff;
             } else if (active_soft_depth->fountain) {
                 parameters.color_mode = 27u + static_cast<uint32_t>(*active_soft_depth->fountain);
+            } else if (active_soft_depth->furnishing_impact == FurnishingImpact::wake) {
+                parameters.color_mode = 36u;
+            } else if (active_soft_depth->furnishing_impact == FurnishingImpact::wake_additive) {
+                parameters.color_mode = 37u;
             } else if (active_soft_depth->flame) {
                 switch (*active_soft_depth->flame) {
                 case furnishing_flame::Style::fireplace: parameters.color_mode = 6u; break;
@@ -4762,9 +4769,12 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
                 require_pipeline(fountain ? fountain_jet_ : furnishing_flow_,
                                  fountain ? MaterialPass::fountain_jet : MaterialPass::furnishing_flow);
             }
-            else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
+            else if (water_impact_height(mesh.soft_depth->furnishing_impact)) {
                 require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
-                require_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);
+                if (mesh.soft_depth->furnishing_impact == FurnishingImpact::wake)
+                    require_pipeline(swimming_wake_, MaterialPass::swimming_wake);
+                else
+                    require_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);
             } else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::splash)
                 require_pipeline(furnishing_splash_, MaterialPass::furnishing_splash);
             else if (mesh.soft_depth->multiply_tint)
@@ -5996,7 +6006,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || ocean_surface(mesh.water);
     };
     const auto draws_furnishing_ring = [](const MeshOffsets& mesh) {
-        return mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring;
+        return mesh.soft_depth && water_impact_height(mesh.soft_depth->furnishing_impact);
     };
     const bool separate_translucency = has_alpha_blend_ || furnishing_layout_;
     const auto receives_shadow = [&](const MeshOffsets& mesh) {
@@ -6093,6 +6103,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
     uint32_t ring_count = 0, refraction_count = 0, translucent_ocean_count = 0;
+    bool swimming_wake = false;
     if (separate_translucency) {
         const auto rigid = constants.without_wave();
         ordered_instances_.clear();
@@ -6113,6 +6124,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             }
             if (draws_furnishing_ring(mesh)) {
                 furnishing_rings_.push_back(instance);
+                swimming_wake |= mesh.soft_depth->furnishing_impact != FurnishingImpact::ring;
                 continue;
             }
             if (!mesh.alpha_blend) {
@@ -6247,7 +6259,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (refraction_count) {
         FurnishingWaterView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height},
             .eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f}),
-            .impact = {1.f / furnishing_ring_extent_.width, 1.f / furnishing_ring_extent_.height, float(ring_count != 0), 0.f}};
+            .impact = {1.f / furnishing_ring_extent_.width, 1.f / furnishing_ring_extent_.height,
+                       float(ring_count != 0), float(swimming_wake)}};
         if (const auto clip_to_world = inverse(camera)) {
             std::copy_n(clip_to_world->begin() + 12, 4, view.clip_to_world_w.begin());
             if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)

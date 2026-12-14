@@ -15,6 +15,7 @@
 #include "television_program.h"
 #include "tree_leaf_particles.h"
 #include "river_ripples.h"
+#include "swimming_wake.h"
 
 #include <array>
 #include <cstdint>
@@ -334,6 +335,7 @@ struct Asset {
                                                        (!item_id && tree_leaf_particles::named(name(model))) ||
                                                        (!item_id && name(model) == fire_smoke::asset) ||
                                                        river_ripples::supports(name(model), item_id) ||
+                                                       swimming_wake::supports(name(model), item_id) ||
                                                        furnishing_flow::supports(name(model), item_id) ||
                                                        fountain_effects::supports(name(model), item_id))) ||
                                       (name(model) == reaction_particles::sprite_model && reaction_particles::reaction_ordinal(item_id) &&

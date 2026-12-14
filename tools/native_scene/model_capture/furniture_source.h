@@ -171,6 +171,7 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
             reaction_reference(material.name, material.slot);
         reaction_reference(native_scene::watering_particles::name, 0);
         reaction_reference(native_scene::watering_particles::damp_name, 0);
+        reaction_reference(native_scene::rain_weather::name, 0);
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
         for (const auto& effect : native_scene::tree_leaf_particles::effects)
             reaction_reference(effect.name, 0);

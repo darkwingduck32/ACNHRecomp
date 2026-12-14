@@ -7,6 +7,7 @@
 #include "shovel_contact.h"
 #include "shovel_opening.h"
 #include "watering_particles.h"
+#include "rain_weather.h"
 #include "fountain_effects.h"
 
 #include "animated_texture_binding.h"
@@ -360,6 +361,7 @@ struct Asset {
                                                        shovel_opening::material(name(model), item_id) ||
                                                        (!item_id && name(model) == watering_particles::name) ||
                                                        (!item_id && name(model) == watering_particles::damp_name) ||
+                                                       (!item_id && name(model) == rain_weather::name) ||
                                                        river_ripples::supports(name(model), item_id) ||
                                                        swimming_wake::supports(name(model), item_id) ||
                                                        furnishing_flow::supports(name(model), item_id) ||

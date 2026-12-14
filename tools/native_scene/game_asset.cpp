@@ -11,6 +11,7 @@
 #include "shovel_contact.h"
 #include "shovel_opening.h"
 #include "watering_particles.h"
+#include "rain_weather.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -29,6 +30,7 @@
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
+#include "hud_capture/map_facility_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
 #include "hud_capture/software_keyboard_atlas.h"
@@ -1231,13 +1233,13 @@ Texture particle_image(const TextureRecord& source, bool white_mask, uint32_t le
     return result;
 }
 
-Texture particle_mip_image(const TextureRecord& source, bool clamp) {
-    auto image = particle_image(source, false);
+Texture particle_mip_image(const TextureRecord& source, bool clamp, bool white_mask = false) {
+    auto image = particle_image(source, white_mask);
     const auto levels = source.file.u16(source.info + 0x16);
     if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
         throw std::invalid_argument("unexpected particle mip count");
     for (uint32_t level = 1; level < levels; ++level)
-        image.lower_mips.push_back(particle_image(source, false, level).rgba);
+        image.lower_mips.push_back(particle_image(source, white_mask, level).rgba);
     image.clamp = clamp;
     return image;
 }
@@ -6027,6 +6029,29 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), Texture{1, 1, {255, 255, 255, 255}});
     }
 
+    Scene rain_streak() {
+        using namespace rain_weather;
+        const auto emitters = file.emitters(ordinal);
+        if (file.name(ordinal) != name || emitters.size() != 1)
+            throw std::invalid_argument("missing authored outdoor rain");
+        const auto& emitter = emitters.front();
+        const auto& [shape, unused, extra] = emitter.textures;
+        if (file.emitter_program(emitter) != program || emitter.primitive != reaction_particles::no_binding ||
+            file.emitter_model(emitter) != reaction_particles::no_binding || shape.identifier != mask ||
+            shape.sampling != mask_sampling || unused.identifier != reaction_particles::no_binding ||
+            extra.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected authored outdoor rain material");
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        const auto& source = file.texture(shape.name);
+        if (!(cutoff >= 0.f && cutoff < 1.f) || !particle_gray_alpha(source))
+            throw std::invalid_argument("unexpected authored outdoor rain opacity");
+        auto mesh = particle_quad();
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff, .unlit_pigment = true, .rain_streak = true};
+        return particle_surface(std::move(mesh), particle_mip_image(source, true, true));
+    }
+
     Scene field_burst(const field_bursts::Profile& profile) {
         const auto emitters = file.emitters(profile.ordinal);
         if (file.name(profile.ordinal) != profile.name || emitters.empty())
@@ -7210,6 +7235,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->watering_spray();
     if (model == watering_particles::damp_name && !item && !texture)
         return archive_->watering_damp();
+    if (model == rain_weather::name && !item && !texture)
+        return archive_->rain_streak();
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
         return archive_->field_burst(*profile);
     if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)
@@ -9065,6 +9092,29 @@ Texture read_software_keyboard_atlas(const std::filesystem::path& romfs) {
     auto atlas = read_menu_layout_atlas(romfs, keyboard::width, keyboard::height, keyboard::artwork);
     for (const auto cell : {keyboard::board_bl, keyboard::board_br, keyboard::key_bl, keyboard::key_br})
         mirror_menu_atlas_rows(atlas, cell);
+    return atlas;
+}
+
+Texture read_map_facility_atlas(const std::filesystem::path& romfs) {
+    namespace facility = map_facility_atlas;
+    std::array<layout_atlas::Artwork, facility::pictures.size()> entries;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto [x, y, width, height] = facility::cell(i);
+        entries[i] = {"LMapBtnBuilding", facility::pictures[i],
+                      {x, y, i < facility::illustrations ? width : width / 2, height}};
+    }
+    auto atlas = read_menu_layout_atlas(romfs, facility::width, facility::height, entries);
+    // The building button materials mirror their half-width masks horizontally.
+    for (size_t i = facility::illustrations; i < entries.size(); ++i) {
+        const auto [x, y, width, height] = facility::cell(i);
+        for (int row = -1; row <= int(height); ++row) {
+            auto* pixels = atlas.rgba.data() + (size_t(y + row) * atlas.width + x) * 4;
+            for (uint32_t col = width / 2; col <= width; ++col) {
+                const auto source = col < width ? width - col - 1 : 0;
+                std::copy_n(pixels + 4 * source, 4, pixels + 4 * col);
+            }
+        }
+    }
     return atlas;
 }
 

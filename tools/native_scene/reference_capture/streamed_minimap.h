@@ -85,11 +85,12 @@ inline void append_full_island_map(uint32_t revision, const native_full_map::Sam
     using native_full_map::Bounds;
     using native_full_map::Picture;
     constexpr Bounds white{1, 1, 1, 1};
-    const auto put = [&](uint32_t slot, const Bounds& rectangle, float alpha, Bounds uv) {
+    const auto put = [&](uint32_t slot, const Bounds& rectangle, float alpha, Bounds uv,
+                         const Bounds& tint = Bounds{1, 1, 1, 1}) {
         const Bounds visible{std::max(rectangle[0], 0.f), std::max(rectangle[1], 0.f),
                              std::min(rectangle[2], 1.f), std::min(rectangle[3], 1.f)};
         if (visible[0] >= visible[2] || visible[1] >= visible[3]) return;
-        NativeSceneLiveSprite draw{slot, {}, {}, {1, 1, 1, alpha}};
+        NativeSceneLiveSprite draw{slot, {}, {}, {tint[0], tint[1], tint[2], tint[3] * alpha}};
         for (size_t i = 0; i < visible.size(); ++i) {
             const auto axis = i % 2;
             draw.rect[i] = visible[i];
@@ -122,6 +123,21 @@ inline void append_full_island_map(uint32_t revision, const native_full_map::Sam
             marker.rectangle, marker.alpha, uv);
     }
     art(FullMapArt::resident_panel, map.residents);
+    namespace facility_atlas = native_scene::map_facility_atlas;
+    uint32_t facility_art = 0, focused_facilities = 0;
+    for (size_t i = 0; i < map.facilities.size(); ++i) {
+        const auto& layers = map.facilities[i];
+        for (const auto& layer : layers) {
+            if (!layer.picture) continue;
+            put(facility_atlas::texture, layer.picture.rectangle, layer.picture.alpha / 255.f,
+                facility_atlas::uv(layer.art), layer.tint);
+            if (layer.art < facility_atlas::illustrations) facility_art |= 1u << layer.art;
+        }
+        if (layers[native_full_map::facility_focus_outline].picture.alpha > 127) focused_facilities |= 1u << i;
+    }
+    if (facility_art)
+        std::fprintf(stderr, "native scene full map facilities: frame %llu artwork %x focus %x\n",
+                     static_cast<unsigned long long>(map.frame), facility_art, focused_facilities);
     art(FullMapArt::selected_place, map.selection);
 #ifdef NX_NATIVE_FULL_MAP_TEXT
     const auto label = [&](const std::optional<native_full_map::Label>& value, float scale, Bounds ink) {

@@ -1921,6 +1921,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "flower_contact_source.h"
 #include "shovel_contact_source.h"
 #include "shovel_opening_source.h"
+#include "rain_weather_source.h"
 
 namespace native_reaction_particles {
 
@@ -1929,6 +1930,10 @@ inline void observe(Address set) {
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
     if (const auto* flower = native_scene::flower_contact::find(ordinal)) {
         observe_flower_contact(set, *flower, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == native_scene::rain_weather::ordinal) {
+        observe_rain_weather(set, nx::g_frame.load(std::memory_order_relaxed));
         return;
     }
     if (const auto* opening = native_scene::shovel_opening::find(ordinal)) {
@@ -2112,8 +2117,8 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                    std::vector<native_scene::ParticleMaterialMotion>* particle_motion = nullptr) {
     if (!native_furniture_source::enabled()) return;
     std::lock_guard guard(capture_lock);
-    if (frame != observed_frame || !observed_count || instances.size() >= limit) return;
-    const auto count = std::min(observed_count, limit - instances.size());
+    if ((frame != observed_frame && frame != rain_frame) || instances.size() >= limit) return;
+    const auto count = frame == observed_frame ? std::min(observed_count, limit - instances.size()) : 0;
     const auto right = unit_axis({camera[0], camera[1], camera[2]});
     // The Vulkan projection flips the view's vertical axis.
     const auto up = unit_axis({-camera[4], -camera[5], -camera[6]});
@@ -2265,6 +2270,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             if (material_masks[i])
                 std::fprintf(stderr, "live reaction effect %.*s frame=%llu materials=%x\n", int(effects[i].name.size()),
                              effects[i].name.data(), static_cast<unsigned long long>(frame), material_masks[i]);
+    if (drum) append_rain_weather(frame, right, up, instances, limit);
 }
 
 }  // namespace native_reaction_particles

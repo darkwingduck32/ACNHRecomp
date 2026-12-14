@@ -25,7 +25,7 @@ namespace native_scene {
 class LiveHudAtlas {
 public:
     enum class Kind { clock, dialogue, road_picker, nook_phone, reaction_wheel, reaction_list, diy_recipes,
-                      critterpedia, nook_miles, passport, software_keyboard };
+                      critterpedia, nook_miles, passport, software_keyboard, map_facilities };
 
     static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
                                         std::span<const Texture> textures, Kind kind) {
@@ -78,7 +78,8 @@ public:
         staging.release(LiveTextureLane::hud);
         decoded_.reset();
         constexpr std::array names{"clock", "dialogue", "road picker", "NookPhone", "reaction wheel", "reaction list",
-                                   "DIY Recipes", "Critterpedia", "Nook Miles", "Passport", "software keyboard"};
+                                   "DIY Recipes", "Critterpedia", "Nook Miles", "Passport", "software keyboard",
+                                   "Map facilities"};
         std::cout << "live " << names[static_cast<size_t>(kind_)] << " atlas registered slot="
                   << slot_ << " texture=" << *texture_ << std::endl;
         return true;
@@ -113,6 +114,7 @@ private:
         case Kind::nook_miles: return read_nook_miles_atlas(romfs);
         case Kind::passport: return read_passport_atlas(romfs);
         case Kind::software_keyboard: return read_software_keyboard_atlas(romfs);
+        case Kind::map_facilities: return read_map_facility_atlas(romfs);
         }
         throw std::invalid_argument("unknown runtime HUD atlas");
     }

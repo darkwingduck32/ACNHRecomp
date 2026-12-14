@@ -6,6 +6,7 @@
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
+#include "hud_capture/map_facility_atlas.h"
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/software_keyboard_atlas.h"
@@ -269,6 +270,28 @@ void check_full_map_art(const std::filesystem::path& romfs) {
                 throw std::runtime_error("Full island map backdrop must fill the bilinear filter footprint");
         }
     }
+
+    namespace facility = map_facility_atlas;
+    const auto buildings = read_map_facility_atlas(romfs);
+    if (buildings.width != facility::width || buildings.height != facility::height)
+        throw std::runtime_error("Full island map did not provide its facility artwork");
+    const auto alpha = [&](uint32_t px, uint32_t py) {
+        return buildings.rgba[(size_t(py) * buildings.width + px) * 4 + 3];
+    };
+    for (size_t i = 0; i < facility::pictures.size(); ++i) {
+        const auto [left, top, width, height] = facility::cell(i);
+        bool clear = false, opaque = false;
+        for (uint32_t dy = 0; dy < height; ++dy) {
+            for (uint32_t dx = 0; dx < width; ++dx) {
+                const auto value = alpha(left + dx, top + dy);
+                clear |= value == 0;
+                opaque |= value >= 240;
+                if (i >= facility::illustrations && value != alpha(left + width - 1 - dx, top + dy))
+                    throw std::runtime_error("Full island map lost its mirrored facility plate");
+            }
+        }
+        if (!clear || !opaque) throw std::runtime_error("Full island map lost a facility cutout");
+    }
 }
 
 uint64_t opacity_hash(std::span<const uint8_t> pixels) {
@@ -292,6 +315,25 @@ void check_chimney_smoke(const std::filesystem::path& romfs) {
     const auto a = [&](unsigned x, unsigned y) { return atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3]; };
     if (a(texture_stride + texture_side / 2, texture_side / 2) <= a(texture_stride + 1, 1))
         throw std::runtime_error("Chimney smoke lost its authored silhouette");
+}
+
+void check_rain_streak(const std::filesystem::path& romfs) {
+    const auto rain = native_scene::GameReactionArchive(romfs).decode("Env_Rain", 0, 0);
+    const auto& mesh = rain.meshes.at(0);
+    const auto& mask = rain.textures.at(mesh.texture.value());
+    if (!mesh.alpha_blend || !mesh.rigid_wave || mesh.casts_directional_shadow || !mesh.soft_depth ||
+        !mesh.soft_depth->rain_streak || !mesh.soft_depth->unlit_pigment || mesh.indices.size() != 6 ||
+        mask.width != 128 || mask.height != 128 || !mask.clamp || mask.srgb || mask.lower_mips.size() != 7 ||
+        !native_scene::valid_texture_mips(mask))
+        throw std::runtime_error("Outdoor rain lost its authored streak material or mip chain");
+    uint8_t low = 255, high = 0;
+    for (size_t i = 0; i < mask.rgba.size(); i += 4) {
+        if (mask.rgba[i] != 255 || mask.rgba[i + 1] != 255 || mask.rgba[i + 2] != 255)
+            throw std::runtime_error("Outdoor rain mask overwrote the evaluated streak color");
+        low = std::min(low, mask.rgba[i + 3]);
+        high = std::max(high, mask.rgba[i + 3]);
+    }
+    if (low >= high) throw std::runtime_error("Outdoor rain lost its authored alpha swizzle");
 }
 
 void check_fishing_particles(const std::filesystem::path& romfs) {
@@ -4554,6 +4596,7 @@ int main(int argc, char** argv) {
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
             check_fishing_particles(argv[1]);
+            check_rain_streak(argv[1]);
             check_reaction_list_atlas(argv[1]);
             check_pocket_artwork(argv[1]);
             check_resident_preload(argv[1]);

@@ -4202,6 +4202,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         report.mapped_particle_draws += mapped != nullptr;
         if (mapped && mapped->mode == ParticleSurfaceMode::watering_damp)
             report.watering_damp_draws += end - first;
+        if (offsets.soft_depth && offsets.soft_depth->rain_streak)
+            report.rain_streak_instances += end - first;
         report.underwater_particle_draws += ceiling.has_value();
         report.underwater_ring_draws += ring.has_value();
         report.shore_contact_draws += ring && ring->shore_cutout;

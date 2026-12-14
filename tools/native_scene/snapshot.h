@@ -351,6 +351,7 @@ struct SoftDepthMaterial {
     std::optional<WispFlameMaterial> wisp_flame;
     std::optional<ParticleSurfaceMaterial> particle_surface;
     std::optional<ViewGlassMaterial> view_glass;
+    bool rain_streak{};
 };
 
 struct Mesh {

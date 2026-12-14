@@ -10,6 +10,7 @@
 #include "live_channel.h"
 #include "render_vulkan.h"
 #include "hud_capture/bell_runtime_atlas.h"
+#include "hud_capture/map_facility_atlas.h"
 #include "scene_status.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "viewer_clock.h"
@@ -608,6 +609,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
     if (stages && report.watering_damp_draws)
         std::cout << "live watering damp draws=" << report.watering_damp_draws << " source=" << input.id << '\n';
+    if (stages && report.rain_streak_instances)
+        std::cout << "live rain streaks=" << report.rain_streak_instances << " source=" << input.id << '\n';
     if (stages && report.underwater_particle_draws)
         std::cout << "live underwater particle draws=" << report.underwater_particle_draws << " source=" << input.id << '\n';
     if (stages && report.underwater_ring_draws)
@@ -832,7 +835,8 @@ int wmain(int argc, wchar_t** argv) {
         constexpr size_t nook_miles_atlas_index = critterpedia_atlas_index + 1;
         constexpr size_t passport_atlas_index = nook_miles_atlas_index + 1;
         constexpr size_t software_keyboard_atlas_index = passport_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, software_keyboard_atlas_index + 1> hud_atlases;
+        constexpr size_t map_facilities_atlas_index = software_keyboard_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, map_facilities_atlas_index + 1> hud_atlases;
         std::optional<LivePassportPhoto> passport_photo;
         if (follow) passport_photo.emplace(*channel_name);
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
@@ -1330,10 +1334,11 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     live_frame_held = false;
                     scene_received = received;
-                    const auto start_streamed_atlas = [&](size_t index, uint32_t slot, LiveHudAtlas::Kind kind) {
+                    const auto start_streamed_atlas = [&](size_t index, uint32_t slot, LiveHudAtlas::Kind kind,
+                                                          std::optional<uint32_t> warm_with = {}) {
                         if (!hud_atlases[index] && game_assets &&
-                            std::ranges::any_of(live_frame.sprites, [slot](const auto& sprite) {
-                                return sprite.texture == slot;
+                            std::ranges::any_of(live_frame.sprites, [slot, warm_with](const auto& sprite) {
+                                return sprite.texture == slot || sprite.texture == warm_with;
                             })) {
                             hud_atlases[index].emplace(*game_assets, std::filesystem::path{}, slot, kind);
                         }
@@ -1349,6 +1354,9 @@ int wmain(int argc, wchar_t** argv) {
                                          LiveHudAtlas::Kind::passport);
                     start_streamed_atlas(software_keyboard_atlas_index, software_keyboard_atlas::texture,
                                          LiveHudAtlas::Kind::software_keyboard);
+                    if (live_minimap)
+                        start_streamed_atlas(map_facilities_atlas_index, map_facility_atlas::texture,
+                                             LiveHudAtlas::Kind::map_facilities, phone_atlas::runtime_texture);
                     if (keyboard)
                         keyboard->editing(std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
                             return sprite.texture == software_keyboard_atlas::texture;

@@ -2,6 +2,7 @@
 
 #include "native_capture.h"
 #include "minimap_infrastructure.h"
+#include "map_facility_atlas.h"
 
 #if __has_include("live_dialogue_catalog.h")
 #include "native_dialogue.h"
@@ -69,6 +70,19 @@ struct Picture {
     explicit operator bool() const { return alpha != 0; }
 };
 
+namespace facility_atlas = native_scene::map_facility_atlas;
+inline constexpr std::array<std::string_view, 6> facility_layers{
+    "P_Base_00", "P_Base_01", "P_Base_02", "P_Icon_02", "P_Icon_00", "P_Icon_01",
+};
+inline constexpr size_t facility_focus_outline = 1;
+inline constexpr size_t facility_first_illustration = 3;
+
+struct FacilityPicture {
+    Picture picture;
+    Bounds tint{1, 1, 1, 1};
+    size_t art{};
+};
+
 struct Marker {
     U pane;
     native_scene::minimap::Icon icon;
@@ -90,6 +104,7 @@ struct Sample {
     Picture background, map, residents, selection, cursor;
     bool side_cursor{};
     std::array<Picture, motif_count> motifs;
+    std::array<std::array<FacilityPicture, facility_layers.size()>, 7> facilities;
     std::array<Marker, 32> markers;
     size_t marker_count{};
     std::optional<Label> title, selected_place;
@@ -116,7 +131,56 @@ inline std::optional<size_t> numbered(std::string_view name, std::string_view pr
     return index < count ? std::optional{index} : std::nullopt;
 }
 
+inline void observe_facility(U frame, U pane, std::string_view name) {
+    const auto layer = std::ranges::find(facility_layers, name);
+    if (layer == facility_layers.end()) return;
+    const auto index = size_t(layer - facility_layers.begin());
+    U group = parent(pane);
+    if (name == "P_Base_02" && named(group, "P_Base_01")) group = parent(group);
+    if (!named(group, index < facility_first_illustration ? "N_Base_00" : "N_Icon_00")) return;
+    U part = parent(group);
+    if (named(part, "RootPane")) part = parent(part);
+    auto part_name = read<std::array<char, 25>>(part + 0xb0);
+    part_name.back() = 0;
+    const auto button = numbered(part_name.data(), "L_BtnBuild_", 7);
+    if (!button) return;
+    const auto root = ancestor(part, {"N_BuildingPos_00", "N_Building_00", "N_InOut_00", "RootPane"});
+    if (!root) return;
+
+    const auto flags = read<uint32_t>(pane + 0x58);
+    const auto opacity = uint8_t(flags >> 16);
+    if (!(flags & 1) || !opacity) return;
+    for (U active = parent(pane); active && active != root; active = parent(active))
+        if (!(read<uint8_t>(active + 0x58) & 1)) return;
+    const auto rectangle = bounds(pane, flags >> 24);
+    if (!rectangle) return;
+    const auto material = read<U>(pane + 0xd8);
+    const auto maps = read<U>(material ? material + 0x18 : 0);
+    const auto info = read<U>(maps ? maps + 8 : 0);
+    const auto record = read<U>(info ? info + 0x10 : 0);
+    if (read<uint32_t>(record) != 0x49545242) return;
+    const auto address = read<U>(record + 0x60);
+    const auto length = read<uint16_t>(address);
+    std::array<char, 32> name_bytes{};
+    if (!length || length >= name_bytes.size() ||
+        !native_capture::read_metadata(name_bytes.data(), address + 2, length)) return;
+    const auto texture = std::ranges::find(facility_atlas::pictures, std::string_view(name_bytes.data(), length));
+    if (texture == facility_atlas::pictures.end()) return;
+    const auto art = size_t(texture - facility_atlas::pictures.begin());
+    FacilityPicture picture{{*rectangle, opacity}, {1, 1, 1, 1}, art};
+    if (art >= facility_atlas::illustrations) {
+        const auto material_color = read<std::array<uint8_t, 4>>(material + 0xc);
+        for (size_t i = 0; i < 3; ++i) {
+            const float linear = material_color[i] / 255.f;
+            picture.tint[i] = linear <= .0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - .055f;
+        }
+    }
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() == frame) sample_for(frame, root).facilities[*button][index] = picture;
+}
+
 inline void observe(U frame, U pane, std::string_view name) {
+    if (name.starts_with("P_Base_") || name.starts_with("P_Icon_")) observe_facility(frame, pane, name);
     const auto motif = numbered(name, "P_SeaPattern_", motif_count);
     const auto grid = numbered(name, "T_Line_", 13);
     U root{};

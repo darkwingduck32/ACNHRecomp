@@ -98,6 +98,9 @@
 #if __has_include("native_nook_phone.h")
 #include "native_nook_phone.h"
 #endif
+#if __has_include("native_critterpedia.h")
+#include "native_critterpedia.h"
+#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #include "native_reaction_wheel.h"
 #if __has_include("live_reaction_list_catalog.h")
@@ -1204,6 +1207,9 @@ struct FramePublication {
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
         const auto nook_phone = native_nook_phone::append(frame_id, sprites);
 #endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+        const auto critterpedia = native_critterpedia::append(frame_id, sprites);
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #if __has_include("native_diy_recipes.h")
         native_diy_recipes::append(frame_id, sprites);
@@ -1254,6 +1260,9 @@ struct FramePublication {
         published = status == NATIVE_SCENE_LIVE_OK;
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
         if (published) native_nook_phone::report(frame_id, nook_phone);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+        if (published) native_critterpedia::report(frame_id, critterpedia);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
@@ -1526,6 +1535,9 @@ struct FramePublication {
 #if __has_include("native_nook_phone.h")
         const auto nook_phone = native_nook_phone::append(frame_id, sprites);
 #endif
+#if __has_include("native_critterpedia.h")
+        const auto critterpedia = native_critterpedia::append(frame_id, sprites);
+#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #if __has_include("live_reaction_list_catalog.h")
         if (!native_reaction_list::append(frame_id, sprites))
@@ -1633,6 +1645,9 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
 #if __has_include("native_nook_phone.h")
         if (status == NATIVE_SCENE_LIVE_OK) native_nook_phone::report(frame_id, nook_phone);
+#endif
+#if __has_include("native_critterpedia.h")
+        if (status == NATIVE_SCENE_LIVE_OK) native_critterpedia::report(frame_id, critterpedia);
 #endif
         if (road_picker && status == NATIVE_SCENE_LIVE_OK)
             std::fprintf(stderr, "native scene live road picker: frame %llu available %03x focus %d opacity %u\n",

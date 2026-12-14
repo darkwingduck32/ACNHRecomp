@@ -800,7 +800,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         constexpr size_t diy_atlas_index = 6;
         constexpr size_t runtime_phone_atlas_index = diy_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, runtime_phone_atlas_index + 1> hud_atlases;
+        constexpr size_t critterpedia_atlas_index = runtime_phone_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, critterpedia_atlas_index + 1> hud_atlases;
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
             const auto manifest = catalog_path.parent_path() / filename;
             if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
@@ -1254,6 +1255,8 @@ int wmain(int argc, wchar_t** argv) {
                     start_streamed_atlas(diy_atlas_index, diy_recipe_atlas::texture, LiveHudAtlas::Kind::diy_recipes);
                     start_streamed_atlas(runtime_phone_atlas_index, phone_atlas::runtime_texture,
                                          LiveHudAtlas::Kind::nook_phone);
+                    start_streamed_atlas(critterpedia_atlas_index, critterpedia_atlas::texture,
+                                         LiveHudAtlas::Kind::critterpedia);
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
                     for (const auto& atlas : hud_atlases) {
                         if (!atlas) continue;

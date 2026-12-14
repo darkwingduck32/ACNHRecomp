@@ -7,7 +7,7 @@ from ..reference_capture.overlay import in_function, insert, verify_inputs
 
 
 def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook_phone=False,
-            reaction_wheel=False, reaction_list=False):
+            reaction_wheel=False, reaction_list=False, critterpedia=False):
     verify_inputs(exefs, analysis)
     with analysis.open('rb') as stream:
         stream.seek(0x27D6E8)
@@ -34,6 +34,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if nook_phone:
         capture += '\n    native_nook_phone::observe(x19);'
         headers += '#include "native_nook_phone.h"\n'
+    if critterpedia:
+        capture += '\n    native_critterpedia::observe(x19);'
+        headers += '#include "native_critterpedia.h"\n'
     if reaction_wheel:
         capture += '\n    native_reaction_wheel::observe(x19);'
         headers += '#include "native_reaction_wheel.h"\n'
@@ -57,6 +60,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
             shutil.copyfile(catalog / 'live_nook_phone_catalog.h', output / 'live_nook_phone_catalog.h')
         else:
             (output / 'live_nook_phone_catalog.h').unlink(missing_ok=True)
+    if critterpedia:
+        for header in ('native_critterpedia.h', 'critterpedia_atlas.h'):
+            shutil.copyfile(Path(__file__).with_name(header), output / header)
     mapping[unit] = str(dest)
     if reaction_wheel:
         for header in ('native_reaction_wheel.h', 'reaction_atlas_layout.h'):

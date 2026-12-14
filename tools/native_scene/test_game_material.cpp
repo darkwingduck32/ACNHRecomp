@@ -4,6 +4,7 @@
 #include "game_minimap.h"
 #include "game_world.h"
 #include "hud_capture/diy_recipe_atlas.h"
+#include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/phone_runtime_atlas.h"
 #include "house_capture/chimney_smoke.h"
@@ -108,6 +109,35 @@ void check_nook_phone_art(const std::filesystem::path& romfs) {
             }
         }
         if (!clear || !opaque) throw std::runtime_error("NookPhone app artwork lost its authored cutout");
+    }
+}
+
+void check_critterpedia_art(const std::filesystem::path& romfs) {
+    namespace book = native_scene::critterpedia_atlas;
+    const auto atlas = native_scene::read_critterpedia_atlas(romfs);
+    if (atlas.width != book::width || atlas.height != book::height || atlas.srgb || !atlas.clamp)
+        throw std::runtime_error("Critterpedia atlas has the wrong dimensions or sampling mode");
+    for (const auto cell : book::category) {
+        bool clear = false, opaque = false;
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                const auto alpha = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3];
+                clear |= alpha == 0;
+                opaque |= alpha >= 244;
+            }
+        }
+        if (!clear || !opaque) throw std::runtime_error("Critterpedia lost its original category cutout");
+    }
+    for (const std::string_view archive : {"Layout_BookInsectIcon_InsectAburazemi", "Layout_BookFishIcon_FishAji",
+                                           "Layout_BookDiveFishIcon_DiveFishAkoyagai"}) {
+        if (!native_scene::menu_icon::archive_key(archive)) throw std::runtime_error("missing Critterpedia menu key");
+        const auto image = native_scene::read_diy_recipe_thumbnail(romfs, archive);
+        bool clear = false, opaque = false;
+        for (size_t i = 3; i < image.rgba.size(); i += 4) {
+            clear |= image.rgba[i] == 0;
+            opaque |= image.rgba[i] >= 244;
+        }
+        if (!clear || !opaque || !image.clamp) throw std::runtime_error("Critterpedia lost an original creature cutout");
     }
 }
 
@@ -4221,6 +4251,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--critterpedia") {
+        try {
+            check_critterpedia_art(argv[2]);
+            std::cout << "Critterpedia artwork decoded from the original archives\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--diy-recipes") {
         try {
             check_diy_recipe_art(argv[2]);
@@ -4300,6 +4340,7 @@ int main(int argc, char** argv) {
             check_full_map_art(argv[1]);
             check_diy_recipe_art(argv[1]);
             check_nook_phone_art(argv[1]);
+            check_critterpedia_art(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_field_albedo_mips(argv[1]);

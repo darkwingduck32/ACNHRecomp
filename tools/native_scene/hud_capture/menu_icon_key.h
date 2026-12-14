@@ -9,7 +9,19 @@ namespace native_scene::menu_icon {
 
 inline constexpr uint32_t tag = 0x50000000, tag_mask = 0xf0000000;
 // The furnishing seed keeps the original ROMFS icon selectors distinct.
-enum class Family : uint8_t { recipe, cooking, pocket, gardening, furnishing = 5 };
+enum class Family : uint8_t { recipe, cooking, pocket, gardening, furnishing = 5, bug, fish, sea_creature };
+
+inline constexpr std::array critterpedia_prefixes{
+    std::pair<std::string_view, Family>{"Layout_BookInsectIcon_", Family::bug},
+    std::pair<std::string_view, Family>{"Layout_BookFishIcon_", Family::fish},
+    std::pair<std::string_view, Family>{"Layout_BookDiveFishIcon_", Family::sea_creature},
+};
+
+constexpr bool is_critterpedia_archive(std::string_view archive) {
+    for (const auto& [prefix, family] : critterpedia_prefixes)
+        if (archive.starts_with(prefix) && archive.size() > prefix.size()) return true;
+    return false;
+}
 
 constexpr uint32_t key(std::string_view name, Family type) {
     uint32_t hash = (2166136261u ^ uint32_t(type)) * 16777619u;
@@ -25,6 +37,10 @@ constexpr uint32_t archive_key(std::string_view archive) {
         Entry{"Layout_FtrIcon_", Family::furnishing}
     };
     for (const auto& [prefix, family] : prefixes) {
+        if (archive.starts_with(prefix) && archive.size() > prefix.size())
+            return key(archive.substr(prefix.size()), family);
+    }
+    for (const auto& [prefix, family] : critterpedia_prefixes) {
         if (archive.starts_with(prefix) && archive.size() > prefix.size())
             return key(archive.substr(prefix.size()), family);
     }

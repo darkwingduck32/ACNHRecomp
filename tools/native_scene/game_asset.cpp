@@ -20,6 +20,8 @@
 #include "river_ripples.h"
 #include "swimming_wake.h"
 #include "hud_capture/diy_recipe_atlas.h"
+#include "hud_capture/critterpedia_atlas.h"
+#include "hud_capture/menu_icon_key.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 
@@ -8497,6 +8499,68 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
     return atlas;
 }
 
+namespace {
+
+Texture decode_menu_astc(const TextureRecord& record) {
+    const auto format = record.file.u32(record.info + 0x1c);
+    constexpr std::array<std::array<uint32_t, 2>, 5> blocks{{{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}}};
+    if (format < 0x2d06 || format > 0x3106 || (format & 0xff) != 6)
+        throw std::invalid_argument("unsupported authored menu ASTC format");
+    const auto [block_width, block_height] = blocks[(format >> 8) - 0x2d];
+    auto [width, height, bytes] = untile_base_level(record, block_width, 16, block_height);
+    Texture texture{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+    if (nx::nvn::astc_decode_image(bytes.data(), width, height, 1, block_width, block_height, true, texture.rgba.data()))
+        throw std::invalid_argument("invalid authored menu ASTC image");
+    return texture;
+}
+
+}
+
+Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
+    namespace book = critterpedia_atlas;
+    Texture atlas{book::width, book::height,
+                  std::vector<uint8_t>(size_t(book::width) * book::height * 4), false, true};
+    std::string_view current;
+    std::vector<uint8_t> data;
+    std::vector<TextureRecord> records;
+    for (const auto& artwork : book::artwork) {
+        if (current != artwork.archive) {
+            current = artwork.archive;
+            records.clear();
+            data = load_archive(romfs, current, "Layout");
+            const auto content = layout_member(data, std::string(current) + ".arc");
+            scan_textures(layout_member(content, "timg/__Combined.bntx"), records);
+        }
+        const auto record = std::ranges::find(records, artwork.name, &TextureRecord::name);
+        if (record == records.end() || record->file.u16(record->info + 0x18) != 1)
+            throw std::invalid_argument("missing authored Critterpedia image " + std::string(artwork.name));
+        const auto format = record->file.u32(record->info + 0x1c);
+        const auto swizzle = record->file.u32(record->info + 0x58);
+        const auto image = format == 0x1d01 || format == 0x1e01 ? decode_color(*record, false) : decode_menu_astc(*record);
+        const auto [x, y, width, height] = artwork.cell;
+        for (int row = -1; row <= int(height); ++row) {
+            const auto sy = unsigned(std::clamp(row, 0, int(height) - 1)) * image.height / height;
+            for (int col = -1; col <= int(width); ++col) {
+                auto sample = unsigned(std::clamp(col, 0, int(width) - 1));
+                if (artwork.mirrored) sample = width - 1 - sample;
+                const auto sx = sample * image.width / width;
+                const auto* original = &image.rgba[(size_t(sy) * image.width + sx) * 4];
+                auto* pixel = &atlas.rgba[((size_t(y + row) * atlas.width) + x + col) * 4];
+                if (swizzle == 0x02010101) {
+                    std::fill_n(pixel, 3, 255);
+                    pixel[3] = original[0];
+                } else if (swizzle == 0x03020202) {
+                    std::fill_n(pixel, 3, original[0]);
+                    pixel[3] = original[1];
+                } else {
+                    std::copy_n(original, 4, pixel);
+                }
+            }
+        }
+    }
+    return atlas;
+}
+
 Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive) {
     const auto data = load_archive(romfs, archive);
     std::vector<TextureRecord> textures;
@@ -8504,23 +8568,22 @@ Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::strin
     if (textures.size() != 1) throw std::invalid_argument("invalid DIY thumbnail texture count");
     const auto& record = textures.front();
     const auto format = record.file.u32(record.info + 0x1c);
-    if ((format != 0x2d06 && format != 0x1c06) || record.file.u16(record.info + 0x18) != 1 ||
+    const bool critterpedia = menu_icon::is_critterpedia_archive(archive);
+    if ((format != 0x2d06 && format != 0x1c06 && !(critterpedia && format == 0x3006)) ||
+        record.file.u16(record.info + 0x18) != 1 ||
         record.file.u32(record.info + 0x58) != 0x05040302)
         throw std::invalid_argument("unsupported authored menu image format");
     const auto width = record.file.u32(record.info + 0x24);
     const auto height = record.file.u32(record.info + 0x28);
-    if (!width || !height || width > 256 || height > 256)
+    const auto max_extent = critterpedia ? 1024u : 256u;
+    if (!width || !height || width > max_extent || height > max_extent)
         throw std::invalid_argument("unsupported authored menu image extent");
     if (format == 0x1c06) {
         auto image = decode_color(record, false);
         image.clamp = true;
         return image;
     }
-    auto [w, h, blocks] = untile_base_level(record, 4, 16);
-    Texture result{w, h, std::vector<uint8_t>(size_t(w) * h * 4), false, true};
-    if (nx::nvn::astc_decode_image(blocks.data(), w, h, 1, 4, 4, true, result.rgba.data()))
-        throw std::invalid_argument("invalid authored DIY thumbnail");
-    return result;
+    return decode_menu_astc(record);
 }
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)

@@ -613,6 +613,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live watering damp draws=" << report.watering_damp_draws << " source=" << input.id << '\n';
     if (stages && report.rain_streak_instances)
         std::cout << "live rain streaks=" << report.rain_streak_instances << " source=" << input.id << '\n';
+    if (stages && report.surface_splash_instances)
+        std::cout << "live surface splashes=" << report.surface_splash_instances << " source=" << input.id << '\n';
     if (stages && report.underwater_particle_draws)
         std::cout << "live underwater particle draws=" << report.underwater_particle_draws << " source=" << input.id << '\n';
     if (stages && report.underwater_ring_draws)

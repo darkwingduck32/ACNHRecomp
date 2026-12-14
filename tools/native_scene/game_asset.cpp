@@ -3,6 +3,7 @@
 #include "field_model_names.h"
 #include "field_excavation.h"
 #include "tree_fruits.h"
+#include "harvested_produce.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
@@ -1922,7 +1923,7 @@ bool localized_albedo(std::string_view name) {
 
 bool field_resource(std::string_view name) {
     constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "Idr"};
-    return field_model_visibility(name) || tree_fruit_model(name) ||
+    return field_model_visibility(name) || tree_fruit_model(name) || harvested_produce_model(name) ||
            std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
@@ -6052,6 +6053,28 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), particle_mip_image(source, true, true));
     }
 
+    Scene surface_splash(std::string_view name, uint32_t ordinal, size_t layer, uint32_t program) {
+        const auto emitters = file.emitters(ordinal);
+        if (file.name(ordinal) != name || layer >= emitters.size())
+            throw std::invalid_argument("missing authored surface splash emitter");
+        const auto& emitter = emitters[layer];
+        const auto& [shape, unused, extra] = emitter.textures;
+        if (file.emitter_program(emitter) != program || emitter.primitive != reaction_particles::no_binding ||
+            file.emitter_model(emitter) != reaction_particles::no_binding || shape.identifier != 0x2fee8951 ||
+            shape.sampling != 0x0101 || unused.identifier != reaction_particles::no_binding ||
+            extra.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected authored surface splash material");
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        const auto& source = file.texture(shape.name);
+        if (!(cutoff >= 0.f && cutoff < 1.f) || !particle_opacity_mask(source))
+            throw std::invalid_argument("unexpected authored surface splash opacity");
+        auto mesh = particle_quad();
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff, .surface_splash = true};
+        return particle_surface(std::move(mesh), particle_mip_image(source, false, true));
+    }
+
     Scene field_burst(const field_bursts::Profile& profile) {
         const auto emitters = file.emitters(profile.ordinal);
         if (file.name(profile.ordinal) != profile.name || emitters.empty())
@@ -7237,6 +7260,12 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->watering_damp();
     if (model == rain_weather::name && !item && !texture)
         return archive_->rain_streak();
+    if (model == "Env_RainSplash" && !item && !texture)
+        return archive_->surface_splash(model, 0x2a, item, 0x43);
+    if (model == watering_particles::damp_name && item == 1 && !texture)
+        return archive_->surface_splash(model, watering_particles::damp_ordinal, item, 0x44);
+    if (model == watering_particles::special_damp_name && item == 1 && !texture)
+        return archive_->surface_splash(model, watering_particles::special_damp_ordinal, item, 0x42);
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
         return archive_->field_burst(*profile);
     if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)
@@ -10994,8 +11023,9 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model)) || (!museum.empty() && archive_->name != museum))
         return std::nullopt;
-    if (tree_fruit_model(model) && (archive_->name != model || bones != 1 || !body.archive.empty() ||
-        body.fingerprint || !fabric.archive.empty() || fabric.fingerprint)) return {};
+    if ((tree_fruit_model(model) || harvested_produce_model(model)) &&
+        (archive_->name != model || bones != 1 || !body.archive.empty() || body.fingerprint ||
+         !fabric.archive.empty() || fabric.fingerprint)) return {};
     if (model == field_wisp_model) {
         if (archive_->name != model || bones != 2 || shape_mask > 3 || !body.archive.empty() || body.fingerprint ||
             !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;

@@ -352,6 +352,7 @@ struct SoftDepthMaterial {
     std::optional<ParticleSurfaceMaterial> particle_surface;
     std::optional<ViewGlassMaterial> view_glass;
     bool rain_streak{};
+    bool surface_splash{};
 };
 
 struct Mesh {

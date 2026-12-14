@@ -362,6 +362,7 @@ struct Asset {
                                                        (!item_id && name(model) == watering_particles::name) ||
                                                        (!item_id && name(model) == watering_particles::damp_name) ||
                                                        (!item_id && name(model) == rain_weather::name) ||
+                                                       (!item_id && name(model) == "Env_RainSplash") ||
                                                        river_ripples::supports(name(model), item_id) ||
                                                        swimming_wake::supports(name(model), item_id) ||
                                                        furnishing_flow::supports(name(model), item_id) ||

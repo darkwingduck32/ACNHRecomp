@@ -4114,7 +4114,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = 36u;
             } else if (active_soft_depth->furnishing_impact == FurnishingImpact::wake_additive) {
                 parameters.color_mode = 37u;
-            } else if (active_soft_depth->water_droplet) {
+            } else if (active_soft_depth->water_droplet || active_soft_depth->surface_splash) {
                 parameters.color_mode = 38u;
             } else if (active_soft_depth->flame) {
                 switch (*active_soft_depth->flame) {
@@ -4207,6 +4207,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             report.watering_damp_draws += end - first;
         if (offsets.soft_depth && offsets.soft_depth->rain_streak)
             report.rain_streak_instances += end - first;
+        if (offsets.soft_depth && offsets.soft_depth->surface_splash)
+            report.surface_splash_instances += end - first;
         report.underwater_particle_draws += ceiling.has_value();
         report.underwater_ring_draws += ring.has_value();
         report.shore_contact_draws += ring && ring->shore_cutout;
@@ -5271,7 +5273,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment &&
-                                !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass && !mesh.soft_depth->water_droplet &&
+                                !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass &&
+                                !mesh.soft_depth->water_droplet && !mesh.soft_depth->surface_splash &&
                                 (!mesh.soft_depth->particle_surface ||
                                  (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&

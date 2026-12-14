@@ -116,6 +116,7 @@ struct RenderReport {
     uint32_t mapped_particle_draws{};
     uint32_t watering_damp_draws{};
     uint32_t rain_streak_instances{};
+    uint32_t surface_splash_instances{};
     uint32_t underwater_particle_draws{};
     uint32_t underwater_ring_draws{};
     uint32_t shore_contact_draws{};

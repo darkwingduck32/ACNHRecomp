@@ -328,8 +328,43 @@ struct Result {
     size_t covered{}, added{}, water{}, roads{}, transitioning{}, fences{}, ground_designs{};
 };
 
+#ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
+inline void append_rain_receivers(U frame, const std::array<float, 16>& camera, const Cache& cache,
+                                  const Land& transitioning, std::optional<float> water_offset,
+                                  std::vector<NativeSceneLiveInstance>& instances) {
+    size_t ground_count{}, water_count{};
+    const auto receiver = [&](float x, float z) -> std::optional<float> {
+        // The published transform describes a flat receiver only for these authored full tiles.
+        constexpr float first = origin - spacing / 2;
+        if (!(x >= first && z >= first && x < first + width * spacing && z < first + height * spacing))
+            return {};
+        const auto column = size_t((x - first) / spacing);
+        const auto row = size_t((z - first) / spacing);
+        const auto index = column * height + row;
+        const auto& cell = cache.cells[index];
+        if (!cell.model || !cache.decoded_land[index] || transitioning[index]) return {};
+        const auto& terrain = *cell.model->terrain;
+        if (terrain.archive == "FldUnit" && terrain.model == "Base_0") {
+            ++ground_count;
+            return cell.transform[7] + (cache.decoded[index].road_model ? path_lift : 0.f);
+        }
+        if (water_offset && terrain.archive == "FldUnitRiver" && terrain.model == "River8A_0") {
+            ++water_count;
+            return cell.transform[7] + *water_offset;
+        }
+        return {};
+    };
+    native_reaction_particles::append_rain_splash(frame, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, receiver);
+    static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
+    if (trace && (ground_count || water_count))
+        std::fprintf(stderr, "live rain contact receivers frame=%llu ground=%zu water=%zu\n",
+                     static_cast<unsigned long long>(frame), ground_count, water_count);
+}
+#endif
+
 inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh,
-                     [[maybe_unused]] std::vector<float>* foliage = nullptr) {
+                     [[maybe_unused]] std::vector<float>* foliage = nullptr,
+                     [[maybe_unused]] const std::array<float, 16>* rain_camera = nullptr) {
     static const auto tile_meshes = [] {
         std::bitset<terrain_mesh_count> meshes;
         for (const auto& entry : field_models)
@@ -404,6 +439,10 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
 #endif
 #ifdef NX_LIVE_FENCE_CATALOG
     if (foliage && fences_enabled()) result.fences = append_fences(frame, cache, instances, *foliage);
+#endif
+#ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
+    if (rain_camera) append_rain_receivers(frame, *rain_camera, cache, transitioning,
+                                           uniform_water ? river_offset : std::nullopt, instances);
 #endif
     return result;
 }

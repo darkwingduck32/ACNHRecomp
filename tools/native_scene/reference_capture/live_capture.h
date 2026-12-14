@@ -1473,7 +1473,7 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_RIVER
             if (native_water_live::enabled()) river = native_scene_extras::river_mesh;
 #endif
-            field = field_terrain::append(frame_id, instances, river, &foliage_v);
+            field = field_terrain::append(frame_id, instances, river, &foliage_v, deformation ? &camera : nullptr);
             if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
             if (field.fences) {
                 static bool reported_fences = false;
@@ -1554,7 +1554,7 @@ struct FramePublication {
             const auto before = instances.size();
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v,
-                native_furniture_source::winter_plant_reference, native_furniture_source::tree_fruit_reference,
+                native_furniture_source::winter_plant_reference, native_furniture_source::world_item_reference,
                 native_furniture_source::excavation_reference);
 #else
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v);

@@ -336,6 +336,31 @@ void check_rain_streak(const std::filesystem::path& romfs) {
     if (low >= high) throw std::runtime_error("Outdoor rain lost its authored alpha swizzle");
 }
 
+void check_surface_splash(const std::filesystem::path& romfs) {
+    native_scene::GameReactionArchive effects(romfs);
+    constexpr std::array<std::pair<std::string_view, uint32_t>, 3> layers{{
+        {"Env_RainSplash", 0}, {"Joro_Damp", 1}, {"Joro_DampSp", 1},
+    }};
+    for (const auto& [name, layer] : layers) {
+        const auto splash = effects.decode(name, layer, 0);
+        const auto& mesh = splash.meshes.at(0);
+        const auto& mask = splash.textures.at(mesh.texture.value());
+        if (!mesh.alpha_blend || !mesh.rigid_wave || mesh.casts_directional_shadow || !mesh.soft_depth ||
+            !mesh.soft_depth->surface_splash || mesh.soft_depth->particle_surface || mesh.indices.size() != 6 ||
+            mask.width != 32 || mask.height != 16 || mask.clamp || mask.srgb || mask.lower_mips.size() != 5 ||
+            !native_scene::valid_texture_mips(mask))
+            throw std::runtime_error("Surface splash lost its shared billboard material or original mip chain");
+        uint8_t low = 255, high = 0;
+        for (size_t i = 0; i < mask.rgba.size(); i += 4) {
+            if (mask.rgba[i] != 255 || mask.rgba[i + 1] != 255 || mask.rgba[i + 2] != 255)
+                throw std::runtime_error("Surface splash mask tinted the evaluated particle pigment");
+            low = std::min(low, mask.rgba[i + 3]);
+            high = std::max(high, mask.rgba[i + 3]);
+        }
+        if (low >= high) throw std::runtime_error("Surface splash lost its authored alpha swizzle");
+    }
+}
+
 void check_fishing_particles(const std::filesystem::path& romfs) {
     native_scene::GameReactionArchive effects(romfs);
     struct Layer { const char* name; uint32_t material, side; };
@@ -4597,6 +4622,7 @@ int main(int argc, char** argv) {
             check_chimney_smoke(argv[1]);
             check_fishing_particles(argv[1]);
             check_rain_streak(argv[1]);
+            check_surface_splash(argv[1]);
             check_reaction_list_atlas(argv[1]);
             check_pocket_artwork(argv[1]);
             check_resident_preload(argv[1]);

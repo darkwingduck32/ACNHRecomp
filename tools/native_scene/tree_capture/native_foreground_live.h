@@ -6,6 +6,7 @@
 #include "flower_contact_scale.h"
 #include "../field_excavation.h"
 #include "../tree_fruits.h"
+#include "../harvested_produce.h"
 
 #include <bitset>
 #include <mutex>
@@ -38,8 +39,8 @@ struct WinterPlant {
     Affine matrix;
 };
 
-struct FruitPlacement {
-    const native_scene::TreeFruit* fruit;
+struct ItemPlacement {
+    std::string_view model;
     Affine matrix;
     const ObjectMesh* fallback;
 };
@@ -55,7 +56,7 @@ struct Frame {
     size_t objects = 0;
     std::vector<NativeSceneLiveInstance> instances;
     std::vector<float> grades;
-    std::vector<FruitPlacement> fruit;
+    std::vector<ItemPlacement> items;
     std::vector<ExcavationPlacement> excavation;
 };
 
@@ -136,7 +137,7 @@ inline void observe(U owner, U stack) {
     frame.objects = 0;
     frame.instances.clear();
     frame.grades.clear();
-    frame.fruit.clear();
+    frame.items.clear();
     frame.excavation.clear();
     auto& winter = winter_frames[id % frames.size()];
     winter.clear();
@@ -163,7 +164,7 @@ inline void observe(U owner, U stack) {
         const auto fallback = first_mesh(item.id);
         included.set(item.index);
         ++frame.objects;
-        frame.fruit.push_back({&fruit, matrix, fallback != std::end(foreground_meshes) &&
+        frame.items.push_back({fruit.model, matrix, fallback != std::end(foreground_meshes) &&
             fallback->item == item.id && fallback->hanging_fruit == fruit.model ? fallback : nullptr});
     };
     const bool winter_plants = native_foreground::winter_plants_enabled();
@@ -215,6 +216,27 @@ inline void observe(U owner, U stack) {
     });
     native_foreground::visit(source, [](uint16_t item) { return native_scene::tree_fruit(item) != nullptr; },
         [&](const auto& item) { fruit_placement(item, *native_scene::tree_fruit(item.id), true); }, 0x0c);
+    const auto secondary_pool = nx::ld<U>(stack + 0x338);
+    for (const auto pool : {source.pool, secondary_pool == source.pool ? U{} : secondary_pool}) {
+        if (!pool) continue;
+        const auto used = nx::ld<uint32_t>(pool + 0x46790);
+        if (used > native_foreground::capacity) continue;
+        for (uint32_t i = 0; i < used; ++i) {
+            const auto slot = pool + 0x278 + 0x120 * i;
+            const auto* produce = native_scene::harvested_produce_item(nx::ld<uint16_t>(slot));
+            // The pickup reserves a render slot while the produce follows the hand. Zero scale hides it.
+            if (!produce || nx::ld<uint32_t>(slot + 0xfc) == 4 || !(nx::ld<U>(slot + 0x108) & 0x200000u) ||
+                !slot_model(slot, produce->model)) continue;
+            const auto scale = nx::ld<float>(slot + 0xec);
+            Affine matrix{};
+            native_capture::copy(matrix.data(), slot + 8, sizeof(matrix));
+            if (!(scale > 0.f && scale <= 4.f) || !native_foreground::rigid(matrix)) continue;
+            for (size_t row = 0; row < 3; ++row)
+                for (size_t axis = 0; axis < 3; ++axis) matrix[row * 4 + axis] *= scale;
+            frame.items.push_back({produce->model, matrix, nullptr});
+            ++frame.objects;
+        }
+    }
     visit_flowers(source, stack, [&](U slot, const ObjectMesh* mesh) {
         Affine matrix{};
         native_capture::copy(matrix.data(), slot + 8, sizeof(matrix));
@@ -255,7 +277,7 @@ inline void observe(U owner, U stack) {
 using ModelReference = std::optional<uint32_t>(*)(std::string_view);
 
 inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std::vector<float>& grades,
-                     ModelReference winter_reference = nullptr, ModelReference fruit_reference = nullptr,
+                     ModelReference winter_reference = nullptr, ModelReference item_reference = nullptr,
                      ModelReference excavation_reference = nullptr) {
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
@@ -264,13 +286,13 @@ inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std:
     grades.resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
     grades.insert(grades.end(), frame.grades.begin(), frame.grades.end());
     instances.insert(instances.end(), frame.instances.begin(), frame.instances.end());
-    for (const auto& fruit : frame.fruit) {
+    for (const auto& item : frame.items) {
         if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) break;
-        auto mesh = fruit_reference ? fruit_reference(fruit.fruit->model) : std::nullopt;
-        if (!mesh && fruit.fallback) mesh = fruit.fallback->mesh;
+        auto mesh = item_reference ? item_reference(item.model) : std::nullopt;
+        if (!mesh && item.fallback) mesh = item.fallback->mesh;
         if (!mesh) continue;
         NativeSceneLiveInstance instance{*mesh, {1, 1, 1, 1}, {}};
-        std::ranges::copy(fruit.matrix, instance.model);
+        std::ranges::copy(item.matrix, instance.model);
         instances.push_back(instance);
         grades.push_back(NATIVE_SCENE_LIVE_NO_FOLIAGE);
     }

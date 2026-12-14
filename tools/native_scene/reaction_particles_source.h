@@ -1922,6 +1922,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "shovel_contact_source.h"
 #include "shovel_opening_source.h"
 #include "rain_weather_source.h"
+#include "rain_splash_source.h"
 
 namespace native_reaction_particles {
 
@@ -1934,6 +1935,10 @@ inline void observe(Address set) {
     }
     if (ordinal == native_scene::rain_weather::ordinal) {
         observe_rain_weather(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == rain_splash_ordinal) {
+        observe_rain_splash(set, nx::g_frame.load(std::memory_order_relaxed));
         return;
     }
     if (const auto* opening = native_scene::shovel_opening::find(ordinal)) {

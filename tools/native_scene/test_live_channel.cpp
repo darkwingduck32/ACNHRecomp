@@ -205,6 +205,10 @@ void check_paged_asset_registry(const std::wstring& name) {
         require(!particle.valid(), "unknown mapped Joy material was accepted");
         particle.item_id = 0;
     }
+    require(Asset::assign(particle.model, "Env_RainSplash"), "fixture rain splash name was rejected");
+    const auto splash_slot = reader.size();
+    require(writer.enroll(particle) == (dynamic_bit | splash_slot) && reader.at(splash_slot) == particle,
+            "the producer and viewer did not share the rain splash registration");
     rejects([&] { (void)reader.at(reader.size()); }, "an unpublished asset resolved to a valid entry");
 }
 

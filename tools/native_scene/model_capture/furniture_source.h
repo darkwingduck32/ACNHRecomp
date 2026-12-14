@@ -3,6 +3,7 @@
 #include "../live_assets_channel.h"
 #include "../field_excavation.h"
 #include "../tree_fruits.h"
+#include "../harvested_produce.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -129,8 +130,8 @@ inline std::optional<uint32_t> winter_plant_reference(std::string_view model) {
     return reference;
 }
 
-inline std::optional<uint32_t> tree_fruit_reference(std::string_view model) {
-    if (!enabled() || !native_scene::tree_fruit_model(model)) return {};
+inline std::optional<uint32_t> world_item_reference(std::string_view model) {
+    if (!enabled() || !(native_scene::tree_fruit_model(model) || native_scene::harvested_produce_model(model))) return {};
     static std::map<std::string, uint32_t, std::less<>> registered;
     std::lock_guard guard(lock);
     if (const auto found = registered.find(model); found != registered.end()) return found->second;
@@ -172,6 +173,7 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         reaction_reference(native_scene::watering_particles::name, 0);
         reaction_reference(native_scene::watering_particles::damp_name, 0);
         reaction_reference(native_scene::rain_weather::name, 0);
+        reaction_reference("Env_RainSplash", 0);
         reaction_reference(native_scene::reaction_particles::festivale_paper, 0);
         for (const auto& effect : native_scene::tree_leaf_particles::effects)
             reaction_reference(effect.name, 0);
@@ -216,8 +218,8 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
             return;
         }
     }
-    if (native_scene::tree_fruit_model(name)) {
-        tree_fruit_reference(name);
+    if (native_scene::tree_fruit_model(name) || native_scene::harvested_produce_model(name)) {
+        world_item_reference(name);
         return;
     }
     if (name == native_scene::field_excavation::hole_archive) {

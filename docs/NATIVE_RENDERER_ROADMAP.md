@@ -157,6 +157,8 @@
 | [Flimsy watering can](/H:/ACNH/ACNHRecomp/private/native-watering-splashes/flimsy-roots-watering-score/receipt.json) | 111 / 111 | 33.73 ms | 46.30 ms | 21.13 ms | +14.66 ms | −4.46 ms | 5 / 0 |
 | [Rain with receiver tracing](/H:/ACNH/ACNHRecomp/private/native-rain-impacts/roots-watering-rain-witness/receipt.json) | 106 / 106 | 33.51 ms | 51.00 ms | 21.55 ms | +14.71 ms | −4.85 ms | 9 / 0 |
 
+- GPU completion was the longest presentation stage on all ten late garden frames in the separate score and all five late watering frames in the combined score. The measured GPU time varied across the shared desktop runs. [Presentation stages](/H:/ACNH/ACNHRecomp/private/native-rooted-crops/route-present-stages.json)
+
 ## Shared live effect pipeline preparation
 
 - `6e22cb5` prepares fish-mask, mapped alpha and additive particle, and rigid and skinned soft-depth pipelines during live viewer startup. River and ocean variants reuse the prepared fish resources when their original water materials register. The preparation reserves no streamed geometry or texture IDs. Backend tests registered the fish mask and mapped particles without changing the pipeline generation and verified their rendered output. All nine CTests passed. [CTest output](/H:/ACNH/ACNHRecomp/private/native-reflection-budget/ctest-streamed-effect-preparation.log)

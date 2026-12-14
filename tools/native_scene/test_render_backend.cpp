@@ -367,7 +367,13 @@ void test_park_sky_atmosphere() {
     };
     const Mesh marker{{{-.35f, -.35f, 0}, {.35f, -.35f, 0}, {0, .35f, 0}}, {0, 1, 2}};
     const std::array instances{place(0, red, 0, -2.f)};
-    OffscreenRenderer renderer(64, 64, std::span(&marker, 1), {}, {.reflection_probe = true});
+    const Texture fallback{1, 1, {255, 255, 255, 255}};
+    auto ground = marker;
+    ground.grass = native_scene::GrassTextures{0, 1};
+    const std::array bootstrap{marker, ground};
+    const std::array textures{fallback, Texture{1, 1, {255, 255, 255, 255}, true, true}};
+    OffscreenRenderer renderer(64, 64, bootstrap, textures,
+                               {.reflection_probe = true, .park_surfaces = true});
     const native_scene::ParkSkyAtmosphere daytime{
         {{10.f, .0349616371f, .187979534f, 0.f}, {-.150993526f, -.985023797f, -.0832404718f, 0.f}},
         {81.3554993f, 75.7584076f, 62.0257645f, 0.f},
@@ -454,6 +460,53 @@ void test_park_sky_atmosphere() {
                 "a prewarmed reflection skipped a face or published a partial cube");
     }
     require(reflection(7).report.reflection_atlas_updated, "a prewarmed reflection cube did not publish after six faces");
+
+    const native_scene::Texture normal{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    if (!renderer.supports_streamed_block_texture(normal)) return;
+    auto moving = marker;
+    moving.texture = 0;
+    moving.texcoords = {{0, 0}, {1, 0}, {.5f, 1}};
+    moving.surface_normals.assign(3, {0, 0, 1});
+    moving.surface_tangents.assign(3, {1, 0, 0, 1});
+    const native_scene::ProbeTerrainMaterial terrain_material{.04f, 0, 1};
+    renderer.register_park_probe_terrain({
+        .cliff = {moving, fallback, normal, fallback, terrain_material},
+        .grass = {moving, normal, fallback, fallback, fallback, terrain_material,
+                  {{{1, 0, 0, 0}, {1, 0, 0, 0}}}, 1, 0},
+    });
+    moving.skin.assign(3, native_scene::SkinInfluence{{1, 0, 0, 0}, {255, 0, 0, 0}});
+    moving.joint_count = 2;
+    moving.indices = {0, 1, 2, 2, 1, 0};
+    moving.park_surface = native_scene::ParkSurfaceMaterial{.albedo = 0, .normal = 1, .mix = 2, .roughness_channel = 2,
+        .dielectric_f0 = .04f, .ambient = 1.f, .probe_roughness_floor = .55f};
+    const Texture albedo{.width = 1, .height = 1, .rgba = {200, 80, 30, 255}, .srgb = true};
+    const Texture mix{1, 1, {0, 0, 192, 255}};
+    const auto first = renderer.register_asset({.meshes = {moving}, .textures = {albedo, normal, mix}});
+    constexpr Rgba white{255, 255, 255, 255};
+    auto furniture = place(first, white, 0, -2.f);
+    furniture.palette_offset = 0;
+    const native_scene::OutdoorLighting light{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {0, 0, -1}, 3, 1};
+    native_scene::ParkProbeSurfaceState surface{};
+    surface.light_grid.cell_size = {1, 1, 1};
+    surface.light_grid.cell_count = {1, 1, 1};
+    const native_scene::ParkFacadeControls facade{.direct_compensation = 1, .feature_albedo = 1};
+    const native_scene::GrassParameters grass{{1, 0, 0, 0}, {0, 0, 1, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}, 0};
+    const native_scene::HouseEntranceEnvironment entrance{.dark_fog_plane = {0, 0, -1, 0},
+        .sun_direction = {0, 0, -1, 0}, .scatter_range = {1, 0, 0, 0}};
+    const auto pose = [&](float x, uint64_t id = 14) {
+        const std::array palette{place(0, white, 0, 0).model, place(0, white, x, 0).model};
+        return renderer.render(camera, std::span(&furniture, 1), DrumParameters{}, palette, grass, {}, {}, light,
+                               id, {}, entrance, daytime, {}, {}, {}, probe, surface, facade);
+    };
+    for (uint64_t id = 8; id < 14; ++id)
+        require(pose(-1.1f, id).report.reflection_terrain_drawn, "animated furniture fixture did not seed its terrain probe");
+    const auto left = pose(-1.1f);
+    const auto right = pose(1.1f);
+    require(left.report.reflection_atlas_updated && left.report.park_surface_draws == 1 &&
+            right.report.park_surface_draws == 1, "animated furniture fixture did not enable the shared Park material");
+    require(pixel(left, 14, 32) != pixel(right, 14, 32) && pixel(left, 50, 32) != pixel(right, 50, 32),
+            "opaque Park furniture did not follow the current bone palette");
+    require(pose(-1.1f).rgba == left.rgba, "Park furniture retained the preceding frame's pose");
 }
 
 void test_frustum_culling() {

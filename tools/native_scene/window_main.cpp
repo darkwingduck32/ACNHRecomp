@@ -606,6 +606,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " source=" << input.id << '\n';
     if (stages && report.mapped_particle_draws)
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
+    if (stages && report.watering_damp_draws)
+        std::cout << "live watering damp draws=" << report.watering_damp_draws << " source=" << input.id << '\n';
     if (stages && report.underwater_particle_draws)
         std::cout << "live underwater particle draws=" << report.underwater_particle_draws << " source=" << input.id << '\n';
     if (stages && report.underwater_ring_draws)

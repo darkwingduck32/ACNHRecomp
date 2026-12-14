@@ -18,6 +18,8 @@ layout(set = 2, binding = 1, std140) uniform DepthView {
     vec4 entrance_colors[5];
     vec4 entrance_fill_color;
     vec4 entrance_controls;
+    vec4 clip_to_world_rows[3];
+    vec4 drum;
 } depth_view;
 
 #endif

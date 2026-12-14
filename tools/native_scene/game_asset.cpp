@@ -5998,6 +5998,34 @@ struct GameReactionArchive::Archive {
         return particle_surface(std::move(mesh), particle_mip_image(source, true));
     }
 
+    Scene watering_damp() {
+        using namespace watering_particles;
+        float cutoff{};
+        for (const auto& [ordinal, name] : {std::pair{damp_ordinal, damp_name},
+                                            std::pair{special_damp_ordinal, special_damp_name}}) {
+            const auto emitters = file.emitters(ordinal);
+            if (file.name(ordinal) != name || emitters.size() != 2)
+                throw std::invalid_argument("missing authored watering contact");
+            const auto& emitter = emitters.front();
+            const auto threshold = file.reaction_values<1>(emitter, 0x5e8).front();
+            if (file.emitter_program(emitter) != damp_program || file.emitter_model(emitter) != damp_model ||
+                emitter.primitive != reaction_particles::no_binding ||
+                !std::ranges::all_of(emitter.textures, [](const auto& texture) {
+                    return texture.identifier == reaction_particles::no_binding;
+                }) || !(threshold >= 0.f && threshold < 1.f) || (ordinal == special_damp_ordinal && threshold != cutoff))
+                throw std::invalid_argument("unexpected authored watering contact material");
+            cutoff = threshold;
+        }
+        auto mesh = ModelFile(file.embedded_model(damp_model_index, damp_model))
+            .mesh("semicircle03", "pCube1__phong1", true);
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::watering_damp, 0}};
+        // The original pass samples depth only. The shared particle descriptor requires a neutral color slot.
+        return particle_surface(std::move(mesh), Texture{1, 1, {255, 255, 255, 255}});
+    }
+
     Scene field_burst(const field_bursts::Profile& profile) {
         const auto emitters = file.emitters(profile.ordinal);
         if (file.name(profile.ordinal) != profile.name || emitters.empty())
@@ -7138,6 +7166,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->fire_ignition_particle();
     if (model == watering_particles::name && !item && !texture)
         return archive_->watering_spray();
+    if (model == watering_particles::damp_name && !item && !texture)
+        return archive_->watering_damp();
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)
         return archive_->field_burst(*profile);
     if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)

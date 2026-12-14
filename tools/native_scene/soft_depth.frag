@@ -21,6 +21,7 @@ layout(location = 3) in vec3 light_position;
 layout(location = 4) in float vertex_coverage;
 
 #ifdef NATIVE_SCENE_MAPPED_PARTICLE
+#include "drum.glsl"
 layout(set = 3, binding = 0) uniform sampler2D secondary_map;
 layout(set = 3, binding = 1) uniform sampler2D mask_map;
 
@@ -44,6 +45,29 @@ bool lit_field_sprite() { return material.color_mode >= 41u && material.color_mo
 bool shovel_clump_mode() { return material.color_mode == 45u || material.color_mode == 46u; }
 bool shovel_refill_contact_mode() { return material.color_mode == 47u; }
 bool fire_ignition_mode() { return material.color_mode == 48u; }
+bool watering_damp_mode() { return material.color_mode == 49u; }
+
+vec3 damp_world_position(vec2 clip_xy, float depth) {
+    vec4 clip = vec4(clip_xy, depth, 1.0);
+    return vec3(dot(depth_view.clip_to_world_rows[0], clip), dot(depth_view.clip_to_world_rows[1], clip),
+                dot(depth_view.clip_to_world_rows[2], clip)) / dot(depth_view.clip_to_world_w, clip);
+}
+
+vec4 watering_damp_surface(ParticleMaterialParameters p) {
+    float depth = subpassLoad(scene_depth).r;
+    if (depth >= 1.0 || depth_view.valid == 0u || p.primary_uv.w <= 0.0) return vec4(0.0);
+    vec2 clip_xy = gl_FragCoord.xy * depth_view.inverse_extent * 2.0 - 1.0;
+    vec3 receiver = damp_world_position(clip_xy, depth);
+    vec3 front = damp_world_position(clip_xy, gl_FragCoord.z);
+    vec3 center = bend_world(p.primary_uv.xyz, depth_view.drum);
+    vec3 sight = normalize(depth_view.eye.xyz - depth_view.eye.w * front);
+    float from_front = dot(front - receiver, sight);
+    float from_back = from_front - 2.0 * dot(front - center, sight);
+    float intersection = clamp(from_front, 0.0, 1.0) - clamp(from_back, 0.0, 1.0);
+    float distance = 2.0 * length(receiver - center) / p.primary_uv.w;
+    float radial = clamp((1.0 + p.opacity.y - smoothstep(0.0, 1.0, distance)) * p.opacity.x, 0.0, 1.0);
+    return vec4(vec3(0.0), radial * intersection * instance_color.a * p.opacity.w);
+}
 
 vec4 ignition_silhouette(vec2 coords) {
     float lod = floor(textureQueryLod(albedo, coords).x * 256.0) / 256.0;
@@ -137,6 +161,7 @@ vec4 mapped_particle_surface() {
     if (leaf_particle_mode()) return leaf_particle_surface(p);
     if (swimming_splash_mode()) return swimming_splash_surface(p);
     if (shovel_clump_mode()) return shovel_clump_surface(p);
+    if (watering_damp_mode()) return watering_damp_surface(p);
     if (fire_ignition_mode()) return fire_ignition_surface(p);
     if (lit_field_sprite() || shovel_refill_contact_mode()) {
         bool burst = material.color_mode == 42u;

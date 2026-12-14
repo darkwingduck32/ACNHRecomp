@@ -176,6 +176,8 @@ public:
             const auto& entry = entries_[id];
             if (entry.watering_tool && watering_spray_ != missing_asset && !entries_[watering_spray_].range.finished)
                 demand.prefer(watering_spray_);
+            if (entry.watering_tool && watering_damp_ != missing_asset && !entries_[watering_damp_].range.finished)
+                demand.prefer(watering_damp_);
             if (entry.net_tool && net_dust_ != missing_asset && !entries_[net_dust_].range.finished)
                 demand.prefer(net_dust_);
             if (entry.shovel_tool)
@@ -662,6 +664,8 @@ private:
                 });
             if (asset.kind == asset_channel::Kind::reaction_particle && model == watering_particles::name)
                 watering_spray_ = index;
+            if (asset.kind == asset_channel::Kind::reaction_particle && model == watering_particles::damp_name)
+                watering_damp_ = index;
             if (asset.kind == asset_channel::Kind::reaction_particle) {
                 if (model == fire_ignition::asset) ignition_flame_ = index;
                 if (const auto* profile = field_bursts::named(model)) {
@@ -1660,7 +1664,8 @@ private:
     std::optional<GameRoadResources> roads_;
     std::map<uint64_t, std::string> television_programs_;
     std::optional<GameReactionArchive> reactions_;
-    uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset}, ignition_flame_{missing_asset};
+    uint32_t watering_spray_{missing_asset}, watering_damp_{missing_asset}, net_dust_{missing_asset},
+             ignition_flame_{missing_asset};
     std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> shovel_dust_ = [] {
         std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> ids;
         ids.fill(missing_asset);

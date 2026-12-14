@@ -1601,6 +1601,79 @@ inline void observe_watering_spray(Address set, uint64_t frame) {
     publish(frame, std::span(spray).first(count), set);
 }
 
+inline void observe_watering_damp(Address set, uint64_t frame) {
+    using namespace native_scene::watering_particles;
+    const auto mesh = native_furniture_source::reaction_reference(damp_name, 0);
+    if (!mesh) return;
+    Address emitter = nx::ld<Address>(set + 0x160);
+    Address resource{};
+    for (size_t index = 0; emitter && index < 2; ++index) {
+        resource = nx::ld<Address>(emitter + 0xa0);
+        if (resource && nx::ld<uint32_t>(resource + 0x954) == damp_program &&
+            nx::ld<uint64_t>(resource + 0x910) == damp_model)
+            break;
+        resource = 0;
+        emitter = nx::ld<Address>(emitter + 0x80);
+    }
+    if (!resource) {
+        publish(frame, {}, set);
+        return;
+    }
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    if (!count) {
+        publish(frame, {}, set);
+        return;
+    }
+    if (count > max_particles || active >= 3 || nx::ld<uint32_t>(resource + 0x64) != 2 ||
+        nx::ld<float>(resource + 0x90) != 0.f) return;
+    std::array<Attribute, 4> uniform{};
+    std::array<Attribute, max_particles> position, birth, scale, row_x, row_y, row_z;
+    BillboardCurve growth;
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + sizeof(Address) * active);
+    if (!read(uniform.data(), buffer, sizeof(uniform)) || !read_billboard_curve(resource + 0x600, growth, 2) ||
+        !read_attributes(emitter, 0xc8, std::span(position).first(count)) ||
+        !read_attributes(emitter, 0xd0, std::span(birth).first(count)) ||
+        !read_attributes(emitter, 0xe0, std::span(scale).first(count)) ||
+        !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
+        !read_attributes(emitter, 0x110, std::span(row_y).first(count)) ||
+        !read_attributes(emitter, 0x118, std::span(row_z).first(count))) return;
+    const auto radial = nx::ld<Attribute>(resource + 0x680);
+    const auto alpha = nx::ld<float>(resource + 0x440) * uniform[0][3];
+    const auto fade = uniform[3][0];
+    if (!(alpha >= 0.f && alpha <= 1.f && fade >= 0.f && fade <= 1.f) ||
+        !std::isfinite(radial[0]) || !(radial[1] > 0.f && radial[1] < 10.f)) return;
+    std::array<ParticlePlacement, max_particles> patches;
+    size_t used{};
+    for (size_t index = 0; index < count; ++index) {
+        const float age = uniform[2][0] - birth[index][3];
+        const float life = std::trunc(position[index][3]);
+        if (!(age >= 0.f && age < life && life <= 600.f)) continue;
+        const auto growth_scale = growth.evaluate(age / life);
+        const std::array rows{row_x[index], row_y[index], row_z[index]};
+        ParticlePlacement patch{.mesh = *mesh, .effect = UINT32_MAX, .rgba = {0.f, 0.f, 0.f, alpha},
+                                .billboard = true, .emitter_source = set};
+        auto& state = patch.material_motion.emplace();
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto& row = rows[axis];
+            auto center = row[3];
+            for (size_t term = 0; term < 3; ++term) center += row[term] * position[index][term];
+            state.primary_uv[axis] = patch.model[4 * axis + 3] = center;
+            patch.billboard_scale[axis] = growth_scale[axis] * scale[index][axis] * uniform[3][axis + 1];
+        }
+        state.primary_uv[3] = patch.billboard_scale[0];
+        state.opacity = {radial[1], radial[0], 1.f, fade};
+        if (std::ranges::all_of(patch.billboard_scale, [](float value) { return value > 0.f && value < 100.f; }) &&
+            std::ranges::all_of(state.primary_uv, [](float value) { return std::isfinite(value); }))
+            patches[used++] = patch;
+    }
+    publish(frame, std::span(patches).first(used), set);
+    static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
+    if (trace && used)
+        std::fprintf(stderr, "live watering damp frame=%llu count=%zu fade=%.6f\n",
+                     static_cast<unsigned long long>(frame), used, fade);
+}
+
 inline void observe_festivale_paper(Address set, uint64_t frame) {
     using namespace native_scene::reaction_particles;
     const auto emitter = nx::ld<Address>(set + 0x160);
@@ -1871,6 +1944,11 @@ inline void observe(Address set) {
     }
     if (ordinal == native_scene::watering_particles::ordinal) {
         observe_watering_spray(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
+    if (ordinal == native_scene::watering_particles::damp_ordinal ||
+        ordinal == native_scene::watering_particles::special_damp_ordinal) {
+        observe_watering_damp(set, nx::g_frame.load(std::memory_order_relaxed));
         return;
     }
     namespace swim = native_scene::swimming_wake;

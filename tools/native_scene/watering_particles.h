@@ -10,4 +10,10 @@ inline constexpr uint32_t ordinal = 0x345;
 inline constexpr uint32_t program = 0xd1;
 inline constexpr uint64_t mask = 0x01d94269;
 
+inline constexpr std::string_view damp_name = "Joro_Damp";
+inline constexpr std::string_view special_damp_name = "Joro_DampSp";
+inline constexpr uint32_t damp_ordinal = 0x343, special_damp_ordinal = 0x344;
+inline constexpr uint32_t damp_program = 0x3fe, damp_model_index = 39;
+inline constexpr uint64_t damp_model = 0x0643917full;
+
 }

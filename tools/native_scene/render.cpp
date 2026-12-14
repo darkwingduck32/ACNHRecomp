@@ -838,9 +838,12 @@ struct alignas(16) SoftDepthView {
     std::array<float, 4> eye{};
     HouseEntranceEnvironment entrance_environment{};
     HouseEntranceMaterial entrance_material{};
+    std::array<float, 12> clip_to_world_rows{};
+    std::array<float, 4> drum{};
 };
 static_assert(sizeof(SoftDepthConstants) == 16 && offsetof(SoftDepthView, eye) == 32 &&
-              sizeof(HouseEntranceMaterial) == 112 && sizeof(SoftDepthView) == 288);
+              sizeof(HouseEntranceMaterial) == 112 && offsetof(SoftDepthView, clip_to_world_rows) == 288 &&
+              sizeof(SoftDepthView) == 352);
 struct FurnishingGradientConstants {
     std::array<float, 2> indirect_scale;
     float row, mix_blue_scale;
@@ -4092,6 +4095,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::shovel_palette_clump: parameters.color_mode = 46u; break;
                 case ParticleSurfaceMode::shovel_refill_contact: parameters.color_mode = 47u; break;
                 case ParticleSurfaceMode::fire_ignition: parameters.color_mode = 48u; break;
+                case ParticleSurfaceMode::watering_damp: parameters.color_mode = 49u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -4194,6 +4198,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         report.ocean_base_wave_draws += ocean_waves_active_ && ocean_base_wave_ && ocean_surface(offsets.water);
         report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_;
         report.mapped_particle_draws += mapped != nullptr;
+        if (mapped && mapped->mode == ParticleSurfaceMode::watering_damp)
+            report.watering_damp_draws += end - first;
         report.underwater_particle_draws += ceiling.has_value();
         report.underwater_ring_draws += ring.has_value();
         report.shore_contact_draws += ring && ring->shore_cutout;
@@ -5230,6 +5236,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::fire_smoke &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::water_spray &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::watering_damp &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::field_burst &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_dust &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_clump &&
@@ -5617,6 +5624,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                  surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::water_spray &&
+                 surface.mode != ParticleSurfaceMode::watering_damp &&
                  surface.mode != ParticleSurfaceMode::field_burst &&
                  surface.mode != ParticleSurfaceMode::shovel_stamp &&
                  surface.mode != ParticleSurfaceMode::shovel_dust &&
@@ -6678,8 +6686,10 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (soft_depth_mapping_) {
         SoftDepthView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height}};
         view.eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f});
+        view.drum = constants.deformation.drum;
         if (const auto clip_to_world = inverse(camera)) {
             const auto& inverse = *clip_to_world;
+            std::copy_n(inverse.begin(), 12, view.clip_to_world_rows.begin());
             std::copy_n(inverse.begin() + 12, 4, view.clip_to_world_w.begin());
             if (camera[12] == 0.f && camera[13] == 0.f && camera[14] == 0.f)
                 view.orthographic_scale = std::hypot(inverse[2], inverse[6], inverse[10]);

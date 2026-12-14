@@ -10,7 +10,7 @@
 
 namespace native_scene {
 
-enum class LiveTextureLane { objects, speculative_objects, world, speculative_world, shoreline, hud, count };
+enum class LiveTextureLane { objects, speculative_objects, world, speculative_world, shoreline, hud, menu_icons, count };
 
 // Lanes retain their private images across frames. Only the submitting slice
 // uses the renderer's shared transfer buffer and fence.

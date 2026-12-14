@@ -1128,7 +1128,7 @@ int wmain(int argc, wchar_t** argv) {
                                                            island_layout->poll_shoreline_upload(texture_staging, bytes); break;
                                         case 5: uploaded = upload_hud(scope, bytes); break;
                                         case 6: uploaded = scope == LiveUploadScope::visible && diy_thumbnails &&
-                                                           diy_thumbnails->poll(renderer, bytes); break;
+                                                           diy_thumbnails->poll(renderer, texture_staging, bytes); break;
                                         }
                                         if (uploaded && deadline_path)
                                             std::cout << "live background upload source=" << live_input.id
@@ -1142,8 +1142,9 @@ int wmain(int argc, wchar_t** argv) {
                         } else if (loading_objects && presenter.transfer_ready()) {
                             const auto bytes = LiveBackgroundUploads::max_bytes;
                             if (upload_hud(LiveUploadScope::visible, bytes) ||
+                                (diy_thumbnails && diy_thumbnails->poll(renderer, texture_staging, bytes)) ||
                                 upload_hud(LiveUploadScope::background, bytes)) continue;
-                            waiting_for_transfer = uploading_atlas != nullptr;
+                            waiting_for_transfer = uploading_atlas || (diy_thumbnails && diy_thumbnails->pending());
                         }
                         wait_for_channel(*follow, waiting_for_transfer);
                         continue;
@@ -1347,6 +1348,7 @@ int wmain(int argc, wchar_t** argv) {
                         texture_limit = std::max(texture_limit, passport_photo->texture_limit());
                     }
                     if (diy_thumbnails) {
+                        diy_thumbnails->publish(renderer, texture_staging);
                         diy_thumbnails->resolve(live_frame);
                         texture_limit = std::max(texture_limit, diy_thumbnails->texture_limit());
                     }

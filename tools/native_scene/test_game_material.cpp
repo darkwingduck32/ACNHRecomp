@@ -2002,6 +2002,30 @@ void check_bells_art(const std::filesystem::path& romfs) {
         throw std::runtime_error("missing original scalable Bells digit font");
 }
 
+void check_clothing_display_mips(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const auto verify = [](const std::optional<ClothingDisplay>& display, std::string_view archive,
+                           size_t meshes, uint32_t width, size_t mips, bool clamp,
+                           std::optional<float> cutoff) {
+        if (!display || display->texture_archive != archive || display->scene.meshes.size() != meshes)
+            throw std::runtime_error("Missing original clothing display " + std::string(archive));
+        const auto& mesh = display->scene.meshes.front();
+        const auto& texture = display->scene.textures.at(mesh.texture.value());
+        if (mesh.alpha_cutoff != cutoff || texture.width != width || texture.height != 256 ||
+            texture.lower_mips.size() != mips || !valid_texture_mips(texture) ||
+            texture.clamp != clamp || !texture.anisotropic_4x)
+            throw std::runtime_error("Incorrect original clothing display sampler " + std::string(archive));
+    };
+
+    const std::array opened{std::string("SocksTexFolded0")};
+    const GameAssetArchive socks(romfs, "FtrHangerSocks");
+    const GameAssetArchive cap(romfs, "CapHatDenim2");
+    verify(socks.clothing_display("mSocks", 3, 0xfce4d0298ebf070c, 0, opened),
+           opened[0], 2, 128, 3, false, .5f);
+    verify(cap.clothing_display("mCap", 1, 0xf52c1de84ff1a4c1, 0, {}),
+           "CapHatDenim2", 1, 256, 8, true, std::nullopt);
+}
+
 void check_actor_cap_visibility(const std::filesystem::path& romfs) {
     using native_scene::ActorAssetKind;
     struct Fixture {
@@ -3384,6 +3408,7 @@ int main(int argc, char** argv) {
             check_furniture_uvs(argv[1]);
             check_bells_art(argv[1]);
             check_actor_cap_visibility(argv[1]);
+            check_clothing_display_mips(argv[1]);
             check_park_villager_outfits(argv[1]);
             check_park_actor_attachments(argv[1]);
             check_actor_mix_alpha(argv[1]);

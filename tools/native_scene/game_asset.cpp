@@ -459,7 +459,8 @@ std::optional<Texture> actor_albedo_blocks(const TextureRecord& record) {
     return result;
 }
 
-void attach_authored_mips(Texture& base, const TextureRecord* color, const TextureRecord* opacity = nullptr) {
+void attach_authored_mips(Texture& base, const TextureRecord* color, const TextureRecord* opacity = nullptr,
+                         uint32_t max_level = UINT32_MAX) {
     if (!color) return;
     try {
         const uint32_t levels = color->file.u16(color->info + 0x16);
@@ -471,9 +472,10 @@ void attach_authored_mips(Texture& base, const TextureRecord* color, const Textu
         if (levels < 2 || levels != std::bit_width(std::max(base.width, base.height)) ||
             !matches(*color) || (opacity && !matches(*opacity)))
             return;
+        const auto last_level = std::min(levels - 1, max_level);
         std::vector<std::vector<uint8_t>> mips;
-        mips.reserve(levels - 1);
-        for (uint32_t level = 1; level < levels; ++level) {
+        mips.reserve(last_level);
+        for (uint32_t level = 1; level <= last_level; ++level) {
             auto pigment = decode_color(*color, false, level);
             if (opacity) pigment = apply_opacity(std::move(pigment), decode_color(*opacity, true, level));
             mips.push_back(std::move(pigment.rgba));
@@ -3800,6 +3802,26 @@ public:
                shader_option(assignment, "tex_coord0_uv") == "0" &&
                (opacity.empty() || sampler_texture(*material, assignment, "_op0") == opacity) &&
                (!embedded_alpha || uses_albedo_alpha(*material, assignment));
+    }
+
+    bool clothing_display_mip_sampler(uint64_t model, const ModelSection& part, bool socks) const {
+        const auto material = material_record(model, part.shape);
+        if (!material || !part.opacity.empty()) return false;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            shader_option(assignment, "tex_coord0_mtx") != "0" ||
+            shader_option(assignment, "tex_coord0_calc") != "0" ||
+            shader_option(assignment, "enable_tex_coord0_parallax") != "0" ||
+            !linear_anisotropic_sampler(*material, assignment, "_a0", part.color,
+                socks ? SamplerAddress::repeat : SamplerAddress::clamp, true, std::nullopt, socks ? 3.f : 13.f))
+            return false;
+        try {
+            const auto p = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+            return axis_aligned_texture_transform(TextureSrt{file_.u32(p), file_.f32(p + 4), file_.f32(p + 8),
+                file_.f32(p + 12), file_.f32(p + 16), file_.f32(p + 20)}) == std::array{1.f, 1.f, 0.f, 0.f};
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
     }
 
     std::optional<ModelSection> garment_section(uint64_t model, std::string_view material_name, bool design) const {
@@ -7390,9 +7412,12 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
     const auto resolve = [&](std::string_view name, bool mask) {
         return ((mask ? name == opacity : name == albedo) ? source : *this).texture(name, mask);
     };
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>>, uint32_t> textures;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>,
+             uint32_t> textures;
     for (const auto& part : sections) {
-        const auto key = std::tuple{part->color, part->opacity, part->tint};
+        const bool authored_mips = (socks || cap) && !part->tint && part->material == material &&
+            file.clothing_display_mip_sampler(model, *part, socks);
+        const auto key = std::tuple{part->color, part->opacity, part->tint, authored_mips};
         const auto [entry, fresh] = textures.try_emplace(key, static_cast<uint32_t>(result.scene.textures.size()));
         if (fresh) {
             auto color = resolve(part->color, false);
@@ -7401,6 +7426,19 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
                 const auto mask = resolve(part->opacity, true);
                 if (!mask) return std::nullopt;
                 color = part->tint ? tint_opacity(*mask, *part->tint) : apply_opacity(std::move(*color), *mask);
+            }
+            if (authored_mips) {
+                const auto* original = source.archive_->texture(albedo);
+                if (original && original->file.u32(original->info + 0x1c) == 0x2006 &&
+                    original->file.u32(original->info + 0x58) == 0x05040302 &&
+                    original->file.u16(original->info + 0x18) == 1) {
+                    // For embedded alpha the stock color and coverage use the same sample.
+                    attach_authored_mips(*color, original, nullptr, socks ? 3u : 13u);
+                    if (!color->lower_mips.empty()) {
+                        color->anisotropic_4x = true;
+                        color->clamp = cap;
+                    }
+                }
             }
             result.scene.textures.push_back(std::move(*color));
         }

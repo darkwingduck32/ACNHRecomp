@@ -138,16 +138,16 @@ struct TextOverlays {
 
     void report(U frame) const {
         const auto id = static_cast<unsigned long long>(frame);
-        if (choices)
+        if (choices && choices->observed_frame == frame)
             std::fprintf(stderr, "native scene dialogue choices: frame %llu options %u focus %d\n",
                          id, choices->count, choices->focused);
-        if (pockets)
+        if (pockets && pockets->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets: frame %llu slots %u occupied %010llx equipped %010llx focus %d item %016llx qty %u\n",
                          id, pockets->capacity, static_cast<unsigned long long>(pockets->occupied),
                          static_cast<unsigned long long>(pockets->equipped), pockets->focused,
                          static_cast<unsigned long long>(pockets->item ? native_dialogue::page_key(*pockets->item) : 0),
                          pockets->quantity);
-        if (actions)
+        if (actions && actions->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets actions: frame %llu options %u focus %d label %016llx\n",
                          id, actions->count, actions->focused, static_cast<unsigned long long>(actions->label_key));
     }

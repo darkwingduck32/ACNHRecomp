@@ -100,7 +100,7 @@ inline void observe(U pane, U base) {
     }
 }
 
-struct Result { unsigned count; int focused; uint64_t label_key; };
+struct Result { unsigned count; int focused; uint64_t label_key; U observed_frame; };
 
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites,
                                     Menu menu = Menu::dialogue) {
@@ -109,11 +109,11 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     {
         std::lock_guard guard(choices_mutex);
         const auto& ring = samples[size_t(menu)];
-        const auto& current = ring[frame % ring.size()];
-        if (current.frame != frame || current.conflict || !current.visible) return {};
-        sample = current;
+        const auto* current = native_pockets::latest_pane_sample(ring, frame);
+        if (!current || current->conflict || !current->visible) return {};
+        sample = *current;
     }
-    Result result{0, -1, 0};
+    Result result{0, -1, 0, sample.frame};
     unsigned selected = 0;
     float alpha = 0;
     for (size_t i = 0; i < option_count; ++i) {

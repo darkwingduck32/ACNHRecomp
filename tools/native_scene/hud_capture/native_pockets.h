@@ -99,6 +99,18 @@ struct Sample {
 inline std::mutex mutex;
 inline std::array<Sample, 4> samples;
 
+template<class PaneSample, size_t Count>
+const PaneSample* latest_pane_sample(const std::array<PaneSample, Count>& ring, U frame) {
+    // The game can evaluate these panes every four source frames. Use a newer
+    // sample even when it is incomplete, and expire state when evaluation stops.
+    for (U age = 0; age < Count && age < frame; ++age) {
+        const U observed = frame - age;
+        const auto& candidate = ring[observed % Count];
+        if (candidate.frame == observed) return &candidate;
+    }
+    return nullptr;
+}
+
 inline Sample& sample_for(U frame, U root) {
     auto& sample = samples[frame % samples.size()];
     if (sample.frame != frame) sample = Sample{frame, root};
@@ -258,6 +270,7 @@ struct Result {
     int focused;
     unsigned quantity = 0;
     std::optional<Page> item;
+    U observed_frame = 0;
 };
 
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites) {
@@ -265,14 +278,15 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     Sample sample;
     {
         std::lock_guard lock(mutex);
-        const auto& current = samples[frame % samples.size()];
-        if (current.frame != frame || current.conflict || !current.opacity) return {};
-        sample = current;
+        const auto* current = latest_pane_sample(samples, frame);
+        if (!current || current->conflict || !current->opacity) return {};
+        sample = *current;
     }
     const unsigned capacity = std::popcount(sample.visible);
     if (capacity < base_capacity || capacity > max_capacity || capacity % columns ||
         sample.visible != (uint64_t{1} << capacity) - 1 || (sample.measured & sample.visible) != sample.visible) return {};
     Result result{capacity, sample.occupied & sample.visible, sample.equipped & sample.visible, focus_slot(sample, capacity)};
+    result.observed_frame = sample.frame;
     if (result.focused >= 0) {
         const auto index = size_t(result.focused);
         result.quantity = sample.quantities[index];

@@ -1922,7 +1922,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "shovel_contact_source.h"
 #include "shovel_opening_source.h"
 #include "rain_weather_source.h"
-#include "rain_splash_source.h"
+#include "surface_splash_source.h"
 
 namespace native_reaction_particles {
 
@@ -1938,7 +1938,7 @@ inline void observe(Address set) {
         return;
     }
     if (ordinal == rain_splash_ordinal) {
-        observe_rain_splash(set, nx::g_frame.load(std::memory_order_relaxed));
+        observe_surface_splash(set, nx::g_frame.load(std::memory_order_relaxed), rain_splash);
         return;
     }
     if (const auto* opening = native_scene::shovel_opening::find(ordinal)) {
@@ -1963,7 +1963,10 @@ inline void observe(Address set) {
     }
     if (ordinal == native_scene::watering_particles::damp_ordinal ||
         ordinal == native_scene::watering_particles::special_damp_ordinal) {
-        observe_watering_damp(set, nx::g_frame.load(std::memory_order_relaxed));
+        const auto frame = nx::g_frame.load(std::memory_order_relaxed);
+        observe_watering_damp(set, frame);
+        const auto& splash = ordinal == native_scene::watering_particles::damp_ordinal ? watering_splash : special_watering_splash;
+        observe_surface_splash(set, frame, splash);
         return;
     }
     namespace swim = native_scene::swimming_wake;

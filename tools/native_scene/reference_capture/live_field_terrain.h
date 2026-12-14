@@ -329,11 +329,11 @@ struct Result {
 };
 
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-inline void append_rain_receivers(U frame, const std::array<float, 16>& camera, const Cache& cache,
-                                  const Land& transitioning, std::optional<float> water_offset,
-                                  std::vector<NativeSceneLiveInstance>& instances) {
-    size_t ground_count{}, water_count{};
-    const auto receiver = [&](float x, float z) -> std::optional<float> {
+inline void append_splash_receivers(U frame, const std::array<float, 16>& camera, const Cache& cache,
+                                    const Land& transitioning, std::optional<float> water_offset,
+                                    std::vector<NativeSceneLiveInstance>& instances) {
+    std::array<size_t, 2> ground_count{}, water_count{};
+    const auto receiver = [&](float x, float z, bool watering) -> std::optional<float> {
         // The published transform describes a flat receiver only for these authored full tiles.
         constexpr float first = origin - spacing / 2;
         if (!(x >= first && z >= first && x < first + width * spacing && z < first + height * spacing))
@@ -345,26 +345,29 @@ inline void append_rain_receivers(U frame, const std::array<float, 16>& camera, 
         if (!cell.model || !cache.decoded_land[index] || transitioning[index]) return {};
         const auto& terrain = *cell.model->terrain;
         if (terrain.archive == "FldUnit" && terrain.model == "Base_0") {
-            ++ground_count;
+            ++ground_count[watering];
             return cell.transform[7] + (cache.decoded[index].road_model ? path_lift : 0.f);
         }
         if (water_offset && terrain.archive == "FldUnitRiver" && terrain.model == "River8A_0") {
-            ++water_count;
+            ++water_count[watering];
             return cell.transform[7] + *water_offset;
         }
         return {};
     };
-    native_reaction_particles::append_rain_splash(frame, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, receiver);
+    native_reaction_particles::append_surface_splashes(frame, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, receiver);
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
-    if (trace && (ground_count || water_count))
+    if (trace && (ground_count[0] || water_count[0]))
         std::fprintf(stderr, "live rain contact receivers frame=%llu ground=%zu water=%zu\n",
-                     static_cast<unsigned long long>(frame), ground_count, water_count);
+                     static_cast<unsigned long long>(frame), ground_count[0], water_count[0]);
+    if (trace && (ground_count[1] || water_count[1]))
+        std::fprintf(stderr, "live watering splash receivers frame=%llu ground=%zu water=%zu\n",
+                     static_cast<unsigned long long>(frame), ground_count[1], water_count[1]);
 }
 #endif
 
 inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh,
                      [[maybe_unused]] std::vector<float>* foliage = nullptr,
-                     [[maybe_unused]] const std::array<float, 16>* rain_camera = nullptr) {
+                     [[maybe_unused]] const std::array<float, 16>* splash_camera = nullptr) {
     static const auto tile_meshes = [] {
         std::bitset<terrain_mesh_count> meshes;
         for (const auto& entry : field_models)
@@ -441,8 +444,8 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
     if (foliage && fences_enabled()) result.fences = append_fences(frame, cache, instances, *foliage);
 #endif
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-    if (rain_camera) append_rain_receivers(frame, *rain_camera, cache, transitioning,
-                                           uniform_water ? river_offset : std::nullopt, instances);
+    if (splash_camera) append_splash_receivers(frame, *splash_camera, cache, transitioning,
+                                               uniform_water ? river_offset : std::nullopt, instances);
 #endif
     return result;
 }

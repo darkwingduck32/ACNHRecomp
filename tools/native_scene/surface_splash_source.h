@@ -2,48 +2,78 @@
 
 namespace native_reaction_particles {
 
-inline constexpr uint32_t rain_splash_ordinal = 0x2a;
-inline constexpr std::string_view rain_splash_name = "Env_RainSplash";
-inline constexpr size_t rain_splash_capacity = 96;
+struct SurfaceSplashProfile {
+    std::string_view name;
+    uint32_t layer, program, size_keys;
+    bool watering{};
+};
 
-struct RainSplash {
+inline constexpr uint32_t rain_splash_ordinal = 0x2a;
+inline constexpr SurfaceSplashProfile rain_splash{"Env_RainSplash", 0, 0x43, 4};
+inline constexpr SurfaceSplashProfile watering_splash{native_scene::watering_particles::damp_name, 1, 0x44, 4, true};
+inline constexpr SurfaceSplashProfile special_watering_splash{native_scene::watering_particles::special_damp_name, 1, 0x42, 5, true};
+inline constexpr size_t splash_emitter_capacity = 96;
+
+struct SurfaceSplash {
     float x, z;
     std::array<float, 2> half_size;
     Vector rotation;
     Attribute pigment;
     float origin_y;
+    Address emitter_source;
+    uint32_t mesh;
+    bool watering;
 };
 
-inline std::array<RainSplash, rain_splash_capacity> rain_splashes;
-inline size_t rain_splash_count{};
-inline uint64_t rain_splash_frame = UINT64_MAX;
-inline uint32_t rain_splash_mesh{};
+inline std::array<SurfaceSplash, 256> surface_splashes;
+inline size_t surface_splash_count{};
+inline uint64_t surface_splash_frame = UINT64_MAX;
 
-inline void observe_rain_splash(Address set, uint64_t frame) {
-    const auto emitter = nx::ld<Address>(set + 0x160);
+inline void publish_surface_splashes(uint64_t frame, Address set, std::span<const SurfaceSplash> splashes) {
+    std::lock_guard guard(capture_lock);
+    if (surface_splash_frame != UINT64_MAX && frame < surface_splash_frame) return;
+    if (surface_splash_frame != frame) {
+        surface_splash_frame = frame;
+        surface_splash_count = 0;
+    }
+    const auto current = std::span(surface_splashes).first(surface_splash_count);
+    const auto kept = std::ranges::remove(current, set, &SurfaceSplash::emitter_source);
+    surface_splash_count = static_cast<size_t>(kept.begin() - current.begin());
+    const auto copied = std::min(splashes.size(), surface_splashes.size() - surface_splash_count);
+    std::copy_n(splashes.begin(), copied, surface_splashes.begin() + surface_splash_count);
+    surface_splash_count += copied;
+}
+
+inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSplashProfile& profile) {
+    auto emitter = nx::ld<Address>(set + 0x160);
+    if (profile.layer && emitter) emitter = nx::ld<Address>(emitter + 0x80);
     if (!emitter) return;
     const auto resource = nx::ld<Address>(emitter + 0xa0);
     const auto count = nx::ld<uint32_t>(emitter + 0x28);
     const auto active = nx::ld<uint32_t>(emitter + 0x30);
-    if (!resource || !count || count > rain_splash_capacity || active >= 3 ||
-        nx::ld<uint32_t>(resource + 0x954) != 0x43 || nx::ld<uint32_t>(resource + 0x958) != 0x1e ||
+    if (!count) {
+        publish_surface_splashes(frame, set, {});
+        return;
+    }
+    if (!resource || count > splash_emitter_capacity || active >= 3 ||
+        nx::ld<uint32_t>(resource + 0x954) != profile.program || nx::ld<uint32_t>(resource + 0x958) != 0x1e ||
         nx::ld<uint64_t>(resource + 0xa40) != 0x2fee8951 || nx::ld<uint32_t>(resource + 0x60) != 3 ||
-        nx::ld<uint32_t>(resource + 0x64) != 2 || nx::ld<uint32_t>(resource + 0x70) != 4 ||
+        nx::ld<uint32_t>(resource + 0x64) != 2 || nx::ld<uint32_t>(resource + 0x70) != profile.size_keys ||
         nx::ld<float>(resource + 0x90) != 0.f || nx::ld<float>(resource + 0xd0) != 0.f ||
         nx::ld<float>(resource + 0xd8) != 0.f) return;
-    const auto mesh = native_furniture_source::reaction_reference(rain_splash_name, 0);
+    const auto mesh = native_furniture_source::reaction_reference(profile.name, profile.layer);
     if (!mesh) return;
 
     const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
     std::array<Attribute, 4> uniform{};
     std::array<Attribute, 3> palette{};
-    std::array<Attribute, rain_splash_capacity> position, birth, scale, seed, rotation, row_x, row_z;
+    std::array<Attribute, splash_emitter_capacity> position, birth, scale, seed, rotation, row_x, row_z;
     BillboardCurve opacity, growth;
     const auto angular = read_billboard_angular_motion(resource, nx::ld<uint32_t>(resource + 0x50));
     if (!angular || !read(uniform.data(), buffer, sizeof uniform) ||
         !read(palette.data(), resource + 0x3c0, sizeof palette) ||
         !read_billboard_curve(resource + 0x440, opacity, 2) ||
-        !read_billboard_curve(resource + 0x600, growth, 4) ||
+        !read_billboard_curve(resource + 0x600, growth, profile.size_keys) ||
         !read_attributes(emitter, 0x1d0, std::span(position).first(count)) ||
         !read_attributes(emitter, 0x1d8, std::span(birth).first(count)) ||
         !read_attributes(emitter, 0x1e8, std::span(scale).first(count)) ||
@@ -56,11 +86,8 @@ inline void observe_rain_splash(Address set, uint64_t frame) {
     const auto origin_y = nx::ld<float>(resource + 0xd4);
     if (!(brightness >= 0.f && brightness < 10.f && origin_y >= 0.f && origin_y <= 2.f)) return;
     const auto finite = [](float value) { return std::isfinite(value) && std::abs(value) < 100000.f; };
-    std::lock_guard guard(capture_lock);
-    if (rain_splash_frame != UINT64_MAX && frame < rain_splash_frame) return;
-    rain_splash_frame = frame;
-    rain_splash_mesh = *mesh;
-    rain_splash_count = 0;
+    std::array<SurfaceSplash, splash_emitter_capacity> evaluated;
+    size_t used{};
     for (size_t index = 0; index < count; ++index) {
         const float life = std::trunc(position[index][3]);
         const float age = uniform[2][0] - birth[index][3];
@@ -72,7 +99,7 @@ inline void observe_rain_splash(Address set, uint64_t frame) {
         const auto& x = row_x[index];
         const auto& z = row_z[index];
         const auto& point = position[index];
-        RainSplash splash{
+        SurfaceSplash splash{
             .x = std::fma(x[0], point[0], std::fma(x[2], point[2], x[3])),
             .z = std::fma(z[0], point[0], std::fma(z[2], point[2], z[3])),
             .half_size = {.5f * size[0] * scale[index][0] * uniform[3][1],
@@ -81,28 +108,32 @@ inline void observe_rain_splash(Address set, uint64_t frame) {
             .pigment = {color[0] * uniform[0][0] * brightness, color[1] * uniform[0][1] * brightness,
                         color[2] * uniform[0][2] * brightness, opacity.evaluate(age / life)[0] * uniform[0][3] * uniform[3][0]},
             .origin_y = origin_y,
+            .emitter_source = set,
+            .mesh = *mesh,
+            .watering = profile.watering,
         };
         if (finite(splash.x) && finite(splash.z) && splash.pigment[3] > 0.f &&
             std::ranges::all_of(splash.half_size, [](float value) { return value > 0.f && value < 20.f; }) &&
             std::ranges::all_of(splash.rotation, finite) && std::ranges::all_of(splash.pigment, finite))
-            rain_splashes[rain_splash_count++] = splash;
+            evaluated[used++] = splash;
     }
+    publish_surface_splashes(frame, set, std::span(evaluated).first(used));
 }
 
 template <class Instance, class Receiver>
-inline void append_rain_splash(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances,
-                               size_t limit, Receiver&& receiver) {
+inline void append_surface_splashes(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances,
+                                    size_t limit, Receiver&& receiver) {
     std::lock_guard guard(capture_lock);
-    if (frame != rain_splash_frame || !rain_splash_count || instances.size() >= limit) return;
+    if (frame != surface_splash_frame || !surface_splash_count || instances.size() >= limit) return;
     const auto right = unit_axis({camera[0], camera[1], camera[2]});
     const auto up = unit_axis({-camera[4], -camera[5], -camera[6]});
     const auto facing = cross(right, up);
-    for (const auto& splash : std::span(rain_splashes).first(rain_splash_count)) {
-        const auto height = receiver(splash.x, splash.z);
+    for (const auto& splash : std::span(surface_splashes).first(surface_splash_count)) {
+        const auto height = receiver(splash.x, splash.z, splash.watering);
         if (!height) continue;
         const auto axes = rotated_billboard_axes(splash.rotation);
         auto& instance = instances.emplace_back();
-        instance.mesh = rain_splash_mesh;
+        instance.mesh = splash.mesh;
         std::ranges::copy(splash.pigment, instance.rgba);
         const Vector anchor{splash.x, *height, splash.z};
         for (size_t axis = 0; axis < 3; ++axis) {

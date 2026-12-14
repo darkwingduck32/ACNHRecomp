@@ -97,6 +97,17 @@ vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
     if (leaf_particle_mode()) return leaf_particle_surface(p);
     if (swimming_splash_mode()) return swimming_splash_surface(p);
+    if (material.color_mode == 41u) {
+        vec4 spray = texture(albedo, particle_uv(p.primary_uv));
+        vec3 right = normalize(dFdx(light_position));
+        vec3 up = normalize(-dFdy(light_position));
+        vec3 facing = normalize(cross(right, up));
+        vec3 normal = normalize(facing + (2.0 * uv.x - 1.0) * right + (1.0 - 2.0 * uv.y) * up);
+        vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * 0.318309886;
+        vec3 pigment = spray.rgb * instance_color.rgb + p.texture_mix.rgb;
+        float alpha = clamp(spray.a * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+        return vec4(pigment * light, alpha);
+    }
     if (material.color_mode == 35u) {
         float shape = texture(albedo, particle_uv(p.primary_uv)).a;
         float noise = texture(secondary_map, particle_uv(p.secondary_uv)).a;
@@ -361,7 +372,8 @@ void main() {
     vec4 particle = mapped_particle_surface();
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
     if (particle_alpha <= material.alpha_reference) discard;
-    if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u) {
+    if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u ||
+        material.color_mode == 41u) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

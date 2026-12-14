@@ -3938,6 +3938,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::fire_smoke: parameters.color_mode = 35u; break;
                 case ParticleSurfaceMode::swimming_sheet: parameters.color_mode = 39u; break;
                 case ParticleSurfaceMode::swimming_foam: parameters.color_mode = 40u; break;
+                case ParticleSurfaceMode::water_spray: parameters.color_mode = 41u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -4624,6 +4625,13 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
         }
     }
     if (options_.shadows) create_shadow_pipelines();
+    if (options_.queue_ordered && options_.soft_depth && texture_layout_) {
+        // Build the shared alpha-blended particle pipeline while the viewer is loading.
+        MeshOffsets particles{};
+        particles.casts_directional_shadow = false;
+        particles.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0}};
+        asset_materials_ready(std::span(&particles, 1), AssetMaterialLayouts{.surface_maps = true}, true);
+    }
 }
 
 void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) {
@@ -4990,7 +4998,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                  (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::river_ripple &&
-                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::fire_smoke))) ||
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::fire_smoke &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::water_spray))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -5322,6 +5331,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 depth->furnishing_impact != FurnishingImpact::none ||
                 (!layered && !leaf && !ripple && !swim_sheet && !swim_foam && surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
+                 surface.mode != ParticleSurfaceMode::water_spray &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
                 !((leaf || swim_sheet) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||

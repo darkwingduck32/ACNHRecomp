@@ -6,6 +6,7 @@
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
+#include "watering_particles.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
 #include "game_world.h"
@@ -5836,6 +5837,29 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene watering_spray() {
+        const auto emitters = file.emitters(watering_particles::ordinal);
+        if (file.name(watering_particles::ordinal) != watering_particles::name || emitters.size() != 1)
+            throw std::invalid_argument("missing authored watering shower");
+        const auto& emitter = emitters.front();
+        const auto& [shape, unused, unused_extra] = emitter.textures;
+        if (file.emitter_program(emitter) != watering_particles::program ||
+            emitter.primitive != reaction_particles::no_binding || shape.identifier != watering_particles::mask ||
+            shape.sampling || unused.identifier != reaction_particles::no_binding ||
+            unused_extra.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected authored watering shower bindings");
+        const auto& source = file.texture(shape.name);
+        if (!particle_opacity_mask(source)) throw std::invalid_argument("unexpected watering opacity mask format");
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid watering shower cutoff");
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0}};
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        return particle_surface(std::move(mesh), particle_mip_image(source, true));
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -6826,6 +6850,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->swimming_wake_asset(*wake, item);
     if (model == fire_smoke::asset && !item && !texture)
         return archive_->fire_smoke_particle();
+    if (model == watering_particles::name && !item && !texture)
+        return archive_->watering_spray();
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

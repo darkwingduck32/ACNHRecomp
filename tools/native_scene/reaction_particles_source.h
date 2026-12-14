@@ -1504,6 +1504,101 @@ inline void observe_wisp_flame(Address set, uint64_t frame) {
         publish(frame, {&item, 1}, set);
 }
 
+inline size_t sample_watering_spray(Address emitter, uint32_t mesh, std::span<ParticlePlacement> output) {
+    using namespace native_scene::watering_particles;
+    constexpr size_t max_births = 256;
+    const auto count = nx::ld<uint32_t>(emitter + 0x28);
+    const auto active = nx::ld<uint32_t>(emitter + 0x30);
+    const auto resource = nx::ld<Address>(emitter + 0xa0);
+    if (!resource || !count || count > max_births || active >= 3 ||
+        nx::ld<uint32_t>(resource + 0x954) != program || nx::ld<uint64_t>(resource + 0xa40) != mask ||
+        nx::ld<uint32_t>(resource + 0x60) || nx::ld<uint32_t>(resource + 0x64) != 1 ||
+        nx::ld<uint32_t>(resource + 0x70) != 5 || nx::ld<float>(resource + 0x90) != 0.f) return 0;
+
+    const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
+    std::array<Attribute, 4> dynamic{};
+    std::array<Attribute, max_births> positions, velocities, scales, row_x, row_y, row_z, custom;
+    BillboardCurve growth;
+    if (!read(dynamic.data(), buffer, sizeof(dynamic)) ||
+        !read_billboard_curve(resource + 0x600, growth, 5) ||
+        !read_attributes(emitter, 0x1d0, std::span(positions).first(count)) ||
+        !read_attributes(emitter, 0x1d8, std::span(velocities).first(count)) ||
+        !read_attributes(emitter, 0x1e8, std::span(scales).first(count)) ||
+        !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
+        !read_attributes(emitter, 0x110, std::span(row_y).first(count)) ||
+        !read_attributes(emitter, 0x118, std::span(row_z).first(count)) ||
+        !read_particle_uv_offsets(emitter, std::span(custom).first(count))) return 0;
+
+    const auto gravity = nx::ld<Attribute>(resource + 0xb0);
+    const auto drag = nx::ld<float>(resource + 0xc0);
+    const auto atlas = nx::ld<Attribute>(resource + 0x300);
+    const auto offset_scale = nx::ld<float>(resource + 0x2e0);
+    const auto origin = nx::ld<Vector>(resource + 0xd0);
+    const auto brightness = nx::ld<float>(resource + 0x3b0);
+    const auto primary = nx::ld<Vector>(resource + 0x3c0);
+    const auto secondary = nx::ld<Vector>(resource + 0x4c0);
+    const auto alpha = nx::ld<float>(resource + 0x440) * dynamic[0][3];
+    const float now = dynamic[2][0], step = dynamic[2][3], emitter_alpha = dynamic[3][0];
+    const auto finite = [](float v) { return std::isfinite(v) && std::abs(v) < 100000.f; };
+    if (!(drag > 0.f && drag <= 1.f && step >= 0.f && step <= 1.f) || !finite(now) ||
+        !(atlas[0] > 0.f && atlas[1] > 0.f && atlas[2] > 0.f && atlas[3] > 0.f) ||
+        !std::ranges::all_of(gravity, finite) || !std::ranges::all_of(atlas, finite) ||
+        !(alpha >= 0.f && alpha <= 1.f && emitter_alpha >= 0.f && emitter_alpha <= 1.f)) return 0;
+
+    size_t written{};
+    for (size_t i = 0; i < count && written < output.size(); ++i) {
+        const auto life = std::trunc(positions[i][3]);
+        const float elapsed = now - velocities[i][3];
+        if (!(elapsed >= 0.f && elapsed < life && life <= 600.f)) continue;
+        const std::array rows{row_x[i], row_y[i], row_z[i]};
+        DampedMotion motion{{}, drag, 0.f};
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto length = std::hypot(rows[0][axis], rows[1][axis], rows[2][axis]);
+            if (length > 0.f)
+                motion.acceleration[axis] = gravity[3] *
+                    (gravity[0] * rows[0][axis] + gravity[1] * rows[1][axis] + gravity[2] * rows[2][axis]) / length;
+        }
+        const auto before = motion.displacement(velocities[i], elapsed);
+        const auto after = motion.displacement(velocities[i], elapsed + step);
+        const auto size = growth.evaluate(elapsed / life);
+        ParticlePlacement spray{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()), .billboard = true};
+        spray.billboard_scale = {.5f * size[0] * scales[i][0] * dynamic[3][1],
+                                 .5f * size[1] * scales[i][1] * dynamic[3][2], 1.f};
+        spray.origin_x = origin[0];
+        spray.origin_y = origin[1];
+        spray.view_offset = .5f * origin[2];
+        auto& shading = spray.material_motion.emplace();
+        shading.primary_uv = {atlas[0] / atlas[2], atlas[1] / atlas[3], custom[i][0] * offset_scale, 0.f};
+        shading.opacity = {1.f, 0.f, alpha, emitter_alpha};
+        for (size_t row = 0; row < rows.size(); ++row) {
+            spray.rgba[row] = primary[row] * dynamic[0][row] * brightness;
+            shading.texture_mix[row] = secondary[row] * dynamic[1][row] * brightness;
+            auto& center = spray.model[4 * row + 3];
+            center = rows[row][3];
+            for (size_t axis = 0; axis < 3; ++axis) {
+                center += rows[row][axis] * std::fma(after[axis], scales[i][3], positions[i][axis]);
+                spray.billboard_direction[row] += rows[row][axis] * (after[axis] - before[axis]);
+            }
+        }
+        spray.rgba[3] = 1.f;
+        if (std::ranges::all_of(spray.model, finite) && std::ranges::all_of(spray.rgba, finite) &&
+            std::ranges::all_of(spray.billboard_direction, finite) && std::ranges::all_of(shading.texture_mix, finite) &&
+            std::ranges::all_of(shading.primary_uv, finite) && spray.billboard_scale[0] > 0.f &&
+            spray.billboard_scale[1] > 0.f && std::ranges::all_of(spray.billboard_scale, finite))
+            output[written++] = spray;
+    }
+    return written;
+}
+
+inline void observe_watering_spray(Address set, uint64_t frame) {
+    const auto emitter = nx::ld<Address>(set + 0x160);
+    const auto mesh = native_furniture_source::reaction_reference(native_scene::watering_particles::name, 0);
+    std::array<ParticlePlacement, max_particles> spray;
+    const auto count = mesh && emitter ? sample_watering_spray(emitter, *mesh, spray) : 0;
+    for (auto& particle : std::span(spray).first(count)) particle.emitter_source = set;
+    publish(frame, std::span(spray).first(count), set);
+}
+
 inline void observe_festivale_paper(Address set, uint64_t frame) {
     using namespace native_scene::reaction_particles;
     const auto emitter = nx::ld<Address>(set + 0x160);
@@ -1752,6 +1847,10 @@ namespace native_reaction_particles {
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    if (ordinal == native_scene::watering_particles::ordinal) {
+        observe_watering_spray(set, nx::g_frame.load(std::memory_order_relaxed));
+        return;
+    }
     namespace swim = native_scene::swimming_wake;
     if (ordinal >= swim::effects.front().ordinal && ordinal <= swim::effects.back().ordinal) {
         const auto effect = std::ranges::find(swim::effects, ordinal, &swim::Effect::ordinal);

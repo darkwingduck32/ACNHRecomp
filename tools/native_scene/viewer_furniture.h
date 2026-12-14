@@ -159,6 +159,8 @@ public:
             const auto id = instance.mesh & ~asset_channel::dynamic_bit;
             if (id >= entries_.size()) continue;
             const auto& entry = entries_[id];
+            if (entry.watering_tool && watering_spray_ != missing_asset && !entries_[watering_spray_].range.finished)
+                demand.prefer(watering_spray_);
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
                 const bool visible = current.contains(instance, base.rigid_bounds);
@@ -607,6 +609,9 @@ private:
                 }
             }
             const auto model = asset_channel::Asset::name(asset.model);
+            entry.watering_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolWatering");
+            if (asset.kind == asset_channel::Kind::reaction_particle && model == watering_particles::name)
+                watering_spray_ = index;
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
             if (room_floor || tool_part || asset.kind == asset_channel::Kind::custom_shirt ||
@@ -683,6 +688,7 @@ private:
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
+        bool watering_tool{};
     };
 
     struct PlacedAnimatedView {
@@ -1602,6 +1608,7 @@ private:
     std::map<uint64_t, std::string> television_programs_;
     size_t archive_bytes_{};
     std::optional<GameReactionArchive> reactions_;
+    uint32_t watering_spray_{missing_asset};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     size_t decoding_{};

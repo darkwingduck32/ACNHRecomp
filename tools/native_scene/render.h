@@ -208,6 +208,7 @@ public:
     std::uint32_t register_shadow_suppressed_view(std::uint32_t mesh);
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;
     std::uint32_t register_texture(const Texture& texture);
+    std::optional<uint32_t> register_staged_texture(const Texture& texture, const StreamedTextureDigest& digest);
     // Add a texture view of an existing original shape without uploading its geometry again.
     std::uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
                                                 const Texture& texture);

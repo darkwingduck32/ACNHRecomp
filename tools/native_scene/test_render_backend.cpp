@@ -150,6 +150,8 @@ void test_sliced_asset_texture() {
     require(!progress.ready && !progress.submitted_bytes, "an RGBA row exceeded its slice allowance");
     progress = renderer.stage_asset_textures(asset.textures, digests, 24);
     require(!progress.ready && progress.submitted_bytes == 24, "the first RGBA slice did not fill two rows");
+    require(!renderer.register_staged_texture(stripe, digests.front()),
+            "an overlay exposed an unfinished transfer");
     renderer.discard_staged_asset_textures();
     const auto ordinary = renderer.register_asset(asset);
     const auto expected = renderer.render(identity, std::array{place(ordinary, white, 0, .2f)}).rgba;
@@ -168,9 +170,23 @@ void test_sliced_asset_texture() {
     require(progress.ready && submitted == native_scene::texture_storage_bytes(stripe) && submissions == 6 &&
             renderer.streamed_asset_usage().bytes == before.bytes,
             "the canceled or unpublished slices altered the published cache");
+    const auto overlay = renderer.register_staged_texture(stripe, digests.front());
+    require(overlay.has_value() && renderer.streamed_asset_usage().bytes - before.bytes == submitted,
+            "the staged overlay was not published or was charged twice");
+    const auto alias = renderer.register_staged_texture(stripe, digests.front());
+    require(alias && *alias != *overlay && renderer.streamed_asset_usage().bytes - before.bytes == submitted,
+            "an overlay copy did not reuse its installed image");
+    native_scene::Sprite sprite{*overlay, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    const auto actual = renderer.render(identity, {}, {}, {}, {}, std::span(&sprite, 1));
+    sprite.texture = renderer.register_texture(stripe);
+    const auto synchronous = renderer.render(identity, {}, {}, {}, {}, std::span(&sprite, 1));
+    require(actual.rgba == synchronous.rgba && actual.report.sprite_draws == 1,
+            "staging changed the overlay's rendered texture");
+
+    const auto before_mesh = renderer.streamed_asset_usage();
     const auto published = renderer.register_asset(asset, digests);
     require(published == ordinary + 1 &&
-            renderer.streamed_asset_usage().bytes - before.bytes == before.bytes &&
+            renderer.streamed_asset_usage().bytes - before_mesh.bytes + submitted == before.bytes &&
             renderer.render(identity, std::array{place(published, white, 0, .2f)}).rgba == expected,
             "publishing the uploaded slices changed the mesh slot or texture");
     const auto cache_hit = renderer.stage_asset_textures(asset.textures, digests, 1);

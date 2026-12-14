@@ -954,10 +954,25 @@ int wmain(int argc, wchar_t** argv) {
         LiveUploadLookahead lookahead;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
-        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "DIY thumbnails",
+        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "HUD atlases", "DIY thumbnails",
                                                 "reflection"};
         std::optional<LiveDiyThumbnails> diy_thumbnails;
         if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
+        LiveHudAtlas* uploading_atlas = nullptr;
+        const auto upload_hud = [&](LiveUploadScope scope, size_t bytes) {
+            const bool visible = scope == LiveUploadScope::visible;
+            if (!uploading_atlas) {
+                const auto next = std::ranges::find_if(hud_atlases, [&](const auto& atlas) {
+                    return atlas && atlas->visible() == visible && atlas->ready_to_upload();
+                });
+                if (next == hud_atlases.end()) return false;
+                uploading_atlas = &**next;
+            }
+            if (uploading_atlas->visible() != visible) return false;
+            const bool progressed = uploading_atlas->upload(renderer, texture_staging, bytes);
+            if (uploading_atlas->texture_limit()) uploading_atlas = nullptr;
+            return progressed;
+        };
         const auto begin_asset_transition = [&](uint64_t loading_source = 0) {
             lookahead.reset();
             if (!loading_objects) {
@@ -1051,8 +1066,6 @@ int wmain(int argc, wchar_t** argv) {
                             std::cerr << "live VRMoon unavailable " << error.what() << '\n';
                         }
                     }
-                    for (auto& atlas : hud_atlases)
-                        if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->collect_view_requests();
                     const auto progress = status->sample();
                     if (progress.phase == scene_status::Phase::loading && first_view.note_loading(progress.frame))
@@ -1104,7 +1117,8 @@ int wmain(int argc, wchar_t** argv) {
                                                            island_layout->poll_minimap(renderer, bytes); break;
                                         case 4: uploaded = scope == LiveUploadScope::background && island_layout &&
                                                            island_layout->poll_shoreline_upload(texture_staging, bytes); break;
-                                        case 5: uploaded = scope == LiveUploadScope::visible && diy_thumbnails &&
+                                        case 5: uploaded = upload_hud(scope, bytes); break;
+                                        case 6: uploaded = scope == LiveUploadScope::visible && diy_thumbnails &&
                                                            diy_thumbnails->poll(renderer, bytes); break;
                                         }
                                         if (uploaded && deadline_path)
@@ -1116,6 +1130,11 @@ int wmain(int argc, wchar_t** argv) {
                                         return uploaded ? LiveBackgroundWork::transfer : LiveBackgroundWork::idle;
                                     });
                             } else waiting_for_transfer = budget_available;
+                        } else if (loading_objects && presenter.transfer_ready()) {
+                            const auto bytes = LiveBackgroundUploads::max_bytes;
+                            if (upload_hud(LiveUploadScope::visible, bytes) ||
+                                upload_hud(LiveUploadScope::background, bytes)) continue;
+                            waiting_for_transfer = uploading_atlas != nullptr;
                         }
                         wait_for_channel(*follow, waiting_for_transfer);
                         continue;
@@ -1299,7 +1318,9 @@ int wmain(int argc, wchar_t** argv) {
                             return sprite.texture == software_keyboard_atlas::texture;
                         }));
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
-                    for (const auto& atlas : hud_atlases) {
+                    if (uploading_atlas && uploading_atlas->publish(renderer, texture_staging))
+                        uploading_atlas = nullptr;
+                    for (auto& atlas : hud_atlases) {
                         if (!atlas) continue;
                         atlas->resolve(live_frame);
                         texture_limit = std::max(texture_limit, atlas->texture_limit());

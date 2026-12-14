@@ -916,6 +916,7 @@ public:
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture, bool allow_block_texture = false);
+    std::optional<uint32_t> register_staged_texture(const Texture& texture, const StreamedTextureDigest& digest);
     uint32_t register_shadow_suppressed_view(uint32_t mesh);
     uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
                                             const Texture& texture);
@@ -5954,6 +5955,32 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool 
     return slot;
 }
 
+std::optional<uint32_t> OffscreenRenderer::Impl::register_staged_texture(
+    const Texture& texture, const StreamedTextureDigest& digest) {
+    const auto key = streamed_texture_key(texture, digest);
+    const auto cached = streamed_texture_images_.find(key);
+    if (cached == streamed_texture_images_.end() && submitted_texture_slice_ == key && !poll_texture_upload())
+        return std::nullopt;
+    const auto staged = staged_texture_images_.find(key);
+    if (cached == streamed_texture_images_.end() && staged == staged_texture_images_.end()) return std::nullopt;
+
+    validate_streamed_asset_texture(texture);
+    const auto slot = static_cast<uint32_t>(texture_sets_.size());
+    const bool reused = cached != streamed_texture_images_.end();
+    const auto source = reused ? cached->second : slot;
+    const auto bytes = reused ? 0 : staged->second.bytes;
+    const auto input = std::span(&texture, 1);
+    upload_textures(input, 0, std::span(&source, 1), std::span(&digest, 1));
+    append_texture_descriptors(input);
+    if (reused) {
+        ++reused_live_textures_;
+    } else {
+        streamed_texture_images_.emplace(key, slot);
+        live_asset_bytes_ += bytes;
+    }
+    return slot;
+}
+
 uint32_t OffscreenRenderer::Impl::register_shadow_suppressed_view(uint32_t original) {
     auto view = offsets_.at(original);
     if (!view.directional_shadow_fallback || !casts_shadow(view))
@@ -6655,6 +6682,11 @@ void OffscreenRenderer::register_room_projection_texture(const Texture& texture)
 
 std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
     return impl_->register_texture(texture);
+}
+
+std::optional<uint32_t> OffscreenRenderer::register_staged_texture(
+    const Texture& texture, const StreamedTextureDigest& digest) {
+    return impl_->register_staged_texture(texture, digest);
 }
 
 std::uint32_t OffscreenRenderer::register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,

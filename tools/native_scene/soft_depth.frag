@@ -39,6 +39,7 @@ layout(set = 2, binding = 2, std430) readonly buffer ParticleMaterialBuffer {
 vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
 
 bool leaf_particle_mode() { return material.color_mode == 30u || material.color_mode == 34u; }
+bool swimming_splash_mode() { return material.color_mode == 39u || material.color_mode == 40u; }
 
 vec4 leaf_particle_surface(ParticleMaterialParameters p) {
     vec2 leaf_uv = particle_uv(p.primary_uv);
@@ -61,9 +62,41 @@ vec4 leaf_particle_surface(ParticleMaterialParameters p) {
     return vec4(rgb, alpha);
 }
 
+vec4 swimming_splash_surface(ParticleMaterialParameters p) {
+    bool detailed = material.color_mode == 39u;
+    vec4 intensity = texture(albedo, particle_uv(p.primary_uv));
+    vec3 dx = dFdx(light_position), dy = dFdy(light_position);
+    vec3 sight = normalize(depth_view.eye.xyz - depth_view.eye.w * light_position);
+    vec3 normal = normalize(cross(dy, dx));
+    if (dot(normal, sight) < 0.0) normal = -normal;
+    vec3 specular = vec3(0.0);
+    if (detailed) {
+        vec2 normal_uv = particle_uv(p.secondary_uv);
+        vec2 dU = dFdx(normal_uv), dV = dFdy(normal_uv);
+        float orientation = sign(dU.x * dV.y - dU.y * dV.x);
+        if (orientation != 0.0) {
+            vec3 tangent = normalize((dx * dV.y - dy * dU.y) * orientation);
+            vec3 bitangent = normalize((dy * dU.x - dx * dV.x) * orientation);
+            vec2 bump = texture(secondary_map, normal_uv).xy;
+            float z = sqrt(max(0.0, 1.0 - dot(bump, bump)));
+            normal = normalize(mat3(tangent, bitangent, normal) * vec3(bump, z));
+        }
+        vec3 up = abs(sight.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+        vec3 right = normalize(cross(up, sight));
+        vec2 sphere_uv = 0.5 + 0.5 * vec2(dot(normal, right), -dot(normal, cross(sight, right)));
+        specular = texture(mask_map, clamp(sphere_uv, 0.0, 1.0)).rgb;
+    }
+    vec3 weight = detailed ? 1.0 - intensity.rgb * intensity.rgb : intensity.rgb;
+    vec3 dye = mix(p.texture_mix.rgb, instance_color.rgb, weight);
+    vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * 0.318309886;
+    float alpha = clamp((intensity.a - p.opacity.y) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+    return vec4(dye * light + specular, alpha);
+}
+
 vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
     if (leaf_particle_mode()) return leaf_particle_surface(p);
+    if (swimming_splash_mode()) return swimming_splash_surface(p);
     if (material.color_mode == 35u) {
         float shape = texture(albedo, particle_uv(p.primary_uv)).a;
         float noise = texture(secondary_map, particle_uv(p.secondary_uv)).a;
@@ -328,7 +361,7 @@ void main() {
     vec4 particle = mapped_particle_surface();
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
     if (particle_alpha <= material.alpha_reference) discard;
-    if (leaf_particle_mode() || material.color_mode == 31u || material.color_mode == 35u) {
+    if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

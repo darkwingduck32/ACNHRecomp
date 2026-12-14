@@ -3923,6 +3923,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::leaf_palette: parameters.color_mode = 34u; break;
                 case ParticleSurfaceMode::river_ripple: parameters.color_mode = 31u; break;
                 case ParticleSurfaceMode::fire_smoke: parameters.color_mode = 35u; break;
+                case ParticleSurfaceMode::swimming_sheet: parameters.color_mode = 39u; break;
+                case ParticleSurfaceMode::swimming_foam: parameters.color_mode = 40u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -5282,18 +5284,20 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             const bool paletted = surface.mode == ParticleSurfaceMode::leaf_palette;
             const bool leaf = surface.mode == ParticleSurfaceMode::leaf || paletted;
             const bool ripple = surface.mode == ParticleSurfaceMode::river_ripple;
+            const bool swim_sheet = surface.mode == ParticleSurfaceMode::swimming_sheet;
+            const bool swim_foam = surface.mode == ParticleSurfaceMode::swimming_foam;
             const bool signed_normal = surface.secondary_texture < textures.size() &&
                 textures[surface.secondary_texture].bc5_signed && !textures[surface.secondary_texture].srgb;
             if (!mesh.texture || mesh.joint_count || !mesh.alpha_blend || mesh.wisp || furnishing_water ||
                 resident_face || surface_emission || emissive || house_window || depth->house_entrance ||
                 depth->wisp_flame || depth->multiply_tint || depth->furnishing_flow ||
                 depth->furnishing_impact != FurnishingImpact::none ||
-                (!layered && !leaf && !ripple && surface.mode != ParticleSurfaceMode::warped_mask &&
+                (!layered && !leaf && !ripple && !swim_sheet && !swim_foam && surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
-                !(leaf ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||
-                (layered || paletted) != surface.mask_texture.has_value() ||
+                !((leaf || swim_sheet) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||
+                (layered || paletted || swim_sheet) != surface.mask_texture.has_value() ||
                 (surface.mask_texture && !color(*surface.mask_texture, paletted)))
                 throw std::invalid_argument("invalid mapped particle material");
             surface.secondary_texture += first_texture;

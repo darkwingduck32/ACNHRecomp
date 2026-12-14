@@ -11,7 +11,15 @@ inline constexpr uint64_t wake_model = 0x5b4dff03;
 inline constexpr uint32_t wake_model_index = 34;
 inline constexpr uint64_t no_binding = UINT64_MAX;
 
-enum class Surface : uint8_t { ribbon, height_quad, droplet };
+inline constexpr uint64_t splash_intensity = 0x1be03f71;
+inline constexpr uint64_t splash_normal = 0x779f136b;
+inline constexpr uint64_t splash_sphere = 0x7b3bb8b5;
+
+enum class Surface : uint8_t { ribbon, height_quad, droplet, sheet, foam };
+
+constexpr bool is_splash(Surface surface) {
+    return surface == Surface::sheet || surface == Surface::foam;
+}
 
 struct Layer {
     uint32_t emitter;
@@ -31,26 +39,37 @@ constexpr Layer dive_droplet(uint32_t emitter, uint32_t program) {
     return {emitter, program, 0xb06714cf, 0x0202, Surface::droplet, 0};
 }
 
+constexpr Layer splash_sheet(uint32_t emitter, uint32_t program) {
+    return {emitter, program, splash_sphere, 0x01000101, Surface::sheet, 1};
+}
+
+constexpr Layer surface_foam(uint32_t emitter) {
+    return {emitter, 0x196, splash_intensity, 0x0201, Surface::foam, 1};
+}
+
 struct Effect {
     std::string_view name;
     uint32_t ordinal;
-    std::array<Layer, 3> layers;
+    std::array<Layer, 4> layers;
     uint32_t count = 1;
 };
 
 inline constexpr std::array effects{
-    Effect{"Swm_DiveInRipple", 1322, {dive_wake, dive_burst, dive_droplet(4, 0x32d)}, 3},
+    Effect{"Swm_DiveInRipple", 1322, {dive_wake, dive_burst, dive_droplet(4, 0x32d), splash_sheet(6, 0x19f)}, 4},
     Effect{"Swm_DiveJumpOutRipple", 1323, {Layer{0, 0x507, 0x2041f8bc, 0x0101, Surface::ribbon, 1},
                                           Layer{1, 0xf9, 0xd4c62ba3, 0, Surface::height_quad, 1},
-                                          dive_droplet(3, 0x32d)}, 3},
+                                          dive_droplet(3, 0x32d), splash_sheet(5, 0x19f)}, 4},
     Effect{"Swm_DiveOutRipple", 1324, {Layer{0, 0x507, 0x2041f8bc, 0x0101, Surface::ribbon, 1},
                                       Layer{1, 0xf9, 0xd4c62ba3, 0, Surface::height_quad, 1},
-                                      dive_droplet(3, 0x32d)}, 3},
+                                      dive_droplet(3, 0x32d), splash_sheet(5, 0x19f)}, 4},
     Effect{"Swm_DiveRipple", 1325, {Layer{0, 0xf7, 0xa2be061, 0, Surface::height_quad, 1}, dive_droplet(1, 0x32c)}, 2},
-    Effect{"Swm_DiveWaterColumn", 1327, {dive_droplet(3, 0x32c)}},
-    Effect{"Swm_GetSplash", 1330, {stroke}},
-    Effect{"Swm_InSeaRipple", 1331, {surface_wake}},
-    Effect{"Swm_OutSeaRipple", 1335, {surface_wake}},
+    Effect{"Swm_DiveWaterColumn", 1327, {dive_droplet(3, 0x32c), splash_sheet(2, 0x1a0)}, 2},
+    Effect{"Swm_DiveWaterSplash", 1328, {splash_sheet(2, 0x1a0)}},
+    Effect{"Swm_EmoteRipple", 1329, {surface_foam(0)}},
+    Effect{"Swm_GetSplash", 1330, {stroke, surface_foam(1)}, 2},
+    Effect{"Swm_InSeaRipple", 1331, {surface_wake, surface_foam(2)}, 2},
+    Effect{"Swm_OutSeaRipple", 1335, {surface_wake, surface_foam(2)}, 2},
+    Effect{"Swm_Ripple", 1336, {surface_foam(0)}},
     Effect{"Swm_StrideRippleHand", 1337, {Layer{0, 0xb3, 0x6c13304, 0, Surface::height_quad, 1}}},
     Effect{"Swm_SwimRipple", 1338, {stroke}},
     Effect{"Swm_WaitRipple", 1339, {Layer{0, 0x5a6, 0x2041f8bc, 0x0101, Surface::ribbon, 0}}},

@@ -3799,6 +3799,18 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             const auto& mesh = wake.meshes.at(0);
             using native_scene::swimming_wake::Surface;
             const auto surface = effect.layers[layer].surface;
+            if (native_scene::swimming_wake::is_splash(surface)) {
+                const bool sheet = surface == Surface::sheet;
+                const auto mode = sheet ? native_scene::ParticleSurfaceMode::swimming_sheet :
+                                          native_scene::ParticleSurfaceMode::swimming_foam;
+                if (!mesh.soft_depth || !mesh.soft_depth->particle_surface || mesh.soft_depth->particle_surface->mode != mode ||
+                    mesh.soft_depth->fade_range <= 0.f || mesh.positions.size() != 4 || mesh.indices.size() != 12 ||
+                    wake.textures.size() != (sheet ? 3 : 1) || wake.textures[0].width != 128 || !wake.textures[0].clamp_v ||
+                    !std::ranges::all_of(wake.textures, native_scene::valid_texture_mips) ||
+                    (sheet && (!wake.textures[1].bc5_signed || wake.textures[2].width != 128)))
+                    throw std::runtime_error("Swimming splash lost its authored map bindings or double-sided sheet");
+                continue;
+            }
             const bool model = surface == Surface::ribbon;
             const bool droplet = surface == Surface::droplet;
             const auto impact = droplet ? native_scene::FurnishingImpact::none :

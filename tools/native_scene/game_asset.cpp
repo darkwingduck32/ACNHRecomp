@@ -748,11 +748,15 @@ public:
     void validate_swimming_wake(const ParticleEmitter& emitter, const swimming_wake::Layer& layer) const {
         using namespace swimming_wake;
         const auto resource = emitter.section.data;
+        const bool sheet = layer.surface == Surface::sheet;
+        const auto& [primary, detail, intensity] = emitter.textures;
         if (emitter_program(emitter) != layer.program || emitter.primitive != no_binding ||
             file_.u32(resource + 0x958) != UINT32_MAX || file_.u8(resource + 0x792) != layer.mode ||
             file_.u64(resource + 0x910) != (layer.surface == Surface::ribbon ? wake_model : no_binding) ||
-            emitter.textures[0].identifier != layer.texture || emitter.textures[0].sampling != layer.sampling ||
-            emitter.textures[1].identifier != no_binding || emitter.textures[2].identifier != no_binding)
+            primary.identifier != layer.texture || primary.sampling != layer.sampling ||
+            detail.identifier != (sheet ? splash_normal : no_binding) ||
+            intensity.identifier != (sheet ? splash_intensity : no_binding) ||
+            (sheet && (detail.sampling != 0x0101 || intensity.sampling != 0x0201)))
             throw std::invalid_argument("unexpected swimming wake emitter bindings");
     }
 
@@ -5882,6 +5886,44 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected swimming wake emitter set");
         const auto& emitter = emitters[layer.emitter];
         file.validate_swimming_wake(emitter, layer);
+        if (is_splash(layer.surface)) {
+            const bool mapped = layer.surface == Surface::sheet;
+            const auto& intensity = file.texture(emitter.textures[mapped ? 2 : 0].name);
+            auto mask = particle_mip_image(intensity, false);
+            mask.clamp_v = true;
+            const auto controls = file.reaction_values<4>(emitter, 0x5e8);
+            constexpr std::array single_cell{0.f, 0.f, 1.f, 1.f};
+            if (!particle_opacity_mask(intensity) || !(controls[0] >= 0.f && controls[0] < 1.f) ||
+                !(controls[3] > 0.f && controls[3] <= 8.f) ||
+                file.reaction_values<4>(emitter, mapped ? 0x3a0 : 0x300) != single_cell ||
+                (mapped && file.reaction_values<4>(emitter, 0x350) != single_cell))
+                throw std::invalid_argument("invalid swimming splash material");
+            auto mesh = particle_quad();
+            const auto origin = file.reaction_values<3>(emitter, 0xd0);
+            for (auto& point : mesh.positions)
+                for (size_t axis = 0; axis < point.size(); ++axis) point[axis] += origin[axis];
+            // The original particle sheet can turn through either side of its plane.
+            mesh.indices.insert(mesh.indices.end(), {0, 2, 1, 0, 3, 2});
+            mesh.soft_depth = SoftDepthMaterial{
+                .fade_range = controls[3], .alpha_reference = controls[0],
+                .particle_surface = ParticleSurfaceMaterial{
+                    mapped ? ParticleSurfaceMode::swimming_sheet : ParticleSurfaceMode::swimming_foam,
+                    mapped ? 1u : 0u, mapped ? std::optional{2u} : std::nullopt,
+                },
+            };
+            mesh.rigid_wave = true;
+            mesh.casts_directional_shadow = false;
+            auto scene = particle_surface(std::move(mesh), std::move(mask));
+            if (mapped) {
+                auto normal = decode_surface_normal(file.texture(emitter.textures[1].name), true);
+                const auto& sphere = file.texture(emitter.textures[0].name);
+                if (!normal || !particle_gray_alpha(sphere))
+                    throw std::invalid_argument("invalid swimming splash normal or sphere map");
+                scene.textures.push_back(std::move(*normal));
+                scene.textures.push_back(particle_mip_image(sphere, true));
+            }
+            return scene;
+        }
         const bool model = layer.surface == Surface::ribbon;
         const bool droplet = layer.surface == Surface::droplet;
         auto mesh = model

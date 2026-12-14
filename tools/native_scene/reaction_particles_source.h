@@ -1951,6 +1951,21 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                 instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
                 instance.model[4 * row + 3] += dot(normal, view) * particle.view_offset;
             }
+            if (particle.billboard_stretch != Vector{}) {
+                const auto direction = unit_axis(particle.billboard_stretch);
+                const auto& size = particle.billboard_scale;
+                const float radius = std::hypot(size[0], size[1]) * perspective_scale;
+                if (radius > 0.f) {
+                    const Vector x{instance.model[0], instance.model[4], instance.model[8]};
+                    const Vector y{instance.model[1], instance.model[5], instance.model[9]};
+                    const float along_x = dot(x, direction) / radius;
+                    const float along_y = dot(y, direction) / radius;
+                    for (size_t row = 0; row < 3; ++row) {
+                        instance.model[row * 4] += along_x * particle.billboard_stretch[row];
+                        instance.model[row * 4 + 1] += along_y * particle.billboard_stretch[row];
+                    }
+                }
+            }
         } else if (particle.billboard) {
             float perspective_scale = 1.f;
             if (particle.minimum_size_distance > 0.f) {

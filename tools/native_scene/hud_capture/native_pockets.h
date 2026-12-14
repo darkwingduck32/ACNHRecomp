@@ -84,15 +84,26 @@ inline std::optional<Slot> identify_slot(U pane) {
 struct NamedItem { Point anchor; Page name; };
 struct ItemIcon { Rect rect{}; uint32_t texture{}; uint8_t opacity{}; };
 
-struct WalletPane { Rect rect; uint8_t opacity; };
+struct ControlPane { Rect rect; uint8_t opacity; };
 
-struct Wallet {
-    std::optional<WalletPane> normal, selected, icon;
-    std::optional<Page> amount;
+struct Control {
+    std::optional<ControlPane> normal, selected, icon;
 
     bool focused() const {
         return selected && (!normal || selected->opacity > normal->opacity);
     }
+};
+
+struct Wallet : Control { std::optional<Page> amount; };
+
+struct Clothing {
+    static constexpr size_t capacity = 11;
+    std::optional<ControlPane> panel;
+    std::array<std::optional<ControlPane>, capacity> slots;
+    std::array<ItemIcon, capacity> icons{};
+    unsigned wearing{}, selected{};
+    std::optional<NamedItem> prompt;
+    std::optional<Page> item;
 };
 
 struct Sample {
@@ -108,6 +119,8 @@ struct Sample {
     std::optional<NamedItem> item;
     std::optional<Point> cursor;
     Wallet wallet;
+    Control clothing_button;
+    Clothing clothing;
     bool conflict = false;
 };
 
@@ -185,6 +198,18 @@ inline void observe_item_icon(U frame, U pane, uint8_t opacity) {
         sample_for(frame, slot->root).item_icons[slot->index] = {*pixels, texture, opacity};
 }
 
+inline std::optional<ControlPane> control_pane(U pane, uint8_t opacity) {
+    // Use the pane's original centre and scale. The sprite stream draws a rectangle.
+    const auto matrix = read<std::array<float, 8>>(pane + 0x70);
+    const auto size = read<std::array<float, 2>>(pane + 0x50);
+    const Point center{640.f + matrix[3] / 1.5f, 360.f - matrix[7] / 1.5f};
+    const float dx = size[0] * std::hypot(matrix[0], matrix[4]) / 3.f;
+    const float dy = size[1] * std::hypot(matrix[1], matrix[5]) / 3.f;
+    const Rect bounds{center.x - dx, center.y - dy, center.x + dx, center.y + dy};
+    if (!(dx > 8 && dy > 4 && bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= 1280 && bounds[3] <= 720)) return {};
+    return ControlPane{bounds, opacity};
+}
+
 inline void observe_wallet(U frame, U pane, U type, std::string_view name, uint8_t opacity) {
     const bool icon = type == 0x4a87220 && name == "P_Icon_00";
     const bool amount = (type == 0x4a875b8 || type == 0x4a87a00) && name == "T_Num_00";
@@ -211,18 +236,99 @@ inline void observe_wallet(U frame, U pane, U type, std::string_view name, uint8
         if (native_capture::frame() == frame) sample_for(frame, root).wallet.amount = label;
         return;
     }
-    // Use the pane's original centre and scale. The sprite stream draws a rectangle.
-    const auto matrix = read<std::array<float, 8>>(pane + 0x70);
-    const auto size = read<std::array<float, 2>>(pane + 0x50);
-    const Point center{640.f + matrix[3] / 1.5f, 360.f - matrix[7] / 1.5f};
-    const float dx = size[0] * std::hypot(matrix[0], matrix[4]) / 3.f;
-    const float dy = size[1] * std::hypot(matrix[1], matrix[5]) / 3.f;
-    const Rect bounds{center.x - dx, center.y - dy, center.x + dx, center.y + dy};
-    if (!(dx > 8 && dy > 4 && bounds[0] >= 0 && bounds[1] >= 0 && bounds[2] <= 1280 && bounds[3] <= 720)) return;
+    const auto pixels = control_pane(pane, opacity);
+    if (!pixels) return;
     std::lock_guard lock(mutex);
     if (native_capture::frame() != frame) return;
     auto& wallet = sample_for(frame, root).wallet;
-    (icon ? wallet.icon : normal ? wallet.normal : wallet.selected) = WalletPane{bounds, opacity};
+    (icon ? wallet.icon : normal ? wallet.normal : wallet.selected) = pixels;
+}
+
+inline void observe_clothing_button(U frame, U pane, U type, std::string_view name, uint8_t opacity) {
+    const bool icon = type == 0x4a87220 && name == "P_Icon_00";
+    const bool normal = type == 0x4a88798 && name == "W_BaseStripe_02";
+    const bool selected = type == 0x4a88798 && (name == "W_BaseStripe_03" || name == "W_BaseStripeHotel_00");
+    if (!icon && !normal && !selected) return;
+    U scale = read<U>(pane + 0x18);
+    if (normal) {
+        if (!pane_is(scale, "N_Select_02")) return;
+        scale = read<U>(scale + 0x18);
+    } else if (selected) {
+        if (!pane_is(scale, name == "W_BaseStripe_03" ? "N_BaseStripe_00" : "N_BaseStripeHotel_00")) return;
+        constexpr std::array path{"N_Select_03"sv, "N_Scale_01"sv};
+        scale = dialogue_root(scale, path);
+    }
+    if (!pane_is(scale, "N_Scale_01")) return;
+    constexpr std::array path{"N_Size_00"sv, "L_ChgClothBtn_00"sv, "N_Bag_03"sv, "N_Mode_01"sv,
+                              "N_InOutEtc_00"sv, "N_Main_00"sv, "RootPane"sv};
+    const auto root = dialogue_root(scale, path);
+    if (!root || !(read<uint8_t>(pane + 0x58) & 1)) return;
+    const auto pixels = control_pane(pane, opacity);
+    if (!pixels) return;
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return;
+    auto& control = sample_for(frame, root).clothing_button;
+    (icon ? control.icon : normal ? control.normal : control.selected) = pixels;
+}
+
+inline std::optional<Slot> clothing_slot(U pane) {
+    if (!pane) return {};
+    const auto data = read<std::array<char, 12>>(pane + 0xb0);
+    const std::string_view name(data.data(), data.size());
+    if (!name.starts_with("L_SelBtn_") || data[9] < '0' || data[9] > '1' ||
+        data[10] < '0' || data[10] > '9' || data[11]) return {};
+    const size_t index = 10 * size_t(data[9] - '0') + size_t(data[10] - '0');
+    if (index >= Clothing::capacity) return {};
+    constexpr std::array path{"N_Btn_00"sv, "N_All_00"sv, "N_In_01"sv, "L_SelWinPlayer_00"sv,
+                              "N_Bag_06"sv, "N_Main_00"sv, "RootPane"sv};
+    const auto root = dialogue_root(pane, path);
+    return root ? std::optional{Slot{root, index}} : std::nullopt;
+}
+
+inline void observe_clothing(U frame, U pane, U type, bool part, std::string_view name, uint8_t opacity) {
+    const bool picture = type == 0x4a87220;
+    const bool prompt = type == 0x4a875b8 && name == "T_SubText_00";
+    const bool base = picture && name == "P_Base_00";
+    if (prompt || base) {
+        constexpr std::array path{"N_All_00"sv, "N_In_01"sv, "L_SelWinPlayer_00"sv,
+                                  "N_Bag_06"sv, "N_Main_00"sv, "RootPane"sv};
+        if (const auto root = dialogue_root(pane, path)) {
+            const auto pixels = base ? control_pane(pane, opacity) : std::nullopt;
+            const auto text = prompt ? native_dialogue::read_page(pane) : std::nullopt;
+            std::lock_guard lock(mutex);
+            if (native_capture::frame() != frame) return;
+            auto& clothing = sample_for(frame, root).clothing;
+            if (pixels) clothing.panel = pixels;
+            if (text) clothing.prompt = NamedItem{position(pane), *text};
+            return;
+        }
+    }
+    const bool valid = type == 0x4a85590 && name == "N_Valid_00";
+    const bool icon = picture && name == "P_Icon_00";
+    if (!part && !valid && !icon && !base) return;
+    U slot_pane = part ? pane : read<U>(pane + 0x18);
+    if (icon || base) {
+        const std::array path{icon ? "N_Normal_00"sv : "N_IconOff_01"sv, "N_IconOff_00"sv, "N_Valid_00"sv};
+        const auto valid_pane = dialogue_root(pane, path);
+        if (!valid_pane) return;
+        slot_pane = read<U>(valid_pane + 0x18);
+    }
+    const auto slot = clothing_slot(slot_pane);
+    if (!slot) return;
+    const auto pixels = part || icon ? control_pane(pane, opacity) : std::nullopt;
+    uint32_t texture = 0;
+    if (icon) {
+        auto info = native_menu_art::picture_texture(pane, 2);
+        if (!info) info = native_menu_art::picture_texture(pane);
+        texture = native_menu_art::dynamic_icon(info);
+    }
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return;
+    auto& clothing = sample_for(frame, slot->root).clothing;
+    if (part && pixels) clothing.slots[slot->index] = pixels;
+    if (valid) clothing.wearing |= 1u << slot->index;
+    if (base) clothing.selected |= 1u << slot->index;
+    if (texture && pixels) clothing.icons[slot->index] = {pixels->rect, texture, opacity};
 }
 
 inline void observe(U pane, U base) {
@@ -236,7 +342,12 @@ inline void observe(U pane, U base) {
     const std::string_view label(name.data(), name.size());
     const auto opacity = nx::ld<uint8_t>(pane + 0x5a);
     const bool authored = pocket_art_enabled();
-    if (authored && opacity) observe_wallet(frame, pane, type, label.substr(0, label.find('\0')), opacity);
+    if (authored && opacity) {
+        const auto name = label.substr(0, label.find('\0'));
+        observe_wallet(frame, pane, type, name, opacity);
+        observe_clothing_button(frame, pane, type, name, opacity);
+        observe_clothing(frame, pane, type, part, name, opacity);
+    }
     if (authored && type == 0x4a87220 && opacity) {
         if (label.starts_with("P_Icon_00\0"sv)) observe_item_icon(frame, pane, opacity);
         else observe_chrome(frame, pane, label);
@@ -251,6 +362,14 @@ inline void observe(U pane, U base) {
                                   "N_InOut_00"sv, "L_ItemBalloon_00"sv};
         constexpr std::array parents{"N_InOut_01"sv, "RootPane"sv};
         const U balloon = dialogue_root(pane, path);
+        constexpr std::array clothing_parents{"N_In_03"sv, "L_SelWinPlayer_00"sv, "N_Bag_06"sv,
+                                              "N_Main_00"sv, "RootPane"sv};
+        if (const auto clothing = balloon ? dialogue_root(balloon, clothing_parents) : 0) {
+            const auto caption = native_dialogue::read_page(text_pane);
+            std::lock_guard lock(mutex);
+            if (caption && native_capture::frame() == frame) sample_for(frame, clothing).clothing.item = caption;
+            return;
+        }
         const U root = balloon ? dialogue_root(balloon, parents) : 0;
         if (!root) return;
         const auto text = native_dialogue::read_page(text_pane);
@@ -347,6 +466,13 @@ struct Result {
     U observed_frame = 0;
     std::optional<Page> wallet_amount;
     bool wallet_focused = false;
+    bool clothing_focused = false;
+    struct EquippedClothing {
+        unsigned wearing, icons;
+        int focused;
+        uint64_t item, prompt;
+    };
+    std::optional<EquippedClothing> clothing;
 };
 
 inline void append_wallet(native_dialogue::NativeSceneLiveSpriteList& sprites, const Wallet& wallet,
@@ -375,6 +501,83 @@ inline void append_wallet(native_dialogue::NativeSceneLiveSpriteList& sprites, c
         native_dialogue::sprite(sprites, *cursor_rect, art::uv(art::cursor), {1, 1, 1, alpha});
 }
 
+inline void append_clothing_button(native_dialogue::NativeSceneLiveSpriteList& sprites, const Control& control,
+                                   const std::optional<Rect>& cursor_rect) {
+    const bool focused = control.focused();
+    const auto& base = focused ? control.selected : control.normal;
+    if (!base) return;
+    const auto& rect = base->rect;
+    const float alpha = base->opacity / 255.f;
+    const Rect cream{1.f, .95f, .77f, alpha};
+    const Rect green = focused ? Rect{.04f, .64f, .56f, alpha} : Rect{.18f, .50f, .46f, alpha};
+    native_dialogue::sprite(sprites, rect, art::uv(art::clothing_base), cream);
+    native_dialogue::sprite(sprites, {rect[0] + 3, rect[1] + 3, rect[2] - 3, rect[3] - 3}, art::uv(art::clothing_base), green);
+    if (control.icon)
+        native_dialogue::sprite(sprites, control.icon->rect, art::uv(art::clothing_icon), cream);
+    if (focused && cursor_rect)
+        native_dialogue::sprite(sprites, *cursor_rect, art::uv(art::cursor), {1, 1, 1, alpha});
+}
+
+inline std::optional<Result::EquippedClothing> append_clothing(native_dialogue::NativeSceneLiveSpriteList& sprites,
+        const Clothing& clothing, const std::optional<Rect>& cursor_rect) {
+    if (!clothing.panel) return {};
+    const auto& panel = *clothing.panel;
+    const float alpha = panel.opacity / 255.f;
+    const Rect white{1, 1, 1, alpha}, ink{.33f, .24f, .12f, alpha};
+    native_dialogue::sprite(sprites, panel.rect, art::uv(art::clothing_panel), white);
+    const auto focus = std::has_single_bit(clothing.selected) ? std::countr_zero(clothing.selected) : -1;
+    Result::EquippedClothing result{clothing.wearing, 0, focus,
+        clothing.item ? native_dialogue::page_key(*clothing.item) : 0,
+        clothing.prompt ? native_dialogue::page_key(clothing.prompt->name) : 0};
+    for (size_t index = 0; index < clothing.slots.size(); ++index) {
+        if (!clothing.slots[index]) continue;
+        const auto& slot = *clothing.slots[index];
+        const auto& box = slot.rect;
+        const float cx = (box[0] + box[2]) * .5f, cy = (box[1] + box[3]) * .5f;
+        const bool selected = int(index) == focus;
+        const bool wearing = (clothing.wearing & (1u << index)) != 0;
+        if (selected || !wearing) {
+            const float radius = (box[2] - box[0]) * (selected ? .41f : .12f);
+            const Rect color = selected ? Rect{.05f, .67f, .58f, alpha} : Rect{1.f, 1.f, 1.f, alpha * .5f};
+            native_dialogue::sprite(sprites, {cx - radius, cy - radius, cx + radius, cy + radius}, art::uv(art::slot), color);
+        }
+        const auto& item = clothing.icons[index];
+        if (wearing && item.texture) {
+            native_dialogue::sprite(sprites, item.rect, {0, 0, 1, 1}, {1, 1, 1, item.opacity / 255.f});
+            sprites.back().texture = item.texture;
+            result.icons |= 1u << index;
+        }
+    }
+    const auto label = [&](const Page& page, Point anchor, bool caption) {
+        const std::u16string_view text(page.text.data(), page.reveal.value_or(page.size));
+        float width = 0;
+        for (const auto code : text) width += native_dialogue::find_glyph(code).box[4];
+        const float available = panel.rect[2] - panel.rect[0] - 32.f;
+        if (!(width > 0 && available > 0)) return;
+        const float scale = std::min(.75f, available / width);
+        const float radius = width * scale * .5f + 14.f;
+        const float x = std::clamp(anchor.x, radius, 1280.f - radius);
+        const float y = anchor.y;
+        if (!(y >= 17 && y <= 703)) return;
+        if (caption)
+            native_dialogue::sprite(sprites, {x - radius, y - 17, x + radius, y + 17}, art::uv(art::item_balloon),
+                                    {.11f, .55f, .49f, alpha});
+        native_dialogue::label_sprites(sprites, text, x - width * scale * .5f, x + radius,
+                                       y + 8.f, caption ? white : ink, scale);
+    };
+    if (clothing.prompt) {
+        const auto& point = clothing.prompt->anchor;
+        label(clothing.prompt->name, {640.f + point.x / 1.5f, 360.f - point.y / 1.5f}, false);
+    }
+    if (focus >= 0 && clothing.item && clothing.slots[size_t(focus)]) {
+        const auto& rect = clothing.slots[size_t(focus)]->rect;
+        label(*clothing.item, {(rect[0] + rect[2]) * .5f, std::max(17.f, rect[1] - 17.f)}, true);
+    }
+    if (focus >= 0 && cursor_rect)
+        native_dialogue::sprite(sprites, *cursor_rect, art::uv(art::cursor), white);
+    return result;
+}
+
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites) {
     if (!native_dialogue::observing(frame)) return {};
     Sample sample;
@@ -391,7 +594,8 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     result.observed_frame = sample.frame;
     result.wallet_amount = sample.wallet.amount;
     result.wallet_focused = sample.wallet.focused();
-    if (result.wallet_focused) result.focused = -1;
+    result.clothing_focused = sample.clothing_button.focused();
+    if (result.wallet_focused || result.clothing_focused || sample.clothing.panel) result.focused = -1;
     if (result.focused >= 0) {
         const auto index = size_t(result.focused);
         result.quantity = sample.quantities[index];
@@ -493,7 +697,11 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     } else if (result.focused >= 0 && !(result.occupied & (uint64_t{1} << result.focused))) {
         text(u"Empty slot", text_left, text_right, detail_baseline, authored ? art_ink : muted);
     }
-    if (authored) append_wallet(sprites, sample.wallet, sample.cursor_rect);
+    if (authored) {
+        append_wallet(sprites, sample.wallet, sample.cursor_rect);
+        append_clothing_button(sprites, sample.clothing_button, sample.clothing.panel ? std::nullopt : sample.cursor_rect);
+        result.clothing = append_clothing(sprites, sample.clothing, sample.cursor_rect);
+    }
     return result;
 }
 }  // namespace native_pockets

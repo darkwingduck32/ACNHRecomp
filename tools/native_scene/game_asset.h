@@ -177,6 +177,7 @@ struct PocketArtwork {
     std::array<Texture, 3> panels;
     Texture slot, equipped, cursor, action_panel;
     Texture wallet_base, wallet_icon;
+    Texture clothing_base, clothing_icon, item_balloon;
 };
 
 PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs);

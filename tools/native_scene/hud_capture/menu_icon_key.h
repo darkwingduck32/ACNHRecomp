@@ -3,11 +3,13 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 namespace native_scene::menu_icon {
 
 inline constexpr uint32_t tag = 0x50000000, tag_mask = 0xf0000000;
-enum class Family : uint8_t { recipe, cooking, pocket, gardening };
+// The furnishing seed keeps the original ROMFS icon selectors distinct.
+enum class Family : uint8_t { recipe, cooking, pocket, gardening, furnishing = 5 };
 
 constexpr uint32_t key(std::string_view name, Family type) {
     uint32_t hash = (2166136261u ^ uint32_t(type)) * 16777619u;
@@ -16,13 +18,15 @@ constexpr uint32_t key(std::string_view name, Family type) {
 }
 
 constexpr uint32_t archive_key(std::string_view archive) {
-    constexpr std::array<std::string_view, 4> prefixes{
-        "Layout_DIYRecipeIcon_", "Layout_CookingIcon_", "Layout_MenuIcon_", "Layout_GardeningIcon_"
+    using Entry = std::pair<std::string_view, Family>;
+    constexpr std::array prefixes{
+        Entry{"Layout_DIYRecipeIcon_", Family::recipe}, Entry{"Layout_CookingIcon_", Family::cooking},
+        Entry{"Layout_MenuIcon_", Family::pocket}, Entry{"Layout_GardeningIcon_", Family::gardening},
+        Entry{"Layout_FtrIcon_", Family::furnishing}
     };
-    for (uint8_t i = 0; i < prefixes.size(); ++i) {
-        const auto prefix = prefixes[i];
+    for (const auto& [prefix, family] : prefixes) {
         if (archive.starts_with(prefix) && archive.size() > prefix.size())
-            return key(archive.substr(prefix.size()), static_cast<Family>(i));
+            return key(archive.substr(prefix.size()), family);
     }
     return 0;
 }

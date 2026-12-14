@@ -161,6 +161,14 @@ struct TextOverlays {
             std::fprintf(stderr, "native scene pockets wallet: frame %llu amount %016llx focused %u\n", id,
                          static_cast<unsigned long long>(native_dialogue::page_key(*pockets->wallet_amount)),
                          pockets->wallet_focused ? 1u : 0u);
+        if (pockets && pockets->observed_frame == frame) {
+            if (pockets->clothing_focused)
+                std::fprintf(stderr, "native scene pockets clothing button: frame %llu focused\n", id);
+            if (const auto& clothing = pockets->clothing)
+                std::fprintf(stderr, "native scene pockets clothing: frame %llu wearing %x icons %x focus %d item %016llx prompt %016llx\n",
+                    id, clothing->wearing, clothing->icons, clothing->focused, static_cast<unsigned long long>(clothing->item),
+                    static_cast<unsigned long long>(clothing->prompt));
+        }
         if (actions && actions->observed_frame == frame)
             std::fprintf(stderr, "native scene pockets actions: frame %llu options %u focus %d label %016llx\n",
                          id, actions->count, actions->focused, static_cast<unsigned long long>(actions->label_key));

@@ -67,7 +67,8 @@ void check_pocket_icon_art(const std::filesystem::path& romfs) {
     static_assert(icon::archive_key("Layout_MenuIcon_Net") == icon::key("Net", icon::Family::pocket));
     static_assert(icon::archive_key("Layout_GardeningIcon_Net") != icon::archive_key("Layout_MenuIcon_Net"));
     for (const char* archive : {"Layout_MenuIcon_Net", "Layout_MenuIcon_Apple", "Layout_MenuIcon_WBagBlack",
-                                "Layout_GardeningIcon_GardenEditPltAzaleaPink"}) {
+                                "Layout_GardeningIcon_GardenEditPltAzaleaPink",
+                                "Layout_FtrIcon_TopsTexTopTshirtsHHellofr0", "Layout_FtrIcon_BottomsTexPantsNormalDenim1"}) {
         const auto image = native_scene::read_diy_recipe_thumbnail(romfs, archive);
         if (image.width != 128 || image.height != 128 || image.srgb || !image.clamp ||
             image.rgba.size() != 128u * 128u * 4u)
@@ -201,7 +202,8 @@ void check_pocket_artwork(const std::filesystem::path& romfs) {
         std::tuple{&art.panels[2], 576u, 500u}, std::tuple{&art.slot, 128u, 128u},
         std::tuple{&art.equipped, 64u, 64u}, std::tuple{&art.cursor, 96u, 96u},
         std::tuple{&art.action_panel, 320u, 256u}, std::tuple{&art.wallet_base, 128u, 128u},
-        std::tuple{&art.wallet_icon, 96u, 96u},
+        std::tuple{&art.wallet_icon, 96u, 96u}, std::tuple{&art.clothing_base, 64u, 128u},
+        std::tuple{&art.clothing_icon, 128u, 128u}, std::tuple{&art.item_balloon, 128u, 128u},
     };
     for (const auto& [image, width, height] : fixtures) {
         if (image->width != width || image->height != height || image->rgba.size() != size_t(width) * height * 4)

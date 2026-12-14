@@ -1448,7 +1448,7 @@ void check_skinned_park_furniture(const std::filesystem::path& romfs) {
 void check_held_umbrellas(const std::filesystem::path& romfs) {
     using namespace native_scene;
     constexpr std::pair<std::string_view, uint32_t> fixtures[] = {
-        {"UmbrellaApple0", 11}, {"UmbrellaVinyl0", 11}, {"UmbrellaLeaf0", 9},
+        {"UmbrellaApple0", 11}, {"UmbrellaVinyl0", 11}, {"UmbrellaLeaf0", 9}, {"UmbrellaRainbow0", 11},
     };
     for (const auto& [name, bones] : fixtures) {
         const GameAssetArchive archive(romfs, name);
@@ -1459,9 +1459,20 @@ void check_held_umbrellas(const std::filesystem::path& romfs) {
         if (mesh.skin.empty() || !mesh.alpha_cutoff || mesh.alpha_blend || !mesh.texture ||
             model->scene.textures.at(*mesh.texture).lower_mips.size() != 7)
             throw std::runtime_error(std::string(name) + " lost its original opacity or mip chain");
+        const auto actor = archive.actor_section({.kind = ActorAssetKind::attachment, .bones = bones, .shape = 0});
+        if (!actor || actor->model.bindings.empty() || actor->model.scene.meshes.size() != 1 ||
+            actor->material != "mUmbrella")
+            throw std::runtime_error(std::string(name) + " did not decode as a villager attachment");
+        const auto& canopy = actor->model.scene.meshes.front();
+        if (canopy.positions != mesh.positions || canopy.skin != mesh.skin || canopy.alpha_cutoff != mesh.alpha_cutoff ||
+            canopy.alpha_blend != mesh.alpha_blend || !canopy.texture ||
+            actor->model.scene.textures.at(*canopy.texture).lower_mips.size() != 7)
+            throw std::runtime_error(std::string(name) + " changed the authored villager canopy");
     }
     constexpr std::string_view custom = "UmbrellaStandardmydesign";
-    if (GameAssetArchive(romfs, custom).held_tool(custom, 11, 1, 0, 0, true))
+    const GameAssetArchive custom_archive(romfs, custom);
+    if (custom_archive.held_tool(custom, 11, 1, 0, 0, true) ||
+        custom_archive.actor_section({.kind = ActorAssetKind::attachment, .bones = 11, .shape = 0}))
         throw std::runtime_error("A custom umbrella drew its placeholder artwork");
 }
 
@@ -1851,6 +1862,39 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
         if (mask.srgb || !mask.bc7 || mask.width != fixture.width || mask.height != 256 ||
             mask.lower_mips.size() + 1 != std::bit_width(fixture.width) || !valid_texture_mips(mask))
             throw std::runtime_error("Furniture emission mask lost its linear BC7 mip chain");
+    }
+
+    struct CutoutFixture {
+        std::string_view model, body, fabric;
+        uint32_t bones, color_width, opacity_width;
+        float intensity;
+    };
+    constexpr CutoutFixture cutouts[]{
+        {"Ftr8fairMerrygoround", "Ftr8fairMerrygoroundReBody0", {}, 7, 384, 1024, 5.1f},
+        {"Ftr8fairMerrygoround", "Ftr8fairMerrygoroundReBody3", {}, 7, 384, 1024, 5.1f},
+        {"Ftr8fairFerriswheel", "Ftr8fairFerriswheelReBody3", {}, 7, 384, 512, 5.f},
+        {"FtrDrinkmachine", "FtrDrinkmachineReBody0", "FtrDrinkmachineReFabric0", 2, 96, 128, 20.f},
+    };
+    for (const auto& fixture : cutouts) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto fixture_scene = archive.furniture(fixture.model, fixture.bones, {fixture.body}, {fixture.fabric});
+        if (!fixture_scene || fixture_scene->scene.meshes.size() < 2)
+            throw std::runtime_error("Missing cutout furnishing mesh");
+        const auto& scene = fixture_scene->scene;
+        const auto& mesh = scene.meshes[1];
+        const auto& emission = mesh.surface_emission;
+        if (!emission || !emission->opacity || emission->shape != 1 || !mesh.texture || emission->edge ||
+            !mesh.front_faces_only || mesh.alpha_cutoff != .5f || emission->intensity != fixture.intensity)
+            throw std::runtime_error("Furniture emitter lost its independent cutout");
+        const auto check_map = [&](uint32_t index, uint32_t width, bool srgb) {
+            const auto& map = scene.textures.at(index);
+            if (map.width != width || map.height != width || map.srgb != srgb || !map.anisotropic_4x ||
+                map.lower_mips.size() + 1 != std::bit_width(width) || !valid_texture_mips(map))
+                throw std::runtime_error("Cutout emitter lost authored sampling data");
+        };
+        check_map(*mesh.texture, fixture.color_width, true);
+        check_map(emission->texture, fixture.color_width, true);
+        check_map(*emission->opacity, fixture.opacity_width, false);
     }
 }
 

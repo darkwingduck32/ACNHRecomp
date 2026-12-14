@@ -4225,7 +4225,7 @@ public:
 
     std::optional<SurfaceEmissionSource> surface_emission(uint64_t model, const ModelSection& part,
                                                          bool furniture = false) const {
-        if (part.alpha_blend || part.alpha_cutoff) return std::nullopt;
+        if (part.alpha_blend || (part.alpha_cutoff && !furniture)) return std::nullopt;
         const auto material = material_record(model, part.shape);
         if (!material) return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
@@ -4234,6 +4234,11 @@ public:
         const auto option = [&](std::string_view name) { return shader_entry(choices, keys, name); };
         const auto emission_color = option("material_emission_color");
         const auto emission_edge = option("enable_emission_edge");
+        // Park f73aa31f45463d65 samples RGB emission and the original cutout on the same TexCoord0.
+        const bool cutout = part.alpha_cutoff == .5f && !part.opacity.empty() &&
+            sampler_texture(*material, assignment, "_op0", SamplerAddress::repeat) == part.opacity &&
+            park_shader_fingerprint(assignment) == 0x05d5961687fb90fbull;
+        if (part.alpha_cutoff && !cutout) return std::nullopt;
         const bool edge = furniture && emission_color == "200" && emission_edge == "1";
         const bool alpha_mask = furniture && part.material == "mReBody" && emission_color == "200" &&
             emission_edge == "0" && park_shader_fingerprint(assignment) == 0xa619d73e243bc4bbull;
@@ -4246,11 +4251,14 @@ public:
                 return option(entry.first) == entry.second;
             })) return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> state[]{
-            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_blend_mode", "none"},
+            {"gsys_render_state_blend_mode", "none"},
             {"gsys_depth_test_enable", "true"}, {"gsys_depth_test_write", "true"},
-            {"gsys_depth_test_func", "lequal"}, {"gsys_alpha_test_enable", "false"},
+            {"gsys_depth_test_func", "lequal"},
         };
-        if (!std::ranges::all_of(state, [&](const auto& entry) {
+        if (render_string(*material, "gsys_render_state_mode") != (cutout ? "mask" : "opaque") ||
+            render_string(*material, "gsys_alpha_test_enable") != (cutout ? "true" : "false") ||
+            (cutout && render_string(*material, "gsys_alpha_test_func") != "gequal") ||
+            !std::ranges::all_of(state, [&](const auto& entry) {
                 return render_string(*material, entry.first) == entry.second;
             })) return std::nullopt;
         const auto image = sampler_texture(*material, assignment, "_e0",
@@ -10264,7 +10272,8 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     const bool special = name.starts_with("NpcSp");
     const bool outfit = request.kind == ActorAssetKind::outfit;
     const bool attachment = request.kind == ActorAssetKind::attachment;
-    if ((attachment ? !(name.starts_with("Tool") || name.starts_with("Cap") || name.starts_with("Accessory")) :
+    const bool umbrella = attachment && authored_umbrella(name);
+    if ((attachment ? !(name.starts_with("Tool") || name.starts_with("Cap") || name.starts_with("Accessory") || umbrella) :
                       !(special || name.starts_with("NpcNml"))) ||
         (outfit && !request.color_binding) || (attachment && request.opacity_binding) || request.shape > 255)
         return std::nullopt;
@@ -10352,10 +10361,12 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
     if (!color) color = source.texture(albedo);
     if (!color) return std::nullopt;
     if (!part->opacity.empty()) {
-        auto opacity = source.texture(part->opacity, true);
-        if (!opacity && attachment && maps) opacity = texture(part->opacity, true);
-        if (!opacity) return std::nullopt;
-        color = apply_opacity(std::move(*color), *opacity);
+        const auto* mask = source.archive_->texture(part->opacity);
+        if (!mask && attachment && maps) mask = archive_->texture(part->opacity);
+        if (!mask) return std::nullopt;
+        color = apply_opacity(std::move(*color), decode_color(*mask, true));
+        if (umbrella && part->cutoff)
+            attach_authored_mips(*color, source.archive_->texture(albedo), mask);
     } else if (part->mix_alpha) {
         const auto* albedo_record = source.archive_->texture(albedo);
         const auto* mix = expression ? live_face_texture(request.opacity_binding, "_Mix") :
@@ -11773,6 +11784,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
              std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
     const auto attach_emission = [&](Mesh& mesh, const ModelSection& section, bool animated) {
+        if (section.alpha_cutoff) return;
         try {
             auto source = file.surface_emission(record, section, true);
             if (!source) return;
@@ -11814,6 +11826,47 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
+        if (use == SectionUse::furniture && section->alpha_cutoff && !section->tint) {
+            try {
+                if (auto source = file.surface_emission(record, *section, true)) {
+                    const auto* color = texture_archive(section->color).archive_->texture(section->color);
+                    const auto* glow = texture_archive(source->name).archive_->texture(source->name);
+                    const auto* opacity = texture_archive(section->opacity).archive_->texture(section->opacity);
+                    if (complete_park_room_texture(color, 0x1a06, 0x05040302) &&
+                        complete_park_room_texture(glow, 0x1a06, 0x01040302) &&
+                        complete_park_room_texture(opacity, 0x1d01, 0x02020202)) {
+                        auto albedo = decode_color(*color, false);
+                        auto emission = decode_color(*glow, false);
+                        auto mask = decode_color(*opacity, true);
+                        albedo.srgb = emission.srgb = true;
+                        albedo.anisotropic_4x = emission.anisotropic_4x = mask.anisotropic_4x = true;
+                        attach_authored_mips(albedo, color);
+                        attach_authored_mips(emission, glow);
+                        const auto levels = opacity->file.u16(opacity->info + 0x16);
+                        mask.lower_mips.reserve(levels - 1);
+                        for (uint32_t level = 1; level < levels; ++level)
+                            mask.lower_mips.push_back(decode_color(*opacity, true, level).rgba);
+                        auto mesh = file.geometry(record, section->shape, true);
+                        file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
+                        mesh.alpha_cutoff = section->alpha_cutoff;
+                        mesh.front_faces_only = true;
+                        mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+                        const auto first = static_cast<uint32_t>(result.scene.textures.size());
+                        mesh.texture = first;
+                        source->material.texture = first + 1;
+                        source->material.opacity = first + 2;
+                        mesh.surface_emission = source->material;
+                        result.scene.textures.push_back(std::move(albedo));
+                        result.scene.textures.push_back(std::move(emission));
+                        result.scene.textures.push_back(std::move(mask));
+                        result.scene.meshes.push_back(std::move(mesh));
+                        continue;
+                    }
+                }
+            } catch (const std::invalid_argument&) {
+                // Unsupported maps keep the existing masked furniture surface.
+            }
+        }
         if (use == SectionUse::furniture && section->material == "mWater" && section->color.empty()) {
             auto water = file.furnishing_water(record, section->shape);
             if (!water) return {};

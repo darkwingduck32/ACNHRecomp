@@ -254,7 +254,7 @@ inline const OutfitMaterial* clothing_display_model(std::string_view name) {
 
 inline bool npc_attachment_model(std::string_view name) {
     return (name.size() > 4 && (name.starts_with("Tool") || name.starts_with("Cap"))) ||
-           (name.size() > 9 && name.starts_with("Accessory"));
+           (name.size() > 9 && name.starts_with("Accessory")) || authored_umbrella(name);
 }
 
 struct Asset;

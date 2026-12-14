@@ -13,7 +13,7 @@ layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 model_row_0;
 layout(location = 2) in vec4 model_row_1;
 layout(location = 3) in vec4 model_row_2;
-#ifndef NATIVE_SCENE_SHADOW
+#if !defined(NATIVE_SCENE_SHADOW) || defined(NATIVE_SCENE_MASK_ALPHA)
 layout(location = 4) in vec4 color;
 #endif
 #if !defined(NATIVE_SCENE_SHADOW) || defined(NATIVE_SCENE_MASK_ALPHA)
@@ -97,7 +97,11 @@ void main() {
     instance_color = color;
 #endif
 #if !defined(NATIVE_SCENE_SHADOW) || defined(NATIVE_SCENE_MASK_ALPHA)
+#ifdef NATIVE_SCENE_SHADOW
+    uv = texcoord_coverage.xy * color.xy + color.zw;
+#else
     uv = texcoord_coverage.xy;
+#endif
 #ifndef NATIVE_SCENE_FOLIAGE
     vertex_coverage = texcoord_coverage.z;
 #endif

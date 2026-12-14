@@ -10,6 +10,7 @@ struct EmissionParameters {
     float intensity;
     float edge_sharpness;
     float edge_intensity;
+    float alpha_cutoff;
     vec4 alpha_mask_color;
 };
 layout(set = 3, binding = 0, std430) readonly buffer EmissionMaterials {
@@ -22,6 +23,10 @@ layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
 layout(location = 0) out vec4 color;
+
+#ifdef NATIVE_SCENE_SURFACE_CUTOUT
+layout(set = 2, binding = 1) uniform sampler2D opacity_map;
+#endif
 
 #ifdef NATIVE_SCENE_SURFACE_EDGE
 layout(set = 2, binding = 1) uniform sampler2D normal_map;
@@ -45,9 +50,12 @@ void main() {
     EmissionParameters emission = materials[material.surface_index];
     vec2 emission_uv = uv * emission.uv_transform.xy + emission.uv_transform.zw;
     vec2 surface_uv = uv;
-#ifdef NATIVE_SCENE_SURFACE_EDGE
-    // Mode 200 evaluates one TexCoord0 for albedo, normal and emission.
+#if defined(NATIVE_SCENE_SURFACE_EDGE) || defined(NATIVE_SCENE_SURFACE_CUTOUT)
+    // These Park programs evaluate one TexCoord0 for their surface and emission maps.
     surface_uv = emission_uv;
+#endif
+#ifdef NATIVE_SCENE_SURFACE_CUTOUT
+    if (texture(opacity_map, surface_uv).r < emission.alpha_cutoff) discard;
 #endif
     vec3 albedo_color = texture(albedo, surface_uv).rgb * instance_color.rgb;
     vec3 surface = display_to_linear(light_surface(albedo_color, light_position));

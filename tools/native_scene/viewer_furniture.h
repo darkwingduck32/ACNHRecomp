@@ -528,6 +528,7 @@ private:
             if (!mesh.surface_emission) continue;
             auto& material = *mesh.surface_emission;
             material.texture = remap.at(material.texture);
+            if (material.opacity) *material.opacity = remap.at(*material.opacity);
             if (material.edge) {
                 material.edge->normal = remap.at(material.edge->normal);
                 if (material.edge->normal == UINT32_MAX) {

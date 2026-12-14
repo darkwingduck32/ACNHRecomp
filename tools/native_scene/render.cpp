@@ -95,6 +95,7 @@
 #include "terrain_skinned_foliage_vert_spv.h"
 #include "emissive_frag_spv.h"
 #include "surface_emission_frag_spv.h"
+#include "surface_emission_cutout_frag_spv.h"
 #include "surface_emission_edge_frag_spv.h"
 #include "surface_emission_edge_skinned_vert_spv.h"
 #include "surface_emission_edge_vert_spv.h"
@@ -360,7 +361,8 @@ WorldBounds skin_world_bounds(std::span<const JointRestBounds> joints, std::span
 struct SurfaceEmissionBinding {
     uint32_t texture, material, shape;
     uint32_t normal = UINT32_MAX;
-    VkDescriptorSet edge_textures{};
+    std::optional<uint32_t> opacity;
+    VkDescriptorSet maps{};
 
     bool operator==(const SurfaceEmissionBinding&) const = default;
 };
@@ -586,7 +588,8 @@ void upload_streamed_vertices(std::byte* data, const StreamedGeometryLayout& lay
 
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
-    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
+    water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, surface_emission_cutout,
+    resident_face, soft_depth,
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
@@ -803,6 +806,7 @@ struct alignas(16) SurfaceEmissionConstants {
     float intensity;
     float edge_sharpness{};
     float edge_intensity{};
+    float alpha_cutoff{};
     alignas(16) std::array<float, 4> alpha_mask_color{};
 };
 static_assert(sizeof(SurfaceEmissionConstants) == 48);
@@ -1198,7 +1202,7 @@ private:
     void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
     std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
-        RenderReport& report);
+        std::span<const SurfaceEmissionMotion> emission_motion, RenderReport& report);
     void draw_shadows(const VertexConstants& constants, RenderReport& report);
     bool draw_fish_mask(const VertexConstants& constants, std::span<const Instance> instances);
     std::optional<GpuRenderTiming> gpu_timing() const;
@@ -1277,6 +1281,8 @@ private:
     Pipeline skinned_surface_emission_;
     Pipeline surface_emission_edge_;
     Pipeline skinned_surface_emission_edge_;
+    Pipeline surface_emission_cutout_;
+    Pipeline skinned_surface_emission_cutout_;
     Pipeline resident_face_;
     Pipeline skinned_resident_face_;
     Pipeline soft_depth_;
@@ -1779,6 +1785,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_surface_emission_);
         destroy_pipeline(surface_emission_edge_);
         destroy_pipeline(skinned_surface_emission_edge_);
+        destroy_pipeline(surface_emission_cutout_);
+        destroy_pipeline(skinned_surface_emission_cutout_);
         destroy_pipeline(resident_face_);
         destroy_pipeline(skinned_resident_face_);
         destroy_pipeline(soft_depth_);
@@ -3253,7 +3261,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
     const bool emissive = material == MaterialPass::emissive;
     const bool surface_edge = material == MaterialPass::surface_emission_edge;
-    const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
+    const bool surface_cutout = material == MaterialPass::surface_emission_cutout;
+    const bool surface_emission = material == MaterialPass::surface_emission || surface_edge || surface_cutout;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool furnishing_water = material == MaterialPass::furnishing_water;
     const bool park_grass = material == MaterialPass::park_grass;
@@ -3365,6 +3374,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                                                                  Bytecode(wisp_material_frag_spv)) :
                                      resident_face ? Bytecode(resident_face_frag_spv) :
                                      surface_edge ? Bytecode(surface_emission_edge_frag_spv) :
+                                     surface_cutout ? Bytecode(surface_emission_cutout_frag_spv) :
                                      surface_emission ? Bytecode(surface_emission_frag_spv) :
                                      textured ? Bytecode(terrain_textured_frag_spv) : Bytecode(terrain_frag_spv);
     if (depth_only) {
@@ -3445,7 +3455,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     auto shadow_attributes = attributes;
     auto shadow_end = std::remove_if(shadow_attributes.begin(), shadow_attributes.end(),
         [=](const auto& attribute) {
-            return attribute.location == 4 || (attribute.location == 5 && !masked) ||
+            return ((attribute.location == 4 || attribute.location == 5) && !masked) ||
                    (attribute.location >= 6 && !skinned);
         });
     const VkVertexInputBindingDescription sprite_binding{0, sizeof(Sprite), VK_VERTEX_INPUT_RATE_INSTANCE};
@@ -3531,7 +3541,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     VkPipelineRasterizationStateCreateInfo raster{};
     raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = alpha_blend || surface_basis || house_window || room_environment ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+    raster.cullMode = alpha_blend || surface_basis || surface_cutout || house_window || room_environment ?
+        VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     if (park_masked_wearable) raster.cullMode = VK_CULL_MODE_NONE;
     if (furnishing_flow || furnishing_ring || furnishing_splash) raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -3546,7 +3557,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !fullscreen && !furnishing_ring;
     depth.depthWriteEnable = !sprite && !fullscreen && !alpha_blend && !museum_water;
-    depth.depthCompareOp = (furnishing_gradient || masked || alpha_blend || resident_face || house_window || wisp || park_surface || museum_water || park_grass) ?
+    depth.depthCompareOp = (furnishing_gradient || masked || surface_cutout || alpha_blend || resident_face || house_window || wisp || park_surface || museum_water || park_grass) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     if (material_shadows_ && !depth_only && (shadow_apply || depth.depthWriteEnable)) {
         // The nearest opaque surface owns this stencil bit, even when a fallback draw covers a native receiver.
@@ -3612,7 +3623,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array waterfall_layouts{texture_layout_, waterfall_layout_};
     const std::array museum_water_layouts{texture_layout_, indoor_surface_layout_, furnishing_layout_, museum_water_layout_};
     const std::array rings_layouts{texture_layout_, texture_layout_, furnishing_layout_};
-    const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
+    const std::array surface_layouts{texture_layout_, palette_layout_,
+                                     surface_basis || surface_cutout ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     const std::array ocean_layouts{water_fish ? fish_layout_ : furnishing_layout_,
                                    furnishing_layout_, furnishing_layout_};
@@ -3912,7 +3924,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::splash ? &furnishing_splash_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
         else if (surface_binding) {
-            if (surface_binding->edge_textures)
+            if (surface_binding->opacity)
+                selected = offsets.joint_count ? &skinned_surface_emission_cutout_ : &surface_emission_cutout_;
+            else if (surface_binding->normal != UINT32_MAX)
                 selected = offsets.joint_count ? &skinned_surface_emission_edge_ : &surface_emission_edge_;
             else
                 selected = offsets.joint_count ? &skinned_surface_emission_ : &surface_emission_;
@@ -4100,9 +4114,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         }
         if (surface_binding && surface_binding != active_surface_emission) {
             if (!active_surface_emission || active_surface_emission->texture != surface_binding->texture ||
-                active_surface_emission->edge_textures != surface_binding->edge_textures) {
-                const auto set = surface_binding->edge_textures ? surface_binding->edge_textures :
-                                                                  texture_sets_[surface_binding->texture];
+                active_surface_emission->maps != surface_binding->maps) {
+                const auto set = surface_binding->maps ? surface_binding->maps : texture_sets_[surface_binding->texture];
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &set, 0, nullptr);
             }
@@ -4220,7 +4233,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                sizeof(parameters), &parameters);
         }
         const auto cutoff = offsets.foliage ? std::optional{offsets.alpha_cutoff.value_or(-1.0f)} : offsets.alpha_cutoff;
-        if (!ring && cutoff && cutoff != active_cutoff) {
+        if (!ring && !surface_binding && cutoff && cutoff != active_cutoff) {
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(float), &*cutoff);
             active_cutoff = cutoff;
@@ -4327,7 +4340,7 @@ bool OffscreenRenderer::Impl::shadow_caster_ready(const MeshOffsets& mesh, bool 
 
 std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const VertexConstants& constants,
     std::span<const Instance> instances, std::span<const BoneMatrix> palette, const OutdoorLighting& light,
-    const WorldBounds& receivers, RenderReport& report) {
+    const WorldBounds& receivers, std::span<const SurfaceEmissionMotion> emission_motion, RenderReport& report) {
     const auto brightness = [](const auto& color) {
         return color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f;
     };
@@ -4390,6 +4403,15 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
             shadow_caster_regions_.push_back(region);
         }
         shadow_casters_.push_back(instance);
+        if (mesh.alpha_cutoff) {
+            std::array transform{1.f, 1.f, 0.f, 0.f};
+            if (const auto& emission = mesh.surface_emission; emission && emission->opacity) {
+                transform = surface_emission_materials_.at(emission->material).uv_transform;
+                const auto motion = std::ranges::lower_bound(emission_motion, index, {}, &SurfaceEmissionMotion::instance);
+                if (motion != emission_motion.end() && motion->instance == index) transform = motion->uv_transform;
+            }
+            shadow_casters_.back().rgba = transform;
+        }
     }
     if (shadow_casters_.empty()) return std::nullopt;
 
@@ -4525,11 +4547,13 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
         }
         if (mesh.alpha_cutoff) {
             auto opacity = mesh.directional_shadow_opacity;
+            if (mesh.surface_emission && mesh.surface_emission->opacity)
+                opacity = texture_sets_[*mesh.surface_emission->opacity];
+            const bool authored_opacity = opacity != VK_NULL_HANDLE;
             if (!opacity) {
                 const auto texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
                 opacity = texture_sets_[texture];
             }
-            const bool authored_opacity = mesh.directional_shadow_opacity != VK_NULL_HANDLE;
             const bool foliage_opacity_mips = mesh.foliage && mesh.foliage->authored_shadow_mips;
             struct { float cutoff; uint32_t use_red, front_faces_only, use_opacity_mips; }
                 mask{*mesh.alpha_cutoff, mesh.foliage || authored_opacity ? 1u : 0u,
@@ -5183,7 +5207,10 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             else
                 require_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
         } else if (mesh.surface_emission) {
-            if (mesh.surface_emission->normal != UINT32_MAX)
+            if (mesh.surface_emission->opacity)
+                require_pipeline(skin ? skinned_surface_emission_cutout_ : surface_emission_cutout_,
+                                 MaterialPass::surface_emission_cutout, skin);
+            else if (mesh.surface_emission->normal != UINT32_MAX)
                 require_pipeline(skin ? skinned_surface_emission_edge_ : surface_emission_edge_,
                                 MaterialPass::surface_emission_edge, skin);
             else
@@ -5309,18 +5336,27 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         std::optional<SurfaceEmissionBinding> surface_emission;
         if (const auto& emission = mesh.surface_emission) {
             const bool alpha_mask = emission->alpha_mask_color.has_value();
-            if (resident_materials || !texture || mesh.grass || mesh.foliage || mesh.alpha_blend || mesh.alpha_cutoff ||
+            const auto opacity = emission->opacity;
+            if (resident_materials || !texture || mesh.grass || mesh.foliage || mesh.alpha_blend ||
+                (opacity ? (mesh.alpha_cutoff != .5f || !mesh.front_faces_only || emission->edge || alpha_mask ||
+                            *opacity >= asset.textures.size() || asset.textures[*opacity].srgb ||
+                            asset.textures[*opacity].bc5_signed) : mesh.alpha_cutoff.has_value()) ||
                 emission->texture >= asset.textures.size() || asset.textures[emission->texture].srgb == alpha_mask ||
                 (alpha_mask && (emission->edge || !asset.textures[emission->texture].bc7 ||
                                !finite(*emission->alpha_mask_color))) ||
                 !finite(emission->uv_transform) || !std::isfinite(emission->intensity) || emission->intensity < 0.f)
-                throw std::invalid_argument("invalid opaque streamed surface emission");
+                throw std::invalid_argument("invalid streamed surface emission");
             const auto material = surface_emission_materials_.size() + surface_emission_materials.size();
             if (surface_frame_slots + material >= properties_.limits.maxStorageBufferRange / sizeof(SurfaceEmissionConstants))
                 throw std::length_error("too many opaque emission materials");
             surface_emission = SurfaceEmissionBinding{first_texture + emission->texture,
                                                        static_cast<uint32_t>(material), emission->shape};
             SurfaceEmissionConstants parameters{emission->uv_transform, emission->intensity};
+            if (opacity) {
+                surface_emission->opacity = first_texture + *opacity;
+                parameters.alpha_cutoff = *mesh.alpha_cutoff;
+                ++surface_map_count;
+            }
             if (const auto& color = emission->alpha_mask_color)
                 parameters.alpha_mask_color = {(*color)[0], (*color)[1], (*color)[2], 1.f};
             if (const auto& edge = emission->edge) {
@@ -6090,9 +6126,9 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
         } else if (face) {
             face->maps = sets[index];
             slots = {face->mix, face->normal};
-        } else if (emission && emission->normal != UINT32_MAX) {
-            emission->edge_textures = sets[index];
-            slots = {emission->texture, emission->normal};
+        } else if (emission && (emission->opacity || emission->normal != UINT32_MAX)) {
+            emission->maps = sets[index];
+            slots = {emission->texture, emission->opacity.value_or(emission->normal)};
         } else if (auto& gradient = mesh.furnishing_gradient) {
             gradient->maps = sets[index];
             slots = {gradient->mix, gradient->normal};
@@ -6352,7 +6388,7 @@ uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t origin
     if (view.animated_texture_shape != shape || view.alpha_cutoff || view.alpha_blend ||
         view.park_surface || view.foliage || view.grass || view.water != WaterSurface::none ||
         view.resident_face || view.soft_depth || view.furnishing_water || view.museum_water ||
-        (emission && (!view.surface_emission || view.surface_emission->edge_textures)))
+        (emission && (!view.surface_emission || view.surface_emission->maps)))
         throw std::invalid_argument("animated texture is not supported by this shape's material");
     const auto bounds = bounds_[original];
     auto skin = options_.frustum_culling ? skin_bounds_.at(original) : std::vector<JointRestBounds>{};
@@ -6666,7 +6702,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     std::optional<VertexConstants> shadow;
     if (options_.shadows && lighting) {
         const auto start = Clock::now();
-        shadow = prepare_shadows(constants, source_instances, palette, *lighting, receivers, frame.report);
+        shadow = prepare_shadows(constants, source_instances, palette, *lighting, receivers,
+                                 surface_emission_motion, frame.report);
         frame.report.shadow_prepare_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
     if (!shadow) shadow_light_region_ = {};

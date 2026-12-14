@@ -158,6 +158,14 @@ add_custom_command(OUTPUT "${surface_emission_frag}"
     VERBATIM)
 list(APPEND shader_headers "${surface_emission_frag}")
 
+set(surface_cutout_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_cutout_frag_spv.h")
+add_custom_command(OUTPUT "${surface_cutout_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_SURFACE_CUTOUT=1
+            --vn surface_emission_cutout_frag_spv -o "${surface_cutout_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/surface_emission.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${surface_cutout_frag}")
+
 set(surface_edge_frag "${CMAKE_CURRENT_BINARY_DIR}/surface_emission_edge_frag_spv.h")
 add_custom_command(OUTPUT "${surface_edge_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_SURFACE_EDGE=1

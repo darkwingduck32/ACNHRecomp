@@ -3706,6 +3706,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::warped_mask: parameters.color_mode = 23u; break;
                 case ParticleSurfaceMode::optical_sprite: parameters.color_mode = 24u; break;
                 case ParticleSurfaceMode::leaf: parameters.color_mode = 30u; break;
+                case ParticleSurfaceMode::leaf_palette: parameters.color_mode = 34u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -4725,7 +4726,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment &&
                                 !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass &&
                                 (!mesh.soft_depth->particle_surface ||
-                                 mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf)) ||
+                                 (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
                                 (!mesh.soft_depth->optical_density || mesh.soft_depth->near_surface)) ||
@@ -5043,7 +5045,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 return slot < textures.size() && textures[slot].srgb == srgb && !textures[slot].bc5_signed;
             };
             const bool layered = surface.mode == ParticleSurfaceMode::layer_mix;
-            const bool leaf = surface.mode == ParticleSurfaceMode::leaf;
+            const bool paletted = surface.mode == ParticleSurfaceMode::leaf_palette;
+            const bool leaf = surface.mode == ParticleSurfaceMode::leaf || paletted;
             const bool signed_normal = surface.secondary_texture < textures.size() &&
                 textures[surface.secondary_texture].bc5_signed && !textures[surface.secondary_texture].srgb;
             if (!mesh.texture || mesh.joint_count || !mesh.alpha_blend || mesh.wisp || furnishing_water ||
@@ -5052,9 +5055,10 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 depth->furnishing_impact != FurnishingImpact::none ||
                 (!layered && !leaf && surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
-                !color(*mesh.texture, layered || leaf) || !(leaf ? signed_normal : color(surface.secondary_texture, layered)) ||
-                layered != surface.mask_texture.has_value() ||
-                (surface.mask_texture && !color(*surface.mask_texture, false)))
+                !color(*mesh.texture, layered || (leaf && !paletted)) ||
+                !(leaf ? signed_normal : color(surface.secondary_texture, layered)) ||
+                (layered || paletted) != surface.mask_texture.has_value() ||
+                (surface.mask_texture && !color(*surface.mask_texture, paletted)))
                 throw std::invalid_argument("invalid mapped particle material");
             surface.secondary_texture += first_texture;
             if (surface.mask_texture) *surface.mask_texture += first_texture;

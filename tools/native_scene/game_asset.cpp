@@ -5686,34 +5686,48 @@ struct GameReactionArchive::Archive {
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
             throw std::invalid_argument("unexpected tree leaf emitter set");
         const auto& emitter = emitters.front();
-        const auto& [albedo, normal, unused] = emitter.textures;
+        const auto& [albedo, normal, palette] = emitter.textures;
+        const bool paletted = effect.palette != reaction_particles::no_binding;
         const std::array grid{float(effect.columns), float(effect.rows)};
         const float cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
         const auto origin = file.reaction_values<3>(emitter, 0xd0);
         if (file.emitter_program(emitter) != effect.program || albedo.identifier != effect.albedo ||
-            normal.identifier != effect.normal || unused.identifier != reaction_particles::no_binding ||
+            normal.identifier != effect.normal || palette.identifier != effect.palette ||
             albedo.sampling != 0x0101 || normal.sampling != 0x0101 ||
+            (paletted && palette.sampling != 0x0101) ||
             file.reaction_values<2>(emitter, 0x308) != grid || file.reaction_values<2>(emitter, 0x358) != grid ||
             !(cutoff >= 0.f && cutoff < 1.f) ||
             !std::ranges::all_of(origin, [](float value) { return std::isfinite(value); }))
             throw std::invalid_argument("unexpected tree leaf material bindings");
-        const auto& albedo_source = file.texture(albedo.name);
-        auto image = particle_image(albedo_source, false);
+        const auto leaf_map = [&](std::string_view name) {
+            const auto& source = file.texture(name);
+            auto image = particle_image(source, false);
+            const auto levels = source.file.u16(source.info + 0x16);
+            if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
+                throw std::invalid_argument("unexpected tree leaf mip count");
+            for (uint32_t level = 1; level < levels; ++level)
+                image.lower_mips.push_back(particle_image(source, false, level).rgba);
+            image.clamp = false;
+            return image;
+        };
+        auto image = leaf_map(albedo.name);
         auto normal_image = decode_surface_normal(file.texture(normal.name), true);
-        if (!normal_image || !image.srgb) throw std::invalid_argument("unexpected tree leaf image formats");
-        const auto levels = albedo_source.file.u16(albedo_source.info + 0x16);
-        if (!levels || levels > std::bit_width(std::max(image.width, image.height)))
-            throw std::invalid_argument("unexpected tree leaf mip count");
-        for (uint32_t level = 1; level < levels; ++level)
-            image.lower_mips.push_back(particle_image(albedo_source, false, level).rgba);
-        image.clamp = false;
+        if (!normal_image || image.srgb == paletted || (paletted && !particle_gray_alpha(file.texture(albedo.name))))
+            throw std::invalid_argument("unexpected tree leaf image formats");
         auto mesh = leaf_particle_mesh(file, origin);
+        const auto mode = paletted ? ParticleSurfaceMode::leaf_palette : ParticleSurfaceMode::leaf;
         mesh.soft_depth = SoftDepthMaterial{
             .alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::leaf, 1},
+            .particle_surface = ParticleSurfaceMaterial{mode, 1, paletted ? std::optional<uint32_t>{2} : std::nullopt},
         };
         auto scene = particle_surface(std::move(mesh), std::move(image));
         scene.textures.push_back(std::move(*normal_image));
+        if (paletted) {
+            auto gradient = leaf_map(palette.name);
+            if (!gradient.srgb || gradient.height != 48)
+                throw std::invalid_argument("unexpected tree leaf season palette");
+            scene.textures.push_back(std::move(gradient));
+        }
         return scene;
     }
 

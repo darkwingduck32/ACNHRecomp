@@ -2,6 +2,7 @@
 
 #include "model_capture/furniture_source.h"
 #include "particle_material_motion.h"
+#include "terrain_material/grass_scene.h"
 
 #include <nx/runtime.h>
 
@@ -1110,14 +1111,14 @@ struct LeafFieldInputs {
     float drag;
 };
 
-inline std::optional<LeafFieldInputs> read_leaf_field_inputs(Address emitter) {
+inline Address leaf_uniform_block(Address emitter, size_t binding) {
     const auto wrapper = nx::ld<Address>(emitter + 0x240);
-    if (!wrapper) return {};
-    const auto pool = nx::ld<Address>(wrapper + 0x20);
+    const auto pool = wrapper ? nx::ld<Address>(wrapper + 0x20) : 0;
     const auto cpu = pool ? nx::ld<Address>(pool + 0x1a0) : 0;
-    if (!cpu) return {};
-    const auto static_buffer = cpu + nx::ld<Address>(wrapper + 0x28);
-    const auto field_buffer = cpu + nx::ld<Address>(wrapper + 0x40);
+    return cpu ? cpu + nx::ld<Address>(wrapper + binding) : 0;
+}
+
+inline std::optional<LeafFieldInputs> read_leaf_field_inputs(Address emitter) {
     constexpr Address vfx_owner_global = nx::kModuleBase + 0x4abd8f8;
     Address owner_pointer{}, owner{}, system{};
     std::array<uint32_t, 49> controls{};
@@ -1127,10 +1128,10 @@ inline std::optional<LeafFieldInputs> read_leaf_field_inputs(Address emitter) {
         !read(&owner, owner_pointer, sizeof(owner)) || !owner ||
         !read(&system, owner + 0x18, sizeof(system)) || !system ||
         !read(inputs.wind.data(), system + 0x90, sizeof(inputs.wind)) ||
-        !read(controls.data(), static_buffer, sizeof(controls)) ||
-        !read(inputs.field.data(), field_buffer, sizeof(inputs.field))) return {};
+        !read(controls.data(), leaf_uniform_block(emitter, 0x28), sizeof(controls)) ||
+        !read(inputs.field.data(), leaf_uniform_block(emitter, 0x40), sizeof(inputs.field))) return {};
     // Restrict the proof to the evaluated world-space leaf variant with no optional forces.
-    if (controls[21] != 0x49802 || controls[23] || inputs.field[12] != 0.f ||
+    if ((controls[21] & ~1u) != 0x49802 || controls[23] || inputs.field[12] != 0.f ||
         inputs.field[13] != 1.f || inputs.field[15] != 0.f ||
         !std::ranges::all_of(inputs.field, [](float value) { return std::isfinite(value); }) ||
         !std::ranges::all_of(inputs.wind, [](float value) { return std::isfinite(value); })) return {};
@@ -1222,6 +1223,48 @@ inline std::optional<LeafSimulationParticle> update_leaf_position(
     return particle;
 }
 
+inline std::optional<float> leaf_palette_row(Address emitter) {
+    // The game uses the environment object's explicit row when present, and the outdoor calendar otherwise.
+    const auto wrapper = nx::ld<Address>(emitter + 0x240);
+    const auto environment = wrapper ? nx::ld<Address>(wrapper + 0x10) : 0;
+    Address override_row{};
+    float row{};
+    if (environment && read(&override_row, environment + 0x970, sizeof(override_row)) &&
+        read(&row, override_row, sizeof(row)) && std::isfinite(row)) return row;
+    const auto scene = native_grass::outdoor_scene(nx::kModuleBase, read);
+    if (!scene || !read(&row, scene + 0x598, sizeof(row)) || !(row >= 0.f && row <= 1.f)) return {};
+    return row;
+}
+
+struct LeafAtlasPattern {
+    uint32_t count{};
+    std::array<uint32_t, 32> cells;
+    std::array<float, 2> extent;
+
+    std::array<float, 2> offsets(float seed, uint32_t columns) const {
+        const float phase = seed - std::floor(seed);
+        const uint32_t cell = cells[count ? std::min(uint32_t(phase * count), count - 1) : 0];
+        return {extent[0] * (cell % columns), extent[1] * (cell / columns)};
+    }
+};
+
+inline bool read_leaf_atlas_pattern(Address uniforms, size_t sequence_offset, size_t grid_offset,
+                                    const std::array<float, 2>& grid, LeafAtlasPattern& pattern) {
+    float count{};
+    Attribute extent{};
+    if (!read(&count, uniforms + sequence_offset, sizeof(count)) ||
+        !(count >= 0.f && count <= float(pattern.cells.size())) || count != std::trunc(count) ||
+        !read(extent.data(), uniforms + grid_offset, sizeof(extent)) ||
+        !std::isfinite(extent[0]) || !std::isfinite(extent[1]) ||
+        std::array{extent[2], extent[3]} != grid) return false;
+    pattern.count = uint32_t(count);
+    const auto cells = std::span(pattern.cells).first(std::max(pattern.count, 1u));
+    if (!read(cells.data(), uniforms + sequence_offset + sizeof(Attribute), cells.size_bytes()) ||
+        !std::ranges::all_of(cells, [](uint32_t cell) { return cell < 32; })) return false;
+    pattern.extent = {extent[0] / grid[0], extent[1] / grid[1]};
+    return true;
+}
+
 inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_particles::Effect& effect,
                                  uint32_t mesh, std::span<ParticlePlacement> output) {
     const auto resource = nx::ld<Address>(emitter + 0xa0);
@@ -1229,14 +1272,14 @@ inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_
     if (!resource || !count || nx::ld<uint32_t>(resource + 0x954) != effect.program ||
         nx::ld<uint64_t>(resource + 0x910) != native_scene::tree_leaf_particles::model_id ||
         nx::ld<uint64_t>(resource + 0xa40) != effect.albedo || nx::ld<uint64_t>(resource + 0xa60) != effect.normal ||
-        nx::ld<uint64_t>(resource + 0xa80) != no_binding || nx::ld<uint32_t>(resource + 0x70) != effect.scale_keys)
+        nx::ld<uint64_t>(resource + 0xa80) != effect.palette || nx::ld<uint32_t>(resource + 0x70) != effect.scale_keys)
         return 0;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
     const auto angular = read_billboard_angular_motion(resource, flags);
     BillboardCurve growth{};
     const Attribute uv_scale{1.f, 1.f, 0.f, 0.f};
     const std::array grid{float(effect.columns), float(effect.rows)};
-    if (!angular || flags & ~0x70001u ||
+    if (!angular || flags & ~0x70881u ||
         nx::ld<Attribute>(resource + 0x2e0) != uv_scale || nx::ld<Attribute>(resource + 0x330) != uv_scale ||
         nx::ld<std::array<float, 2>>(resource + 0x308) != grid || nx::ld<std::array<float, 2>>(resource + 0x358) != grid ||
         !read_billboard_curve(resource + 0x600, growth, effect.scale_keys))
@@ -1256,6 +1299,21 @@ inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_
     if (!std::isfinite(age) || !(brightness >= 0.f && brightness <= 4.f) || !(opacity >= 0.f && opacity <= 1.f) ||
         !finite(tint) || !finite(dynamic[0]) || !finite(dynamic[3]))
         return 0;
+    std::optional<float> palette_row;
+    float palette_bias{};
+    LeafAtlasPattern pigment_atlas{}, normal_atlas{};
+    bool separate_atlas_seeds{};
+    if (effect.palette != no_binding) {
+        const auto uniforms = leaf_uniform_block(emitter, 0x28);
+        uint32_t palette_flags{};
+        if (!uniforms || !read(&palette_flags, uniforms + 0x54, sizeof(palette_flags)) ||
+            !read_leaf_atlas_pattern(uniforms, 0x110, 0x300, grid, pigment_atlas) ||
+            !read_leaf_atlas_pattern(uniforms, 0x1a0, 0x350, grid, normal_atlas)) return 0;
+        separate_atlas_seeds = !(palette_flags & 1u);
+        palette_row = leaf_palette_row(emitter);
+        palette_bias = nx::ld<float>(resource + 0x4c0) * dynamic[1][0] * brightness;
+        if (!palette_row || !std::isfinite(palette_bias)) return 0;
+    }
 
     std::array<Attribute, emitter_limit> position, birth, scale, seed, rotation, uv, basis_x, basis_y, basis_z;
     if (!read_attributes(emitter, 0x1d0, {position.data(), count}) ||
@@ -1337,6 +1395,16 @@ inline size_t sample_tree_leaves(Address emitter, const native_scene::tree_leaf_
         auto& material = item.material_motion.emplace();
         material.primary_uv = {1.f / grid[0], 1.f / grid[1],
                                .5f - .5f / grid[0] + uv[i][0], .5f - .5f / grid[1] + uv[i][1]};
+        if (palette_row) {
+            // The palette shader uses the packed tile sequences and custom U lanes from the live emitter.
+            const float pigment_seed = separate_atlas_seeds ? 7.34549f * seed[i][0] : seed[i][0];
+            const float normal_seed = separate_atlas_seeds ? 1.23456f * seed[i][1] : seed[i][0];
+            const auto pigment = pigment_atlas.offsets(flags & 0x80u ? pigment_seed : 0.f, effect.columns);
+            const auto normal = normal_atlas.offsets(flags & 0x800u ? normal_seed : 0.f, effect.columns);
+            material.primary_uv = {pigment_atlas.extent[0], pigment_atlas.extent[1], uv[i][0] - pigment[0], pigment[1]};
+            material.secondary_uv = {normal_atlas.extent[0], normal_atlas.extent[1], uv[i][1] + normal[0], normal[1]};
+            material.texture_mix = {palette_bias, *palette_row, 0.f, 0.f};
+        }
         material.opacity[2] = std::clamp(dynamic[0][3] * opacity, 0.f, 1.f);
         material.opacity[3] = std::clamp(dynamic[3][0], 0.f, 1.f);
         if (finite(item.model) && finite(item.rgba) && finite(material.opacity) &&

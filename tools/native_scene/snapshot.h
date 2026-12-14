@@ -294,12 +294,12 @@ struct WispFlameMaterial {
 enum class FurnishingImpact { none, ring, splash };
 enum class ReactionWind { ribbon, wisp };
 
-enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf };
+enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;
     uint32_t secondary_texture;
-    std::optional<uint32_t> mask_texture;
+    std::optional<uint32_t> mask_texture;  // The season palette for leaf_palette.
 };
 
 struct ViewGlassMaterial {

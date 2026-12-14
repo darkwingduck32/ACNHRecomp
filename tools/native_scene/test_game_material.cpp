@@ -766,15 +766,81 @@ void check_common_park_furniture(const std::filesystem::path& romfs) {
         if (admitted != 1) throw std::runtime_error("Park furniture did not isolate the verified opaque body");
     }
 
-    constexpr std::string_view cacao = "FtrPlantCacao";
-    const GameAssetArchive animated(romfs, cacao);
-    const auto fallback = animated.furniture(cacao, 7, {}, {});
-    const auto enabled = animated.furniture(cacao, 7, {}, {}, true);
-    if (!enabled || !fallback || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
-        enabled->scene.textures != fallback->scene.textures || enabled->bindings.size() != fallback->bindings.size() ||
-        enabled->bindings.empty() ||
-        std::ranges::any_of(enabled->scene.meshes, [](const Mesh& mesh) { return mesh.park_surface.has_value(); }))
-        throw std::runtime_error("Park furniture did not preserve the animated cacao fallback");
+}
+
+void check_skinned_park_furniture(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr uint32_t fan_bones[]{0, 1, 2}, cacao_bones[]{0, 2, 3, 4, 5, 6};
+    constexpr uint32_t carousel_bones[]{0, 1, 2, 3, 4, 5, 6, 0, 1};
+    struct Fixture {
+        std::string_view model, remake;
+        uint32_t bones;
+        std::span<const uint32_t> bindings;
+        std::array<std::string_view, 2> shapes;
+        std::array<size_t, 2> indices;
+        std::array<uint32_t, 2> joint_slots;
+        bool park_rotor;
+    };
+    const Fixture fixtures[]{
+        {"FtrFanRetro", "FtrFanRetroReBody0", 3, fan_bones, {"Feather_low__mReBody", "guard_low__mGuard"},
+         {2658, 936}, {0b111, 0b10}, true},
+        {"FtrFanRetro", "FtrFanRetroReBody2", 3, fan_bones, {"Feather_low__mReBody", "guard_low__mGuard"},
+         {2658, 936}, {0b111, 0b10}, true},
+        {"FtrPlantCacao", {}, 7, cacao_bones, {"HempBag_low__mBody", "Leaf00_low__mPlant"},
+         {2310, 1260}, {0b110001, 0b1111}, true},
+        {"Ftr8fairMerrygoround", "Ftr8fairMerrygoroundReBody0", 7, carousel_bones, {"Base01_low__mReBody", "Light_low__mLight"},
+         {30252, 1548}, {0b1111111, 0b110000000}, false},
+    };
+    for (const auto& fixture : fixtures) {
+        const GameAssetArchive archive(romfs, fixture.model);
+        const auto fallback = archive.furniture(fixture.model, fixture.bones, {fixture.remake}, {});
+        const auto enabled = archive.furniture(fixture.model, fixture.bones, {fixture.remake}, {}, true);
+        if (!fallback || !enabled || fallback->scene.meshes.size() != fixture.shapes.size() ||
+            enabled->scene.meshes.size() != fixture.shapes.size() || enabled->variants[0] != fixture.remake ||
+            enabled->variants != fallback->variants ||
+            enabled->scene.textures.size() != fallback->scene.textures.size() + (fixture.park_rotor ? 3 : 0) ||
+            !std::ranges::equal(fixture.bindings, fallback->bindings, {}, std::identity{}, &GameSkinBinding::bone) ||
+            !std::ranges::equal(enabled->bindings, fallback->bindings, [](const auto& a, const auto& b) {
+                return a.bone == b.bone && a.inverse == b.inverse;
+            })) throw std::runtime_error(std::string("Animated furniture lost its authored palette or materials: ") +
+                                        std::string(fixture.model));
+
+        for (size_t part = 0; part < fixture.shapes.size(); ++part) {
+            const auto& original = fallback->scene.meshes[part];
+            const auto& mesh = enabled->scene.meshes[part];
+            const auto geometry = archive.mesh(fixture.model, fixture.shapes[part], true);
+            if (!original.texture || !mesh.texture || original.park_surface ||
+                mesh.park_surface.has_value() != (part == 0 && fixture.park_rotor) ||
+                mesh.indices.size() != fixture.indices[part] || mesh.indices != geometry.indices ||
+                mesh.positions != geometry.positions || mesh.texcoords != geometry.texcoords ||
+                mesh.positions != original.positions || mesh.indices != original.indices || mesh.texcoords != original.texcoords ||
+                mesh.joint_count != fixture.bindings.size() || mesh.skin.size() != mesh.positions.size() ||
+                mesh.joint_count != original.joint_count || mesh.skin != original.skin || mesh.alpha_blend ||
+                mesh.alpha_cutoff != original.alpha_cutoff || mesh.front_faces_only != original.front_faces_only ||
+                (part == 1 && mesh.alpha_cutoff != .5f) ||
+                enabled->scene.textures.at(*mesh.texture) != fallback->scene.textures.at(*original.texture))
+                throw std::runtime_error("Animated furniture changed the original posed geometry or cutout coverage");
+
+            uint32_t slots = 0;
+            for (const auto& influence : mesh.skin)
+                for (size_t i = 0; i < influence.weights.size(); ++i)
+                    if (influence.weights[i]) slots |= uint32_t{1} << influence.joints[i];
+            if (slots != fixture.joint_slots[part]) throw std::runtime_error("Animated furniture lost active joint slots");
+            if (!mesh.park_surface) continue;
+
+            const auto& material = *mesh.park_surface;
+            const auto& albedo = enabled->scene.textures.at(material.albedo);
+            const auto& normal = enabled->scene.textures.at(material.normal);
+            const auto& mix = enabled->scene.textures.at(material.mix);
+            if (mesh.surface_normals.size() != mesh.positions.size() || mesh.surface_tangents.size() != mesh.positions.size() ||
+                material.roughness_channel != 2 || material.probe_roughness_floor != .55f ||
+                !albedo.bc1 || !albedo.srgb || !normal.bc5_signed || normal.srgb || !mix.bc1 || mix.srgb ||
+                !matches_park_color(albedo, fallback->scene.textures.at(*original.texture)) ||
+                !albedo.anisotropic_4x || !normal.anisotropic_4x || !mix.anisotropic_4x ||
+                !valid_texture_mips(albedo) || !valid_texture_mips(normal) || !valid_texture_mips(mix))
+                throw std::runtime_error("Skinned Park furniture lost its authored surface inputs or selected recolor");
+        }
+    }
 }
 
 void check_park_equipment_admission(const std::filesystem::path& romfs) {
@@ -3622,6 +3688,7 @@ int main(int argc, char** argv) {
             check_greenhouse_grass(argv[1]);
             check_museum_water(argv[1]);
             check_common_park_furniture(argv[1]);
+            check_skinned_park_furniture(argv[1]);
             check_park_equipment_admission(argv[1]);
             check_park_masked_garments(argv[1]);
             check_park_plaza_admission(argv[1]);

@@ -1760,13 +1760,15 @@ public:
             throw std::invalid_argument("invalid BFRES GPU buffer base");
     }
 
-    bool has_animations() const {
+    bool has_uncaptured_animations(bool skeletal_pose_available) const {
         const auto populated = [](Bytes fields) {
             return std::ranges::any_of(fields, [](uint8_t byte) { return byte != 0; });
         };
         // BFRES 9 stores five value/dictionary pointer pairs, then five counts
         // for skeletal, material, bone visibility, shape, and scene animation.
-        return populated(file_.bytes(0x58, 5 * 16)) || populated(file_.bytes(0xe2, 5 * 2));
+        const auto first = skeletal_pose_available ? 1u : 0u;
+        return populated(file_.bytes(0x58 + first * 16, (5 - first) * 16)) ||
+               populated(file_.bytes(0xe2 + first * 2, (5 - first) * 2));
     }
 
     std::optional<AuthoredTextureSequence> animated_texture_names(const AnimatedTextureProfile& profile) const {
@@ -3780,8 +3782,9 @@ public:
         const bool plaza = profile == ParkOpaqueProfile::plaza;
         const bool furniture = profile == ParkOpaqueProfile::furniture;
         const bool equipment = profile == ParkOpaqueProfile::equipment;
-        if (!material || file_.u8(shape + 91) != 1 || influences > (equipment ? 4u : 1u) ||
-            ((plaza || furniture) && influences))
+        const bool rigid = plaza || (furniture && !posed);
+        const auto max_influences = equipment || (furniture && posed) ? 4u : 1u;
+        if (!material || file_.u8(shape + 91) != 1 || influences > max_influences || (rigid && influences))
             return std::nullopt;
         const auto assignment = file_.u64(*material + 32);
         if (!assignment) return std::nullopt;
@@ -6984,18 +6987,22 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     try {
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
-        if (furniture && (!mesh.skin.empty() || !file.skeleton(model, 1) || file.has_animations())) return;
-        auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, !mesh.skin.empty());
+        const bool posed = !mesh.skin.empty();
+        if (furniture && ((!posed && !file.skeleton(model, 1)) || file.has_uncaptured_animations(posed))) return;
+        auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, posed);
         if (!surface) return;
 
-        for (const auto name : {albedo_name, surface->maps.normal, surface->maps.mix}) {
-            if ((body_remake && name.starts_with("mReBody_") && body_remake->archive_->texture(name)) ||
-                (fabric_remake && name.starts_with("mReFabric_") && fabric_remake->archive_->texture(name)))
-                return;
-        }
         const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
                                           uint32_t facade_size, uint32_t facade_levels) -> const TextureRecord* {
             const auto* record = archive_->texture(name);
+            const auto* remake = name.starts_with("mReBody_") ? body_remake :
+                                 name.starts_with("mReFabric_") ? fabric_remake : nullptr;
+            if (remake) {
+                if (const auto* active = remake->archive_->texture(name)) {
+                    if (!furniture || !posed) return nullptr;
+                    record = active;
+                }
+            }
             if (!record || record->file.u32(record->info + 0x1c) != format ||
                 record->file.u32(record->info + 0x58) != swizzle ||
                 record->file.u16(record->info + 0x18) != 1)

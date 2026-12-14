@@ -718,4 +718,18 @@ Both desktop scores ran at full supported fidelity and 30 fps with interpolation
 | [Held fruit, previous Wardrobe Release](/H:/ACNH/ACNHRecomp/private/native-held-consumables/apple-held-fruit-release-score/verified-held-fruit.json) | 68 / 68 | 33.76 ms | 55.81 ms | 24.87 ms | +3.73 ms | −19.59 ms | 18 / 0 |
 | [Held fruit, current Cutout Release](/H:/ACNH/ACNHRecomp/private/native-held-consumables/apple-held-fruit-cutout-score/verified-held-fruit.json) | 68 / 68 | 33.39 ms | 56.15 ms | 33.31 ms | +3.37 ms | −28.06 ms | 18 / 0 |
 
+## 2026-12-15 Workbench crafting
+
+Commit `442b97af` renders the Workbench recipe grid, material counts, selection and confirmation from evaluated title UI state. The Workbench uses original artwork and publishes its HUD while the room camera is suspended. The copied-save route crafted a Flimsy Axe and verified it in Pockets slot 10. The stock and native motion covers all 130 active-menu frames. The first requested return frame was missing. The detail displays original recipe artwork. The stock 3D preview, quantity selection, and camera handoff gaps remain open. [Stock and native motion](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/native-workbench-final-motion-vs-stock-30fps.mp4) · [Active menu receipt](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/native-workbench-final-motion/active-menu-receipt.json)
+
+The standalone Workbench score presented 505 of 515 frames with 195 late and 10 missing. P99 source interval was 64.66 ms, presentation interval 74.18 ms, viewer work 16.62 ms, and deadline slack +14.48 ms. P01 slack was −63.31 ms. The source was already late on 193 of those 195 frames. The source missed every delivered grid, detail, and confirmation frame in the measured phases. Crafting animation resumed a 33.76 ms p99 source interval. Producer-side UI evaluation remains the main timing gap on this route. [Standalone score](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/native-workbench-final-score/receipt.json) · [Per-phase timing](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/native-workbench-final-score/phase-attribution.json)
+
+The combined Release passed all nine renderer tests and the full original-ROMFS suite. The Workbench, held-fruit, and river routes started as parallel background compatibility runs configured for full supported fidelity and 30 fps, with interpolation and readback off. All three recorded zero guest graphics commands. Pockets showed the crafted axe on 26 frames. The held-fruit route decoded and placed its original item, and the river drew its authored bed and surface on all 96 frames. [Combined Release and route receipts](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/aggregate-release-audit.json)
+
+| Combined route | Presented | P99 source interval | P99 presentation interval | P99 viewer work | P99 deadline slack | P01 deadline slack | Late / missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Workbench | 506 / 515 | 64.95 ms | 71.17 ms | 20.25 ms | +14.46 ms | −63.88 ms | 208 / 9 |
+| Held fruit | 68 / 68 | 59.43 ms | 59.92 ms | 4.79 ms | −20.12 ms | −52.20 ms | 68 / 0 |
+| Inland river | 96 / 96 | 33.55 ms | 55.97 ms | 52.95 ms | +6.53 ms | −61.69 ms | 8 / 0 |
+
 For each follow-up, record the change, what remains, and a receipt or commit. Compare representative scenes against stock in motion at 30 fps with interpolation off and full supported fidelity. Record p99 presentation interval, p99 viewer work time, p99 deadline slack, and missed deadlines from background desktop runs. Favor coverage across asset families and complete interactions before tuning minor color differences.

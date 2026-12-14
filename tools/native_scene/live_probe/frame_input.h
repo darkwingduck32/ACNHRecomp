@@ -83,7 +83,7 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
     for (const auto& mesh : meshes)
         result.push_back({mesh.joint_count, mesh.grass.has_value(), mesh.foliage.has_value(),
                           surface_emission_shape(mesh), mesh.aquarium_back_reflectance,
-                          mesh.underwater_particle_ceiling.has_value() || mesh.underwater_ring_noise.has_value() ||
+                          mesh.underwater_particle_ceiling.has_value() || mesh.underwater_ring.has_value() ||
                               (mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()),
                           mesh.animated_texture_shape, mesh.animated_texture_unbound});
     return result;

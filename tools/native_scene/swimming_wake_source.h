@@ -20,7 +20,8 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
     namespace swim = native_scene::swimming_wake;
     const bool ribbon = layer.surface == swim::Surface::ribbon;
     const bool ring = swim::is_depth_ring(layer.surface);
-    const bool model = ribbon || layer.surface == swim::Surface::ring_mesh;
+    const bool shore = layer.surface == swim::Surface::shore_ring;
+    const bool model = ribbon || shore || layer.surface == swim::Surface::ring_mesh;
     const bool droplet = layer.surface == swim::Surface::droplet;
     const bool splash = swim::is_splash(layer.surface);
     const bool detailed = layer.surface == swim::Surface::sheet;
@@ -122,7 +123,8 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
             if (!finite(velocity)) continue;
             const auto primary = depth_primary.evaluate(age / life);
             const auto secondary = depth_secondary.evaluate(age / life);
-            const float secondary_alpha = secondary_alpha_curve.evaluate(age / life)[0] * dynamic[1][3];
+            const float secondary_alpha = (shore ? secondary_alpha_curve.keys[0][0]
+                                                 : secondary_alpha_curve.evaluate(age / life)[0]) * dynamic[1][3];
             auto& material = particle.material_motion.emplace();
             particle.rgba[3] = ring ? opacity : opacity * secondary_alpha * dynamic[3][0];
             const auto step = layer.mode ? splash_motion.displacement(births[i], age + dynamic[2][3]) : Vector{};
@@ -137,7 +139,7 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
                 if (!finite(uv) || !(secondary_alpha > 0.f)) continue;
                 material.primary_uv[2] = std::remainder(uv[0], 1.f);
                 material.primary_uv[3] = std::remainder(age * scroll[1], 1.f);
-                material.secondary_uv[2] = uv[1];
+                material.secondary_uv[2] = shore ? std::remainder(uv[1], 1.f) : uv[1];
                 material.opacity = {1.f, opacity, secondary_alpha, dynamic[3][0]};
             }
         }

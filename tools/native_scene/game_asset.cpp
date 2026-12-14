@@ -772,7 +772,8 @@ public:
             primary.identifier != layer.texture || primary.sampling != layer.sampling ||
             detail.identifier != detail_binding(layer) ||
             intensity.identifier != (sheet ? splash_intensity : no_binding) ||
-            (is_depth_ring(layer.surface) && detail.sampling != 0x0202) ||
+            (is_depth_ring(layer.surface) && detail.sampling !=
+                (layer.surface == Surface::shore_ring ? 0x0101u : 0x0202u)) ||
             (sheet && (detail.sampling != 0x0101 || intensity.sampling != 0x0201)))
             throw std::invalid_argument("unexpected swimming wake emitter bindings");
     }
@@ -6057,22 +6058,28 @@ struct GameReactionArchive::Archive {
         const auto& emitter = emitters[layer.emitter];
         file.validate_swimming_wake(emitter, layer);
         if (is_depth_ring(layer.surface)) {
+            const bool shore = layer.surface == Surface::shore_ring;
             const auto& noise = file.texture(emitter.textures[0].name);
             const auto& mask = file.texture(emitter.textures[1].name);
             const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
             if (!particle_opacity_mask(noise) || !particle_opacity_mask(mask) ||
                 !(cutoff > 0.f && cutoff < 1.f) ||
-                file.reaction_values<2>(emitter, 0x100) != std::array{.03f, .03f})
+                (!shore && file.reaction_values<2>(emitter, 0x100) != std::array{.03f, .03f}) ||
+                (shore && file.reaction_values<2>(emitter, 0x330) != std::array{1.f, 1.5f}))
                 throw std::invalid_argument("invalid underwater ring maps or cutoff");
-            auto mesh = layer.surface == Surface::ring_mesh
-                ? ModelFile(file.embedded_model(ring_mesh_index, ring_mesh)).mesh("semicircle03", "pCube1__phong1", true)
-                : particle_quad();
+            auto mesh = particle_quad();
+            if (shore)
+                mesh = ModelFile(file.embedded_model(wake_model_index, wake_model))
+                           .particle_coverage_mesh("ripple01", "loftedSurface1__PrimitiveMap");
+            else if (layer.surface == Surface::ring_mesh)
+                mesh = ModelFile(file.embedded_model(ring_mesh_index, ring_mesh)).mesh("semicircle03", "pCube1__phong1", true);
             mesh.alpha_cutoff = cutoff;
-            mesh.underwater_ring_noise = 1;
+            mesh.underwater_ring = Mesh::UnderwaterRing{1, shore};
             mesh.rigid_wave = true;
             mesh.casts_directional_shadow = false;
-            auto scene = textured_surface(std::move(mesh), particle_mip_image(mask, true));
-            scene.textures.push_back(particle_mip_image(noise, false));
+            auto scene = textured_surface(std::move(mesh), shore ? particle_mip_image(noise, false)
+                                                                : particle_mip_image(mask, true));
+            scene.textures.push_back(particle_mip_image(shore ? mask : noise, false));
             return scene;
         }
         if (layer.surface == Surface::bubble) {

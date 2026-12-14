@@ -3904,15 +3904,18 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             using native_scene::swimming_wake::Surface;
             const auto surface = effect.layers[layer].surface;
             if (native_scene::swimming_wake::is_depth_ring(surface)) {
-                const bool model = surface == Surface::ring_mesh;
-                if (mesh.underwater_ring_noise != 1 || mesh.alpha_cutoff != .5f ||
+                const bool shore = surface == Surface::shore_ring;
+                const bool model = surface == Surface::ring_mesh || shore;
+                if (!mesh.underwater_ring || mesh.underwater_ring->detail_texture != 1 ||
+                    mesh.underwater_ring->shore_cutout != shore || mesh.alpha_cutoff != .5f ||
                     mesh.alpha_blend || mesh.soft_depth || mesh.casts_directional_shadow || !mesh.rigid_wave ||
                     (model ? mesh.positions.size() <= 4 : mesh.positions.size() != 4) ||
-                    wake.textures.size() != 2 || !wake.textures[0].clamp || wake.textures[1].clamp ||
-                    !std::ranges::all_of(wake.textures, [](const auto& texture) {
-                        return texture.width == 128 && texture.height == 128 &&
-                            native_scene::valid_texture_mips(texture);
-                    }))
+                    (shore && mesh.vertex_coverage.size() != mesh.positions.size()) ||
+                    wake.textures.size() != 2 || wake.textures[0].clamp == shore || wake.textures[1].clamp ||
+                    wake.textures[0].width != 128 || wake.textures[0].height != 128 ||
+                    wake.textures[1].width != (shore ? 64u : 128u) ||
+                    wake.textures[1].height != (shore ? 64u : 128u) ||
+                    !std::ranges::all_of(wake.textures, native_scene::valid_texture_mips))
                     throw std::runtime_error("Underwater ring lost its original geometry, mask, or noise");
                 continue;
             }

@@ -1922,7 +1922,7 @@ struct HairSection {
 
 enum class BlendFaces { none, front, back, both };
 enum class SectionUse { standard, field, facility, furniture, aquarium, insect_cage };
-enum class SamplerAddress : uint8_t { repeat = 0, clamp = 2, unchecked = 255 };
+enum class SamplerAddress : uint8_t { repeat = 0, mirror = 1, clamp = 2, unchecked = 255 };
 
 bool localized_albedo(std::string_view name) {
     constexpr std::string_view slots[]{"mSignBoard_Alb", "mWallSign_Alb", "mSign_Alb", "mBlackfridayDeco2_Alb"};
@@ -2077,6 +2077,64 @@ public:
             mesh.vertex_coverage.reserve(colors.size());
             for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
         }
+        return mesh;
+    }
+
+    std::optional<Mesh> riverbed(std::string_view model_name, std::string_view shape_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, shape_name);
+        const auto material = material_record(model, shape);
+        if (!material || file_.u8(shape + 90) || file_.u8(shape + 91) != 1 ||
+            file_.name(file_.u64(*material + 8)) != "mRiver") return {};
+
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            park_shader_fingerprint(assignment) != 0x71d5ea84cf86f1c4ull) return {};
+
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_depth_test_enable", "true"},
+            {"gsys_depth_test_func", "lequal"}, {"gsys_depth_test_write", "true"},
+            {"gsys_alpha_test_enable", "false"},
+        };
+        for (const auto& [key, value] : state)
+            if (render_string(*material, key) != value) return {};
+
+        struct Binding { std::string_view role, texture; SamplerAddress v; };
+        constexpr Binding bindings[]{
+            {"_a0", "mRiver_Alb", SamplerAddress::mirror}, {"_n0", "mRiver_Nrm", SamplerAddress::mirror},
+            {"_s0", "mRiver_Mix", SamplerAddress::mirror}, {"_ex1", "mRiverBed_Alb", SamplerAddress::repeat},
+            {"_ex0", "mRiverBed_AlbGry", SamplerAddress::repeat},
+        };
+        for (const auto& [role, texture, v] : bindings)
+            if (!linear_anisotropic_sampler(*material, assignment, role, texture, SamplerAddress::repeat, true, v))
+                return {};
+
+        const auto transform = [&](std::string_view key) {
+            const auto at = material_parameter(*material, key, 30, sizeof(TextureSrt));
+            return vr_moon_texture_transform({file_.u32(at), file_.f32(at + 4), file_.f32(at + 8),
+                file_.f32(at + 12), file_.f32(at + 16), file_.f32(at + 20)});
+        };
+        const auto base = transform("tex_srt0"), gray = transform("tex_srt1"), bed = transform("tex_srt2");
+        constexpr VrMoonState::Uv identity{{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}}};
+        const auto finite = [](const auto& value) {
+            return std::ranges::all_of(value, [](float component) { return std::isfinite(component); });
+        };
+        if (base != identity || !gray || !bed ||
+            !std::ranges::all_of(*gray, finite) || !std::ranges::all_of(*bed, finite)) return {};
+        const auto color = material_parameter(*material, "const_color0", 15, 16);
+        const std::array tint{file_.f32(color), file_.f32(color + 4), file_.f32(color + 8)};
+        const auto roughness = file_.f32(material_parameter(*material, "material_roughness", 12, 4));
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        if (!std::ranges::all_of(tint, unit) || !unit(roughness) ||
+            file_.f32(material_parameter(*material, "material_force_alpha", 12, 4)) != 1.f) return {};
+
+        auto mesh = geometry(model, shape, true);
+        attach_surface_basis(mesh, shape);
+        mesh.vertex_colors = unorm_vertex_colors(shape, mesh.positions.size());
+        mesh.texture = 0;
+        mesh.riverbed = RiverbedMaterial{1, 2, 3, 4, *gray, *bed, tint, roughness};
         return mesh;
     }
 
@@ -3880,6 +3938,40 @@ public:
             sections.push_back(std::move(part));
         }
         return sections;
+    }
+
+    void decode_inland_river_material(InlandRiverSurface& surface) const {
+        const auto model = model_record("WaterModel");
+        const auto shape = shape_record(model, "pPlane1__material");
+        const auto material = material_record(model, shape);
+        if (!material) throw std::invalid_argument("missing authored inland river surface material");
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            sampler_texture(*material, assignment, "_ex1") != "mWater_Nrm" ||
+            sampler_texture(*material, assignment, "_ex2") != "mWater_NrmOry" ||
+            shader_option(assignment, "enable_water_indirect") != "1" ||
+            shader_option(assignment, "enable_water_depth_fog") != "1" ||
+            shader_option(assignment, "water_depth_fog_color") != "200" ||
+            shader_option(assignment, "enable_water_color_buff_add") != "1" ||
+            shader_option(assignment, "water_color_buff_add") != "104")
+            throw std::invalid_argument("unsupported authored inland river transmission");
+        const auto rgb = [&](std::string_view name) {
+            const auto offset = material_parameter(*material, name, 15, 16);
+            return std::array{file_.f32(offset), file_.f32(offset + 4), file_.f32(offset + 8)};
+        };
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(*material, name, 12, 4)); };
+        surface.transmission = rgb("const_color4");
+        surface.day_fog = rgb("const_color2");
+        surface.night_fog = rgb("const_color3");
+        surface.fog_start = scalar("water_fog_start_depth");
+        surface.fog_end = scalar("water_fog_limit_depth");
+        surface.fog_alpha = scalar("water_fog_limit_alpha");
+        const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
+        if (!std::ranges::all_of(surface.transmission, unit) || !std::ranges::all_of(surface.day_fog, unit) ||
+            !std::ranges::all_of(surface.night_fog, unit) || !unit(surface.fog_alpha) ||
+            !std::isfinite(surface.fog_end) || !(surface.fog_start >= 0.f && surface.fog_start < surface.fog_end))
+            throw std::invalid_argument("invalid authored inland river transmission");
     }
 
     std::optional<AquariumWater> aquarium_water(uint64_t model, uint64_t shape) const {
@@ -8275,6 +8367,45 @@ void attach_park_room_maps(Scene& scene, Mesh& mesh, const ModelFile& file, cons
 
 }  // namespace
 
+std::optional<Scene> GameAssetArchive::riverbed(std::string_view model, std::string_view shape,
+                                              const GameAssetArchive& field) const {
+    if (archive_->name != "FldUnitRiver" || field.archive_->name != "FldUnit" || !shape.ends_with("__mRiver"))
+        return {};
+    auto mesh = ModelFile(model_member(archive_->members)).riverbed(model, shape);
+    if (!mesh) return {};
+
+    const auto* albedo = field.archive_->texture("mRiver_Alb");
+    const auto* normal = field.archive_->texture("mRiver_Nrm");
+    const auto* mix = field.archive_->texture("mRiver_Mix");
+    const auto* bed = field.archive_->texture("mRiverBed_Alb");
+    const auto* gray = field.archive_->texture("mRiverBed_AlbGry");
+    const auto layout = [](const TextureRecord* source, uint32_t encoding, uint32_t channels,
+                           uint32_t width, uint32_t mips) {
+        if (!source) return false;
+        const auto& [file, info, name] = *source;
+        return file.u32(info + 0x1c) == encoding && file.u32(info + 0x58) == channels &&
+            file.u32(info + 0x24) == width && file.u32(info + 0x28) == 128 &&
+            file.u16(info + 0x16) == mips && file.u16(info + 0x18) == 1;
+    };
+    if (!layout(albedo, 0x1a06, 0x05040302, 512, 10) || !layout(normal, 0x1e02, 0x01000302, 512, 10) ||
+        !layout(mix, 0x1a01, 0x04040302, 512, 10) || !layout(bed, 0x0201, 0x01020202, 128, 1)) return {};
+    auto normal_map = decode_surface_normal(*normal, true);
+    auto gray_map = decode_waterfall_mask(gray);
+    if (!normal_map || !gray_map) return {};
+    normal_map->anisotropic_4x = true;
+    auto bed_map = decode_color(*bed, false);
+    bed_map.anisotropic_4x = true;
+
+    Scene scene{};
+    scene.meshes.push_back(std::move(*mesh));
+    scene.textures.push_back(decode_park_color_blocks(*albedo));
+    scene.textures.push_back(std::move(*normal_map));
+    scene.textures.push_back(decode_park_color_blocks(*mix));
+    scene.textures.push_back(std::move(bed_map));
+    scene.textures.push_back(std::move(*gray_map));
+    return scene;
+}
+
 std::optional<ParkSurfaceInputs> GameAssetArchive::park_surface_inputs(std::string_view model_name,
                                                                     std::string_view shape_name) const {
     const ModelFile file(model_member(archive_->members));
@@ -8367,18 +8498,19 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     }
 }
 
-std::array<Texture, 2> GameAssetArchive::inland_river_normals() const {
+InlandRiverSurface GameAssetArchive::inland_river_surface() const {
     // WaterModel binds its authored choppy and coarse normals as _ex1 and _ex2.
     constexpr std::array names{"mWater_Nrm", "mWater_NrmOry"};
     constexpr std::array widths{128u, 256u};
-    std::array<Texture, 2> result;
+    InlandRiverSurface result{};
+    ModelFile(model_member(archive_->members)).decode_inland_river_material(result);
     for (size_t i = 0; i < names.size(); ++i) {
         const auto* record = archive_->texture(names[i]);
         auto normal = complete_park_room_texture(record, 0x1e02, 0x01000302) ?
             decode_surface_normal(*record, true) : std::nullopt;
         if (!normal || normal->width != widths[i] || normal->height != widths[i] || !normal->bc5_signed)
             throw std::invalid_argument("invalid original inland river normal map");
-        result[i] = std::move(*normal);
+        result.normals[i] = std::move(*normal);
     }
     return result;
 }

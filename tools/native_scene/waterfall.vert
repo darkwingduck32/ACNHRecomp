@@ -17,6 +17,13 @@ layout(location = 2) out vec3 surface_normal;
 layout(location = 3) out vec3 surface_tangent;
 layout(location = 4) out vec3 surface_bitangent;
 layout(location = 5) out vec3 from_eye;
+#ifdef NATIVE_SCENE_RIVERBED
+layout(set = 1, binding = 0, std140) uniform FieldProjection {
+    vec4 project_u;
+    vec4 project_v;
+} field;
+layout(location = 6) out vec2 field_uv;
+#endif
 
 vec3 bend_basis(vec3 local_direction, vec2 rotation) {
     vec3 direction = vertex_world_position(vec4(local_direction, 0.0));
@@ -47,4 +54,7 @@ void main() {
     surface_uv = texcoord;
     surface_color = vertex_color;
     from_eye = view_delta(bent);
+#ifdef NATIVE_SCENE_RIVERBED
+    field_uv = vec2(dot(vec4(world, 1.0), field.project_u), dot(vec4(world, 1.0), field.project_v));
+#endif
 }

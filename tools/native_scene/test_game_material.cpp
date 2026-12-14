@@ -4682,8 +4682,9 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
     }
 }
 
-void check_inland_river_normals(const std::filesystem::path& romfs) {
-    const auto [choppy, coarse] = native_scene::GameAssetArchive(romfs, "WaterModel").inland_river_normals();
+void check_inland_river_surface(const std::filesystem::path& romfs) {
+    const auto material = native_scene::GameAssetArchive(romfs, "WaterModel").inland_river_surface();
+    const auto& [choppy, coarse] = material.normals;
     if (choppy.width != 128 || choppy.height != 128 || choppy.lower_mips.size() != 7 ||
         coarse.width != 256 || coarse.height != 256 || coarse.lower_mips.size() != 8)
         throw std::runtime_error("Inland river normal bindings lost their authored extents or mips");
@@ -4692,6 +4693,72 @@ void check_inland_river_normals(const std::filesystem::path& romfs) {
             !native_scene::valid_texture_mips(*image))
             throw std::runtime_error("Inland river normals lost their repeating signed layout");
     }
+    if (material.transmission != std::array{.4f, .6f, 1.f} ||
+        material.day_fog != std::array{.05f, .08f, .12f} ||
+        material.night_fog != std::array{0.f, .006f, .02f} ||
+        material.fog_start != 10.f || material.fog_end != 50.f || material.fog_alpha != 1.f)
+        throw std::runtime_error("Inland river transmission differs from the original material");
+}
+
+void check_riverbed(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    const GameAssetArchive river(romfs, "FldUnitRiver"), field(romfs, "FldUnit");
+    struct Fixture {
+        std::string_view model, shape;
+        size_t vertices, indices;
+        std::array<float, 2> uv;
+        std::array<uint8_t, 4> color;
+    };
+    constexpr Fixture fixtures[]{
+        {"River0A_0", "RiverAC__mRiver", 102, 372, {0.f, 1.3994140625f}, {128, 25, 0, 255}},
+        {"River8A_0", "River__mRiver", 4, 6, {64.f / 255.f, 191.f / 255.f}, {0, 0, 0, 255}},
+    };
+    for (const auto& fixture : fixtures) {
+        const auto scene = river.riverbed(fixture.model, fixture.shape, field);
+        if (!scene || scene->meshes.size() != 1 || scene->textures.size() != 5)
+            throw std::runtime_error("Original riverbed geometry or maps are missing");
+        const auto& mesh = scene->meshes.front();
+        if (!mesh.riverbed || mesh.texture != 0 || mesh.alpha_blend || mesh.water != WaterSurface::none ||
+            mesh.positions.size() != fixture.vertices || mesh.indices.size() != fixture.indices ||
+            mesh.texcoords.size() != fixture.vertices || mesh.texcoords.front() != fixture.uv ||
+            mesh.vertex_colors.size() != fixture.vertices || mesh.vertex_colors.front() != fixture.color ||
+            mesh.surface_normals.size() != fixture.vertices || mesh.surface_tangents.size() != fixture.vertices)
+            throw std::runtime_error("Original opaque riverbed vertex inputs changed");
+
+        const auto& material = *mesh.riverbed;
+        constexpr std::array<std::array<float, 4>, 2> bed_uv{{{2, 0, 0, 0}, {0, 2, -1, 0}}};
+        constexpr std::array<std::array<float, 4>, 2> gray_uv{{
+            {.2819078f, .1026060f, -.0422569f, 0.f}, {-.1026060f, .2819078f, .7603491f, 0.f},
+        }};
+        if (std::array{material.normal, material.mix, material.bed, material.gray} != std::array{1u, 2u, 3u, 4u} ||
+            material.tint != std::array{.01f, .06f, .06f} || material.roughness != .8f || material.bed_uv != bed_uv)
+            throw std::runtime_error("Original riverbed material routing changed");
+        for (size_t i = 0; i < gray_uv.size(); ++i)
+            for (size_t j = 0; j < gray_uv[i].size(); ++j)
+                if (std::abs(material.gray_uv[i][j] - gray_uv[i][j]) > 1e-6f)
+                    throw std::runtime_error("Original riverbed grayscale transform changed");
+
+        const auto& albedo = scene->textures[0];
+        const auto& normal = scene->textures[material.normal];
+        const auto& mix = scene->textures[material.mix];
+        const auto& bed = scene->textures[material.bed];
+        const auto& gray = scene->textures[material.gray];
+        if (!albedo.bc1 || !albedo.srgb || !normal.bc5_signed || normal.srgb || !mix.bc1 || mix.srgb ||
+            texture_block_bytes(bed) || bed.srgb || !gray.bc4 || gray.srgb)
+            throw std::runtime_error("Original riverbed texture formats changed");
+        for (const auto* image : {&albedo, &normal, &mix, &bed, &gray}) {
+            const bool main_map = image == &albedo || image == &normal || image == &mix;
+            const size_t lower_mips = main_map ? 9 : image == &gray ? 7 : 0;
+            if (image->width != (main_map ? 512u : 128u) || image->height != 128 ||
+                image->lower_mips.size() != lower_mips || !image->anisotropic_4x || !valid_texture_mips(*image))
+                throw std::runtime_error("Original riverbed texture extent or mip chain changed");
+        }
+        if (bed.rgba[0] != bed.rgba[1] || bed.rgba[0] != bed.rgba[2] || bed.rgba[3] != 255)
+            throw std::runtime_error("Original scalar riverbed map lost its RGB replication");
+    }
+    if (river.riverbed("River0A_0", "Grass__mGrass", field) ||
+        river.riverbed("River0A_0", "RiverAC__mRiver", river))
+        throw std::runtime_error("Riverbed decoder admitted unrelated terrain or texture owner");
 }
 
 void check_waterfall(const std::filesystem::path& romfs) {
@@ -5034,7 +5101,8 @@ int main(int argc, char** argv) {
             check_shore_contact_receivers();
             check_shoreline_seabed(argv[1]);
             check_shoreline_foam(argv[1]);
-            check_inland_river_normals(argv[1]);
+            check_inland_river_surface(argv[1]);
+            check_riverbed(argv[1]);
             check_waterfall(argv[1]);
             check_swimming_fish(argv[1]);
             check_caught_fish(argv[1]);

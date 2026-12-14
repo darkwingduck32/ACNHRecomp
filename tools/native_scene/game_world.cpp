@@ -195,4 +195,9 @@ std::optional<Scene> GameWorldAssets::waterfall(const GameAssetArchive& falls, s
     return falls.waterfall(model, shape, archive("FldUnit"));
 }
 
+std::optional<Scene> GameWorldAssets::riverbed(const GameAssetArchive& rivers, std::string_view model,
+                                               std::string_view shape) {
+    return rivers.riverbed(model, shape, archive("FldUnit"));
+}
+
 }  // namespace native_scene

@@ -280,6 +280,8 @@ public:
     std::optional<Mesh> field_grass(std::string_view model, std::string_view shape) const;
     std::optional<Scene> waterfall(std::string_view model, std::string_view shape,
                                    const GameAssetArchive& field) const;
+    std::optional<Scene> riverbed(std::string_view model, std::string_view shape,
+                                 const GameAssetArchive& field) const;
     // Local positions for a root-attached unskinned shape, without material or index decoding.
     std::optional<rigid_bounds::Bounds> mesh_bounds(std::string_view model, std::string_view shape) const;
     std::optional<RoomProbeProxySource> room_probe_proxy(RoomProbeProxyId id) const;
@@ -310,7 +312,7 @@ public:
                                                                 const GameAssetArchive* finish = nullptr,
                                                                 const GameAssetArchive* ceiling_finish = nullptr) const;
     ParkCloudAsset park_clouds() const;
-    std::array<Texture, 2> inland_river_normals() const;
+    InlandRiverSurface inland_river_surface() const;
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;
     std::optional<ParkSurfaceInputs> park_surface_inputs(std::string_view model, std::string_view shape) const;

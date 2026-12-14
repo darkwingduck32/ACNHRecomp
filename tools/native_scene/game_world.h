@@ -83,6 +83,7 @@ public:
     std::optional<rigid_bounds::Bounds> bounds(const WorldMeshRecipe& recipe);
     Scene decode(const WorldMeshRecipe& recipe);
     std::optional<Scene> waterfall(const GameAssetArchive& falls, std::string_view model, std::string_view shape);
+    std::optional<Scene> riverbed(const GameAssetArchive& rivers, std::string_view model, std::string_view shape);
     Scene decode_shadow_companions(const WorldMeshRecipe& recipe);
 
 private:

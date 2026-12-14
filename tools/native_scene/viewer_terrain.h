@@ -81,8 +81,7 @@ public:
             while (!ready_.empty()) {
                 if (included_stage && (included_stage->asset->geometry_ticket || included_stage->asset->shadow_ticket)) break;
                 const auto fits_budget = [&](const auto& candidate) {
-                    const bool compatible = world_ || ready.meshes.empty() ||
-                        candidate.mesh.waterfall.has_value() == ready.meshes.front().waterfall.has_value();
+                    const bool compatible = world_ || ready.meshes.empty() || candidate.textures.empty() == world.textures.empty();
                     return compatible && (required || candidate.upload_bytes <= max_background_bytes - background_bytes);
                 };
                 auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
@@ -97,7 +96,7 @@ public:
                 if (item == ready_.end()) break;
                 auto& next = *item;
                 filter_unsupported_park(renderer, next);
-                filter_unsupported_waterfall(renderer, next);
+                filter_unsupported_terrain_maps(renderer, next);
                 if (!fits_budget(next)) break;
                 const auto bytes = next.upload_bytes - next.geometry_bytes;
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
@@ -292,15 +291,16 @@ private:
         discard_park_surface(section.mesh);
     }
 
-    static void filter_unsupported_waterfall(OffscreenRenderer& renderer, Decoded& section) {
+    void filter_unsupported_terrain_maps(OffscreenRenderer& renderer, Decoded& section) const {
         auto& mesh = section.mesh;
-        if (!mesh.waterfall || std::ranges::all_of(section.textures, [&](const auto& texture) {
-                return renderer.supports_streamed_block_texture(texture);
+        if ((!mesh.waterfall && !mesh.riverbed) || std::ranges::all_of(section.textures, [&](const auto& texture) {
+                return !texture_block_bytes(texture) || renderer.supports_streamed_block_texture(texture);
             })) return;
+        if (!mesh.riverbed || !std::get<TerrainSource>(*selected_[section.id]).uv) mesh.texcoords.clear();
         mesh.waterfall.reset();
+        mesh.riverbed.reset();
         mesh.texture.reset();
         mesh.alpha_blend = false;
-        mesh.texcoords.clear();
         mesh.vertex_colors.clear();
         section.textures.clear();
         section.digests.clear();
@@ -310,10 +310,16 @@ private:
     void append_section(Batch& batch, Scene& world, std::vector<StreamedTextureDigest>& digests, Decoded& section) const {
         batch.ids.push_back(section.id);
         const auto first_texture = static_cast<uint32_t>(world.textures.size());
-        if (section.mesh.texture && (world_ || section.mesh.waterfall)) *section.mesh.texture += first_texture;
+        if (section.mesh.texture && (world_ || !section.textures.empty())) *section.mesh.texture += first_texture;
         if (auto& water = section.mesh.waterfall) {
             water->normal += first_texture;
             water->specular += first_texture;
+        }
+        if (auto& bed = section.mesh.riverbed) {
+            bed->normal += first_texture;
+            bed->mix += first_texture;
+            bed->bed += first_texture;
+            bed->gray += first_texture;
         }
         if (auto& park = section.mesh.park_surface) {
             park->albedo += first_texture;
@@ -405,7 +411,7 @@ private:
         const auto eligible = [&](auto& section) {
             if (work_.required(section.id) != visible || section.staging_failed || section.upload_bytes <= budget) return false;
             filter_unsupported_park(renderer, section);
-            filter_unsupported_waterfall(renderer, section);
+            filter_unsupported_terrain_maps(renderer, section);
             return section.upload_bytes > budget;
         };
         auto candidate = std::ranges::find_if(ready_, [&](auto& section) {
@@ -683,14 +689,18 @@ private:
                         std::osyncstream(std::cerr) << "live field grass wind unavailable " << error.what() << '\n';
                     }
                 }
-                if (entry.archive == "FldUnitFall") {
+                const bool riverbed = entry.archive == "FldUnitRiver" && entry.shape.ends_with("__mRiver");
+                if (riverbed || entry.archive == "FldUnitFall") {
                     try {
-                        if (auto surface = world_assets.waterfall(*terrain, entry.model, entry.shape)) {
+                        auto surface = riverbed ? world_assets.riverbed(*terrain, entry.model, entry.shape) :
+                                                  world_assets.waterfall(*terrain, entry.model, entry.shape);
+                        if (surface) {
                             auto digests = digest_streamed_textures(surface->textures);
                             return {id, std::move(surface->meshes.front()), std::move(surface->textures), std::move(digests)};
                         }
                     } catch (const std::invalid_argument& error) {
-                        std::osyncstream(std::cerr) << "live waterfall material unavailable " << error.what() << '\n';
+                        std::osyncstream(std::cerr) << "live " << (riverbed ? "riverbed" : "waterfall")
+                                                   << " material unavailable " << error.what() << '\n';
                     }
                 }
                 return {id, terrain->mesh(entry.model, entry.shape, entry.uv), {}, {}, {}};

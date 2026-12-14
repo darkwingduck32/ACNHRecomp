@@ -1009,6 +1009,46 @@ void test_ocean_refraction_uses_opaque_scene_depth() {
             "ocean transparency depended on input draw ordering");
 }
 
+void test_inland_river_transmission() {
+    using namespace native_scene;
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -.005f, 0, .5f,
+        0, 0, 0, 1,
+    };
+    const Mesh object{{{-.26f, 0, -.26f}, {.26f, 0, -.26f}, {-.26f, 0, .26f}, {.26f, 0, .26f}}, {0, 2, 1, 1, 2, 3}};
+    Mesh river{{{-.8f, 0, -.8f}, {.8f, 0, -.8f}, {-.8f, 0, .8f}, {.8f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
+    river.water = WaterSurface::river;
+    const std::array meshes{river, object};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, meshes, std::span(&white, 1));
+    const Texture flat{.width = 4, .height = 4, .rgba = std::vector<uint8_t>(16), .bc5_signed = true};
+    if (!renderer.supports_streamed_block_texture(flat)) return;
+    renderer.register_river_surface({{flat, flat}, {.4f, .6f, 1.f}, {.05f, .08f, .12f}, {0.f, .006f, .02f}, 10.f, 50.f, 1.f});
+    const OceanWaveLayer layer{{0.f, 0.f}, {.1f, .1f}, {1.f, 0.f}, 1.f};
+    const OceanWaves waves{layer, layer};
+    std::array instances{place(0, {54, 128, 204, 255}, 0, 0), place(1, red, 0, 0)};
+    const auto render = [&](std::span<const Instance> visible, const std::optional<OceanWaves>& state = std::nullopt) {
+        return renderer.render(top_down, visible, {}, {}, {}, {}, {}, {}, 0,
+                               {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                               nullptr, {}, {}, nullptr, {}, nullptr, state);
+    };
+    instances[1].model[7] = -4.f;
+    const auto fallback = render(instances);
+    const auto shallow = render(instances, waves);
+    const auto shallow_rgb = pixel(shallow, 64, 48);
+    require(shallow.report.river_wave_draws == 1 && shallow_rgb != red && shallow_rgb[0] > pixel(fallback, 64, 48)[0],
+            "authored river did not transmit the shallow submerged object");
+    require(pixel(shallow, 24, 48) == pixel(render(std::span(instances).first(1), waves), 24, 48),
+            "river sampled the object beyond its projected coverage");
+    instances[1].model[7] = -55.f;
+    const auto deep = pixel(render(instances, waves), 64, 48);
+    require(deep[0] < shallow_rgb[0] && deep[2] > deep[0], "river did not apply the original squared depth fog");
+    instances[1].model[7] = 4.f;
+    require(pixel(render(instances, waves), 64, 48) == red, "river refraction covered foreground geometry");
+}
+
 void test_river_mouth_translucency() {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0,
@@ -2408,6 +2448,7 @@ int main() {
         test_menu_model_preview();
         test_grass_material();
         test_water_material();
+        test_inland_river_transmission();
         test_swimming_fish_water_mask(false);
         test_swimming_fish_water_mask(true);
         test_ocean_refraction_uses_opaque_scene_depth();

@@ -274,6 +274,20 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+struct InlandRiverSurface {
+    std::array<Texture, 2> normals;
+    std::array<float, 3> transmission, day_fog, night_fog;
+    float fog_start, fog_end, fog_alpha;
+};
+
+struct RiverbedMaterial {
+    uint32_t normal, mix, bed, gray;
+    // Each row contains field U/V coefficients and bias. The fourth component is padding.
+    std::array<std::array<float, 4>, 2> gray_uv, bed_uv;
+    std::array<float, 3> tint;
+    float roughness;
+};
+
 struct WaterfallMaterial {
     uint32_t normal{}, specular{};
     std::array<std::array<float, 4>, 3> uv{};
@@ -394,6 +408,7 @@ struct Mesh {
     std::optional<ParkGrassMaterial> park_grass;
     std::optional<MuseumWaterMaterial> museum_water;
     std::optional<WaterfallMaterial> waterfall;
+    std::optional<RiverbedMaterial> riverbed;
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
     std::optional<WispMaterial> wisp;

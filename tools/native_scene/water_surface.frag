@@ -2,9 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "outdoor_lighting.glsl"
 
-#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+#if defined(NATIVE_SCENE_OCEAN_REFRACTION) || defined(NATIVE_SCENE_RIVER_WAVES)
 #include "furnishing_water_view.glsl"
 layout(set = 2, binding = 0) uniform sampler2D opaque_color;
+#endif
+
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
 layout(set = 2, binding = 3) uniform sampler2D interaction_height;
 layout(set = 2, binding = 4) uniform sampler2D ocean_normal;
 layout(set = 2, binding = 5) uniform sampler2D ocean_normal_ory;
@@ -17,6 +20,10 @@ layout(set = 1, binding = 0) uniform sampler2D river_normal;
 layout(set = 1, binding = 1) uniform sampler2D river_coarse_normal;
 layout(set = 1, binding = 2, std140) uniform RiverWaveView {
     vec4 rows[4];
+    vec4 transmission;
+    vec4 day_fog;
+    vec4 night_fog;
+    vec4 fog_limits;
 } river_waves;
 #endif
 
@@ -28,6 +35,14 @@ vec2 water_rotation(vec2 value, vec2 row) {
 vec2 water_normal_layer(sampler2D map, vec2 position, vec4 origin_scale, vec4 rotation) {
     vec2 uv = water_rotation(position - origin_scale.xy, rotation.xy) * origin_scale.zw;
     return water_rotation(texture(map, uv).xy, rotation.xy) * rotation.z;
+}
+
+vec2 refracted_water_uv(vec2 uv, float depth, vec2 slope) {
+    // The original water materials cap the offset depth at 20 world units.
+    vec2 offset = slope * (min(depth, 20.0) * 7.0) * view.inverse_extent;
+    vec2 warped = clamp(uv + offset, 0.0, 1.0);
+    float warped_depth = water_scene_thickness(warped, texture(opaque_depth, warped).r);
+    return warped_depth >= 0.0 ? clamp(uv + offset * clamp(warped_depth / depth, 0.5, 1.0), 0.0, 1.0) : uv;
 }
 #endif
 
@@ -103,19 +118,38 @@ vec3 through_ocean(vec3 surface, vec2 gradient) {
     if (scene_depth >= 1.0 || depth <= 0.0)
         return surface;
 
-    // The original sea material caps the offset depth at 20 world units and
-    // checks the displaced depth to keep foreground silhouettes out of the water.
-    vec2 offset = -gradient * (min(depth, 20.0) * 7.0) * view.inverse_extent;
-    vec2 warped = clamp(uv + offset, 0.0, 1.0);
-    float warped_depth = water_scene_thickness(warped, texture(opaque_depth, warped).r);
-    vec2 refracted = warped_depth >= 0.0 ?
-        clamp(uv + offset * clamp(warped_depth / depth, 0.5, 1.0), 0.0, 1.0) : uv;
+    vec2 refracted = refracted_water_uv(uv, depth, -gradient);
     vec3 background = display_to_linear(texture(opaque_color, refracted).rgb);
     // The open-sea material uses const_color4 for transmission and a
     // squared depth fade across its authored water fog limits.
     vec3 transmitted = background * vec3(0.3, 0.89, 1.0);
     float fog = clamp((depth - 50.0) / (103.0 - 50.0), 0.0, 1.0);
     return surface + transmitted * (1.0 - fog * fog);
+}
+#endif
+
+#ifdef NATIVE_SCENE_RIVER_WAVES
+vec3 through_river(vec3 surface, vec3 normal) {
+    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
+    float scene_depth = texture(opaque_depth, uv).r;
+    float depth = water_scene_thickness(uv, scene_depth);
+    if (scene_depth >= 1.0 || depth <= 0.0)
+        return surface;
+
+    vec2 refracted = refracted_water_uv(uv, depth, vec2(normal.x, -normal.z));
+    float displaced_depth = texture(opaque_depth, refracted).r;
+    float thickness = water_scene_thickness(refracted, displaced_depth);
+    if (displaced_depth >= 1.0 || thickness < 0.0) {
+        refracted = uv;
+        thickness = depth;
+    }
+    vec3 under = display_to_linear(texture(opaque_color, refracted).rgb) * river_waves.transmission.rgb;
+    vec4 limits = river_waves.fog_limits;
+    float fog = clamp((thickness - limits.x) / (limits.y - limits.x), 0.0, 1.0) * limits.z;
+    vec3 fog_color = mix(river_waves.day_fog.rgb, river_waves.night_fog.rgb, limits.w);
+    vec3 transmitted = mix(under, fog_color, fog * fog);
+    // The original surface adds transmitted scene color to its lighting contribution.
+    return surface + transmitted;
 }
 #endif
 
@@ -187,8 +221,11 @@ void main() {
     float fresnel = 0.06 + 0.48 * pow(grazing, 3.0);
     float glint = pow(max(dot(normal, normalize(light + water_view + 1e-6 * up)), 0.0), 40.0);
     float ripple_light = 1.0 + 0.45 * wave.z + 0.42 * dot(normal.xz, normalize(vec2(0.7, -0.3)));
-    vec3 linear = mix(body * diffuse * ripple_light, reflected, fresnel) +
-                  diffuse * vec3(0.16, 0.19, 0.21) * glint;
+    vec3 highlight = diffuse * vec3(0.16, 0.19, 0.21) * glint;
+    vec3 linear = mix(body * diffuse * ripple_light, reflected, fresnel) + highlight;
+#ifdef NATIVE_SCENE_RIVER_WAVES
+    linear = through_river(linear, normal);
+#endif
 #ifdef NATIVE_SCENE_WATER_FISH
     // The stock mask absorbs green and adds a slight blue tint relative to the lit water.
     linear = mix(linear, linear * vec3(0.75, 0.39, 1.11), fish_coverage());

@@ -86,7 +86,8 @@ foreach(river_shader IN ITEMS river_surface river_fish)
     add_custom_command(OUTPUT "${header}"
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines} --vn "${river_shader}_frag_spv"
                 -o "${header}" "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag" ${lighting_deps}
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/water_surface.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_water_view.glsl" ${lighting_deps}
         VERBATIM)
     list(APPEND shader_headers "${header}")
 endforeach()
@@ -237,6 +238,10 @@ compile_native_scene_shader(shoreline_foam.frag shoreline_foam_frag INCLUDES dis
 compile_native_scene_shader(waterfall.vert waterfall_vert
     INCLUDES scene_vertex.glsl terrain_material/terrain_transform.glsl drum.glsl)
 compile_native_scene_shader(waterfall.frag waterfall_frag
+    INCLUDES outdoor_lighting.glsl display_color.glsl park_surface_brdf.glsl)
+compile_native_scene_shader(waterfall.vert riverbed_vert DEFINES NATIVE_SCENE_RIVERBED=1
+    INCLUDES scene_vertex.glsl terrain_material/terrain_transform.glsl drum.glsl)
+compile_native_scene_shader(riverbed.frag riverbed_frag
     INCLUDES outdoor_lighting.glsl display_color.glsl park_surface_brdf.glsl)
 
 compile_native_scene_shader(furnishing_gradient.frag furnishing_gradient_frag

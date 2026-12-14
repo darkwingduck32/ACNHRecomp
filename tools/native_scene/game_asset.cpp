@@ -2378,6 +2378,10 @@ public:
         if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
             file_.name(file_.u64(assignment + 8)) != "park_uber" ||
             !repeat_anisotropic_sampler(*material, assignment, "_a0", section.color)) return false;
+        if (section.alpha_cutoff &&
+            (*section.alpha_cutoff != .5f || section.tint || shader_option(assignment, "opacity_texcoord") != "0" ||
+             shader_option(assignment, "material_alpha") != "10" ||
+             !repeat_anisotropic_sampler(*material, assignment, "_op0", section.opacity))) return false;
         constexpr std::array options{"albed_texcoord", "tex_coord0_uv", "tex_coord0_mtx", "tex_coord0_calc",
                                      "enable_tex_coord0_mtx_cancel", "enable_tex_coord0_parallax"};
         return std::ranges::all_of(options, [&](auto option) { return shader_option(assignment, option) == "0"; });
@@ -11793,7 +11797,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     const auto resolve = [&](std::string_view name, bool mask) {
         return texture_archive(name).texture(name, mask);
     };
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool>,
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool, bool>,
              uint32_t> materials;
     std::map<std::tuple<std::string_view, std::string_view, std::string_view, bool>,
              std::pair<uint32_t, uint32_t>> surface_maps;
@@ -11983,8 +11987,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         const bool animated_uv = use == SectionUse::furniture && texture_motion && model == archive_->name &&
             bones == texture_motion->bones && section->ordinal == texture_motion->shape &&
             section->name == texture_motion->section &&
-            section->material == texture_motion->material && !section->alpha_blend && !section->alpha_cutoff &&
-            !section->color.empty() && section->opacity.empty() && file.animated_furnishing_uv(record, *section);
+            section->material == texture_motion->material && !section->alpha_blend && !section->color.empty() &&
+            texture_motion->cutout == section->alpha_cutoff.has_value() &&
+            texture_motion->cutout == !section->opacity.empty() && file.animated_furnishing_uv(record, *section);
+        const bool animated_cutout = animated_uv && texture_motion->cutout;
         if (animated_albedo && !archive_->texture(section->color)) {
             // Retain the authored geometry and UVs even when the FMAT has no default image.
             auto mesh = file.geometry(record, section->shape, true);
@@ -11995,7 +12001,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             continue;
         }
         const auto [material, added] = materials.try_emplace(
-            std::tuple{section->color, section->opacity, tint, section->anisotropic_cutout, section->embedded_albedo_alpha},
+            std::tuple{section->color, section->opacity, tint, section->anisotropic_cutout,
+                       section->embedded_albedo_alpha, animated_cutout},
             static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
@@ -12023,7 +12030,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                     !file.tinted_headwear(record, *section)) return std::nullopt;
                 color = tint_hair_albedo(std::move(*color), *hair);
             }
-            if (!section->opacity.empty()) {
+            if (!section->opacity.empty() && !animated_cutout) {
                 const auto opacity = resolve(section->opacity, true);
                 if (!opacity) return std::nullopt;
                 if (pigment)
@@ -12052,6 +12059,16 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
         if (animated_uv) mesh.furnishing_uv = texture_motion->motion;
+        if (animated_cutout) {
+            const auto* source = texture_archive(section->opacity).archive_->texture(section->opacity);
+            if (!complete_park_room_texture(source, 0x1d01, 0x02020202)) return {};
+            auto opacity = decode_color(*source, true);
+            for (uint32_t level = 1, levels = source->file.u16(source->info + 0x16); level < levels; ++level)
+                opacity.lower_mips.push_back(decode_color(*source, true, level).rgba);
+            opacity.anisotropic_4x = true;
+            mesh.furnishing_opacity = static_cast<uint32_t>(result.scene.textures.size());
+            result.scene.textures.push_back(std::move(opacity));
+        }
         mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};

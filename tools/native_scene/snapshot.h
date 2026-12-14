@@ -402,6 +402,7 @@ struct Mesh {
     bool animated_texture_unbound{};
     uint32_t furnishing_shape = UINT32_MAX;
     FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
+    std::optional<uint32_t> furnishing_opacity;
     std::optional<FurnishingGradientMaterial> furnishing_gradient;
     bool casts_directional_shadow{true};
     bool directional_shadow_only{};

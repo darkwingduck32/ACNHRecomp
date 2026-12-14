@@ -134,6 +134,15 @@ add_custom_command(OUTPUT "${masked_header}"
     VERBATIM)
 list(APPEND shader_headers "${masked_header}")
 
+set(furnishing_masked_header "${CMAKE_CURRENT_BINARY_DIR}/furnishing_masked_frag_spv.h")
+add_custom_command(OUTPUT "${furnishing_masked_header}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_MASK_ALPHA=1
+            -DNATIVE_SCENE_FURNISHING_MASK=1 --vn furnishing_masked_frag_spv
+            -o "${furnishing_masked_header}" "${masked_source}"
+    DEPENDS "${masked_source}" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${furnishing_masked_header}")
+
 set(seabed_frag "${CMAKE_CURRENT_BINARY_DIR}/seabed_frag_spv.h")
 add_custom_command(OUTPUT "${seabed_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn seabed_frag_spv

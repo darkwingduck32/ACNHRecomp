@@ -3,6 +3,9 @@
 #include "outdoor_lighting.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedo;
+#ifdef NATIVE_SCENE_FURNISHING_MASK
+layout(set = 2, binding = 0) uniform sampler2D furnishing_opacity;
+#endif
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
@@ -21,7 +24,12 @@ void main() {
     vec4 texel = texture(albedo, sample_uv);
     vec3 lit = light_surface(texel.rgb * tint.rgb, light_position);
 #ifdef NATIVE_SCENE_MASK_ALPHA
-    float mask = texel.a * clamp(vertex_coverage, 0.0, 1.0);
+#ifdef NATIVE_SCENE_FURNISHING_MASK
+    float opacity = texture(furnishing_opacity, sample_uv).r;
+#else
+    float opacity = texel.a;
+#endif
+    float mask = opacity * clamp(vertex_coverage, 0.0, 1.0);
     if ((material.front_faces_only & 2u) != 0u) {
         float coverage = clamp(mask * instance_color.a, 0.0, 1.0);
         vec3 secondary = unpackUnorm4x8(material.water_kind).rgb * 4.0;

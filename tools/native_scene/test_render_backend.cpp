@@ -1815,6 +1815,46 @@ void test_streamed_shadow_caster_material() {
             "a streamed mapped material did not cast a shadow at its evaluated bone pose");
 }
 
+void test_streamed_animated_cutout() {
+    using namespace native_scene;
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, .8f, 0, 0, 0, 1,
+    };
+    const Mesh ground{{{-.95f, 0, -.95f}, {.95f, 0, -.95f}, {-.95f, 0, .95f}, {.95f, 0, .95f}},
+                      {0, 1, 2, 1, 3, 2}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&ground, 1), std::span(&white, 1), {.shadows = true});
+    Mesh face{{{-.65f, .5f, -.25f}, {-.15f, .5f, -.25f}, {-.65f, .5f, .25f}, {-.15f, .5f, .25f}},
+              {0, 2, 1, 1, 2, 3}, {{0, 0}, {1, 0}, {0, 1}, {1, 1}}, 0};
+    face.alpha_cutoff = .5f;
+    face.furnishing_uv = FurnishingUvMotion::axis_aligned;
+    face.furnishing_opacity = 1;
+    face.joint_count = 1;
+    face.skin.assign(4, SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    const Texture pigment{1, 1, {255, 0, 0, 255}};
+    const Texture striped{2, 1, {0, 0, 0, 255, 255, 255, 255, 255}};
+    const auto caster = renderer.register_asset(Scene{.meshes = {face}, .textures = {pigment, striped}});
+    auto instances = std::array{place(0, {180, 180, 180, 255}, 0, 0), place(caster, red, 0, 0)};
+    instances[1].palette_offset = 0;
+    instances[1].rgba = {1, 1, 0, 0};
+    const OutdoorLighting light{{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {.707107f, -.707107f, 0}, 3, 1};
+    const std::array<BoneMatrix, 1> rest{place(0, red, 0, 0).model};
+    const auto bare = renderer.render(top_down, std::span(instances).first(1), {}, {}, {}, {}, {}, light);
+    const auto initial = renderer.render(top_down, instances, {}, rest, {}, {}, {}, light);
+    instances[1].rgba[2] = .5f;
+    const auto shifted = renderer.render(top_down, instances, {}, rest, {}, {}, {}, light);
+    require(pixel(initial, 30, 48) == pixel(bare, 30, 48) &&
+            pixel(shifted, 46, 48) == pixel(bare, 46, 48) &&
+            pixel(initial, 46, 48) == pixel(shifted, 30, 48) &&
+            pixel(initial, 46, 48)[0] > pixel(initial, 46, 48)[1],
+            "animated cutout color ignored its evaluated opacity transform");
+    require(initial.report.shadow_draws == 2 && shifted.report.shadow_draws == 2 &&
+            pixel(initial, 62, 48) == pixel(bare, 62, 48) && pixel(shifted, 78, 48) == pixel(bare, 78, 48) &&
+            pixel(initial, 78, 48)[0] < pixel(bare, 78, 48)[0] &&
+            pixel(shifted, 62, 48)[0] < pixel(bare, 62, 48)[0],
+            "animated cutout shadow ignored its evaluated opacity transform");
+}
+
 void test_streamed_soft_depth() {
     const Mesh triangle{{{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {0, .8f, 0}}, {0, 2, 1}};
     const Texture white{1, 1, {255, 255, 255, 255}};
@@ -2384,6 +2424,7 @@ int main() {
         test_resident_face_material();
         test_material_shadow_receivers();
         test_streamed_shadow_caster_material();
+        test_streamed_animated_cutout();
         test_streamed_soft_depth();
         test_indoor_surfaces();
         test_furnishing_gradient();

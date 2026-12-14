@@ -1947,14 +1947,14 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     }
 
     using native_scene::FurnishingUvMotion;
-    struct ConveyorFixture {
+    struct FurnishingUvFixture {
         const char* model;
         const char* body;
         const char* fabric;
         uint32_t bones;
         size_t sections;
     };
-    constexpr ConveyorFixture conveyors[]{
+    constexpr FurnishingUvFixture conveyors[]{
         {"FtrBeltconveyor", "FtrBeltconveyorReBody0", "", 1, 2},
         {"FtrBeltconveyor", "FtrBeltconveyorReBody5", "", 1, 2},
         {"FtrFactorydetector", "FtrFactorydetectorReBody0", "FtrFactorydetectorReFabric0", 4, 3},
@@ -1976,6 +1976,45 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
             if (!texture.anisotropic_4x || texture.lower_mips.empty() || !valid_texture_mips(texture))
                 throw std::runtime_error("Conveyor belt lost its authored repeating mip chain");
         }
+    }
+    const auto opacity_range = [](std::span<const uint8_t> rgba) {
+        uint8_t lo = 255, hi = 0;
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            lo = std::min(lo, rgba[i]);
+            hi = std::max(hi, rgba[i]);
+        }
+        return std::pair{lo, hi};
+    };
+    constexpr FurnishingUvFixture animated_cutouts[]{
+        {"FtrChainsaw", "FtrChainsawReBody0", "", 3, 2},
+        {"FtrChainsaw", "FtrChainsawReBody1", "", 3, 2},
+        {"FtrBambooSomen", "", "", 1, 3},
+    };
+    for (const auto& fixture : animated_cutouts) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto asset = archive.furniture(fixture.model, fixture.bones, {fixture.body}, {}, true);
+        if (!asset || asset->scene.meshes.size() != fixture.sections)
+            throw std::runtime_error(std::string("Missing original animated cutout sections: ") + fixture.model);
+        const auto& meshes = asset->scene.meshes;
+        const auto visible = std::ranges::find(meshes, 1u, &native_scene::Mesh::furnishing_shape);
+        if (visible == meshes.end() || std::ranges::count(meshes, FurnishingUvMotion::axis_aligned,
+                &native_scene::Mesh::furnishing_uv) != 1 ||
+            visible->furnishing_uv != FurnishingUvMotion::axis_aligned || visible->alpha_cutoff != .5f ||
+            !visible->texture || !visible->furnishing_opacity ||
+            bool(visible->joint_count) != (fixture.bones > 1) || visible->alpha_blend)
+            throw std::runtime_error("Animated furnishing lost its evaluated cutout binding");
+        const auto& color = asset->scene.textures.at(*visible->texture);
+        const auto& opacity = asset->scene.textures.at(*visible->furnishing_opacity);
+        const bool chain = fixture.bones > 1;
+        const auto [lo, hi] = opacity_range(opacity.rgba);
+        const auto complete = [](const native_scene::Texture& texture) {
+            return !texture.clamp && texture.anisotropic_4x && valid_texture_mips(texture) &&
+                   texture.lower_mips.size() + 1 == std::bit_width(std::max(texture.width, texture.height));
+        };
+        if (!complete(color) || color.width != (chain ? 96 : 1536) || color.height != 96 ||
+            !complete(opacity) || opacity.width != (chain ? 128 : 2048) || opacity.height != 128 ||
+            hi < 128 || lo >= 128 || opacity_range(opacity.lower_mips.front()).first >= 128)
+            throw std::runtime_error("Animated furnishing opacity lost its repeating mip chain");
     }
     for (const auto remake : {"FtrWashingmachineDrumReBody0", "FtrWashingmachineDrumReBody5"}) {
         const native_scene::GameAssetArchive archive(romfs, "FtrWashingmachineDrum");

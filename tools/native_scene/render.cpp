@@ -146,6 +146,7 @@
 #include "water_surface_vert_spv.h"
 #include "terrain_grass_vert_spv.h"
 #include "terrain_masked_frag_spv.h"
+#include "furnishing_masked_frag_spv.h"
 #include "terrain_skinned_vert_spv.h"
 #include "terrain_textured_frag_spv.h"
 #include "terrain_textured_vert_spv.h"
@@ -459,6 +460,7 @@ struct MeshOffsets {
     std::optional<PlantWindMaterial> plant_wind;
     std::optional<float> field_grass_height;
     FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
+    std::optional<uint32_t> furnishing_opacity;
 };
 
 void extend_field_grass_bounds(WorldBounds& bounds, const Instance& instance, float height) {
@@ -596,7 +598,8 @@ enum class MaterialPass {
     furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
-    park_grass, shoreline_foam, waterfall, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv
+    park_grass, shoreline_foam, waterfall, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv,
+    masked_furnishing_uv
 };
 
 enum class AssetRegistrationMode { immediate, ready_only, prepare_pipelines };
@@ -1302,6 +1305,7 @@ private:
     Pipeline room_environment_;
     Pipeline skinned_textured_;
     std::array<std::array<Pipeline, 2>, 2> furnishing_uv_pipelines_;
+    std::array<Pipeline, 2> masked_furnishing_uv_;
     Pipeline skinned_masked_;
     Pipeline skinned_alpha_blend_;
     Pipeline grass_;
@@ -1810,6 +1814,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(room_environment_);
         for (const auto& family : furnishing_uv_pipelines_)
             for (const auto& pipeline : family) destroy_pipeline(pipeline);
+        for (const auto& pipeline : masked_furnishing_uv_) destroy_pipeline(pipeline);
         destroy_pipeline(textured_);
         destroy_pipeline(flat_);
         destroy_pipeline(water_);
@@ -3273,7 +3278,8 @@ VkShaderModule OffscreenRenderer::Impl::create_shader(std::span<const std::uint3
 void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass material, bool skinned, bool caster,
                                                bool plant, bool field) {
     using Bytecode = std::span<const std::uint32_t>;
-    const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage;
+    const bool animated_mask = material == MaterialPass::masked_furnishing_uv;
+    const bool masked = material == MaterialPass::masked || material == MaterialPass::masked_foliage || animated_mask;
     const bool foliage = material == MaterialPass::foliage || material == MaterialPass::masked_foliage;
     const bool emissive = material == MaterialPass::emissive;
     const bool surface_edge = material == MaterialPass::surface_emission_edge;
@@ -3320,7 +3326,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
     const bool rotating_uv = material == MaterialPass::rotating_furnishing_uv;
-    const bool animated_uv = material == MaterialPass::animated_furnishing_uv || rotating_uv;
+    const bool animated_uv = material == MaterialPass::animated_furnishing_uv || rotating_uv || animated_mask;
     const bool textured = furnishing_gradient || material == MaterialPass::masked || material == MaterialPass::textured ||
                           animated_uv || alpha_blend || seabed || underwater_ring ||
                           surface_emission || resident_face || house_window || room_environment || furnishing_water || museum_water || wisp || park_surface;
@@ -3376,6 +3382,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
                                      seabed ? Bytecode(seabed_frag_spv) :
+                                     animated_mask ? Bytecode(furnishing_masked_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
                                      house_entrance ? Bytecode(house_entrance_frag_spv) :
@@ -3627,6 +3634,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array field_grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_, field_grass_layout_};
     const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_, palette_layout_};
     const std::array two_texture_layouts{texture_layout_, texture_layout_};
+    const std::array animated_mask_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, texture_layout_};
     const std::array postprocess_layouts{furnishing_layout_, texture_layout_};
     const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
     const std::array furnishing_gradient_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
@@ -3719,6 +3727,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (house_window) {
         layout.setLayoutCount = static_cast<uint32_t>(house_window_layouts.size());
         layout.pSetLayouts = house_window_layouts.data();
+    } else if (animated_mask) {
+        layout.setLayoutCount = static_cast<uint32_t>(animated_mask_layouts.size());
+        layout.pSetLayouts = animated_mask_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -3957,6 +3968,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.joint_count ? &skinned_alpha_blend_ : &alpha_blend_;
         else if (offsets.seabed)
             selected = &seabed_;
+        else if (offsets.furnishing_opacity)
+            selected = &masked_furnishing_uv_[offsets.joint_count != 0];
         else if (offsets.alpha_cutoff)
             selected = offsets.joint_count ? &skinned_masked_ : &masked_;
         else if (offsets.furnishing_uv != FurnishingUvMotion::none)
@@ -4062,6 +4075,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                     &texture_sets_[*texture], 0, nullptr);
             active_texture = texture;
         }
+        if (offsets.furnishing_opacity)
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                    &texture_sets_[*offsets.furnishing_opacity], 0, nullptr);
         if (ring)
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                     &texture_sets_[ring->detail_texture], 0, nullptr);
@@ -4429,6 +4445,8 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
                 transform = surface_emission_materials_.at(emission->material).uv_transform;
                 const auto motion = std::ranges::lower_bound(emission_motion, index, {}, &SurfaceEmissionMotion::instance);
                 if (motion != emission_motion.end() && motion->instance == index) transform = motion->uv_transform;
+            } else if (mesh.furnishing_opacity) {
+                transform = instance.rgba;
             }
             shadow_casters_.back().rgba = transform;
         }
@@ -4569,15 +4587,16 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
             auto opacity = mesh.directional_shadow_opacity;
             if (mesh.surface_emission && mesh.surface_emission->opacity)
                 opacity = texture_sets_[*mesh.surface_emission->opacity];
+            if (mesh.furnishing_opacity) opacity = texture_sets_[*mesh.furnishing_opacity];
             const bool authored_opacity = opacity != VK_NULL_HANDLE;
             if (!opacity) {
                 const auto texture = mesh.foliage ? mesh.foliage->opacity.value_or(mesh.foliage->gray) : *mesh.texture;
                 opacity = texture_sets_[texture];
             }
-            const bool foliage_opacity_mips = mesh.foliage && mesh.foliage->authored_shadow_mips;
+            const bool authored_mips = authored_opacity || (mesh.foliage && mesh.foliage->authored_shadow_mips);
             struct { float cutoff; uint32_t use_red, front_faces_only, use_opacity_mips; }
                 mask{*mesh.alpha_cutoff, mesh.foliage || authored_opacity ? 1u : 0u,
-                     mesh.front_faces_only ? 1u : 0u, authored_opacity || foliage_opacity_mips ? 1u : 0u};
+                     mesh.front_faces_only ? 1u : 0u, authored_mips ? 1u : 0u};
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                     &opacity, 0, nullptr);
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
@@ -5267,6 +5286,8 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             require_pipeline(shoreline_foam_, MaterialPass::shoreline_foam);
         } else if (mesh.underwater_ring) {
             require_pipeline(underwater_ring_, MaterialPass::underwater_ring);
+        } else if (mesh.furnishing_opacity) {
+            require_pipeline(masked_furnishing_uv_[skin], MaterialPass::masked_furnishing_uv, skin);
         } else if (mesh.furnishing_uv != FurnishingUvMotion::none) {
             const bool rotation = mesh.furnishing_uv == FurnishingUvMotion::uniform_rotation;
             require_pipeline(furnishing_uv_pipelines_[rotation][skin],
@@ -5590,12 +5611,20 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
-        if (mesh.furnishing_uv != FurnishingUvMotion::none && (!texture || mesh.alpha_blend || mesh.alpha_cutoff ||
+        if (mesh.furnishing_uv != FurnishingUvMotion::none && (!texture || mesh.alpha_blend ||
+            mesh.alpha_cutoff.has_value() != mesh.furnishing_opacity.has_value() ||
             mesh.grass || mesh.foliage || mesh.park_surface || mesh.soft_depth || mesh.furnishing_water ||
             mesh.museum_water || mesh.water_mask || mesh.water != WaterSurface::none || mesh.surface_emission ||
             mesh.emissive || mesh.resident_face || mesh.house_window || mesh.room_environment))
             throw std::invalid_argument("invalid animated furnishing UV material");
         offsets.back().furnishing_uv = mesh.furnishing_uv;
+        if (const auto opacity = mesh.furnishing_opacity) {
+            if (mesh.furnishing_uv != FurnishingUvMotion::axis_aligned || !mesh.alpha_cutoff ||
+                *opacity >= asset.textures.size() || asset.textures[*opacity].srgb ||
+                asset.textures[*opacity].bc5_signed)
+                throw std::invalid_argument("invalid animated furnishing opacity");
+            offsets.back().furnishing_opacity = first_texture + *opacity;
+        }
         auto bounds_for_mesh = *local_bounds(mesh.positions);
         if (mesh.field_grass) {
             const auto& pin = mesh.field_grass->pin;

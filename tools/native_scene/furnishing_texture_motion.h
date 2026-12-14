@@ -14,6 +14,7 @@ struct FurnishingTextureMotionProfile {
     std::string_view model, section, material;
     uint16_t bones, shapes, shape;
     FurnishingUvMotion motion;
+    bool cutout{};
 };
 
 inline constexpr std::array furnishing_texture_motion_profiles{
@@ -25,6 +26,10 @@ inline constexpr std::array furnishing_texture_motion_profiles{
                                    FurnishingUvMotion::axis_aligned},
     FurnishingTextureMotionProfile{"FtrFactorydetector", "BeltConveyor01_low__mBody", "mBody", 4, 3, 0,
                                    FurnishingUvMotion::axis_aligned},
+    FurnishingTextureMotionProfile{"FtrChainsaw", "Chain_low__mBody", "mBody", 3, 2, 1,
+                                   FurnishingUvMotion::axis_aligned, true},
+    FurnishingTextureMotionProfile{"FtrBambooSomen", "Somen_low__mSomen", "mSomen", 1, 3, 1,
+                                   FurnishingUvMotion::axis_aligned, true},
 };
 
 inline constexpr std::array furnishing_rgb_emission_materials{

@@ -492,11 +492,14 @@ private:
             const auto& water = mesh.furnishing_water;
             const auto& museum = mesh.museum_water;
             const auto missing = [&](uint32_t texture) { return remap.at(texture) == UINT32_MAX; };
+            if (const auto opacity = mesh.furnishing_opacity;
+                opacity && (missing(*opacity) || (mesh.texture && missing(*mesh.texture)))) return true;
             return (water && (missing(*mesh.texture) || missing(water->second_normal))) ||
                    (museum && (missing(*mesh.texture) || missing(museum->second_normal)));
         });
         for (auto& mesh : scene.meshes) {
             if (mesh.texture) *mesh.texture = remap.at(*mesh.texture);
+            if (mesh.furnishing_opacity) *mesh.furnishing_opacity = remap.at(*mesh.furnishing_opacity);
             if (auto& water = mesh.furnishing_water) {
                 water->second_normal = remap.at(water->second_normal);
                 if (water->fog_ramp) *water->fog_ramp = remap.at(*water->fog_ramp);

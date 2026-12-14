@@ -13,6 +13,7 @@
 
 #include "windows_channel.h"
 #include "field_model_names.h"
+#include "hud_capture/menu_icon_key.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "reaction_particle_profiles.h"
@@ -214,10 +215,11 @@ inline bool outfit_texture_archive(std::string_view name) {
     return name.starts_with("TopsTex") || name.starts_with("BottomsTex") || name.starts_with("SocksTex");
 }
 
-enum class ArchiveLoadPriority { none, furnishing, resident, room };
+enum class ArchiveLoadPriority { none, menu, furnishing, resident, room };
 
 inline ArchiveLoadPriority loading_archive_priority(std::string_view name) {
     if (room_archive_priority(name)) return ArchiveLoadPriority::room;
+    if (menu_icon::archive_key(name)) return ArchiveLoadPriority::menu;
     const bool tool_model = name.starts_with("Tool") && !name.starts_with("ToolAnimation");
     if (name == "PlayerBody" || outfit_texture_archive(name) || face_texture_archive(name, true) ||
         face_texture_archive(name, false) || name.starts_with("PlayerHair") || name.starts_with("PlayerTops") ||

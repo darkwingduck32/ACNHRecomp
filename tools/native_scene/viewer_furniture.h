@@ -50,14 +50,21 @@ public:
         const auto earliest = first_room_archive_cue(loading_source);
         constexpr uint32_t max_recent_cues = 48;
         constexpr size_t max_preloads = 12;
-        const auto start = std::max(next_room_archive_, count - std::min(count, max_recent_cues));
-        std::lock_guard lock(mutex_);
-        for (auto index = start; index < count; ++index) {
-            const auto cue = room_archives_.at(index);
+        std::vector<RoomArchiveCue> recent;
+        for (auto index = count; index > next_room_archive_ && recent.size() < max_recent_cues;) {
+            const auto cue = room_archives_.at(--index);
             const auto name = asset_channel::Asset::name(cue.archive);
-            if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
-                continue;
             const auto priority = asset_channel::loading_archive_priority(name);
+            if (priority != asset_channel::ArchiveLoadPriority::menu && cue.item_id >= earliest)
+                recent.push_back({std::string(name), cue.item_id, priority});
+        }
+        next_room_archive_ = count;
+        if (recent.empty()) return;
+        std::ranges::reverse(recent);
+        std::lock_guard lock(mutex_);
+        for (auto& cue : recent) {
+            if (std::ranges::find(room_preloads_, cue.name, &RoomArchiveCue::name) != room_preloads_.end()) continue;
+            const auto priority = cue.priority;
             if (room_preloads_.size() == max_preloads) {
                 if (priority <= room_preloads_.back().priority) continue;
                 room_preloads_.pop_back();
@@ -65,9 +72,8 @@ public:
             const auto position = std::ranges::find_if(room_preloads_, [priority](const auto& pending) {
                 return pending.priority < priority;
             });
-            room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id, priority});
+            room_preloads_.insert(position, std::move(cue));
         }
-        next_room_archive_ = count;
         changed_.notify_all();
     }
 

@@ -223,7 +223,7 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
     }
     using native_scene::asset_channel::ArchiveLoadPriority;
     const auto load_priority = native_scene::asset_channel::loading_archive_priority(name);
-    if (source && (load_priority == ArchiveLoadPriority::resident ||
+    if (source && (load_priority == ArchiveLoadPriority::resident || load_priority == ArchiveLoadPriority::menu ||
                    (load_priority != ArchiveLoadPriority::none && stream_rooms()))) {
         Asset cue;
         cue.kind = native_scene::asset_channel::Kind::room_archive;
@@ -239,6 +239,7 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
             // The placement registry still provides the normal demand-load path.
         }
     }
+    if (load_priority == ArchiveLoadPriority::menu) return;
     if (name == "FtrFountain" || name == "Ftr8fairFountain") {
         const uint32_t ordinal = name == "FtrFountain" ? 446 : 448;
         for (const auto& effect : native_scene::fountain_effects::effects) {

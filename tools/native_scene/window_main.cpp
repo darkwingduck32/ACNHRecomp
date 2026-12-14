@@ -975,7 +975,7 @@ int wmain(int argc, wchar_t** argv) {
         constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "HUD atlases", "DIY thumbnails",
                                                 "reflection"};
         std::optional<LiveDiyThumbnails> diy_thumbnails;
-        if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
+        if (follow && game_assets) diy_thumbnails.emplace(*channel_name, *game_assets);
         LiveHudAtlas* uploading_atlas = nullptr;
         const auto upload_hud = [&](LiveUploadScope scope, size_t bytes) {
             const bool visible = scope == LiveUploadScope::visible;
@@ -1091,6 +1091,8 @@ int wmain(int argc, wchar_t** argv) {
                         first_view.note_loading(progress.frame))
                         begin_asset_transition(progress.frame);
                     const auto received = performance_counter_ns();
+                    if (diy_thumbnails && !next.closed)
+                        diy_thumbnails->collect_cues(std::max({progress.frame, live_input.id, next.frame ? live_frame.id : 0}));
                     if (island_layout) island_layout->collect_layout(texture_staging);
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
@@ -1138,8 +1140,10 @@ int wmain(int argc, wchar_t** argv) {
                                         case 4: uploaded = scope == LiveUploadScope::background && island_layout &&
                                                            island_layout->poll_shoreline_upload(texture_staging, bytes); break;
                                         case 5: uploaded = upload_hud(scope, bytes); break;
-                                        case 6: uploaded = scope == LiveUploadScope::visible && diy_thumbnails &&
-                                                           diy_thumbnails->poll(renderer, texture_staging, bytes); break;
+                                        case 6: uploaded = diy_thumbnails &&
+                                            (scope == LiveUploadScope::visible ? diy_thumbnails->poll(renderer, texture_staging, bytes) :
+                                             scope == LiveUploadScope::background &&
+                                                 diy_thumbnails->poll_prefetch(renderer, texture_staging, bytes)); break;
                                         }
                                         if (uploaded && deadline_path)
                                             std::cout << "live background upload source=" << live_input.id
@@ -1154,7 +1158,8 @@ int wmain(int argc, wchar_t** argv) {
                             const auto bytes = LiveBackgroundUploads::max_bytes;
                             if (upload_hud(LiveUploadScope::visible, bytes) ||
                                 (diy_thumbnails && diy_thumbnails->poll(renderer, texture_staging, bytes)) ||
-                                upload_hud(LiveUploadScope::background, bytes)) continue;
+                                upload_hud(LiveUploadScope::background, bytes) ||
+                                (diy_thumbnails && diy_thumbnails->poll_prefetch(renderer, texture_staging, bytes))) continue;
                             waiting_for_transfer = uploading_atlas || (diy_thumbnails && diy_thumbnails->pending());
                         }
                         wait_for_channel(*follow, waiting_for_transfer);

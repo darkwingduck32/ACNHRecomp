@@ -150,6 +150,11 @@ void check_room_archive_registry(const std::wstring& name) {
     Asset::assign(cue.archive, "ToolAnimation10300");
     cue.model = cue.archive;
     require(!opened.enroll(cue), "a game-only tool animation entered the loading archive registry");
+    Asset::assign(cue.archive, "Layout_DIYRecipeIcon_FtrWashstandBowl");
+    cue.model = cue.archive;
+    require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::menu &&
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 3) && reader.at(3) == cue,
+            "an opened menu icon did not reach the existing loading archive channel");
 }
 
 void check_paged_asset_registry(const std::wstring& name) {

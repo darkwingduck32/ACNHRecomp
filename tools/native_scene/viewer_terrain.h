@@ -5,6 +5,7 @@
 #include "viewer_manifest_queue.h"
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
+#include "viewer_texture_staging.h"
 
 #include <condition_variable>
 #include <atomic>
@@ -16,7 +17,6 @@
 #include <iostream>
 #include <map>
 #include <mutex>
-#include <numeric>
 #include <set>
 #include <syncstream>
 #include <thread>
@@ -44,96 +44,49 @@ public:
     }
 
     bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
-              size_t max_background_bytes = SIZE_MAX) {
+              LiveTextureStaging& staging, size_t max_background_bytes = SIZE_MAX) {
         Batch ready;
         Scene world;
         std::vector<StreamedTextureDigest> texture_digests;
+        const bool required = scope == LiveUploadScope::required;
+        bool includes_staged = false;
         {
             std::lock_guard lock(mutex_);
             for (const auto id : failed_) resident_[id].finished = true;
             failed_.clear();
-            const bool required = scope == LiveUploadScope::required;
             size_t texture_bytes = 0;
             size_t background_bytes = 0;
+            if (required && staged_world_ && required_ready(staged_world_->section)) {
+                auto& section = staged_world_->section;
+                texture_bytes = section.upload_bytes - section.geometry_bytes;
+                append_section(ready, world, texture_digests, section);
+                includes_staged = true;
+            }
             while (!ready_.empty()) {
                 const auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
-                    if (work_.required(candidate.id) != required) return false;
-                    if (!required) return candidate.upload_bytes <= max_background_bytes - background_bytes;
-                    // A worker can finish after the view classified this slot by origin.
-                    return loading_ || !candidate.has_upload_bounds || resident_[candidate.id].upload_bounds.has_value();
+                    if (required) return required_ready(candidate);
+                    return !work_.required(candidate.id) && candidate.upload_bytes <= max_background_bytes - background_bytes;
                 });
                 if (item == ready_.end()) break;
                 auto& next = *item;
-                if (const auto& park = next.mesh.park_surface; park &&
-                    (!renderer.supports_streamed_block_texture(next.textures.at(park->albedo)) ||
-                     !renderer.supports_streamed_block_texture(next.textures.at(park->normal)) ||
-                     !renderer.supports_streamed_block_texture(next.textures.at(park->mix)))) {
-                    next.textures.resize(park->albedo);
-                    next.digests.resize(park->albedo);
-                    discard_park_surface(next.mesh);
-                }
-                const auto bytes = std::accumulate(next.textures.begin(), next.textures.end(), size_t{0},
-                    [](size_t total, const Texture& texture) { return total + texture_storage_bytes(texture); });
+                filter_unsupported_park(renderer, next);
+                const auto bytes = next.upload_bytes - next.geometry_bytes;
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
-                ready.ids.push_back(next.id);
-                const auto first_texture = static_cast<uint32_t>(world.textures.size());
-                if (next.mesh.texture && world_) *next.mesh.texture += first_texture;
-                if (auto& park = next.mesh.park_surface) {
-                    park->albedo += first_texture;
-                    park->normal += first_texture;
-                    park->mix += first_texture;
-                }
-                if (auto& foliage = next.mesh.foliage) {
-                    foliage->gray += first_texture;
-                    foliage->gradient += first_texture;
-                    if (foliage->opacity) *foliage->opacity += first_texture;
-                }
-                world.textures.insert(world.textures.end(), std::make_move_iterator(next.textures.begin()),
-                                      std::make_move_iterator(next.textures.end()));
-                texture_digests.insert(texture_digests.end(), next.digests.begin(), next.digests.end());
-                ready.shadow_fallbacks.push_back(next.mesh.directional_shadow_fallback && !next.mesh.alpha_blend);
-                ready.meshes.push_back(std::move(next.mesh));
-                if (!next.shadow_companions.meshes.empty())
-                    ready.shadow_companions.emplace_back(next.id, std::move(next.shadow_companions));
+                append_section(ready, world, texture_digests, next);
                 texture_bytes += bytes;
                 if (!required) background_bytes += next.upload_bytes;
                 ready_.erase(item);
             }
         }
-        if (ready.ids.empty()) return false;
-        try {
-            uint32_t first;
-            if (world_) {
-                world.meshes = std::move(ready.meshes);
-                first = renderer.register_asset(world, texture_digests);
-            } else {
-                first = renderer.register_terrain(ready.meshes, ready.ids);
-            }
-            if (first != meshes.size()) throw std::logic_error("streamed mesh IDs are misaligned");
-            for (size_t i = 0; i < ready.ids.size(); ++i) {
-                const auto slot = ready.ids[i];
-                const auto material = meshes[slot];
-                meshes.push_back(material);
-                auto& section = resident_[slot];
-                section.mesh = first + static_cast<uint32_t>(i);
-                section.shadow_fallback = ready.shadow_fallbacks[i];
-            }
-            for (const auto slot : ready.ids)
-                register_shadow_alias(renderer, meshes, resident_[slot]);
-            for (const auto& [anchor, companions] : ready.shadow_companions)
-                register_shadow_companions(renderer, meshes, anchor, companions);
-            std::cout << "live " << label() << " registered sections=" << ready.ids.size() << std::endl;
-            const auto packed_albedos = std::ranges::count_if(world.meshes, [&](const auto& mesh) {
-                if (!mesh.texture || mesh.park_surface) return false;
-                const auto& texture = world.textures[*mesh.texture];
-                return texture.bc1 && !texture.srgb && !texture.lower_mips.empty() && texture.anisotropic_4x;
-            });
-            if (packed_albedos) std::cout << "live world authored albedo mips sections=" << packed_albedos << '\n';
-        } catch (const std::length_error& error) {
-            std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
+        if (includes_staged) {
+            register_staged_batch(renderer, meshes, staging, ready, world, texture_digests);
+            return true;
         }
-        for (const auto id : ready.ids) resident_[id].finished = true;
-        return true;
+        if (!ready.ids.empty()) {
+            register_batch(renderer, meshes, ready, world, texture_digests);
+            return true;
+        }
+        return world_ && !required && poll_staged_world(renderer, meshes, staging, max_background_bytes);
     }
 
     size_t prepare_view(const TypedSceneFrame& frame) {
@@ -263,9 +216,168 @@ private:
         std::vector<Texture> textures;
         std::vector<StreamedTextureDigest> digests;
         Scene shadow_companions{};
+        size_t geometry_bytes{};
         size_t upload_bytes{};
         bool has_upload_bounds{};
+        bool staging_failed{};
     };
+
+    struct StagedWorld {
+        Decoded section;
+        bool textures_ready{};
+    };
+
+    bool required_ready(const Decoded& section) const {
+        // A worker can finish after the view classified this slot by origin.
+        return work_.required(section.id) &&
+               (loading_ || !section.has_upload_bounds || resident_[section.id].upload_bounds.has_value());
+    }
+
+    static void filter_unsupported_park(OffscreenRenderer& renderer, Decoded& section) {
+        const auto& park = section.mesh.park_surface;
+        if (!park || (renderer.supports_streamed_block_texture(section.textures.at(park->albedo)) &&
+                      renderer.supports_streamed_block_texture(section.textures.at(park->normal)) &&
+                      renderer.supports_streamed_block_texture(section.textures.at(park->mix)))) return;
+        for (const auto& texture : std::span(section.textures).subspan(park->albedo))
+            section.upload_bytes -= texture_storage_bytes(texture);
+        section.textures.resize(park->albedo);
+        section.digests.resize(park->albedo);
+        discard_park_surface(section.mesh);
+    }
+
+    void append_section(Batch& batch, Scene& world, std::vector<StreamedTextureDigest>& digests, Decoded& section) const {
+        batch.ids.push_back(section.id);
+        const auto first_texture = static_cast<uint32_t>(world.textures.size());
+        if (section.mesh.texture && world_) *section.mesh.texture += first_texture;
+        if (auto& park = section.mesh.park_surface) {
+            park->albedo += first_texture;
+            park->normal += first_texture;
+            park->mix += first_texture;
+        }
+        if (auto& foliage = section.mesh.foliage) {
+            foliage->gray += first_texture;
+            foliage->gradient += first_texture;
+            if (foliage->opacity) *foliage->opacity += first_texture;
+        }
+        world.textures.insert(world.textures.end(), std::make_move_iterator(section.textures.begin()),
+                              std::make_move_iterator(section.textures.end()));
+        digests.insert(digests.end(), section.digests.begin(), section.digests.end());
+        batch.shadow_fallbacks.push_back(section.mesh.directional_shadow_fallback && !section.mesh.alpha_blend);
+        batch.meshes.push_back(std::move(section.mesh));
+        if (!section.shadow_companions.meshes.empty())
+            batch.shadow_companions.emplace_back(section.id, std::move(section.shadow_companions));
+    }
+
+    void register_batch(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, Batch& batch,
+                        Scene& world, std::span<const StreamedTextureDigest> digests) {
+        try {
+            uint32_t first;
+            if (world_) {
+                world.meshes = std::move(batch.meshes);
+                first = renderer.register_asset(world, digests);
+            } else {
+                first = renderer.register_terrain(batch.meshes, batch.ids);
+            }
+            if (first != meshes.size()) throw std::logic_error("streamed mesh IDs are misaligned");
+            for (size_t i = 0; i < batch.ids.size(); ++i) {
+                const auto slot = batch.ids[i];
+                const auto material = meshes[slot];
+                meshes.push_back(material);
+                auto& section = resident_[slot];
+                section.mesh = first + static_cast<uint32_t>(i);
+                section.shadow_fallback = batch.shadow_fallbacks[i];
+            }
+            for (const auto slot : batch.ids)
+                register_shadow_alias(renderer, meshes, resident_[slot]);
+            for (const auto& [anchor, companions] : batch.shadow_companions)
+                register_shadow_companions(renderer, meshes, anchor, companions);
+            std::cout << "live " << label() << " registered sections=" << batch.ids.size() << std::endl;
+            const auto packed_albedos = std::ranges::count_if(world.meshes, [&](const auto& mesh) {
+                if (!mesh.texture || mesh.park_surface) return false;
+                const auto& texture = world.textures[*mesh.texture];
+                return texture.bc1 && !texture.srgb && !texture.lower_mips.empty() && texture.anisotropic_4x;
+            });
+            if (packed_albedos) std::cout << "live world authored albedo mips sections=" << packed_albedos << '\n';
+        } catch (const std::length_error& error) {
+            std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
+        }
+        for (const auto id : batch.ids) resident_[id].finished = true;
+    }
+
+    void register_staged_batch(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveTextureStaging& staging,
+                               Batch& batch, Scene& world, std::span<const StreamedTextureDigest> digests) {
+        try {
+            register_batch(renderer, meshes, batch, world, digests);
+        } catch (...) {
+            staging.release(LiveTextureLane::world);
+            throw;
+        }
+        staging.release(LiveTextureLane::world);
+        staged_world_.reset();
+    }
+
+    void select_staged_world(OffscreenRenderer& renderer) {
+        std::lock_guard lock(mutex_);
+        const auto cap = LiveBackgroundUploads::max_bytes;
+        for (auto candidate = ready_.begin(); candidate != ready_.end(); ++candidate) {
+            if (work_.required(candidate->id) || candidate->staging_failed || candidate->upload_bytes <= cap ||
+                candidate->geometry_bytes > cap || candidate->textures.empty()) continue;
+            filter_unsupported_park(renderer, *candidate);
+            if (candidate->upload_bytes <= cap) continue;
+            staged_world_.emplace(StagedWorld{std::move(*candidate)});
+            ready_.erase(candidate);
+            return;
+        }
+    }
+
+    void defer_failed_stage(LiveTextureStaging& staging, const std::exception& error) {
+        staging.release(LiveTextureLane::world);
+        std::lock_guard lock(mutex_);
+        auto& section = staged_world_->section;
+        std::cerr << "live world staging unavailable section=" << section.id << ' ' << error.what() << std::endl;
+        // A speculative failure must leave the normal visibility promotion available.
+        section.staging_failed = true;
+        ready_.push_front(std::move(section));
+        staged_world_.reset();
+    }
+
+    bool poll_staged_world(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes,
+                           LiveTextureStaging& staging, size_t budget) {
+        constexpr auto lane = LiveTextureLane::world;
+        if (!budget) return false;
+        if (!staged_world_ && staging.available(lane)) select_staged_world(renderer);
+        if (!staged_world_) return false;
+        auto& [section, textures_ready] = *staged_world_;
+        if (!staging.owns(lane)) textures_ready = false;
+        if (!textures_ready) {
+            if (!staging.available(lane)) return false;
+            try {
+                const auto slice = staging.advance(lane, section.textures, section.digests, budget);
+                textures_ready = slice.ready;
+                if (slice.submitted_bytes) {
+                    std::cout << "live world staging section=" << section.id << " bytes=" << slice.submitted_bytes
+                              << " budget=" << budget << '\n';
+                    return true;
+                }
+            } catch (const std::length_error& error) {
+                defer_failed_stage(staging, error);
+                return false;
+            } catch (const std::invalid_argument& error) {
+                defer_failed_stage(staging, error);
+                return false;
+            } catch (...) {
+                staging.release(lane);
+                throw;
+            }
+        }
+        if (!textures_ready || section.geometry_bytes > budget) return false;
+        Batch batch;
+        Scene world;
+        std::vector<StreamedTextureDigest> digests;
+        append_section(batch, world, digests, section);
+        register_staged_batch(renderer, meshes, staging, batch, world, digests);
+        return true;
+    }
 
     struct TerrainSource {
         std::string archive, model, shape;
@@ -488,7 +600,8 @@ private:
             std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> bounds_updates;
             for (auto& result : ready) {
                 decoded.insert(result.id);
-                result.upload_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
+                result.geometry_bytes = live_mesh_upload_bytes(result.mesh) + live_scene_upload_bytes(result.shadow_companions);
+                result.upload_bytes = result.geometry_bytes;
                 for (const auto& texture : result.textures) result.upload_bytes += texture_storage_bytes(texture);
                 if (const auto bounds = rigid_upload_bounds(std::span<const Mesh>(&result.mesh, 1))) {
                     result.has_upload_bounds = true;
@@ -516,6 +629,7 @@ private:
     std::vector<uint32_t> failed_;
     std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> upload_bounds_updates_;
     std::deque<Decoded> ready_;
+    std::optional<StagedWorld> staged_world_;
     std::jthread worker_;
 };
 

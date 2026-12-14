@@ -99,6 +99,8 @@ inline size_t live_scene_upload_bytes(const Scene& scene) {
 
 class LiveBackgroundUploads {
 public:
+    static constexpr size_t max_bytes = 4 * 1024 * 1024;
+
     void presented(uint64_t received) {
         received_ = received;
         used_ = false;
@@ -125,7 +127,6 @@ private:
     static constexpr uint64_t frame_window_ns = 33'333'334 - 8'000'000;
     static constexpr uint64_t minimum_ns = 2'000'000;
     static constexpr uint64_t bytes_per_ms = 256 * 1024;
-    static constexpr uint64_t max_bytes = 4 * 1024 * 1024;
     uint64_t received_{}, estimated_ns_{minimum_ns};
     bool used_{true};
 };

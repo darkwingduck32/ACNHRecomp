@@ -802,6 +802,7 @@ public:
     StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
                                               std::span<const StreamedTextureDigest> digests, size_t byte_budget);
     void discard_texture_uploads();
+    void discard_texture_uploads(std::span<const StreamedTextureDigest> digests);
     bool asset_materials_ready(std::span<const MeshOffsets> meshes, const AssetMaterialLayouts& layouts, bool create);
     uint64_t asset_material_generation() const noexcept { return asset_material_generation_; }
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
@@ -5811,6 +5812,10 @@ StreamedTextureStage OffscreenRenderer::stage_asset_textures(std::span<const Tex
 }
 
 void OffscreenRenderer::discard_staged_asset_textures() { impl_->discard_texture_uploads(); }
+
+void OffscreenRenderer::discard_staged_asset_textures(std::span<const StreamedTextureDigest> digests) {
+    impl_->discard_texture_uploads(digests);
+}
 
 std::optional<uint32_t> OffscreenRenderer::register_ready_asset(
     const Scene& asset, std::span<const StreamedTextureDigest> digests) {

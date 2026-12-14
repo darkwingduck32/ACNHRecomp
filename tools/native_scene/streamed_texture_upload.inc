@@ -142,6 +142,22 @@ void OffscreenRenderer::Impl::discard_texture_uploads() {
     poll_texture_upload();
 }
 
+void OffscreenRenderer::Impl::discard_texture_uploads(std::span<const StreamedTextureDigest> digests) {
+    if (digests.empty()) return;
+    const auto discard = [&](const StreamedTextureKey& key) {
+        return std::ranges::find(digests, key.digest) != digests.end();
+    };
+    std::erase_if(staged_texture_images_, [&](const auto& entry) {
+        if (!discard(entry.first)) return false;
+        destroy_image(entry.second.image);
+        return true;
+    });
+    if (pending_texture_upload_ && discard(pending_texture_upload_->key)) {
+        texture_slice_discard_ = true;
+        poll_texture_upload();
+    }
+}
+
 void OffscreenRenderer::Impl::destroy_texture_upload() {
     if (texture_slice_in_flight_)
         vkWaitForFences(device_, 1, &texture_slice_fence_, VK_TRUE, UINT64_MAX);

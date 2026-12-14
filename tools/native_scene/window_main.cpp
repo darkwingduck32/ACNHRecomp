@@ -15,6 +15,7 @@
 #include "viewer_clock.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
+#include "viewer_texture_staging.h"
 #include "viewer_status_card.h"
 #include "windows_catalog.h"
 
@@ -818,6 +819,7 @@ int wmain(int argc, wchar_t** argv) {
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
                                     .material_shadows = material_shadows});
+        LiveTextureStaging texture_staging(renderer);
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
         const bool structure_block_albedo = renderer.supports_streamed_block_texture(
@@ -889,6 +891,7 @@ int wmain(int argc, wchar_t** argv) {
             if (loading_objects) return;
             loading_objects = true;
             background_uploads.pause();
+            texture_staging.pause_background();
             if (furniture) furniture->wait_for_view_requests();
             if (terrain) terrain->set_loading(true);
             if (world_models) world_models->set_loading(true);
@@ -977,7 +980,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
                     const auto received = performance_counter_ns();
-                    if (island_layout) island_layout->collect_layout(renderer);
+                    if (island_layout) island_layout->collect_layout(texture_staging);
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
                     const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
@@ -999,11 +1002,11 @@ int wmain(int argc, wchar_t** argv) {
                                     const auto after = LiveUploadScope::background;
                                     bool uploaded = false;
                                     switch (lane) {
-                                    case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, after, bytes); break;
-                                    case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, after, bytes); break;
-                                    case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, after, bytes); break;
+                                    case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, after, bytes, texture_staging); break;
+                                    case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, after, texture_staging, bytes); break;
+                                    case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, after, texture_staging, bytes); break;
                                     case 3: uploaded = island_layout && island_layout->poll_minimap(renderer, bytes); break;
-                                    case 4: uploaded = island_layout && island_layout->poll_shoreline_upload(renderer, bytes); break;
+                                    case 4: uploaded = island_layout && island_layout->poll_shoreline_upload(texture_staging, bytes); break;
                                     }
                                     if (!uploaded) continue;
                                     const auto complete = performance_counter_ns();
@@ -1083,7 +1086,7 @@ int wmain(int argc, wchar_t** argv) {
                             prioritize();
                             if (island_layout) {
                                 if (shoreline_needed) show_status(scene_status::Phase::loading, live_frame.id);
-                                const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, live_frame,
+                                const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, texture_staging, live_frame,
                                     visible_status == scene_status::Phase::loading);
                                 if (shore.attempted_upload) {
                                     // Take a fresh scene sample after synchronous transition work.
@@ -1099,9 +1102,10 @@ int wmain(int argc, wchar_t** argv) {
                                 }
                             }
                             const auto required = LiveUploadScope::required;
-                            const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required);
-                            const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required);
-                            const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required);
+                            const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
+                                                                            texture_staging);
+                            const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
+                            const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
                             if (preparing && (furniture_uploaded || terrain_uploaded || world_uploaded)) prioritize();
                         }
                         if (preparing && !superseded && !scene_view.indoors &&

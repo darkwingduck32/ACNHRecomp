@@ -172,6 +172,7 @@ public:
     StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
                                               std::span<const StreamedTextureDigest> digests, size_t byte_budget);
     void discard_staged_asset_textures();
+    void discard_staged_asset_textures(std::span<const StreamedTextureDigest> digests);
     // Returns no ID while a registration layout or pipeline is cold. A successful call still uploads asset data.
     std::optional<uint32_t> register_ready_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
     // A layout or pipeline created since a declined registration may make it ready.

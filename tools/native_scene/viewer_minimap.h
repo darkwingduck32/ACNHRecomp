@@ -5,6 +5,7 @@
 #include "render.h"
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
+#include "viewer_texture_staging.h"
 #include "windows_catalog.h"
 
 #include <condition_variable>
@@ -26,10 +27,10 @@ public:
           map_worker_(minimap ? std::jthread([this](std::stop_token stop) { decode_maps(stop); }) : std::jthread{}),
           shore_worker_(shoreline ? std::jthread([this](std::stop_token stop) { decode_shores(stop); }) : std::jthread{}) {}
 
-    void collect_layout(OffscreenRenderer& renderer) {
+    void collect_layout(LiveTextureStaging& staging) {
         if (auto update = mailbox_.updated(requested_)) {
             if (staged_shore_ && staged_shore_->source.acres != update->layout.acres)
-                discard_shoreline_stage(renderer);
+                discard_shoreline_stage(staging);
             std::lock_guard lock(mutex_);
             requested_ = update->revision;
             if (shoreline_) {
@@ -61,8 +62,8 @@ public:
         bool pending{}, attempted_upload{};
     };
 
-    bool poll_shoreline_upload(OffscreenRenderer& renderer, size_t budget) {
-        if (!budget) return false;
+    bool poll_shoreline_upload(LiveTextureStaging& staging, size_t budget) {
+        if (!budget || !staging.available(LiveTextureLane::shoreline)) return false;
         {
             std::lock_guard lock(mutex_);
             if (!needs_shoreline(requested_) || uploaded_shores_.contains(*requested_acres_)) return false;
@@ -70,25 +71,26 @@ public:
         }
         if (!staged_shore_ || staged_shore_->textures_ready) return false;
         try {
-            return stage_shoreline_textures(renderer, budget).submitted_bytes != 0;
+            return stage_shoreline_textures(staging, budget).submitted_bytes != 0;
         } catch (const std::length_error& error) {
-            fail_shoreline_stage(renderer, requested_, error);
+            fail_shoreline_stage(staging, requested_, error);
         } catch (const std::invalid_argument& error) {
-            fail_shoreline_stage(renderer, requested_, error);
+            fail_shoreline_stage(staging, requested_, error);
         } catch (...) {
-            discard_shoreline_stage(renderer);
+            discard_shoreline_stage(staging);
             throw;
         }
         return false;
     }
 
     ShorelinePreparation prepare_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes,
-                                           const TypedSceneFrame& frame, bool allow_upload) {
+                                           LiveTextureStaging& staging, const TypedSceneFrame& frame,
+                                           bool allow_upload) {
         const auto revision = shoreline_revision(frame);
         if (!shoreline_ || !revision) return {};
         // The frame channel can advance just after the loop sampled the mailbox.
         // Retry once. The mailbox only retains the latest revision.
-        if (revision > requested_) collect_layout(renderer);
+        if (revision > requested_) collect_layout(staging);
         {
             std::lock_guard lock(mutex_);
             if (!needs_shoreline(revision)) return {};
@@ -104,20 +106,20 @@ public:
         try {
             if (!staged_shore_->textures_ready) {
                 constexpr size_t slice_bytes = 2ull << 20;
-                const auto slice = stage_shoreline_textures(renderer, slice_bytes);
+                const auto slice = stage_shoreline_textures(staging, slice_bytes);
                 if (!slice.ready || slice.submitted_bytes)
                     return {.pending = true, .attempted_upload = slice.submitted_bytes != 0};
             }
             upload_shoreline(renderer, meshes, staged_shore_->source, revision);
         } catch (const std::length_error& error) {
-            fail_shoreline_stage(renderer, revision, error);
+            fail_shoreline_stage(staging, revision, error);
         } catch (const std::invalid_argument& error) {
-            fail_shoreline_stage(renderer, revision, error);
+            fail_shoreline_stage(staging, revision, error);
         } catch (...) {
-            discard_shoreline_stage(renderer);
+            discard_shoreline_stage(staging);
             throw;
         }
-        discard_shoreline_stage(renderer);
+        discard_shoreline_stage(staging);
         return {.attempted_upload = true};
     }
 
@@ -271,9 +273,10 @@ private:
         ready_shore_.reset();
     }
 
-    StreamedTextureStage stage_shoreline_textures(OffscreenRenderer& renderer, size_t budget) {
+    StreamedTextureStage stage_shoreline_textures(LiveTextureStaging& staging, size_t budget) {
         auto& stage = *staged_shore_;
-        const auto slice = renderer.stage_asset_textures(stage.source.scene.textures, stage.source.texture_digests, budget);
+        const auto slice = staging.advance(LiveTextureLane::shoreline, stage.source.scene.textures,
+                                           stage.source.texture_digests, budget);
         stage.textures_ready = slice.ready;
         if (slice.submitted_bytes)
             std::cout << "live shoreline staging revision=" << requested_ << " bytes=" << slice.submitted_bytes
@@ -283,14 +286,14 @@ private:
         return slice;
     }
 
-    void discard_shoreline_stage(OffscreenRenderer& renderer) {
+    void discard_shoreline_stage(LiveTextureStaging& staging) {
         if (!staged_shore_) return;
-        renderer.discard_staged_asset_textures();
+        staging.release(LiveTextureLane::shoreline);
         staged_shore_.reset();
     }
 
-    void fail_shoreline_stage(OffscreenRenderer& renderer, uint32_t revision, const std::exception& error) {
-        discard_shoreline_stage(renderer);
+    void fail_shoreline_stage(LiveTextureStaging& staging, uint32_t revision, const std::exception& error) {
+        discard_shoreline_stage(staging);
         {
             std::lock_guard lock(mutex_);
             failed_shore_revision_ = revision;

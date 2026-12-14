@@ -1,4 +1,5 @@
 #include "render.h"
+#include "viewer_texture_staging.h"
 #include "sky_capture/park_probe_surface.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #ifdef _WIN32
@@ -164,6 +165,41 @@ void test_sliced_asset_texture() {
             "publishing the uploaded slices changed the mesh slot or texture");
     const auto cache_hit = renderer.stage_asset_textures(asset.textures, digests, 1);
     require(cache_hit.ready && !cache_hit.submitted_bytes, "the same installed image was streamed again");
+}
+
+void test_shared_texture_staging() {
+    using native_scene::LiveTextureLane;
+    using native_scene::StreamedTextureDigest;
+    const std::array textures{Texture{2, 2, {255, 0, 0, 255, 255, 0, 0, 255,
+                                             0, 255, 0, 255, 0, 255, 0, 255}}};
+    const std::array<StreamedTextureDigest, 1> digests{{{9}}};
+    OffscreenRenderer renderer(32, 32, {}, textures);
+    native_scene::LiveTextureStaging staging(renderer);
+    auto result = staging.advance(LiveTextureLane::objects, textures, digests, 8);
+    require(result.submitted_bytes == 8 && !staging.available(LiveTextureLane::world),
+            "a second lane could take over an incomplete image");
+    for (size_t i = 0; i < 8 && !result.ready; ++i) {
+        renderer.render(identity, {});
+        result = staging.advance(LiveTextureLane::objects, textures, digests, 8);
+    }
+    require(result.ready && staging.owns(LiveTextureLane::objects) && staging.available(LiveTextureLane::world),
+            "completed textures kept the upload slot occupied");
+    require(staging.advance(LiveTextureLane::world, textures, digests, 8).ready,
+            "a second lane could not use a completed private texture");
+    staging.release(LiveTextureLane::objects);
+    require(staging.advance(LiveTextureLane::world, textures, digests, 8).ready,
+            "releasing one lane discarded another lane's texture");
+
+    const std::array<StreamedTextureDigest, 1> other{{{10}}};
+    require(staging.advance(LiveTextureLane::objects, textures, other, 8).submitted_bytes == 8,
+            "a pending registration blocked preparation of a new texture");
+    staging.pause_background();
+    require(!staging.owns(LiveTextureLane::objects) && staging.owns(LiveTextureLane::world),
+            "entering a transition discarded a completed texture or retained an incomplete upload");
+    renderer.render(identity, {});
+    staging.release(LiveTextureLane::world);
+    require(staging.advance(LiveTextureLane::shoreline, textures, digests, 8).submitted_bytes == 8,
+            "releasing the last user retained an unpublished image");
 }
 
 void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,
@@ -1933,6 +1969,7 @@ int main() {
         test_textures();
         test_streamed_texture_sharing();
         test_sliced_asset_texture();
+        test_shared_texture_staging();
         test_park_sky_atmosphere();
         test_frustum_culling();
         test_texture_alpha_mask();

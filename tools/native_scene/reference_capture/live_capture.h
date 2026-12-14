@@ -134,6 +134,7 @@
 #include "native_pockets.h"
 #if __has_include("native_diy_recipes.h")
 #include "native_diy_recipes.h"
+#define NX_NATIVE_WORKBENCH_HUD 1
 #endif
 #if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
 #include "native_bell.h"
@@ -146,6 +147,10 @@
 #include "../player_capture/menu_preview_guest.h"
 #define NX_NATIVE_WARDROBE_PREVIEW 1
 #endif
+#endif
+
+#if defined(NX_NATIVE_WARDROBE_ROOM) || defined(NX_NATIVE_WORKBENCH_HUD)
+#define NX_NATIVE_MODAL_ROOM_HUD 1
 #endif
 
 #include <algorithm>
@@ -1194,13 +1199,17 @@ struct FramePublication {
         }
         if (record) {
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
-            if (native_room_live::enabled() && native_room_live::has_room(frame_id)) {
+            bool workbench = false;
+#if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_NATIVE_WORKBENCH_HUD)
+            workbench = native_presentation::external_scene_requested() && native_diy_recipes::workbench_active(frame_id);
+#endif
+            if (workbench || (native_room_live::enabled() && native_room_live::has_room(frame_id))) {
                 try {
                     std::optional<native_scene::RoomShadowCamera> room_shadow_camera;
 #ifdef NX_COMPILED_NATIVE_ROOM_SHADOW_CAMERA
                     room_shadow_camera = native_scene::room_shadow_guest::finish_primary(frame_id, cpu, base);
 #endif
-                    publish_room(cpu.x[2] == 0 ? cpu.x[0] : 0, room_shadow_camera);
+                    publish_room(cpu.x[2] == 0 ? cpu.x[0] : 0, room_shadow_camera, workbench);
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "native scene live room rejected: %s\n", error.what());
                 }
@@ -1252,18 +1261,18 @@ struct FramePublication {
     }
 
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
-    void publish_room(U active_renderer, std::optional<native_scene::RoomShadowCamera> room_shadow_camera) {
-#ifdef NX_NATIVE_WARDROBE_ROOM
+    void publish_room(U active_renderer, std::optional<native_scene::RoomShadowCamera> room_shadow_camera, bool workbench) {
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
         static std::atomic<uint64_t> published_extent{};
 #endif
-        bool app_view = false;
+        bool app_view = workbench;
 #ifdef NX_NATIVE_WARDROBE_PREVIEW
         // The title submits room and preview groups separately. Let the
         // preview group publish this HUD before the room can seal the frame.
         const bool app_visible = native_presentation::external_scene_requested() && native_wardrobe::preview_panel(frame_id);
         const auto preview = app_visible ? native_menu_preview::wardrobe_camera(active_renderer) : std::nullopt;
         if (app_visible && !preview) return;
-        app_view = preview.has_value();
+        app_view |= preview.has_value();
 #endif
         Mat34 view;
         Mat44 camera;
@@ -1273,10 +1282,14 @@ struct FramePublication {
             record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
             if (!record->view || !projection || record->failed || app_view) {
-#ifdef NX_NATIVE_WARDROBE_ROOM
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
                 // This UI continues evaluating while the title suspends the room camera.
                 const auto hud_extent = published_extent.load(std::memory_order_acquire);
-                if (!record->failed && hud_extent && native_wardrobe::active(frame_id)) {
+                bool hud_visible = workbench;
+#ifdef NX_NATIVE_WARDROBE_ROOM
+                hud_visible |= native_wardrobe::active(frame_id);
+#endif
+                if (!record->failed && hud_extent && hud_visible) {
                     lock.unlock();
                     std::optional<native_scene::MenuModelPreview> menu_preview;
 #ifdef NX_NATIVE_WARDROBE_PREVIEW
@@ -1372,7 +1385,7 @@ struct FramePublication {
                                               std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe),
                                               std::move(greenhouse_probe), {}, std::move(local_lights));
         published = status == NATIVE_SCENE_LIVE_OK;
-#ifdef NX_NATIVE_WARDROBE_ROOM
+#ifdef NX_NATIVE_MODAL_ROOM_HUD
         if (published)
             published_extent.store(uint64_t(width) << 32 | height, std::memory_order_release);
 #endif

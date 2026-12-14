@@ -8,7 +8,7 @@ namespace native_scene::diy_recipe_atlas {
 
 // The viewer resolves this texture selector before validating the frame sprites.
 inline constexpr uint32_t texture = 0x40000000;
-inline constexpr unsigned width = 1024, height = 768;
+inline constexpr unsigned width = 1024, height = 1208;
 struct Cell { unsigned x, y, width, height; };
 
 inline constexpr std::array<std::string_view, 17> category_textures{
@@ -33,7 +33,10 @@ inline constexpr Cell background{529, 397, 128, 128}, paper{661, 397, 128, 128},
                       divider{529, 639, 126, 8}, can_make{659, 639, 64, 64},
                       can_cook{727, 639, 64, 64}, solid{529, 653, 1, 1},
                       new_left{797, 639, 32, 64}, new_right{833, 639, 32, 64},
-                      favorite{869, 639, 64, 64};
+                      favorite{869, 639, 64, 64}, workbench_wood{1, 769, 768, 432},
+                      craft_button{773, 769, 142, 120}, craft_quantity{773, 893, 142, 120},
+                      craft_confirm{773, 1017, 176, 184}, craft_preview{919, 769, 100, 120},
+                      craft_detail{919, 893, 100, 120}, workbench_card{1, 593, 112, 172};
 
 constexpr std::array<float, 4> uv(Cell cell) {
     return {float(cell.x) / width, float(cell.y) / height,

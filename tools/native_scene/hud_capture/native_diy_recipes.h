@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <mutex>
+#include <span>
 
 namespace native_diy_recipes {
 using native_capture::U;
@@ -64,11 +65,9 @@ inline U page_root(U pane) {
     return 0;
 }
 
-inline Name<80> texture_binding(U pane, uint32_t format) {
-    const U material = read<U>(pane + 0xd8);
-    if (!material || (read<uint32_t>(material + 0x14) & 3) != 1) return {};
-    const U maps = read<U>(material + 0x18);
-    const U record = read<U>(read<U>(maps + 8) + 0x10);
+inline Name<80> texture_binding(U pane, uint32_t format, unsigned maps = 1) {
+    const U info = native_menu_art::picture_texture(pane, maps);
+    const U record = info ? read<U>(info + 0x10) : 0;
     if (read<uint32_t>(record) != 0x49545242 || read<uint32_t>(record + 0x1c) != format) return {};
     const U name = read<U>(record + 0x60);
     const auto size = read<uint16_t>(name);
@@ -91,20 +90,25 @@ struct Picture {
     explicit operator bool() const { return alpha != 0; }
 };
 
-inline Picture picture(U pane) {
+inline Picture picture(U pane, bool rotated = false) {
     const auto flags = read<uint32_t>(pane + 0x58);
     const auto opacity = uint8_t(flags >> 16);
     if (!(flags & 1) || !opacity) return {};
     const auto transform = read<std::array<float, 12>>(pane + 0x70);
     const auto size = read<std::array<float, 2>>(pane + 0x50);
     if (!(size[0] > 0.f && size[1] > 0.f && size[0] <= 1920 && size[1] <= 1080 &&
-          transform[0] > 0.f && transform[5] > 0.f && std::abs(transform[1]) < .001f &&
-          std::abs(transform[4]) < .001f)) return {};
+          transform[0] > 0.f && transform[5] > 0.f)) return {};
+    if (!rotated && (std::abs(transform[1]) >= .001f || std::abs(transform[4]) >= .001f)) return {};
     const auto origin = flags >> 24;
-    const auto w = size[0] * transform[0], h = size[1] * transform[5];
-    const auto x = transform[3] - ((origin & 3) == 1 ? 0 : (origin & 3) == 2 ? w : w / 2);
-    const auto y = transform[7] + ((origin & 12) == 4 ? 0 : (origin & 12) == 8 ? h : h / 2);
-    const Rect box{.5f + x / 1920.f, .5f - y / 1080.f, .5f + (x + w) / 1920.f, .5f - (y - h) / 1080.f};
+    const float xy = rotated ? transform[1] : 0.f, yx = rotated ? transform[4] : 0.f;
+    const float half_w = (size[0] * transform[0] + size[1] * std::abs(xy)) * .5f;
+    const float half_h = (size[1] * transform[5] + size[0] * std::abs(yx)) * .5f;
+    const float local_x = (origin & 3) == 1 ? size[0] * .5f : (origin & 3) == 2 ? -size[0] * .5f : 0.f;
+    const float local_y = (origin & 12) == 4 ? -size[1] * .5f : (origin & 12) == 8 ? size[1] * .5f : 0.f;
+    const float x = transform[3] + local_x * transform[0] + local_y * xy;
+    const float y = transform[7] + local_y * transform[5] + local_x * yx;
+    const Rect box{.5f + (x - half_w) / 1920.f, .5f - (y + half_h) / 1080.f,
+                   .5f + (x + half_w) / 1920.f, .5f - (y - half_h) / 1080.f};
     if (!std::ranges::all_of(box, [](float v) { return std::isfinite(v) && v >= -2.f && v <= 3.f; })) return {};
     unsigned depth = 20;
     for (U p = parent(pane); p && depth; p = parent(p), --depth)
@@ -136,9 +140,10 @@ struct Category {
 };
 struct Card {
     U part{};
-    Picture body, ready, thumbnail, new_badge, favorite;
-    Text new_label;
+    Picture body, ready, ready_background, thumbnail, new_badge, favorite;
+    Text new_label, ready_label;
     uint32_t texture{};
+    uint32_t color{};
     art::Card kind{};
     bool cooking{};
 };
@@ -150,7 +155,7 @@ struct Ingredient {
 struct Page {
     U frame{}, root{};
     Picture background, paper, tab_bar, cursor, title_rule;
-    bool side_cursor{};
+    bool side_cursor{}, workbench{};
     Text title, empty, left_button, right_button;
     static constexpr std::array<std::string_view, 9> detail_names{
         "T_SizeNumL_00", "T_SizeMultiply_00", "T_SizeNumR_00",
@@ -163,8 +168,38 @@ struct Page {
     std::array<Ingredient, 6> ingredients{};
 };
 
+struct CraftConfirmation {
+    Picture panel;
+    Text message;
+    std::array<Text, 2> options{};
+    std::array<Picture, 2> buttons{};
+    int focus = -1;
+};
+
+struct Workbench {
+    U frame{};
+    Picture background, panel, preview, preview_capture, action_button;
+    Text title, materials, action, quantity_control, quantity, made;
+    std::array<Ingredient, 6> ingredients{};
+    CraftConfirmation confirm;
+};
+
+struct WorkbenchChoice {
+    U frame{};
+    Text title;
+    uint32_t texture{};
+};
+
 inline std::array<Page, 4> pages;
+inline std::array<Workbench, 4> workbenches;
+inline WorkbenchChoice workbench_choice;
 inline std::mutex mutex;
+
+inline bool workbench_active(U frame) {
+    std::lock_guard lock(mutex);
+    const auto& bench = workbenches[frame % workbenches.size()];
+    return bench.frame == frame && (bench.background || (bench.panel && bench.preview));
+}
 
 inline size_t index(U part) {
     const auto field = pane_name(part);
@@ -182,11 +217,84 @@ inline Card* card_for(Page& page, U part) {
     return &card;
 }
 
+inline bool observe_workbench(U frame, U pane, std::string_view name) {
+    constexpr std::array names{"P_BG_00", "P_Change_01", "P_pict_00", "P_Capture_00", "P_Icon_00", "P_NameLine_01",
+                               "T_Name_00", "T_Material_00", "T_Num_00", "T_NeedNum_00", "T_Slash_00", "T_Made_00",
+                               "T_More_01", "T_SetNum_00", "T_Text_00", "T_Text_01", "T_TextInv_01", "W_BaseLoop_00"};
+    if (std::ranges::find(names, name) == names.end()) return false;
+    const bool background = (name == "P_BG_00" || name == "P_Change_01" || name == "P_pict_00") &&
+        ancestor(pane, "N_InOutBG_00", 4);
+    const auto information = ancestor(pane, "N_ChangeInfo_00");
+    const auto info_parent = parent(information);
+    const bool info = pane_name(info_parent).view() == "N_InOut_00" &&
+        pane_name(parent(info_parent)).view() == "N_Rotate_00";
+    const bool quantity = !info && ((name == "T_More_01" && ancestor(pane, "N_Align_01", 4)) ||
+        ancestor(pane, "L_NumSelectBtn_00") ||
+        ((name == "T_Num_00" || name == "T_SetNum_00") && ancestor(pane, "N_Rotate_00", 4) &&
+         pane_name(parent(pane)).view() == "N_InOut_00"));
+    const bool modal = ancestor(pane, "N_Normal_00") &&
+        (ancestor(pane, "N_Loop_00", 8) || ancestor(pane, "N_Loop_01", 10) ||
+         (name == "P_Capture_00" && ancestor(pane, "N_Scale_00", 2)));
+    if (!background && !info && !quantity && !modal) return false;
+    const auto region = picture(pane, true);
+    if (!region) return true;
+
+    const auto material = info ? part(pane, "L_Material_") : 0;
+    const auto caption = name.starts_with("T_") ? text(pane, region) : Text{};
+    const auto texture = material && name == "P_Icon_00" ?
+        native_menu_art::dynamic_icon(native_menu_art::picture_texture(pane)) : 0;
+    const auto button = ancestor(pane, "L_CraftBtn_00") != 0;
+    const auto left = modal && ancestor(pane, "L_BtnL_00");
+    const auto right = modal && ancestor(pane, "L_BtnR_00");
+    if (modal && !left && !right && name != "T_Text_00" && name != "P_Capture_00") return false;
+
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return true;
+    auto& bench = workbenches[frame % workbenches.size()];
+    if (bench.frame != frame) bench = Workbench{.frame = frame};
+    if (background) {
+        if (name == "P_BG_00" && texture_binding(pane, 0x3a06, 3).view() == "WorkBenchBG^_J") bench.background = region;
+        else if (name == "P_Change_01" && texture_binding(pane, 0x1d01).view() == "White_00^r") bench.panel = region;
+        else if (name == "P_pict_00" && texture_binding(pane, 0x2d06).view() == "WorkBenchInfoBG2^w") bench.preview = region;
+    } else if (material) {
+        const auto at = index(material);
+        if (at >= bench.ingredients.size()) return true;
+        auto& ingredient = bench.ingredients[at];
+        if (texture) { ingredient.texture = texture; ingredient.thumbnail = region; }
+        else if (name == "T_Name_00") ingredient.name = caption;
+        else if (name == "T_Num_00") ingredient.available = caption;
+        else if (name == "T_NeedNum_00") ingredient.required = caption;
+        else if (name == "T_Slash_00") ingredient.separator = caption;
+        else if (name == "P_NameLine_01") ingredient.rule = region;
+    } else if (modal) {
+        auto& confirm = bench.confirm;
+        if (left || right) {
+            const size_t at = right ? 1 : 0;
+            if (name == "T_Text_01") confirm.options[at] = caption;
+            else if (name == "P_Capture_00") confirm.buttons[at] = region;
+            else if (name == "W_BaseLoop_00" && ancestor(pane, "N_Select_00", 4)) confirm.focus = int(at);
+        } else if (name == "P_Capture_00" && ancestor(pane, "N_InOut_00", 4)) confirm.panel = region;
+        else if (name == "T_Text_00") confirm.message = caption;
+    } else if (button) {
+        if (name == "T_Text_01" || name == "T_TextInv_01") bench.action = caption;
+        else if (name == "P_Capture_00") bench.action_button = region;
+    } else if (name == "T_Name_00") bench.title = caption;
+    else if (name == "T_Material_00") bench.materials = caption;
+    else if (name == "T_More_01") bench.quantity_control = caption;
+    else if (name == "T_Num_00" || name == "T_SetNum_00") bench.quantity = caption;
+    else if (name == "T_Made_00") bench.made = caption;
+    else if (name == "P_Capture_00" && info) bench.preview_capture = region;
+    return true;
+}
+
 inline void observe(U pane) {
     const U frame = native_capture::frame();
     if (!pane || !observing(frame)) return;
     const auto field = pane_name(pane);
     const auto name = field.view();
+    if ((name.starts_with("P_") || name.starts_with("T_") || name.starts_with("W_")) &&
+        observe_workbench(frame, pane, name)) return;
+    const bool workbench = ancestor(pane, "N_ChangeList_00", 16) != 0;
     constexpr std::array card_panes{"P_CardDIY_00", "P_CardCook_00", "P_CardTapa_00", "P_CardNook_00"};
     const auto card_kind = std::ranges::find(card_panes, name);
     const auto detail = std::ranges::find(Page::detail_names, name);
@@ -194,7 +302,8 @@ inline void observe(U pane) {
     const bool ready = name == "P_CanMakeIcon_00" || name == "P_CanMakeIconCook_00";
     const bool cursor = name == "P_Cursor_00" || name == "P_Side_00";
     U card = 0, category = 0, ingredient = 0;
-    if (card_kind != card_panes.end() || ready || card_badge) {
+    const bool ready_content = workbench && (name == "W_CanMake_00" || name == "T_CanMake_00");
+    if (card_kind != card_panes.end() || ready || card_badge || ready_content) {
         card = part(pane, "L_Btn_");
         if (!card || !ancestor(card, "L_BtnList_00", 5)) return;
     } else if (name == "P_Icon_00") {
@@ -210,7 +319,8 @@ inline void observe(U pane) {
     } else if (name == "T_Name_00" || name == "T_Num_01" || name == "T_NeedNum_00" || name == "T_Slash_00" ||
                name == "P_NumBase_00" || name == "P_NameLine_00" || name == "P_Gauge_00" || name == "P_GaugeBase_00") {
         ingredient = part(pane, "L_Material_");
-        if (!ingredient && !ancestor(pane, "N_ItemName_00", 2)) return;
+        if (!ingredient && !ancestor(pane, "N_ItemName_00", 2) &&
+            !(workbench && name == "T_Name_00" && ancestor(pane, "L_ItemName_00"))) return;
     } else if (cursor) {
         if (!ancestor(pane, "L_Cursor_00")) return;
     } else if (name == "P_Base_00") {
@@ -220,12 +330,12 @@ inline void observe(U pane) {
                name != "T_L_00" && name != "T_R_00") return;
 
     const auto root = page_root(pane);
-    const auto draw = picture(pane);
+    const auto draw = picture(pane, workbench);
     if (!root || !draw) return;
     const auto label = name.starts_with("T_") ? text(pane, draw) : Text{};
     const auto icon = category && name.starts_with("P_Icon_") ? category_art(pane) : std::nullopt;
     const auto thumbnail = (card || ingredient) && name == "P_Icon_00"
-        ? native_menu_art::dynamic_icon(native_menu_art::picture_texture(pane)) : 0;
+        ? native_menu_art::dynamic_icon(native_menu_art::picture_texture(pane, card && workbench ? 2 : 1)) : 0;
     std::lock_guard lock(mutex);
     if (native_capture::frame() != frame) return;
     auto& page = pages[frame % pages.size()];
@@ -234,6 +344,7 @@ inline void observe(U pane) {
         if (name != "P_Base_00") return;
         page = Page{.frame = frame, .root = root};
     }
+    page.workbench |= workbench;
 
     if (card) {
         auto* value = card_for(page, card);
@@ -247,9 +358,12 @@ inline void observe(U pane) {
         } else if (card_kind != card_panes.end()) {
             value->body = draw;
             value->kind = static_cast<art::Card>(card_kind - card_panes.begin());
+            if (workbench) value->color = read<uint32_t>(read<U>(pane + 0xd8) + 0xc) & 0xffffff;
         } else if (name == "W_NewBase_00") value->new_badge = draw;
         else if (name == "T_New_00") value->new_label = label;
         else if (name == "P_Star_02") value->favorite = draw;
+        else if (name == "W_CanMake_00") value->ready_background = draw;
+        else if (name == "T_CanMake_00") value->ready_label = label;
     } else if (category) {
         const auto at = index(category);
         if (at >= page.categories.size()) return;
@@ -291,12 +405,29 @@ inline void observe(U pane) {
 inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     if (!observing(frame)) return;
     Page page;
+    Workbench bench;
+    WorkbenchChoice choice;
     {
         std::lock_guard lock(mutex);
         const auto& current = pages[frame % pages.size()];
-        if (current.frame != frame || !current.background || !current.tab_bar) return;
-        page = current;
+        const auto& workshop = workbenches[frame % workbenches.size()];
+        if (current.frame == frame) page = current;
+        if (workshop.frame == frame) bench = workshop;
+        if (bench.background && page.workbench && page.cursor && page.title.size && frame >= workbench_choice.frame) {
+            const auto& cursor = page.cursor.box;
+            const auto cards = std::span(page.cards).first(page.card_count);
+            const auto active = std::ranges::find_if(cards, [&](const Card& card) {
+                const auto& box = card.body.box;
+                return card.texture && card.body && box[0] <= cursor[0] && cursor[0] <= box[2] &&
+                    box[1] <= cursor[1] && cursor[1] <= box[3];
+            });
+            if (active != cards.end()) workbench_choice = {frame, page.title, active->texture};
+        }
+        if (workbench_choice.frame <= frame && frame - workbench_choice.frame <= 600) choice = workbench_choice;
     }
+    const bool detail = bench.panel && bench.preview;
+    const bool workbench = bench.background || detail;
+    if (!workbench && (!page.background || !page.tab_bar)) return;
     constexpr Rect white{1, 1, 1, 1}, ink{.31f, .235f, .155f, 1}, warm{.95f, .71f, .31f, 1};
     const auto paint = [&](Picture pic, art::Cell cell, Rect tint = {1, 1, 1, 1}, uint32_t texture = art::texture) {
         if (!pic) return;
@@ -335,6 +466,26 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
             return !std::ranges::all_of(sprite.rect, [](float v) { return v >= 0.f && v <= 1.f; });
         }), sprites.end());
     };
+    const auto guides = [&] {
+        native_road_picker::append_labels(frame, 0, -1, sprites, [&](const Rect& rect, const Rect& uv, const Rect& rgba) {
+            if (!std::ranges::all_of(rect, [](float value) { return value >= 0.f && value <= 1.f; })) return;
+            auto& sprite = sprites.emplace_back(NativeSceneLiveSprite{native_road_picker::atlas_texture});
+            std::ranges::copy(rect, sprite.rect);
+            std::ranges::copy(uv, sprite.uv);
+            std::ranges::copy(rgba, sprite.rgba);
+        });
+    };
+    const auto ingredient_row = [&](const Ingredient& ingredient) {
+        paint(ingredient.rule, art::divider, ink);
+        paint(ingredient.gauge_background, art::solid, ink);
+        paint(ingredient.gauge, art::solid, warm);
+        paint(ingredient.number_background, art::solid, warm);
+        if (ingredient.thumbnail) paint(ingredient.thumbnail, {}, white, ingredient.texture);
+        label(ingredient.name, .83f);
+        label(ingredient.available, .83f, true);
+        label(ingredient.separator, .83f, true);
+        label(ingredient.required, .83f);
+    };
     const auto new_badge = [&](const Card& card) {
         if (!card.new_badge) return;
         const auto [left, top, right, bottom] = card.new_badge.box;
@@ -347,7 +498,82 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         label(card.new_label, .82f, true, white, true);
     };
 
-    paint(page.background, art::background);
+    if (workbench) {
+        const auto background = bench.background ? bench.background : Picture{{0, 0, 1, 1}, bench.panel.alpha};
+        paint(background, art::workbench_wood);
+    }
+    else paint(page.background, art::background);
+    if (detail) {
+        constexpr Rect cream{.98f, .94f, .80f, 1}, teal{.03f, .70f, .63f, 1};
+        paint(bench.panel, art::craft_detail, cream);
+        paint(bench.preview, art::craft_preview, {.26f, .24f, .18f, 1.f});
+        const bool recipe_texture = bench.preview_capture && choice.texture && choice.title.view() == bench.title.view();
+        if (recipe_texture) {
+            auto artwork = bench.preview_capture;
+            auto& box = artwork.box;
+            const float x = (box[0] + box[2]) * .5f, y = (box[1] + box[3]) * .5f;
+            const float side = std::min(box[3] - box[1], (box[2] - box[0]) * (16.f / 9.f)) * .7f;
+            box = {x - side * (9.f / 32.f), y - side * .5f, x + side * (9.f / 32.f), y + side * .5f};
+            paint(artwork, {}, white, choice.texture);
+        }
+        auto title = bench.title;
+        if (bench.preview) {
+            title.picture.box[0] = std::max(title.picture.box[0], bench.preview.box[0] + .035f);
+            title.picture.box[2] = std::max(title.picture.box[2], bench.preview.box[2]);
+        }
+        label(title, 1.2f);
+        label(bench.materials, .92f);
+        for (const auto& ingredient : bench.ingredients) ingredient_row(ingredient);
+        paint(bench.action_button, art::craft_button, teal);
+        label(bench.action, 1.02f, true, white, true);
+        label(bench.made, .72f, true);
+        if (bench.quantity_control.size) {
+            paint(bench.quantity_control.picture, art::craft_quantity, warm);
+            label(bench.quantity_control, .81f, true, ink, true);
+        }
+        label(bench.quantity, .92f, true);
+        const bool confirm_open = bench.confirm.panel && bench.confirm.message.size;
+        if (confirm_open) {
+            const auto& confirm = bench.confirm;
+            paint(confirm.panel, art::craft_confirm, {1.f, .985f, .875f, 1.f});
+            auto line = confirm.message;
+            const auto message = confirm.message.view();
+            const auto rows = 1 + std::ranges::count(message, u'\n');
+            const auto height = .044f;
+            const auto middle = (line.picture.box[1] + line.picture.box[3]) * .5f;
+            size_t start = 0;
+            for (size_t row = 0; start < message.size(); ++row) {
+                const auto end = message.find(u'\n', start);
+                const auto piece = message.substr(start, end == std::u16string_view::npos ? end : end - start);
+                std::ranges::copy(piece, line.units.begin());
+                line.size = uint16_t(piece.size());
+                line.picture.box[1] = middle - float(rows) * height * .5f + float(row) * height;
+                line.picture.box[3] = line.picture.box[1] + height;
+                label(line, 1.f, true, ink, true);
+                if (end == std::u16string_view::npos) break;
+                start = end + 1;
+            }
+            for (size_t i = 0; i < confirm.options.size(); ++i) {
+                const auto color = confirm.focus == int(i) ? Rect{.02f, .59f, .54f, 1} : teal;
+                paint(confirm.buttons[i], art::craft_button, color);
+                label(confirm.options[i], .88f, true, white, true);
+            }
+            if (confirm.focus >= 0 && confirm.buttons[size_t(confirm.focus)]) {
+                const auto& button = confirm.buttons[size_t(confirm.focus)];
+                const auto right = button.box[2];
+                const auto bottom = button.box[3];
+                paint({{right - .014f, bottom - .030f, right + .021f, bottom + .032f}, button.alpha}, art::cursor);
+            }
+        }
+        const auto count = std::ranges::count_if(bench.ingredients, [](const Ingredient& item) { return item.name.size; });
+        uint64_t title_key = 14695981039346656037ull;
+        for (const auto code : bench.title.view()) title_key = (title_key ^ code) * 1099511628211ull;
+        std::fprintf(stderr, "native scene workbench detail frame=%llu title=%016llx ingredients=%zu art=%08x confirm=%u focus=%d\n",
+                     static_cast<unsigned long long>(frame), static_cast<unsigned long long>(title_key),
+                     size_t(count), recipe_texture ? choice.texture : 0, unsigned(confirm_open), bench.confirm.focus);
+        guides();
+        return;
+    }
     paint(page.paper, art::paper, {1, 1, 1, .055f});
     paint(page.tab_bar, art::tab_bar);
     unsigned category_count = 0, ingredient_count = 0, card_count = 0;
@@ -367,12 +593,21 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     unsigned thumbnails = 0, new_cards = 0, favorites = 0, details = 0;
     for (size_t i = 0; i < page.card_count; ++i) {
         const auto& card = page.cards[i];
-        paint(card.body, art::card(card.kind));
+        auto card_tint = white;
+        if (workbench && card.color) {
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto value = float(card.color >> (8 * i) & 255) / 255.f;
+                card_tint[i] = value <= .0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.f / 2.4f) - .055f;
+            }
+        }
+        paint(card.body, workbench ? art::workbench_card : art::card(card.kind), card_tint);
         if (card.thumbnail && card.body) {
             paint(card.thumbnail, {}, white, card.texture);
             ++thumbnails;
         }
+        if (workbench) paint(card.ready_background, art::solid, {1.f, .79f, .13f, 1.f});
         paint(card.ready, card.cooking ? art::can_cook : art::can_make);
+        label(card.ready_label, .64f, true, ink, true);
         paint(card.favorite, art::favorite, {1.f, .86f, .16f, 1.f});
         new_badge(card);
         favorites += bool(card.favorite);
@@ -380,7 +615,13 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         card_count += bool(card.body);
     }
     paint(page.title_rule, art::divider);
-    label(page.title, 1.2f);
+    auto title_label = page.title;
+    if (workbench && page.cursor && title_label.size && choice.texture && choice.title.view() == title_label.view()) {
+        const float x = std::clamp(page.cursor.box[0] - .04f, .15f, .85f);
+        const float y = std::max(.05f, page.cursor.box[1] - .23f);
+        title_label.picture.box = {x - .145f, y, x + .145f, y + .055f};
+    }
+    label(title_label, 1.2f, workbench, ink, workbench);
     for (const auto& detail : page.details) {
         label(detail, .82f, true, ink, true);
         details += detail.size != 0;
@@ -389,29 +630,13 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     label(page.left_button, .9f, true);
     label(page.right_button, .9f, true);
     for (const auto& ingredient : page.ingredients) {
-        paint(ingredient.rule, art::divider, ink);
-        paint(ingredient.gauge_background, art::solid, ink);
-        paint(ingredient.gauge, art::solid, warm);
-        paint(ingredient.number_background, art::solid, warm);
-        if (ingredient.thumbnail) {
-            paint(ingredient.thumbnail, {}, white, ingredient.texture);
-            ++thumbnails;
-        }
-        label(ingredient.name, .83f);
-        label(ingredient.available, .83f, true);
-        label(ingredient.separator, .83f, true);
-        label(ingredient.required, .83f);
+        ingredient_row(ingredient);
+        thumbnails += bool(ingredient.thumbnail);
         ingredient_count += ingredient.name.size != 0;
     }
     paint(page.cursor, page.side_cursor ? art::side_cursor : art::cursor);
     const auto before_guides = sprites.size();
-    native_road_picker::append_labels(frame, 0, -1, sprites, [&](const Rect& rect, const Rect& uv, const Rect& rgba) {
-        if (!std::ranges::all_of(rect, [](float value) { return value >= 0.f && value <= 1.f; })) return;
-        auto& sprite = sprites.emplace_back(NativeSceneLiveSprite{native_road_picker::atlas_texture});
-        std::ranges::copy(rect, sprite.rect);
-        std::ranges::copy(uv, sprite.uv);
-        std::ranges::copy(rgba, sprite.rgba);
-    });
+    guides();
     uint64_t title = 14695981039346656037ull;
     for (const auto code : page.title.view()) title = (title ^ uint64_t(code)) * 1099511628211ull;
     std::fprintf(stderr, "native scene DIY Recipes: frame %llu cards %u tabs %u selected %d title %016llx ingredients %u cursor %u thumbnails %u\n",
@@ -419,5 +644,9 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
                  static_cast<unsigned long long>(title), ingredient_count, unsigned(bool(page.cursor)), thumbnails);
     std::fprintf(stderr, "native scene DIY details: frame %llu new %u favorite %u facts %u guide_sprites %zu\n",
                  static_cast<unsigned long long>(frame), new_cards, favorites, details, sprites.size() - before_guides);
+    if (workbench)
+        std::fprintf(stderr, "native scene workbench grid frame=%llu title=%016llx cards=%u thumbnails=%u focus_art=%08x\n",
+                     static_cast<unsigned long long>(frame), static_cast<unsigned long long>(title),
+                     card_count, thumbnails, choice.texture);
 }
 }

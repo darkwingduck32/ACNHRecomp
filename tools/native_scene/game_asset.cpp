@@ -9140,6 +9140,10 @@ Texture read_reaction_list_atlas(const std::filesystem::path& romfs) {
     return atlas;
 }
 
+namespace {
+Texture decode_menu_astc(const TextureRecord& record);
+}
+
 Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
     namespace diy = diy_recipe_atlas;
     using Pixel = std::array<uint8_t, 4>;
@@ -9155,7 +9159,7 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
             if (found == textures.end() || found->file.u32(found->info + 0x1c) != format ||
                 found->file.u16(found->info + 0x18) != 1)
                 throw std::invalid_argument("invalid authored DIY texture " + std::string(name));
-            return decode_color(*found, false);
+            return format == 0x2d06 || format == 0x3a06 ? decode_menu_astc(*found) : decode_color(*found, false);
         });
     };
     const auto sample = [](const Texture& src, float u, float v, unsigned channel = 0) {
@@ -9187,6 +9191,11 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
             auto pixel = tint;
             pixel[3] = sample(mask, u, v);
             return pixel;
+        });
+    };
+    const auto paint_mirrored_mask = [&](diy::Cell cell, const Texture& mask) {
+        paint(cell, [&](float u, float v) {
+            return Pixel{255, 255, 255, sample(mask, 2.f * std::min(u, 1.f - u), v)};
         });
     };
     read("MenuRecipe", [&](const auto& texture) {
@@ -9237,6 +9246,12 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
         card(diy::Card::cooking, cooking, {219, 206, 193});
         card(diy::Card::tapestry, tapestry, {182, 177, 170});
         card(diy::Card::nook, normal, {168, 207, 115});
+        paint(diy::workbench_card, [&](float u, float v) {
+            const auto x = std::min(u, 1.f - u), y = std::min(v, 1.f - v);
+            const auto alpha = x < .064f && y < .044f ? sample(corner, x / .064f, y / .044f) : uint8_t{255};
+            const auto grain = uint8_t(238 + sample(normal, u, v) / 18);
+            return Pixel{grain, grain, grain, alpha};
+        });
         paint_mask(diy::can_make, texture("IconCatCanMake_64^s"), {40, 31, 11});
         paint_mask(diy::can_cook, texture("IconCatCanMakeKitchen_64^s"), {40, 31, 11});
         paint_mask(diy::new_left, texture("WorkBenchNewBaseL^s"), {255, 255, 255});
@@ -9246,6 +9261,31 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
             const auto gray = sample(star, u, v);
             return Pixel{gray, gray, gray, sample(star, u, v, 1)};
         });
+    });
+    read("WorkBenchBG", [&](const auto& texture) {
+        const auto wood = texture("WorkBenchBG^_J", 0x3a06);
+        paint(diy::workbench_wood, [&](float u, float v) {
+            return Pixel{sample(wood, u, v), sample(wood, u, v, 1), sample(wood, u, v, 2), 255};
+        });
+        const auto preview = texture("WorkBenchInfoBG2^w", 0x2d06);
+        paint(diy::craft_preview, [&](float u, float v) {
+            return Pixel{sample(preview, u, v), sample(preview, u, v, 1), sample(preview, u, v, 2), sample(preview, u, v, 3)};
+        });
+    });
+    read("WorkBenchInfo", [&](const auto& texture) {
+        const auto corner = texture("WorkBenchInfoCorner100Mask^r");
+        paint(diy::craft_detail, [&](float u, float v) {
+            const float x = std::min(u, 1.f - u) / .068f, y = std::min(v, 1.f - v) / .121f;
+            const auto alpha = x < 1.f && y < 1.f ? sample(corner, x, y) : uint8_t{255};
+            return Pixel{255, 255, 255, alpha};
+        });
+    });
+    read("LWorkBenchMakeBtn", [&](const auto& texture) {
+        paint_mirrored_mask(diy::craft_button, texture("WorkBenchCraftBtnCorner^s"));
+        paint_mirrored_mask(diy::craft_quantity, texture("WorkBenchCraftBtnCornerRplusMask^s"));
+    });
+    read("CmnDialog", [&](const auto& texture) {
+        paint_mirrored_mask(diy::craft_confirm, texture("CmnDialogWinBase^s"));
     });
     const GameLayout cursor_layout(romfs, "LCursor");
     for (const auto& [pane, cell] : std::array{std::pair{"P_Cursor_00", diy::cursor}, std::pair{"P_Side_00", diy::side_cursor}}) {
@@ -9263,8 +9303,11 @@ namespace {
 
 Texture decode_menu_astc(const TextureRecord& record) {
     const auto format = record.file.u32(record.info + 0x1c);
-    constexpr std::array<std::array<uint32_t, 2>, 5> blocks{{{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}}};
-    if (format < 0x2d06 || format > 0x3106 || (format & 0xff) != 6)
+    constexpr std::array<std::array<uint32_t, 2>, 14> blocks{{
+        {4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8},
+        {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12},
+    }};
+    if (format < 0x2d06 || format > 0x3a06 || (format & 0xff) != 6)
         throw std::invalid_argument("unsupported authored menu ASTC format");
     const auto [block_width, block_height] = blocks[(format >> 8) - 0x2d];
     auto [width, height, bytes] = untile_base_level(record, block_width, 16, block_height);

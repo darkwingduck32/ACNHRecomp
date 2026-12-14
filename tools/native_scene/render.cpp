@@ -732,12 +732,13 @@ struct alignas(16) FurnishingWaterView {
     float orthographic_scale{}, valid{};
     std::array<float, 4> eye, layer_origin, impact;
     std::array<float, 4> screen_right, screen_down;
+    OceanWaves ocean_waves{};
 };
 struct alignas(16) MuseumWaterConstants {
     std::array<std::array<float, 4>, 4> uv_rows;
     std::array<float, 4> color0, color1, optics, fresnel;
 };
-static_assert(sizeof(FurnishingWaterView) == 112 && offsetof(FurnishingWaterView, screen_right) == 80 &&
+static_assert(sizeof(FurnishingWaterView) == 176 && offsetof(FurnishingWaterView, screen_right) == 80 &&
               sizeof(FurnishingWaterConstants) == 24 && sizeof(MuseumWaterConstants) == 128);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
@@ -884,7 +885,7 @@ public:
                          const std::optional<ParkGroundLight>& ground_light,
                          const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                          const std::array<float, 4>& waterfall_flow,
-                         const IndoorLocalLights* indoor_local_lights);
+                         const IndoorLocalLights* indoor_local_lights, const std::optional<OceanWaves>& ocean_waves);
     void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
@@ -1135,6 +1136,7 @@ private:
     VkDescriptorSet furnishing_set_{};
     VkSampler furnishing_color_sampler_{}, furnishing_depth_sampler_{};
     Buffer furnishing_uniform_;
+    bool ocean_normal_maps_ready_{}, ocean_waves_active_{};
     void* furnishing_mapping_{};
     Image fish_depth_;
     VkRenderPass fish_pass_{};
@@ -2668,6 +2670,8 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, furnishing_layout_, furnishing_pool_, furnishing_set_);
     create_buffer(furnishing_uniform_, sizeof(FurnishingWaterView), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -2699,6 +2703,12 @@ void OffscreenRenderer::Impl::create_furnishing_water_resources() {
                              .pBufferInfo = &uniform},
         VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
                              .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &images[2]},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
+                             .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                             .pImageInfo = &images[2]},
+        VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = furnishing_set_,
+                             .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                              .pImageInfo = &images[2]},
     };
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -3769,6 +3779,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         ++report.draws;
         report.material_shadow_terrain_draws += material_shadow_ready_ && offsets.grass.has_value();
         report.museum_water_draws += offsets.museum_water.has_value();
+        report.ocean_wave_draws += ocean_waves_active_ && ocean_surface(offsets.water);
         report.mapped_particle_draws += mapped != nullptr;
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
@@ -4586,6 +4597,13 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         asset.textures.size() > UINT32_MAX - texture_images_.size() ||
         (!digests.empty() && digests.size() != asset.textures.size()))
         throw std::invalid_argument("invalid streamed asset catalog");
+    if (asset.ocean_normal_maps &&
+        (!std::ranges::any_of(asset.meshes, [](const auto& mesh) { return ocean_surface(mesh.water); }) ||
+         !std::ranges::all_of(*asset.ocean_normal_maps, [&](uint32_t index) {
+             return index < asset.textures.size() && asset.textures[index].bc5_signed &&
+                    !asset.textures[index].clamp && !asset.textures[index].clamp_v;
+         })))
+        throw std::invalid_argument("invalid original ocean normal maps");
 
     const auto first_texture = static_cast<uint32_t>(texture_images_.size());
     const auto first_mesh = static_cast<uint32_t>(offsets_.size());
@@ -5164,6 +5182,13 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         upload_textures(asset.textures, immediate_texture_bytes, image_sources, digests);
         append_texture_descriptors(asset.textures);
     }
+    if (asset.ocean_normal_maps && !ocean_normal_maps_ready_) {
+        for (uint32_t layer = 0; layer < asset.ocean_normal_maps->size(); ++layer) {
+            const auto index = (*asset.ocean_normal_maps)[layer];
+            write_texture_descriptor(furnishing_set_, 4 + layer, first_texture + index, sampler_for(asset.textures[index]));
+        }
+        ocean_normal_maps_ready_ = true;
+    }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
     if (park_grass_count) append_park_grass_materials(offsets, asset.textures, first_texture, park_grass_count);
     if (museum_water_count) append_museum_water_materials(offsets, asset.textures, first_texture, museum_water_count);
@@ -5588,10 +5613,13 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<ParkGroundLight>& ground_light,
                                               const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                                               const std::array<float, 4>& waterfall_flow,
-                                              const IndoorLocalLights* indoor_local_lights) {
+                                              const IndoorLocalLights* indoor_local_lights,
+                                              const std::optional<OceanWaves>& ocean_waves) {
     if (!finite(waterfall_flow)) throw std::invalid_argument("invalid waterfall flow");
     if (indoor_local_lights && (!indoor_surface || !valid_indoor_local_lights(*indoor_local_lights)))
         throw std::invalid_argument("invalid native indoor local lights");
+    if (ocean_waves && (indoor_lighting || !valid_ocean_waves(*ocean_waves)))
+        throw std::invalid_argument("invalid native ocean waves");
     if (ground_light && (!lighting || !probe_surface || !valid_park_ground_light(*ground_light)))
         throw std::invalid_argument("invalid native outdoor ground light");
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
@@ -5971,6 +5999,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         std::memcpy(soft_depth_mapping_, &view, sizeof(view));
     }
     const auto upload_start = Clock::now();
+    ocean_waves_active_ = refraction_count && ocean_normal_maps_ready_ && ocean_waves.has_value();
     if (refraction_count) {
         FurnishingWaterView view{.inverse_extent = {1.f / extent_.width, 1.f / extent_.height},
             .eye = surface_view(camera).value_or(std::array{0.f, 0.f, -1.f, 0.f}),
@@ -5992,6 +6021,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const auto b = phase(55.96751 + 0.008682 * elapsed, 59.076843 - 0.049241 * elapsed,
                              -0.2588190, -0.9659258, 50.0, 70.0);
         view.layer_origin = {a[0], a[1], b[0], b[1]};
+        if (ocean_waves_active_) view.ocean_waves = *ocean_waves;
         if (museum_water_.handle) {
             const auto screen_axis = [&](size_t row) -> std::array<float, 4> {
                 const auto x = camera[row], y = camera[row + 1], z = camera[row + 2];
@@ -6288,11 +6318,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<ParkGroundLight>& ground_light,
                                         const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
                                         const std::array<float, 4>& waterfall_flow,
-                                        const IndoorLocalLights* indoor_local_lights) {
+                                        const IndoorLocalLights* indoor_local_lights,
+                                        const std::optional<OceanWaves>& ocean_waves) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
-                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights);
+                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights, ocean_waves);
 }
 
 }  // namespace native_scene

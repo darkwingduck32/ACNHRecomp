@@ -8452,6 +8452,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
     if (stop.stop_requested()) return {};
 
     Scene scene{};
+    bool has_ocean = false;
     std::map<std::string_view, uint32_t> textures;
     const auto texture_slot = [&](std::string_view name, bool foam) {
         const auto [slot, inserted] = textures.try_emplace(name, static_cast<uint32_t>(scene.textures.size()));
@@ -8472,6 +8473,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         part.first_mesh = static_cast<uint32_t>(scene.meshes.size());
         for (auto& surface : part.surfaces) {
             const auto texture = surface.material->texture;
+            has_ocean |= ocean_surface(surface.mesh.water);
             if (map) {
                 map->materials.push_back(surface.material->map_shade);
             } else if (auto& foam = surface.mesh.shoreline_foam) {
@@ -8486,6 +8488,26 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                 surface.mesh.texture = texture_slot(texture, false);
             }
             scene.meshes.push_back(std::move(surface.mesh));
+        }
+    }
+    if (has_ocean) {
+        constexpr std::array names{"mSeaWater_Nrm", "mSeaWater_NrmOry"};
+        std::array<Texture, 2> normals;
+        bool complete = true;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const auto* record = field_.archive_->texture(names[i]);
+            auto decoded = complete_park_room_texture(record, 0x1e02, 0x01000302) ?
+                decode_surface_normal(*record, true) : std::nullopt;
+            if (!decoded || decoded->width != 128 || decoded->height != 128 || !decoded->bc5_signed) {
+                complete = false;
+                break;
+            }
+            normals[i] = std::move(*decoded);
+        }
+        if (complete) {
+            const auto first = static_cast<uint32_t>(scene.textures.size());
+            scene.ocean_normal_maps = std::array{first, first + 1};
+            for (auto& normal : normals) scene.textures.push_back(std::move(normal));
         }
     }
     constexpr size_t columns = 9;

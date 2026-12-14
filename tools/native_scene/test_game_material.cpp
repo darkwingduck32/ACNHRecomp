@@ -3842,6 +3842,14 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
         !std::ranges::any_of(seam->vertex_coverage, [](float value) { return value > 0.f && value < 1.f; }) ||
         std::ranges::find(scene.meshes, native_scene::WaterSurface::ocean, &native_scene::Mesh::water) == scene.meshes.end())
         throw std::runtime_error("The river mouth lost its authored translucent seam or opaque ocean");
+    if (!scene.ocean_normal_maps || (*scene.ocean_normal_maps)[0] == (*scene.ocean_normal_maps)[1])
+        throw std::runtime_error("The ocean lost its two authored wave maps");
+    for (const auto index : *scene.ocean_normal_maps) {
+        const auto& map = scene.textures.at(index);
+        if (!map.bc5_signed || map.clamp || map.clamp_v || map.width != 128 || map.height != 128 ||
+            map.lower_mips.size() != 7 || !native_scene::valid_texture_mips(map))
+            throw std::runtime_error("An authored ocean normal lost its native format, repeat sampler, or mip chain");
+    }
     for (const auto& mesh : scene.meshes) {
         if (!mesh.seabed) continue;
         if (!mesh.texture || *mesh.texture >= scene.textures.size() || !mesh.front_faces_only ||

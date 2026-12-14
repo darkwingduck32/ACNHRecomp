@@ -10,6 +10,7 @@
 #include "home_room_probe_scene.h"
 #include "room_shade_projection.h"
 #include "indoor_local_lights.h"
+#include "ocean_waves.h"
 #include "room_shadow_camera.h"
 #include "scene_tone.h"
 #include "sky_capture/park_clouds.h"
@@ -73,6 +74,7 @@ struct TypedSceneFrame {
     std::optional<RoomProbeScene> room_probe_scene{};
     std::optional<std::array<float, 4>> waterfall_flow{};
     std::optional<IndoorLocalLights> indoor_local_lights{};
+    std::optional<OceanWaves> ocean_waves{};
 };
 
 struct FrameStreamInfo {
@@ -116,6 +118,7 @@ inline constexpr uint32_t has_indoor_surface = 262144;
 inline constexpr uint32_t has_room_probe = 524288;
 inline constexpr uint32_t has_room_shade = 1048576;
 inline constexpr uint32_t has_room_probe_scene = 1u << 21;
+inline constexpr uint32_t has_ocean_waves = 1u << 22;
 inline constexpr uint32_t has_room_shadow_camera = 1u << 23;
 inline constexpr uint32_t has_room_probe_illuminance = 1u << 24;
 inline constexpr uint32_t has_home_room_probe = 1u << 25;
@@ -457,6 +460,7 @@ public:
             (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade))) ||
             (frame.indoor_local_lights && (!frame.indoor_surface ||
                 !valid_indoor_local_lights(*frame.indoor_local_lights))) ||
+            (frame.ocean_waves && (frame.indoor_lighting || !valid_ocean_waves(*frame.ocean_waves))) ||
             !valid_room_shadow(frame) ||
             (frame.sky && !valid_sky_scatter(*frame.sky)) ||
             (frame.entrance && !valid_house_entrance_environment(*frame.entrance)) ||
@@ -496,6 +500,7 @@ public:
                                (frame.room_probe ? has_room_probe : 0) |
                                (frame.room_shade ? has_room_shade : 0) |
                                (frame.room_probe_scene ? has_room_probe_scene : 0) |
+                               (frame.ocean_waves ? has_ocean_waves : 0) |
                                (frame.room_shadow_camera ? has_room_shadow_camera : 0) |
                                (has_illuminance ? has_room_probe_illuminance : 0) |
                                (home_material_state ? has_home_room_probe_material_state : 0) |
@@ -525,6 +530,7 @@ public:
         if (frame.park_ground_light) put(sink_, *frame.park_ground_light);
         if (frame.park_shadow_zone) put(sink_, *frame.park_shadow_zone);
         if (frame.waterfall_flow) put(sink_, *frame.waterfall_flow);
+        if (frame.ocean_waves) put(sink_, *frame.ocean_waves);
         if (frame.park_facade_controls) put(sink_, *frame.park_facade_controls);
         if (frame.indoor_lighting) put(sink_, *frame.indoor_lighting);
         if (frame.indoor_surface) put(sink_, *frame.indoor_surface);
@@ -610,7 +616,7 @@ public:
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
                        has_scene_tone | has_vr_moon | has_park_probe_sky | has_park_probe_surface |
                        has_park_facade_controls | has_particle_material_motion | has_indoor_lighting | has_indoor_surface |
-                       has_room_probe | has_room_shade | has_room_probe_scene | has_room_shadow_camera |
+                       has_room_probe | has_room_shade | has_room_probe_scene | has_ocean_waves | has_room_shadow_camera |
                        has_room_probe_illuminance |
                        has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state |
                        has_park_ground_light | has_park_shadow_zone | has_waterfall_flow | has_indoor_local_lights)) ||
@@ -667,6 +673,9 @@ public:
                                                            : std::nullopt;
         if (frame.waterfall_flow && !valid_waterfall_flow(*frame.waterfall_flow))
             throw std::invalid_argument("invalid outdoor waterfall flow in typed frame");
+        frame.ocean_waves = flags & has_ocean_waves ? std::optional{take<OceanWaves>(source_)} : std::nullopt;
+        if (frame.ocean_waves && !valid_ocean_waves(*frame.ocean_waves))
+            throw std::invalid_argument("invalid ocean waves in typed frame");
         frame.park_facade_controls = flags & has_park_facade_controls ? std::optional{take<ParkFacadeControls>(source_)}
                                                                      : std::nullopt;
         if (frame.park_facade_controls && (!frame.park_probe_sky || !valid_park_facade_controls(*frame.park_facade_controls)))
@@ -674,6 +683,8 @@ public:
         frame.indoor_lighting = flags & has_indoor_lighting ? std::optional{take<IndoorLighting>(source_)} : std::nullopt;
         if (frame.indoor_lighting && (frame.lighting || !valid_indoor_lighting(*frame.indoor_lighting)))
             throw std::invalid_argument("invalid indoor lighting in typed frame");
+        if (frame.indoor_lighting && frame.ocean_waves)
+            throw std::invalid_argument("ocean waves in an indoor frame");
         frame.indoor_surface = flags & has_indoor_surface ? std::optional{take<IndoorSurfaceEnvironment>(source_)} : std::nullopt;
         if (frame.indoor_surface && (!frame.indoor_lighting || !valid_indoor_surface_environment(*frame.indoor_surface)))
             throw std::invalid_argument("invalid indoor surface environment in typed frame");

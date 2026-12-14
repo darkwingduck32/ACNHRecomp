@@ -311,6 +311,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.home_room_probe = frame.home_room_probe;
     input.greenhouse_probe = frame.room_probe_scene;
     input.indoor_local_lights = frame.indoor_local_lights;
+    input.ocean_waves = frame.ocean_waves;
     input.surface_emission_motion = frame.surface_emission_motion;
     input.particle_material_motion = frame.particle_material_motion;
     input.entrance = frame.entrance;

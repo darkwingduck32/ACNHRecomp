@@ -16,6 +16,7 @@
 #include "particle_material_motion.h"
 #include "room_shade_projection.h"
 #include "indoor_local_lights.h"
+#include "ocean_waves.h"
 #include "room_probe.h"
 #include "room_probe_scene.h"
 #include "sky_capture/room_probe_opaque_asset.h"
@@ -102,6 +103,7 @@ struct RenderReport {
     bool home_room_probe_atlas_sampled{};
     uint32_t museum_water_draws{};
     uint32_t waterfall_draws{};
+    uint32_t ocean_wave_draws{};
     uint32_t greenhouse_grass_draws{};
     uint32_t indoor_projected_shade_draws{};
     uint32_t mapped_particle_draws{};
@@ -242,7 +244,8 @@ public:
                          const std::optional<RoomShadeProjection>& room_shade = std::nullopt,
                          const RoomProbeScene* greenhouse_probe = nullptr,
                          const std::array<float, 4>& waterfall_flow = {},
-                         const IndoorLocalLights* indoor_local_lights = nullptr);
+                         const IndoorLocalLights* indoor_local_lights = nullptr,
+                         const std::optional<OceanWaves>& ocean_waves = std::nullopt);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

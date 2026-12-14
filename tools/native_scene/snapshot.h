@@ -481,6 +481,7 @@ struct Scene {
     std::optional<GrassParameters> grass;
     std::vector<Sprite> sprites;
     std::optional<GrassEdgeParameters> grass_edge;
+    std::optional<std::array<uint32_t, 2>> ocean_normal_maps{};
 };
 
 Scene load_snapshot(const std::filesystem::path& path);

@@ -566,6 +566,14 @@ void check_stream() {
     frame.waterfall_flow->front() = std::numeric_limits<float>::infinity();
     require_rejection([&] { writer.append(frame); });
     frame.waterfall_flow = waterfall_flow;
+    const OceanWaves waves{{
+        {{12.f, 13.f}, {.01f, .02f}, {0.f, 1.f}, .4f},
+        {{-18.f, 2.f}, {.03f, .04f}, {1.f, 0.f}, .7f},
+    }};
+    frame.ocean_waves = waves;
+    frame.ocean_waves->back().inverse_extent[0] = 0.f;
+    require_rejection([&] { writer.append(frame); });
+    frame.ocean_waves = waves;
     const ParkProbeSkyState probe{{0, 20, 0}, {721.8368f, -31.431412f, -123.826904f}, 1.f, 2.5f};
     frame.park_probe_sky = probe;
     frame.park_probe_sky->scatter_origin[0] = std::numeric_limits<float>::quiet_NaN();
@@ -653,6 +661,7 @@ void check_stream() {
     require_rejection([&] { writer.append(frame); });  // The facade also requires the probe context.
     frame.park_facade_controls.reset();
     frame.waterfall_flow.reset();
+    frame.ocean_waves.reset();
     writer.append(frame);
     writer.finish();
 
@@ -675,11 +684,13 @@ void check_stream() {
         decoded.park_clouds != park_clouds || decoded.scene_tone != tone || decoded.moon != moon ||
         decoded.park_probe_sky != probe || decoded.park_probe_surface != surface || decoded.park_facade_controls != facade ||
         decoded.surface_emission_motion != std::vector{motion} || decoded.waterfall_flow != waterfall_flow ||
+        decoded.ocean_waves != waves ||
         decoded.instances.capacity() != capacity)
         throw std::runtime_error("rich frame did not survive its wire round trip");
     if (!reader.next(decoded) || decoded.id != 1381 || !decoded.instances.empty() || decoded.deformation || decoded.grass ||
         decoded.grass_edge || decoded.lighting || decoded.sky || decoded.entrance || decoded.park_sky || decoded.park_clouds || decoded.moon ||
-        decoded.scene_tone || decoded.park_probe_sky || decoded.park_probe_surface || decoded.park_facade_controls || decoded.waterfall_flow ||
+        decoded.scene_tone || decoded.park_probe_sky || decoded.park_probe_surface || decoded.park_facade_controls ||
+        decoded.waterfall_flow || decoded.ocean_waves ||
         !decoded.surface_emission_motion.empty() ||
         !decoded.palette_offsets.empty() ||
         !decoded.bone_palette.empty() || !decoded.foliage_v.empty() ||
@@ -724,10 +735,13 @@ void check_stream() {
         short_stream.next(decoded);
     });
     const auto flow_offset = surface_offset + sizeof(surface);
-    const auto facade_offset = flow_offset + sizeof(waterfall_flow);
-    if (facade_offset > bytes.size() ||
+    const auto ocean_offset = flow_offset + sizeof(waterfall_flow);
+    if (ocean_offset > bytes.size() ||
         std::memcmp(bytes.data() + flow_offset, &waterfall_flow, sizeof(waterfall_flow)) != 0)
         throw std::runtime_error("waterfall offsets did not follow the probe surface controls");
+    const auto facade_offset = ocean_offset + sizeof(waves);
+    if (facade_offset > bytes.size() || std::memcmp(bytes.data() + ocean_offset, &waves, sizeof(waves)) != 0)
+        throw std::runtime_error("ocean waves did not follow waterfall flow");
     corrupted = bytes;
     std::memcpy(corrupted.data() + flow_offset, &invalid_gain, sizeof(invalid_gain));
     require_rejection([&] {

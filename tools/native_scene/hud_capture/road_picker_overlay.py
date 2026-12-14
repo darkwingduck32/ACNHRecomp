@@ -72,7 +72,8 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         for header in ('native_critterpedia.h', 'critterpedia_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
     if nook_miles:
-        for header in ('native_nook_miles.h', 'nook_miles_atlas.h', 'native_passport.h', 'passport_atlas.h'):
+        for header in ('native_nook_miles.h', 'nook_miles_atlas.h', 'native_passport.h',
+                       'native_passport_title.h', 'passport_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
         photo = Path(__file__).with_name('passport_photo_channel.h')
         channel = photo.parent.parent / 'windows_channel.h'

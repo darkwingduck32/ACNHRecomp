@@ -8710,7 +8710,7 @@ Texture read_passport_atlas(const std::filesystem::path& romfs) {
         entries.push_back({"LProfileBtn", passport::zodiac[i], passport::birthday(i)});
     auto atlas = read_menu_layout_atlas(romfs, passport::width, passport::height, entries);
     for (const auto cell : {passport::card_bl, passport::card_br, passport::portrait_bl,
-                            passport::portrait_br, passport::popup_bl, passport::popup_br}) {
+                            passport::portrait_br, passport::popup_bl, passport::popup_br, passport::editor_down}) {
         auto row = [&](unsigned y) { return atlas.rgba.begin() + ((size_t(y) * atlas.width) + cell.x - 1) * 4; };
         for (unsigned dy = 0; dy < cell.height / 2 + 1; ++dy) {
             const auto top = row(cell.y - 1 + dy);

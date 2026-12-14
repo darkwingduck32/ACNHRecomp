@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_nook_miles.h"
+#include "native_passport_title.h"
 #include "passport_atlas.h"
 #include "passport_photo_channel.h"
 
@@ -27,7 +28,7 @@ struct Card {
     Picture body, palm, portrait_frame, portrait, island, fruit, birthday, stamp, comment, badge, rule, chevrons;
     Label heading, words, island_name, fruit_name, title, name, birthday_text, registered, role;
     int fruit_art = -1, zodiac_art = -1;
-    U resident_key{}, island_key{};
+    U resident_key{}, island_key{}, title_key{};
 };
 
 struct Choice { Label normal, selected; Picture highlight; };
@@ -95,6 +96,7 @@ inline void observe(U pane) {
     if (!pane || !observing(frame)) return;
     const auto field = pane_name(pane);
     const auto name = field.name();
+    native_passport_title::observe(frame, pane, name);
     const bool popup = name == "P_Base_03" && ancestor(pane, {"N_Btn_03", "N_All_00", "N_In_00", "N_BtnNum_01"});
     const auto choice = name == "T_Text_00" || name == "T_Text_01" || name == "W_Base_00" ? choice_index(pane, name) : -1;
     const auto root = std::ranges::find(card_panes, name) != card_panes.end() ? card_root(pane) : 0;
@@ -146,7 +148,11 @@ inline void observe(U pane) {
     }
     else if (name == "T_Word_00") card->words = text();
     else if (name == "T_Fruit_00") card->fruit_name = text();
-    else if (name == "T_Title_00") card->title = text();
+    else if (name == "T_Title_00") {
+        card->title = text();
+        const auto caption = native_dialogue::read_page(pane);
+        if (caption && caption->size) card->title_key = native_dialogue::page_key(*caption);
+    }
     else if (name == "T_Birthday_00") card->birthday_text = text();
     else if (name == "T_Date_00") card->registered = text();
     else if (name == "T_Head_00") card->role = text();
@@ -163,7 +169,12 @@ inline void observe(U pane) {
     }
 }
 
-struct Result { unsigned fields{}, photo{}, choices{}; int selected = -1; U resident{}, island{}; };
+struct Result {
+    unsigned fields{}, photo{}, choices{};
+    int selected = -1;
+    U resident{}, island{}, title{};
+    std::optional<native_passport_title::Selection> editor;
+};
 
 inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     if (!observing(frame)) return {};
@@ -172,8 +183,9 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
         std::lock_guard lock(mutex);
         page = pages[frame % pages.size()];
     }
-    if (page.frame != frame ||
-        std::ranges::none_of(page.cards, [](const Card& card) { return card.body && card.heading.text.size; })) return {};
+    const auto editor = native_passport_title::sample(frame);
+    if (!editor && (page.frame != frame ||
+        std::ranges::none_of(page.cards, [](const Card& card) { return card.body && card.heading.text.size; }))) return {};
     constexpr Bounds screen{0, 0, 1, 1}, ink{.30f, .24f, .13f, 1.f}, muted{.61f, .54f, .41f, 1.f};
     auto add = [&](const Bounds& rect, const Bounds& uv, const Bounds& color, uint32_t texture = art::texture) {
         const Bounds clipped{std::max(rect[0], 0.f), std::max(rect[1], 0.f), std::min(rect[2], 1.f), std::min(rect[3], 1.f)};
@@ -192,14 +204,14 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
         tint[3] *= piece.alpha / 255.f;
         add(piece.bounds, art::uv(cell), tint);
     };
-    const auto label = [&](const Label& field, float scale, Bounds color, bool centered = false) {
+    const auto label = [&](const Label& field, float scale, Bounds color, float justification = 0.f) {
         if (!field.picture || !field.text.size) return;
         const auto& r = field.picture.bounds;
         float advance = 0;
         for (const auto c : field.text.view()) advance += native_dialogue::find_glyph(c).box[4];
         if (advance <= 0) return;
         scale = std::min(scale, (r[2] - r[0]) * 1280.f / advance);
-        const auto left = r[0] * 1280.f + (centered ? ((r[2] - r[0]) * 1280.f - advance * scale) * .5f : 0);
+        const auto left = r[0] * 1280.f + ((r[2] - r[0]) * 1280.f - advance * scale) * justification;
         const auto baseline = (r[1] + r[3]) * 360.f + 10.f * scale;
         color[3] *= field.picture.alpha / 255.f;
         const auto first = sprites.size();
@@ -229,8 +241,27 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
             for (size_t col = 0; col < 3; ++col)
                 add({x[col], y[row], x[col + 1], y[row + 1]}, tiles[row * 3 + col], tint);
     };
-    draw({screen, 255}, art::grain, {.71f, .69f, .61f, 1.f});
     Result result;
+    const auto guides = [&] {
+        append_labels(frame, 0, -1, sprites, [&](const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
+            add(rect, uv, rgba, native_road_picker::atlas_texture);
+        });
+    };
+    Cursor cursor;
+    {
+        std::lock_guard lock(picker_mutex);
+        cursor = cursors[frame % cursors.size()];
+    }
+    if (editor) {
+        const auto active_cursor = cursor.frame == frame && !cursor.conflict ? std::optional{cursor} : std::nullopt;
+        result.editor = native_passport_title::append(*editor, active_cursor, draw, label, nine_slice);
+        guides();
+        if (active_cursor)
+            add(cursor.bounds, native_scene::road_picker_atlas::uv(native_scene::road_picker_atlas::cursor),
+                {1, 1, 1, cursor.alpha / 255.f}, native_road_picker::atlas_texture);
+        return result;
+    }
+    draw({screen, 255}, art::grain, {.71f, .69f, .61f, 1.f});
     const auto revision = photo_revision.load(std::memory_order_acquire);
     const auto visible_card_count = std::ranges::count_if(page.cards, [](const Card& card) {
         return card.body && card.heading.text.size;
@@ -275,7 +306,7 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
             const float x = (b[2] - b[0]) / 20;
             draw({{b[0] + x * i, b[1], b[0] + x * (i + 1), b[3]}, card.chevrons.alpha}, art::chevrons, muted);
         }
-        label(card.heading, .65f, muted, true);
+        label(card.heading, .65f, muted, .5f);
         label(card.words, .83f, muted);
         label(card.island_name, .83f, ink);
         label(card.fruit_name, .74f, muted);
@@ -289,6 +320,7 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
             unsigned(bool(card.birthday_text.text.size)) + unsigned(bool(card.registered.text.size));
         result.resident = card.resident_key;
         result.island = card.island_key;
+        result.title = card.title_key;
     }
     Picture selected_row;
     if (page.popup) {
@@ -314,14 +346,7 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
             label(active, .8f, ink);
         }
     }
-    append_labels(frame, 0, -1, sprites, [&](const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
-        add(rect, uv, rgba, native_road_picker::atlas_texture);
-    });
-    Cursor cursor;
-    {
-        std::lock_guard lock(picker_mutex);
-        cursor = cursors[frame % cursors.size()];
-    }
+    guides();
     if (page.popup && selected_row) {
         if (cursor.frame != frame || cursor.conflict) {
             const auto& row = selected_row.bounds;
@@ -336,11 +361,21 @@ inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>&
 }
 
 inline void report(U frame, const std::optional<Result>& page) {
-    if (page)
-        std::fprintf(stderr, "native scene live Passport: frame %llu fields %u photo %u resident %016llx island %016llx choices %u selected %d\n",
-            static_cast<unsigned long long>(frame), page->fields, page->photo,
-            static_cast<unsigned long long>(page->resident), static_cast<unsigned long long>(page->island),
-            page->choices, page->selected);
+    if (!page) return;
+    if (page->editor) {
+        const auto& edit = *page->editor;
+        std::fprintf(stderr, "native scene live Passport title editor: frame %llu focus %d rows %u %u words %016llx %016llx\n",
+            static_cast<unsigned long long>(frame), edit.focus, edit.rows[0], edit.rows[1],
+            static_cast<unsigned long long>(edit.word_keys[0]), static_cast<unsigned long long>(edit.word_keys[1]));
+        return;
+    }
+    std::fprintf(stderr, "native scene live Passport: frame %llu fields %u photo %u resident %016llx island %016llx choices %u selected %d\n",
+        static_cast<unsigned long long>(frame), page->fields, page->photo,
+        static_cast<unsigned long long>(page->resident), static_cast<unsigned long long>(page->island),
+        page->choices, page->selected);
+    if (page->title)
+        std::fprintf(stderr, "native scene live Passport card title: frame %llu key %016llx\n",
+            static_cast<unsigned long long>(frame), static_cast<unsigned long long>(page->title));
 }
 
 } // namespace native_passport

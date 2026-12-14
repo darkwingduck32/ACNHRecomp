@@ -151,7 +151,8 @@ void check_passport_art(const std::filesystem::path& romfs) {
         if (high <= low) throw std::runtime_error("Passport lost authored artwork");
     };
     for (const auto cell : {passport::card_tl, passport::card_bl, passport::palm, passport::portrait_tl,
-                            passport::island, passport::popup_tl, passport::popup_bl})
+                            passport::island, passport::popup_tl, passport::popup_bl, passport::editor_dots,
+                            passport::editor_up, passport::editor_down, passport::editor_scroll})
         check_art(cell);
     for (unsigned i = 0; i < passport::fruits.size(); ++i) check_art(passport::fruit(i));
     for (unsigned i = 0; i < passport::zodiac.size(); ++i) check_art(passport::birthday(i));

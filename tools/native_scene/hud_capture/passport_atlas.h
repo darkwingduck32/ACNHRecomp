@@ -21,7 +21,10 @@ inline constexpr Cell card_tl{1, 1, 64, 64}, card_tr{69, 1, 64, 64},
                       stamp{185, 69, 48, 48}, chevrons{237, 69, 40, 32},
                       comment{281, 69, 54, 88}, rule{137, 121, 56, 12},
                       popup_tl{1, 216, 80, 80}, popup_tr{85, 216, 80, 80},
-                      popup_bl{169, 216, 80, 80}, popup_br{253, 216, 80, 80}, highlight{337, 216, 26, 38};
+                      popup_bl{169, 216, 80, 80}, popup_br{253, 216, 80, 80}, highlight{337, 216, 26, 38},
+                      editor_dots{369, 216, 64, 64}, editor_stripe{437, 216, 72, 32},
+                      editor_up{365, 284, 64, 28}, editor_down{437, 282, 64, 28},
+                      editor_scroll{1, 420, 32, 32}, editor_divider{37, 420, 32, 78};
 inline constexpr std::array card_corners{card_tl, card_tr, card_bl, card_br};
 inline constexpr std::array portrait_corners{portrait_tl, portrait_tr, portrait_bl, portrait_br};
 inline constexpr std::array popup_corners{popup_tl, popup_tr, popup_bl, popup_br};
@@ -58,6 +61,12 @@ inline constexpr std::array artwork{
     Artwork{"CmnSubWin", "SelWinBase3S^s", popup_bl},
     Artwork{"CmnSubWin", "SelWinBase3S^s", popup_br, true},
     Artwork{"LSelWinFukidashiBtn", "MsgWinBtnBaseS^s", highlight},
+    Artwork{"LCmnBg", "CmnBgDot^s", editor_dots},
+    Artwork{"LCmnDialogBtn", "Stripe32^r", editor_stripe, false, true},
+    Artwork{"LProfileArrowBtn", "BtnListCenterFrameArrow^s", editor_up},
+    Artwork{"LProfileArrowBtn", "BtnListCenterFrameArrow^s", editor_down},
+    Artwork{"LProfileScrollBar", "WorkBenchScrollBarCorner^s", editor_scroll},
+    Artwork{"LProfilePlayerTitlePage", "ProfileTitleBase^s", editor_divider},
 };
 
 inline constexpr std::array<float, 4> uv(Cell cell) {

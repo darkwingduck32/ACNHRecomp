@@ -1,3 +1,4 @@
+#include "album_capture_channel.h"
 #include "design_channel.h"
 #include "island_layout_channel.h"
 #include "live_assets_channel.h"
@@ -45,6 +46,24 @@ void check_island_layout(const std::wstring& name) {
     require(writer.publish(layout) == 3, "shoreline edit did not advance the layout");
     const auto latest = reader.updated(1);
     require(latest && latest->revision == 3 && latest->layout == layout, "latest island revision was not coherent");
+}
+
+void check_album_capture(const std::wstring& name) {
+    album_capture::Channel viewer(name, true);
+    album_capture::Channel title(name, false);
+    const std::string path = "H:/screenshots/Island.png";
+    require(!viewer.take() && !title.publish(0, path), "invalid photo request entered the album queue");
+    for (uint64_t i = 1; i <= 8; ++i)
+        require(title.publish(i, path + std::to_string(i)), "photo request was lost");
+    require(!title.publish(9, path), "full photo queue replaced an unread request");
+    for (uint64_t i = 1; i <= 8; ++i) {
+        const auto request = viewer.take();
+        require(request && request->frame == i && request->path.data() == path + std::to_string(i),
+                "photo request changed across the album channel");
+    }
+    require(!viewer.take() && title.publish(9, path), "album queue did not reuse a consumed slot");
+    const auto reused = viewer.take();
+    require(reused && reused->frame == 9, "album queue reused the wrong slot");
 }
 
 void check_design(const std::wstring& name) {
@@ -375,6 +394,7 @@ void check_status(const std::wstring& name) {
 int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
     check_island_layout(name);
+    check_album_capture(name);
     check_design(name);
     check_face_archive_hint(name);
     check_room_archive_registry(name);

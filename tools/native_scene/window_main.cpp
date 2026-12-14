@@ -14,6 +14,7 @@
 #include "scene_status.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "viewer_clock.h"
+#include "viewer_album_capture.h"
 #include "viewer_passport_photo.h"
 #include "viewer_diy_thumbnails.h"
 #include "viewer_input.h"
@@ -158,6 +159,8 @@ public:
     ~Presenter() {
         if (context.device) {
             vkDeviceWaitIdle(context.device);
+            if (album) album->finish_transfer();
+            album.reset();
             wait_presentation();
             release_swapchain();
             if (finished) vkDestroyFence(context.device, finished, nullptr);
@@ -177,15 +180,18 @@ public:
                PresentStages* stages = nullptr, bool world_covered = false);
     void wait_transfer() {
         check(vkWaitForFences(context.device, 1, &finished, VK_TRUE, UINT64_MAX), "transfer wait");
+        if (album) album->finish_transfer();
     }
     bool transfer_ready() const {
         return submitted && vkWaitForFences(context.device, 1, &finished, VK_TRUE, 0) == VK_SUCCESS;
     }
     void drain() {
         check(vkDeviceWaitIdle(context.device), "vkDeviceWaitIdle");
+        if (album) album->finish_transfer();
         check(wait_presentation(), "present fence wait");
     }
     VulkanDeviceContext context{};
+    std::optional<LiveAlbumCapture> album;
     std::uint64_t geometry_draws{};
     std::uint64_t shadow_draws{}, shadow_frames{};
     std::uint64_t material_shadow_park_draws{}, material_shadow_terrain_draws{};
@@ -198,7 +204,7 @@ private:
     std::optional<SurfaceSpec> query_surface(VkPhysicalDevice physical) const;
     void release_swapchain();
     VkResult wait_presentation();
-    void record(VulkanSceneImage image, std::uint32_t index);
+    void record(VulkanSceneImage image, std::uint32_t index, uint64_t source_frame);
 
     VkInstance instance{};
     VkSurfaceKHR surface{};
@@ -469,7 +475,7 @@ bool Presenter::rebuild(VkExtent2D client) {
     return true;
 }
 
-void Presenter::record(VulkanSceneImage source, std::uint32_t index) {
+void Presenter::record(VulkanSceneImage source, std::uint32_t index, uint64_t source_frame) {
     if (source.format != scene_format || source.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
         throw std::runtime_error("unexpected renderer transfer image");
     const auto& target = images.at(index);
@@ -477,6 +483,7 @@ void Presenter::record(VulkanSceneImage source, std::uint32_t index) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer");
+    if (album) album->record(commands, source, source_frame);
     VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     transition.image = target.handle;
     transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -634,7 +641,7 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         reported_sky_tone = true;
     }
     if (stages) stages->render_submitted = performance_counter_ns();
-    record(renderer.gpu_image(), index);
+    record(renderer.gpu_image(), index, input.id);
     auto& target = images[index];
     if (target.pending_present) {
         check(vkWaitForFences(context.device, 1, &target.presented, VK_TRUE, UINT64_MAX), "present fence reuse");
@@ -895,6 +902,7 @@ int wmain(int argc, wchar_t** argv) {
         Window window(scene.width, scene.height, keyboard ? &*keyboard : nullptr);
         Presenter presenter;
         presenter.initialize(window.handle, {scene.width, scene.height}, std::ranges::any_of(scene.textures, &Texture::bc5_signed));
+        if (follow) presenter.album.emplace(*channel_name, presenter.context);
         OffscreenRenderer renderer(presenter.context, scene.width, scene.height, scene.meshes, scene.textures,
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,

@@ -6392,8 +6392,7 @@ struct GameReactionArchive::Archive {
             const auto primary_scale = file.reaction_values<2>(emitter, 0x2e0);
             const bool ring = layer == FishingParticle::ring;
             const float threshold = file.reaction_values<1>(emitter, 0x9fc).front();
-            if (detail.width != mask.width || detail.height != mask.height ||
-                !(threshold >= 0.f && threshold < 1.f) ||
+            if (!(threshold >= 0.f && threshold < 1.f) ||
                 (ring && std::ranges::any_of(noise_scale, [](float value) { return !(value > 0.f && value <= 8.f); })) ||
                 std::ranges::any_of(primary_scale, [](float value) { return !(value > 0.f && value <= 2.f); }))
                 throw std::invalid_argument("unexpected authored fishing texture controls");
@@ -6406,6 +6405,7 @@ struct GameReactionArchive::Archive {
                     const float shape_u = ring ? 1.f - 2.f * std::abs(u) : .5f + u * primary_scale[0];
                     const float shape_v = ring ? 1.f - 2.f * std::abs(v) : .5f + v * primary_scale[1];
                     const float coverage = particle_mask_sample(shape, shape_u, shape_v, !ring) / 255.f;
+                    // Nibble rings pair a 128-pixel mask with separate 64-pixel noise in normalized UVs.
                     const float detail_opacity = particle_mask_sample(detail, .5f + u * (ring ? noise_scale[0] : 1.f),
                                                                       .5f + v * (ring ? noise_scale[1] : 1.f), ring) / 255.f;
                     const float opacity = ring ? std::clamp((coverage - threshold) / (1.f - threshold), 0.f, 1.f) *

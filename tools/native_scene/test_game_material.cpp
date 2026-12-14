@@ -294,28 +294,31 @@ void check_chimney_smoke(const std::filesystem::path& romfs) {
         throw std::runtime_error("Chimney smoke lost its authored silhouette");
 }
 
-void check_fishing_cast(const std::filesystem::path& romfs) {
+void check_fishing_particles(const std::filesystem::path& romfs) {
     native_scene::GameReactionArchive effects(romfs);
+    struct Layer { const char* name; uint32_t material, side; };
     const std::array layers{
-        std::pair{"Fish_FloatIn", 0u}, std::pair{"Fish_FloatIn", 1u}, std::pair{"Fish_FloatIn", 2u},
-        std::pair{"Fish_BackDripping", 0u}, std::pair{"Fish_FloatInWait", 0u},
+        Layer{"Fish_FloatIn", 0, 128}, Layer{"Fish_FloatIn", 1, 128}, Layer{"Fish_FloatIn", 2, 64},
+        Layer{"Fish_BackDripping", 0, 64}, Layer{"Fish_FloatInWait", 0, 128},
+        Layer{"Fish_FishPreHit", 0, 128}, Layer{"Fish_FishPreHit", 1, 128},
+        Layer{"Fish_FishHit", 0, 128}, Layer{"Fish_FishHit", 1, 128},
+        Layer{"Fish_FloatFight", 0, 128}, Layer{"Fish_FloatFight", 1, 128}, Layer{"Fish_FloatFight", 2, 64},
     };
-    for (const auto& [name, layer] : layers) {
-        const auto scene = effects.decode(name, layer, 0);
+    for (const auto& [name, material, side] : layers) {
+        const auto scene = effects.decode(name, material, 0);
         if (scene.meshes.size() != 1 || scene.textures.size() != 1)
-            throw std::runtime_error("Fishing cast lost an authored particle layer");
+            throw std::runtime_error("Fishing lost an authored particle layer");
         const auto& mesh = scene.meshes.front();
         const auto& texture = scene.textures.front();
-        const uint32_t side = layer == 2 || std::string_view(name) == "Fish_BackDripping" ? 64u : 128u;
         if (!mesh.alpha_blend || !mesh.rigid_wave || !mesh.soft_depth || !mesh.soft_depth->unlit_pigment ||
             texture.width != side || texture.height != side)
-            throw std::runtime_error("Invalid fishing cast texture or material");
+            throw std::runtime_error("Invalid fishing particle texture or material");
         bool transparent = false, visible = false;
         for (size_t i = 3; i < texture.rgba.size(); i += 4) {
             transparent |= texture.rgba[i] <= 2;
             visible |= texture.rgba[i] > 32;
         }
-        if (!visible || !transparent) throw std::runtime_error("Fishing cast lost its authored silhouette");
+        if (!visible || !transparent) throw std::runtime_error("Fishing particle lost its authored silhouette");
     }
 }
 
@@ -4530,7 +4533,7 @@ int main(int argc, char** argv) {
             check_shared_world_archive_cache(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
-            check_fishing_cast(argv[1]);
+            check_fishing_particles(argv[1]);
             check_reaction_list_atlas(argv[1]);
             check_pocket_artwork(argv[1]);
             check_resident_preload(argv[1]);

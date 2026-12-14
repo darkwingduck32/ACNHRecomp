@@ -187,6 +187,7 @@ Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
 Texture read_reaction_list_atlas(const std::filesystem::path& romfs);
 Texture read_diy_recipe_atlas(const std::filesystem::path& romfs);
 Texture read_critterpedia_atlas(const std::filesystem::path& romfs);
+Texture read_nook_miles_atlas(const std::filesystem::path& romfs);
 Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive);
 
 enum class GameLayoutArt {

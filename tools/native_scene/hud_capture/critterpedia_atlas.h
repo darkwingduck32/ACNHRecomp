@@ -1,5 +1,7 @@
 #pragma once
 
+#include "layout_atlas.h"
+
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -9,8 +11,8 @@ namespace native_scene::critterpedia_atlas {
 inline constexpr uint32_t texture = 0x70000000;
 inline constexpr unsigned width = 1536, height = 768;
 
-struct Cell { unsigned x, y, width, height; };
-struct Artwork { std::string_view archive, name; Cell cell; bool mirrored{}; };
+using layout_atlas::Artwork;
+using layout_atlas::Cell;
 
 inline constexpr Cell background{1, 1, 768, 480}, paper{773, 1, 64, 64}, top{841, 1, 32, 32},
                       bottom{877, 1, 32, 32}, category_cap{913, 1, 98, 138}, caption{1015, 1, 64, 90},

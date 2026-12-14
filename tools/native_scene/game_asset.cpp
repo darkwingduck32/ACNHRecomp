@@ -22,6 +22,7 @@
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
+#include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 
@@ -8541,16 +8542,13 @@ Texture decode_menu_astc(const TextureRecord& record) {
     return texture;
 }
 
-}
-
-Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
-    namespace book = critterpedia_atlas;
-    Texture atlas{book::width, book::height,
-                  std::vector<uint8_t>(size_t(book::width) * book::height * 4), false, true};
+Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned width, unsigned height,
+                               std::span<const layout_atlas::Artwork> entries) {
+    Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
     std::string_view current;
     std::vector<uint8_t> data;
     std::vector<TextureRecord> records;
-    for (const auto& artwork : book::artwork) {
+    for (const auto& artwork : entries) {
         if (current != artwork.archive) {
             current = artwork.archive;
             records.clear();
@@ -8560,20 +8558,26 @@ Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
         }
         const auto record = std::ranges::find(records, artwork.name, &TextureRecord::name);
         if (record == records.end() || record->file.u16(record->info + 0x18) != 1)
-            throw std::invalid_argument("missing authored Critterpedia image " + std::string(artwork.name));
+            throw std::invalid_argument("missing authored menu image " + std::string(artwork.name));
         const auto format = record->file.u32(record->info + 0x1c);
         const auto swizzle = record->file.u32(record->info + 0x58);
-        const auto image = format == 0x1d01 || format == 0x1e01 ? decode_color(*record, false) : decode_menu_astc(*record);
-        const auto [x, y, width, height] = artwork.cell;
-        for (int row = -1; row <= int(height); ++row) {
-            const auto sy = unsigned(std::clamp(row, 0, int(height) - 1)) * image.height / height;
-            for (int col = -1; col <= int(width); ++col) {
-                auto sample = unsigned(std::clamp(col, 0, int(width) - 1));
-                if (artwork.mirrored) sample = width - 1 - sample;
-                const auto sx = sample * image.width / width;
+        const auto image = format == 0x1d01 || format == 0x1e01 || format == 0x0201 ?
+            decode_color(*record, false) : decode_menu_astc(*record);
+        const auto [x, y, cell_width, cell_height] = artwork.cell;
+        if (!x || !y || x + cell_width >= width || y + cell_height >= height)
+            throw std::invalid_argument("runtime menu artwork exceeds its atlas");
+        for (int row = -1; row <= int(cell_height); ++row) {
+            const auto sy = unsigned(std::clamp(row, 0, int(cell_height) - 1)) * image.height / cell_height;
+            for (int col = -1; col <= int(cell_width); ++col) {
+                auto sample = unsigned(std::clamp(col, 0, int(cell_width) - 1));
+                if (artwork.mirrored) sample = cell_width - 1 - sample;
+                const auto sx = sample * image.width / cell_width;
                 const auto* original = &image.rgba[(size_t(sy) * image.width + sx) * 4];
                 auto* pixel = &atlas.rgba[((size_t(y + row) * atlas.width) + x + col) * 4];
-                if (swizzle == 0x02010101) {
+                if (artwork.light_paper) {
+                    std::fill_n(pixel, 3, uint8_t(240 + original[0] / 18));
+                    pixel[3] = 255;
+                } else if (swizzle == 0x02010101) {
                     std::fill_n(pixel, 3, 255);
                     pixel[3] = original[0];
                 } else if (swizzle == 0x03020202) {
@@ -8586,6 +8590,21 @@ Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
         }
     }
     return atlas;
+}
+
+}
+
+Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
+    namespace book = critterpedia_atlas;
+    return read_menu_layout_atlas(romfs, book::width, book::height, book::artwork);
+}
+
+Texture read_nook_miles_atlas(const std::filesystem::path& romfs) {
+    namespace miles = nook_miles_atlas;
+    std::vector entries(miles::artwork.begin(), miles::artwork.end());
+    for (unsigned index = 0; index < miles::stamp_names.size(); ++index)
+        entries.push_back({"LResultStamp", miles::stamp_names[index], miles::stamp(index)});
+    return read_menu_layout_atlas(romfs, miles::width, miles::height, entries);
 }
 
 Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive) {
@@ -8610,7 +8629,20 @@ Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::strin
         image.clamp = true;
         return image;
     }
-    return decode_menu_astc(record);
+    auto image = decode_menu_astc(record);
+    if (archive.starts_with("Layout_DailyQuestIcon_")) {
+        const auto center_x = image.width * .5f;
+        const auto center_y = image.height * .5f;
+        const auto radius = std::min(center_x, center_y) - .5f;
+        for (unsigned y = 0; y < image.height; ++y) {
+            for (unsigned x = 0; x < image.width; ++x) {
+                const float coverage = std::clamp(radius + .5f - std::hypot(x + .5f - center_x, y + .5f - center_y), 0.f, 1.f);
+                auto& alpha = image.rgba[(size_t(y) * image.width + x) * 4 + 3];
+                alpha = uint8_t(std::lround(alpha * coverage));
+            }
+        }
+    }
+    return image;
 }
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)

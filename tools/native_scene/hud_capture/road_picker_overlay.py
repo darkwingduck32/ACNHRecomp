@@ -7,7 +7,7 @@ from ..reference_capture.overlay import in_function, insert, verify_inputs
 
 
 def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook_phone=False,
-            reaction_wheel=False, reaction_list=False, critterpedia=False):
+            reaction_wheel=False, reaction_list=False, critterpedia=False, nook_miles=False):
     verify_inputs(exefs, analysis)
     with analysis.open('rb') as stream:
         stream.seek(0x27D6E8)
@@ -37,6 +37,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if critterpedia:
         capture += '\n    native_critterpedia::observe(x19);'
         headers += '#include "native_critterpedia.h"\n'
+    if nook_miles:
+        capture += '\n    native_nook_miles::observe(x19);'
+        headers += '#include "native_nook_miles.h"\n'
     if reaction_wheel:
         capture += '\n    native_reaction_wheel::observe(x19);'
         headers += '#include "native_reaction_wheel.h"\n'
@@ -63,6 +66,11 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if critterpedia:
         for header in ('native_critterpedia.h', 'critterpedia_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
+    if nook_miles:
+        for header in ('native_nook_miles.h', 'nook_miles_atlas.h'):
+            shutil.copyfile(Path(__file__).with_name(header), output / header)
+    if critterpedia or nook_miles:
+        shutil.copyfile(Path(__file__).with_name('layout_atlas.h'), output / 'layout_atlas.h')
     mapping[unit] = str(dest)
     if reaction_wheel:
         for header in ('native_reaction_wheel.h', 'reaction_atlas_layout.h'):

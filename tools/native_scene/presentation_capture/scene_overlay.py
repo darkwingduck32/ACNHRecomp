@@ -62,11 +62,12 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         minimap_overlay.generate(main, analysis, generated, output, live=True)
         shutil.copyfile(catalog / 'live_minimap_catalog.h', output / 'live_minimap_catalog.h')
     if 'road_picker' in meta:
+        phone_apps = bool(meta.get('road_picker', {}).get('runtime')) and 'dialogue' in meta
         road_picker_overlay.install(main, analysis, generated, output, catalog,
                                   hud_text='hud_text' in meta,
                                   nook_phone=any(key in meta for key in ('nook_phone', 'hud_text', 'dialogue')),
                                   reaction_wheel='reaction_wheel' in meta, reaction_list='reaction_list' in meta,
-                                  critterpedia=bool(meta.get('road_picker', {}).get('runtime')) and 'dialogue' in meta)
+                                  critterpedia=phone_apps, nook_miles=phone_apps)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)
         bell_glyphs.build(game / 'romfs', catalog, meta['texture_count'])

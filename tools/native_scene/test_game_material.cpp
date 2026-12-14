@@ -6,6 +6,7 @@
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
+#include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/phone_runtime_atlas.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -110,6 +111,26 @@ void check_nook_phone_art(const std::filesystem::path& romfs) {
         }
         if (!clear || !opaque) throw std::runtime_error("NookPhone app artwork lost its authored cutout");
     }
+}
+
+void check_nook_miles_art(const std::filesystem::path& romfs) {
+    namespace miles = native_scene::nook_miles_atlas;
+    const auto atlas = native_scene::read_nook_miles_atlas(romfs);
+    if (atlas.width != miles::width || atlas.height != miles::height || atlas.srgb || !atlas.clamp)
+        throw std::runtime_error("Nook Miles atlas has the wrong dimensions or sampling mode");
+    for (const auto cell : {miles::card_corner, miles::quest_cap, miles::stamp(1), miles::miles_icon}) {
+        bool visible = false;
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y)
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x)
+                visible |= atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3] >= 240;
+        if (!visible) throw std::runtime_error("Nook Miles lost authored card, balance or quest artwork");
+    }
+    constexpr std::string_view daily = "Layout_DailyQuestIcon_DailyQuest26";
+    static_assert(native_scene::menu_icon::archive_key(daily) ==
+                  native_scene::menu_icon::key("DailyQuest26", native_scene::menu_icon::Family::daily_quest));
+    const auto icon = native_scene::read_diy_recipe_thumbnail(romfs, daily);
+    if (icon.width != 256 || icon.height != 256 || !icon.clamp || icon.rgba[3] != 0)
+        throw std::runtime_error("Nook Miles daily quest lost its authored icon");
 }
 
 void check_critterpedia_art(const std::filesystem::path& romfs) {
@@ -4265,6 +4286,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--nook-miles") {
+        try {
+            check_nook_miles_art(argv[2]);
+            std::cout << "Nook Miles artwork decoded from the original archives\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--critterpedia") {
         try {
             check_critterpedia_art(argv[2]);
@@ -4354,6 +4385,7 @@ int main(int argc, char** argv) {
             check_full_map_art(argv[1]);
             check_diy_recipe_art(argv[1]);
             check_nook_phone_art(argv[1]);
+            check_nook_miles_art(argv[1]);
             check_critterpedia_art(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);

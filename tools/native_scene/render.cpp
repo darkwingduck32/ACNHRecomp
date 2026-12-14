@@ -4625,12 +4625,27 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
         }
     }
     if (options_.shadows) create_shadow_pipelines();
-    if (options_.queue_ordered && options_.soft_depth && texture_layout_) {
-        // Build the shared alpha-blended particle pipeline while the viewer is loading.
-        MeshOffsets particles{};
-        particles.casts_directional_shadow = false;
-        particles.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0}};
-        asset_materials_ready(std::span(&particles, 1), AssetMaterialLayouts{.surface_maps = true}, true);
+    if (options_.prepare_streamed_effects) {
+        // Prepare material profiles without reserving any streamed mesh or texture IDs.
+        MeshOffsets fish_mask{};
+        fish_mask.water_mask = true;
+        fish_mask.joint_count = 1;
+        asset_materials_ready(std::span(&fish_mask, 1), AssetMaterialLayouts{.palette = true}, true);
+
+        if (options_.soft_depth && texture_layout_) {
+            MeshOffsets mapped{};
+            mapped.texture = 0;
+            mapped.alpha_blend = true;
+            mapped.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0}};
+            auto additive = mapped;
+            additive.soft_depth->particle_surface->mode = ParticleSurfaceMode::river_ripple;
+            auto soft_depth = mapped;
+            soft_depth.soft_depth->particle_surface.reset();
+            auto skinned = soft_depth;
+            skinned.joint_count = 1;
+            const std::array effects{mapped, additive, soft_depth, skinned};
+            asset_materials_ready(effects, AssetMaterialLayouts{.palette = true, .surface_maps = true}, true);
+        }
     }
 }
 

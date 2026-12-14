@@ -60,6 +60,7 @@ struct RenderOptions {
     bool park_surfaces{};      // Use the live probe for eligible Park materials.
     bool material_shadows{};  // Let supported terrain and Park materials shade their directional light.
     bool defer_outdoor_probe{};  // The live viewer advances warm reflection cycles after presentation.
+    bool prepare_streamed_effects{};  // Prepare shared live water and particle passes before playback.
 };
 
 struct RenderReport {

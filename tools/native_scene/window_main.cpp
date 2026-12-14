@@ -859,7 +859,8 @@ int wmain(int argc, wchar_t** argv) {
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
-                                    .material_shadows = material_shadows, .defer_outdoor_probe = follow.has_value()});
+                                    .material_shadows = material_shadows, .defer_outdoor_probe = follow.has_value(),
+                                    .prepare_streamed_effects = follow && game_assets});
         LiveTextureStaging texture_staging(renderer);
         const win32_channel::Handle first_view_changed(follow ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr);
         std::optional<LiveFurniture> furniture;

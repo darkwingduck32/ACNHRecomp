@@ -893,7 +893,7 @@ void test_water_material() {
     require(render(17).rgba == river.rgba, "water surface parameters leaked between frames");
 }
 
-void test_swimming_fish_water_mask() {
+void test_swimming_fish_water_mask(bool prepare_streamed_effects) {
     constexpr std::array<float, 16> top_down{
         1, 0, 0, 0,
         0, 0, 1, 0,
@@ -902,7 +902,8 @@ void test_swimming_fish_water_mask() {
     };
     Mesh water{{{-.8f, 0, -.8f}, {.25f, 0, -.8f}, {-.8f, 0, .8f}, {.25f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
     water.water = native_scene::WaterSurface::river;
-    OffscreenRenderer renderer(128, 96, std::span(&water, 1));
+    OffscreenRenderer renderer(128, 96, std::span(&water, 1), {},
+                               {.prepare_streamed_effects = prepare_streamed_effects});
     native_scene::Scene asset;
     Mesh fish{{{-.16f, -.2f, -.15f}, {.16f, -.2f, -.15f}, {-.16f, -.2f, .15f}, {.16f, -.2f, .15f}},
               {0, 2, 1, 1, 2, 3}};
@@ -911,12 +912,14 @@ void test_swimming_fish_water_mask() {
     fish.skin.assign(fish.positions.size(), native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
     asset.meshes.push_back(std::move(fish));
     const auto cold_generation = renderer.asset_material_generation();
-    require(!renderer.register_ready_asset(asset) && !renderer.streamed_asset_usage().bytes &&
-            renderer.asset_material_generation() == cold_generation,
-            "cold fish mask changed graphics state");
-    renderer.prepare_asset_pipelines(asset);
+    if (!prepare_streamed_effects) {
+        require(!renderer.register_ready_asset(asset) && !renderer.streamed_asset_usage().bytes &&
+                renderer.asset_material_generation() == cold_generation,
+                "cold fish mask changed graphics state");
+        renderer.prepare_asset_pipelines(asset);
+    }
     const auto prepared_generation = renderer.asset_material_generation();
-    require(!renderer.streamed_asset_usage().bytes && prepared_generation > cold_generation,
+    require(!renderer.streamed_asset_usage().bytes && (prepare_streamed_effects || prepared_generation > cold_generation),
             "fish mask pipeline preparation changed the wrong resources");
     const auto slot = renderer.register_ready_asset(asset).value_or(UINT32_MAX);
     require(slot == 1 && renderer.asset_material_generation() == prepared_generation,
@@ -2000,7 +2003,7 @@ void test_mapped_particle_material() {
     const Mesh triangle{{{-.35f, -.45f, 0}, {.35f, -.45f, 0}, {0, .45f, 0}}, {0, 2, 1}};
     const Texture white{1, 1, {255, 255, 255, 255}};
     OffscreenRenderer renderer(128, 96, std::span(&triangle, 1), std::span(&white, 1),
-                               {.frustum_culling = true, .soft_depth = true});
+                               {.frustum_culling = true, .soft_depth = true, .prepare_streamed_effects = true});
     auto flower = triangle;
     flower.texcoords.assign(3, {.25f, .25f});
     flower.texture = 0;
@@ -2012,7 +2015,8 @@ void test_mapped_particle_material() {
     auto ripple = flower;
     ripple.texture = 3;
     ripple.soft_depth->particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::warped_mask, 4};
-    const auto first = renderer.register_asset({
+    const auto prepared_generation = renderer.asset_material_generation();
+    const auto first = renderer.register_ready_asset({
         .meshes = {flower, ripple},
         .textures = {
             {2, 1, {112, 0, 0, 0, 0, 255, 0, 0}, true, true},
@@ -2022,16 +2026,18 @@ void test_mapped_particle_material() {
             {2, 2, {0, 0, 0, 255, 192, 192, 192, 0, 0, 0, 0, 255, 0, 0, 0, 255}, false, true},
         },
     });
+    require(first && renderer.asset_material_generation() == prepared_generation,
+            "mapped particle registration created a graphics pipeline after startup preparation");
 
     constexpr Rgba white_tint{255, 255, 255, 255};
     constexpr Rgba backdrop{30, 40, 50, 255};
     const std::array instances{
-        place(first, white_tint, 3.f, .5f),
-        place(first, white_tint, -.5f, .2f),
+        place(*first, white_tint, 3.f, .5f),
+        place(*first, white_tint, -.5f, .2f),
         place(0, backdrop, 0, .8f),
-        place(first + 1, {0, 112, 0, 255}, .5f, .7f),
-        place(first, white_tint, -.5f, .6f),
-        place(first + 1, white_tint, 0, .1f),
+        place(*first + 1, {0, 112, 0, 255}, .5f, .7f),
+        place(*first, white_tint, -.5f, .6f),
+        place(*first + 1, white_tint, 0, .1f),
     };
     ParticleMaterialParameters near_flower;
     near_flower.secondary_uv[2] = .5f;
@@ -2303,7 +2309,8 @@ int main() {
         test_resident_skinning();
         test_grass_material();
         test_water_material();
-        test_swimming_fish_water_mask();
+        test_swimming_fish_water_mask(false);
+        test_swimming_fish_water_mask(true);
         test_ocean_refraction_uses_opaque_scene_depth();
         test_river_mouth_translucency();
         test_shoreline_foam_animation();

@@ -23,6 +23,10 @@ inline constexpr std::array<Cell, 2> matrix_frame{{{911, 143, 92, 98}, {1007, 14
 inline constexpr std::array<Cell, 3> unknown_icon{{{1103, 143, 54, 54}, {1161, 143, 54, 54}, {1219, 143, 54, 54}}};
 inline constexpr std::array<Cell, 3> ring{{{773, 245, 120, 120}, {897, 245, 120, 120}, {1021, 245, 120, 120}}};
 inline constexpr std::array<Cell, 3> category{{{773, 369, 128, 128}, {905, 369, 128, 128}, {1037, 369, 128, 128}}};
+inline constexpr Cell detail_caption{1, 505, 32, 90}, detail_caption_right{37, 505, 32, 90},
+                      detail_heading{73, 505, 54, 46}, detail_heading_right{131, 505, 54, 46},
+                      time_scale{239, 505, 494, 64}, time_now{737, 505, 16, 32},
+                      detail_line{757, 505, 16, 12};
 
 inline constexpr std::array artwork{
     Artwork{"MenuBook", "BookBg^w", background}, Artwork{"MenuBook", "Noise^r", paper},
@@ -42,6 +46,13 @@ inline constexpr std::array artwork{
     Artwork{"LBookItemName", "BookCaptionBaseMatrix^t", caption},
     Artwork{"LBookItemName", "BookCaptionBaseMatrix^t", caption_right, true},
     Artwork{"LBookItemName", "IconMuseum^s", museum},
+    Artwork{"MenuBookDetail", "BookCaptionBase^t", detail_caption},
+    Artwork{"MenuBookDetail", "BookCaptionBase^t", detail_caption_right, true},
+    Artwork{"LBookDetail", "BookDetailTitleBaseL^r", detail_heading},
+    Artwork{"LBookDetail", "BookDetailTitleBaseR^r", detail_heading_right},
+    Artwork{"LBookDetail", "BookTimeLine^s", time_scale},
+    Artwork{"LBookDetail", "BookTimeNow^s", time_now},
+    Artwork{"LBookDetail", "BookFrameLine00L^s", detail_line},
 };
 
 constexpr std::array<float, 4> uv(Cell cell) {

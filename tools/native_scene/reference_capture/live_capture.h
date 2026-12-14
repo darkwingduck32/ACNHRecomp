@@ -1279,7 +1279,6 @@ struct FramePublication {
         {
             std::unique_lock lock(record->mutex);
             if (record->sealed.load(std::memory_order_relaxed)) return;
-            record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
             if (!record->view || !projection || record->failed || app_view) {
 #ifdef NX_NATIVE_MODAL_ROOM_HUD
@@ -1290,6 +1289,7 @@ struct FramePublication {
                 hud_visible |= native_wardrobe::active(frame_id);
 #endif
                 if (!record->failed && hud_extent && hud_visible) {
+                    record->sealed.store(true, std::memory_order_relaxed);
                     lock.unlock();
                     std::optional<native_scene::MenuModelPreview> menu_preview;
 #ifdef NX_NATIVE_WARDROBE_PREVIEW
@@ -1303,10 +1303,14 @@ struct FramePublication {
                     }
 #endif
                     if (publish_hud(uint32_t(hud_extent >> 32), uint32_t(hud_extent), std::move(menu_preview))) return;
+                    lock.lock();
+                    record->sealed.store(false, std::memory_order_relaxed);
                 }
 #endif
                 throw std::runtime_error("the room camera was unavailable at the scene pass");
             }
+            // An offscreen group can arrive before the room camera resumes after a menu.
+            record->sealed.store(true, std::memory_order_relaxed);
             view = *record->view;
             camera = view_projection(view, projection->matrix);
         }

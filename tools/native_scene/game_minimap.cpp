@@ -574,7 +574,10 @@ const MinimapMarkers& GameMinimap::markers() {
     }
     constexpr int columns = 8;
     const int width = columns * stride[0], height = (int(icons.size()) + columns - 1) / columns * stride[1];
-    MinimapMarkers result{image(width, height), {}};
+    const auto& background = icons[static_cast<size_t>(FullMapArt::background)];
+    const bool opaque_background = background.width == 1 && background.height == 1 &&
+                                   background.rgba.size() == 4 && background.rgba[3] == 255;
+    MinimapMarkers result{image(width, height), {}, opaque_background};
     for (size_t i = 0; i < icons.size(); ++i) {
         const auto& icon = icons[i];
         const int w = icon.width, h = icon.height;

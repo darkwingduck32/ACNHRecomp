@@ -191,6 +191,19 @@ void check_surface_emission_remapping() {
             "terrain compaction lost the surviving particle material");
 }
 
+void check_opaque_viewport_cover() {
+    NativeSceneLiveSprite sprite{0, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+    require(covers_viewport_with_opaque_texture(sprite), "fullscreen opaque sprite did not cover the world");
+    sprite.rgba[3] = 254.f / 255.f;
+    require(!covers_viewport_with_opaque_texture(sprite), "fading sprite hid the world");
+    sprite.rgba[3] = 1.f;
+    sprite.rect[0] = .001f;
+    require(!covers_viewport_with_opaque_texture(sprite), "partly covered viewport hid the world");
+    sprite.rect[0] = 0;
+    sprite.uv[0] = -.001f;
+    require(!covers_viewport_with_opaque_texture(sprite), "sprite sampling outside the opaque swatch hid the world");
+}
+
 void check_first_view_geometry() {
     TypedSceneFrame frame{};
     frame.camera = {1,0,0,0, 0,1,0,0, 0,0,.5f,-1.5f, 0,0,1,-3};
@@ -656,6 +669,7 @@ void check_live_asset_view_demand() {
 int main() {
     try {
         check_playback();
+        check_opaque_viewport_cover();
         check_surface_emission_remapping();
         check_live_asset_view_demand();
         check_first_view_geometry();

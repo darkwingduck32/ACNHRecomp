@@ -10,6 +10,7 @@ using MinimapTiles = std::array<uint16_t, 112 * 96 * 7>;
 struct MinimapMarkers {
     Texture texture;
     std::vector<std::array<float, 4>> uv;
+    bool opaque_full_map_background{};
 };
 
 class GameMinimap {

@@ -277,6 +277,8 @@ public:
                          const std::optional<OceanWaves>& ocean_waves = std::nullopt,
                          const PlantWindFrame* plant_wind = nullptr,
                          const std::optional<FieldGrassWind>& field_grass_wind = std::nullopt);
+    // Render a viewport-covering HUD to the supplied viewer device without advancing the world passes.
+    RenderReport render_opaque_hud(std::span<const Sprite> sprites);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

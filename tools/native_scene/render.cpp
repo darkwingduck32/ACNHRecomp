@@ -966,6 +966,7 @@ public:
     bool supports_streamed_block_texture(const Texture& texture) const;
     VulkanSceneImage gpu_image() const;
     std::optional<GpuRenderTiming> completed_gpu_timing() const;
+    RenderReport render_opaque_hud(std::span<const Sprite> sprites);
     RenderedFrame render(const std::array<float, 16>& camera, std::span<const Instance> instances,
                          const std::optional<DrumParameters>& drum, std::span<const BoneMatrix> palette,
                          const std::optional<GrassParameters>& grass, std::span<const Sprite> sprites,
@@ -1167,6 +1168,7 @@ private:
                          bool plant = false, bool field = false);
     VkShaderModule create_shader(std::span<const std::uint32_t> bytecode) const;
     void create_commands();
+    void begin_frame_commands();
     Clock::time_point submit_commands(bool wait = true);
     void wait_for_submission();
     double submit(const VertexConstants& constants, std::span<const Instance> instances,
@@ -1186,6 +1188,7 @@ private:
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                         std::span<const SurfaceEmissionDraw> surface_emission, RenderReport& report,
                         uint64_t source_frame = 0, const std::array<float, 4>& waterfall_flow = {});
+    void upload_sprites(std::span<const Sprite> sprites);
     void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
     std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
@@ -4212,6 +4215,14 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     }
 }
 
+void OffscreenRenderer::Impl::upload_sprites(std::span<const Sprite> sprites) {
+    if (sprites.empty()) return;
+    ensure_pipeline(sprite_, MaterialPass::sprite);
+    grow_upload(sprites_, sprite_mapping_, sprite_capacity_, static_cast<std::uint32_t>(sprites.size()),
+                max_sprites, sizeof(Sprite), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(sprite_mapping_, sprites.data(), sprites.size_bytes());
+}
+
 void OffscreenRenderer::Impl::draw_sprites(std::span<const Sprite> sprites, RenderReport& report) {
     vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, sprite_.handle);
     constexpr VkDeviceSize start = 0;
@@ -4510,6 +4521,45 @@ bool OffscreenRenderer::Impl::draw_fish_mask(const VertexConstants& constants, s
     return active;
 }
 
+void OffscreenRenderer::Impl::begin_frame_commands() {
+    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
+    VkCommandBufferBeginInfo recording{};
+    recording.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    recording.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(commands_, &recording), "vkBeginCommandBuffer");
+    if (timestamps_) {
+        vkCmdResetQueryPool(commands_, timestamps_, 0, 3);
+        vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 0);
+    }
+}
+
+RenderReport OffscreenRenderer::Impl::render_opaque_hud(std::span<const Sprite> sprites) {
+    if (!borrowed_ || options_.read_pixels || sprites.empty() || sprites.size() > max_sprites ||
+        !std::ranges::all_of(sprites, [&](const Sprite& sprite) { return valid_sprite(sprite, texture_sets_.size()); }))
+        throw std::invalid_argument("invalid native opaque HUD inputs");
+    wait_for_submission();
+    upload_sprites(sprites);
+    const auto begin = Clock::now();
+    begin_frame_commands();
+    timed_shadows_ = false;
+    if (timestamps_) vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 1);
+    std::array<VkClearValue, 2> clear{};
+    clear[0].color = {{0.f, 0.f, 0.f, 1.f}};
+    clear[1].depthStencil = {1.f, 0};
+    const VkRenderPassBeginInfo pass{.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = render_pass_, .framebuffer = framebuffer_, .renderArea = {{0, 0}, extent_},
+        .clearValueCount = static_cast<uint32_t>(clear.size()), .pClearValues = clear.data()};
+    RenderReport report;
+    vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
+    if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
+    draw_sprites(sprites, report);
+    vkCmdEndRenderPass(commands_);
+    if (timestamps_) vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, 2);
+    report.cpu_submission_ms = std::chrono::duration<double, std::milli>(submit_commands(!options_.queue_ordered) - begin).count();
+    image_ready_ = true;
+    return report;
+}
+
 double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const Instance> instances, std::span<const Sprite> sprites,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -4528,15 +4578,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        uint64_t source_frame,
                                        RenderReport& report, const std::array<float, 4>& waterfall_flow) {
     const auto begin = Clock::now();
-    check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool");
-    VkCommandBufferBeginInfo recording{};
-    recording.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    recording.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(vkBeginCommandBuffer(commands_, &recording), "vkBeginCommandBuffer");
-    if (timestamps_) {
-        vkCmdResetQueryPool(commands_, timestamps_, 0, 3);
-        vkCmdWriteTimestamp(commands_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, 0);
-    }
+    begin_frame_commands();
     // Material receivers have a statically bound depth descriptor, including on a first unlit frame.
     if (shadow || (material_shadows_ && !shadow_image_initialized_)) {
         draw_shadows(shadow.value_or(VertexConstants{}), report);
@@ -6396,12 +6438,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         }
         std::memcpy(grass_mapping_, &uniform, sizeof(uniform));
     }
-    if (!sprites.empty()) {
-        ensure_pipeline(sprite_, MaterialPass::sprite);
-        grow_upload(sprites_, sprite_mapping_, sprite_capacity_, static_cast<std::uint32_t>(sprites.size()),
-                    max_sprites, sizeof(Sprite), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        std::memcpy(sprite_mapping_, sprites.data(), sprites.size_bytes());
-    }
+    upload_sprites(sprites);
 
     RenderedFrame frame;
     frame.width = extent_.width;
@@ -7071,6 +7108,10 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
                          home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights,
                          ocean_waves, plant_wind, field_grass_wind);
+}
+
+RenderReport OffscreenRenderer::render_opaque_hud(std::span<const Sprite> sprites) {
+    return impl_->render_opaque_hud(sprites);
 }
 
 }  // namespace native_scene

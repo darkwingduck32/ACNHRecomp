@@ -163,6 +163,7 @@ public:
             if (icons_slot) {
                 texture_limit_ = std::max(texture_limit_, size_t(*icons_slot) + 1);
                 icons_ = std::move(map.icons->uv);
+                opaque_full_map_background_ = map.icons->opaque_full_map_background;
                 std::cout << "live minimap icons registered count=" << icons_.size() << std::endl;
             }
             attempted = true;
@@ -176,7 +177,7 @@ public:
         return attempted;
     }
 
-    void resolve(TypedSceneFrame& frame) {
+    bool resolve(TypedSceneFrame& frame) {
         if (prepared_map_ && std::ranges::any_of(frame.sprites, [&](const auto& sprite) {
                 return sprite.texture == (asset_channel::dynamic_bit | prepared_map_->revision);
             })) {
@@ -197,10 +198,14 @@ public:
                    ((sprite.texture & ~asset_channel::dynamic_bit) != map_revision_ || !map_revision_);
         });
         bool full_map_present = false;
+        bool opaque_backdrop_present = false;
         for (auto& sprite : frame.sprites) {
             if (!(sprite.texture & asset_channel::dynamic_bit)) continue;
             if (icon(sprite)) {
-                const auto& uv = icons_[sprite.texture & island_layout::revision_mask];
+                const auto index = sprite.texture & island_layout::revision_mask;
+                const auto& uv = icons_[index];
+                if (opaque_full_map_background_ && index == static_cast<uint32_t>(minimap::FullMapArt::background))
+                    opaque_backdrop_present |= covers_viewport_with_opaque_texture(sprite);
                 sprite.texture = *icons_texture_;
                 for (unsigned i = 0; i < 4; ++i)
                     sprite.uv[i] = std::lerp(uv[i % 2], uv[i % 2 + 2], sprite.uv[i]);
@@ -237,6 +242,7 @@ public:
         }
         full_map_open_ = full_map_present;
         resolve_shoreline(frame);
+        return full_map_present && opaque_backdrop_present;
     }
 
     std::size_t texture_limit() const noexcept { return texture_limit_; }
@@ -491,6 +497,7 @@ private:
     std::map<std::string, uint32_t> uploaded_maps_;
     std::optional<uint32_t> icons_texture_;
     bool icons_unavailable_{};
+    bool opaque_full_map_background_{};
     std::vector<std::array<float, 4>> icons_;
     UploadedShores uploaded_shores_;
     std::optional<ShorelineAcres> requested_acres_;

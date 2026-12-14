@@ -358,6 +358,12 @@ inline void replace_instance_motion(std::vector<Record>& records, size_t instanc
         if (record.instance > instance) record.instance = static_cast<uint32_t>(record.instance - 1 + replacements);
 }
 
+inline bool covers_viewport_with_opaque_texture(const NativeSceneLiveSprite& sprite) {
+    constexpr std::array<float, 4> viewport{0, 0, 1, 1};
+    return sprite.rgba[3] == 1.f && std::ranges::equal(sprite.rect, viewport) &&
+           std::ranges::all_of(sprite.uv, [](float coordinate) { return coordinate >= 0.f && coordinate <= 1.f; });
+}
+
 inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& frame,
                               std::span<const MeshUse> meshes, std::size_t texture_count) {
     if (frame.hud_only) {

@@ -236,8 +236,8 @@ void check_full_map_art(const std::filesystem::path& romfs) {
     using namespace native_scene;
     using minimap::FullMapArt;
     GameMinimap map(romfs);
-    const auto& [atlas, windows] = map.markers();
-    if (windows.size() != static_cast<size_t>(FullMapArt::end) ||
+    const auto& [atlas, windows, opaque_background] = map.markers();
+    if (!opaque_background || windows.size() != static_cast<size_t>(FullMapArt::end) ||
         atlas.rgba.size() != size_t(atlas.width) * atlas.height * 4)
         throw std::runtime_error("Full island map did not provide an authored artwork atlas");
     const auto alpha_range = [&](size_t slot) {

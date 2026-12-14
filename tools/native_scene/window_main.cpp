@@ -174,7 +174,7 @@ public:
     void initialize(HWND handle, VkExtent2D render_extent, bool bc_compression);
     bool rebuild(VkExtent2D client);
     bool frame(OffscreenRenderer& renderer, const RenderFrameInput& input, bool& rebuild_needed,
-               PresentStages* stages = nullptr);
+               PresentStages* stages = nullptr, bool world_covered = false);
     void wait_transfer() {
         check(vkWaitForFences(context.device, 1, &finished, VK_TRUE, UINT64_MAX), "transfer wait");
     }
@@ -513,7 +513,7 @@ void log_outdoor_probe(uint64_t source, const RenderReport& report) {
 }
 
 bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input, bool& rebuild_needed,
-                      PresentStages* stages) {
+                      PresentStages* stages, bool world_covered) {
     if (stages) stages->begin = performance_counter_ns();
     if (submitted) {
         // The transfer fence covers the source read and the wait on the acquire semaphore.
@@ -532,7 +532,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (acquire != VK_SUBOPTIMAL_KHR) check(acquire, "vkAcquireNextImageKHR");
     rebuild_needed |= acquire == VK_SUBOPTIMAL_KHR;
     if (stages) stages->image_acquired = performance_counter_ns();
-    const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
+    const auto report = world_covered
+        ? renderer.render_opaque_hud(input.sprites)
+        : renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
                                         input.grass, input.sprites, input.grass_edge, input.lighting,
                                         input.world_id ? input.world_id : input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
@@ -571,7 +573,7 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                       << " second=" << second.origin[0] << ',' << second.origin[1] << '\n';
         }
     }
-    if (input.plant_wind) {
+    if (input.plant_wind && !world_covered) {
         std::cout << "live plant wind source=" << input.id << " placements=" << input.plant_wind->placements.size()
                   << " active=" << report.plant_wind_instances << " color=" << report.plant_wind_draws
                   << " depth=" << report.plant_wind_shadow_draws << '\n';
@@ -617,6 +619,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live underwater ring draws=" << report.underwater_ring_draws << " source=" << input.id << '\n';
     if (stages && report.shore_contact_draws)
         std::cout << "live shore contact draws=" << report.shore_contact_draws << " source=" << input.id << '\n';
+    if (stages && world_covered)
+        std::cout << "live opaque HUD source=" << input.id << " world_draws=" << report.draws
+                  << " shadow_draws=" << report.shadow_draws << '\n';
     if (report.room_probe_face)
         std::cout << "live room probe face=" << *report.room_probe_face << " source=" << input.id << '\n';
     if (report.room_probe_atlas_updated)
@@ -968,6 +973,7 @@ int wmain(int argc, wchar_t** argv) {
         TypedSceneFrame live_frame{};
         RenderFrameInput live_input{};
         bool live_frame_pending = false;
+        bool live_world_covered = false;
         bool live_frame_held = false;
         bool live_title = false, title_over_scene = false;
         uint64_t title_source_frame = 0;
@@ -1113,7 +1119,8 @@ int wmain(int argc, wchar_t** argv) {
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
-                            const bool can_update_world = reflection_probe && live_input.id == live_input.world_id;
+                            const bool can_update_world = reflection_probe && !live_world_covered &&
+                                                          live_input.id == live_input.world_id;
                             const bool budget_available = background_uploads.allowance(received) ||
                                 (can_update_world && background_uploads.can_update_reflection(received));
                             if (budget_available && presenter.transfer_ready()) {
@@ -1173,6 +1180,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
+                    live_world_covered = false;
                     if (live_frame.hud_only && (!live_input.world_id || title_over_scene)) {
                         live_frame_held = false;
                         continue;
@@ -1329,7 +1337,7 @@ int wmain(int argc, wchar_t** argv) {
                         }
                         if (terrain) terrain->resolve(live_frame, approaching ? &*approaching : nullptr);
                         if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
-                        if (island_layout) island_layout->resolve(live_frame);
+                        if (island_layout) live_world_covered = island_layout->resolve(live_frame);
                         if (furniture) furniture->resolve(live_frame, live_meshes, fishing_line_mesh);
                     }
                     live_frame_held = false;
@@ -1387,7 +1395,8 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 const auto& input = live_frame_pending ? live_input : (playback ? playback->current() : static_input);
                 PresentStages stages{};
-                if (presenter.frame(renderer, input, window.resized, live_frame_pending && stages_path ? &stages : nullptr)) {
+                if (presenter.frame(renderer, input, window.resized, live_frame_pending && stages_path ? &stages : nullptr,
+                                    live_frame_pending && live_world_covered)) {
                     ++frames;
                     if (playback) std::cout << "stream_frame=" << playback->presented() << '\n';
                     if (live_frame_pending) {

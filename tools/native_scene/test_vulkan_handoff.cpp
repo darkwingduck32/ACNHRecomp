@@ -161,10 +161,13 @@ void run() {
     const std::array<native_scene::Instance, 1> instances{{
         {0, {1, 0, 0, 1}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, .5f}},
     }};
+    const std::array textures{native_scene::Texture{1, 1, {0, 255, 0, 255}}};
+    const std::array hud{native_scene::Sprite{0, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}}};
     bool timestamp_available = false;
     for (bool queue_ordered : {false, true}) {
-        native_scene::OffscreenRenderer renderer(host.context, extent.width, extent.height, meshes, {},
-                                                 {.read_pixels = false, .queue_ordered = queue_ordered});
+        native_scene::OffscreenRenderer renderer(host.context, extent.width, extent.height, meshes, textures,
+                                                 {.read_pixels = false, .queue_ordered = queue_ordered,
+                                                  .shadows = queue_ordered});
         require(!renderer.completed_gpu_render_ms(), "renderer reported a GPU timestamp before drawing");
         const auto first = renderer.render(camera, instances);
         if (!queue_ordered) timestamp_available = first.report.gpu_render_ms.has_value();
@@ -175,6 +178,15 @@ void run() {
         const auto gpu = renderer.completed_gpu_render_ms();
         require(gpu.has_value() == timestamp_available && (!gpu || *gpu >= 0),
                 "completed GPU timestamps differ between synchronous and queue-ordered rendering");
+        renderer.render(camera, instances, std::nullopt, {}, std::nullopt, hud);
+        const auto full = host.read_center(renderer.gpu_image());
+        const auto covered = renderer.render_opaque_hud(hud);
+        require(covered.draws == 0 && covered.shadow_draws == 0 && covered.sprite_draws == 1 &&
+                    full == std::array<std::uint8_t, 4>{0, 255, 0, 255} && host.read_center(renderer.gpu_image()) == full,
+                "covered viewer changed its image or submitted world draws");
+        renderer.render(camera, instances);
+        require(host.read_center(renderer.gpu_image()) == std::array<std::uint8_t, 4>{255, 0, 0, 255},
+                "world did not resume after the opaque HUD");
         const auto clear = renderer.render(camera, {});
         require(clear.rgba.empty() && clear.report.draws == 0 &&
                     host.read_center(renderer.gpu_image()) == std::array<std::uint8_t, 4>{0, 0, 0, 255},
@@ -188,7 +200,7 @@ void run() {
 int main() {
     try {
         run();
-        std::cout << "Caller Vulkan device received two native color images\n";
+        std::cout << "Caller Vulkan device received world and opaque HUD color images\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -3,6 +3,7 @@
 #include "field_model_names.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
+#include "shoreline_foam_clip.h"
 #include "game_material.h"
 #include "game_world.h"
 #include "nvn_astc.h"
@@ -438,6 +439,56 @@ Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0
             result.rgba[4 * i + 3] = 255;
         }
     }
+    return result;
+}
+
+struct ShorelineFoamTextures {
+    std::string_view base, indirection, origin, normal;
+};
+
+constexpr ShorelineFoamTextures wave_foam_textures{
+    "mWaveFoam_AlbGry", "mWaveFoam_WavSclXY", "mWaveFoam_AlbOry", "mWaveFoam_Ind"};
+constexpr ShorelineFoamTextures white_foam_textures{"mWhiteFoam_AlbGry", "mWhiteFoam_WavSclX", {}, {}};
+
+Texture decode_shoreline_foam_texture(const TextureRecord& source) {
+    const auto& [file, info, name] = source;
+    const auto encoding = file.u32(info + 0x1c), swizzle = file.u32(info + 0x58);
+    const bool mask = encoding == 0x1d01 && swizzle == 0x02020202;
+    const bool normal = encoding == 0x1e02 && swizzle == 0x03030302;
+    const bool wave_indirection = encoding == 0x0901 && swizzle == 0x03020202;
+    const bool white_indirection = encoding == 0x1d02 && swizzle == 0x01020202;
+    const auto levels = file.u16(info + 0x16);
+    const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
+    if ((!mask && !normal && !wave_indirection && !white_indirection) || file.u16(info + 0x18) != 1 ||
+        !width || !height || levels != std::bit_width(std::max(width, height)))
+        throw std::invalid_argument("unsupported shoreline foam texture " + std::string(name));
+
+    const auto decode = [&](uint32_t level) {
+        auto image = untile_level(source, wave_indirection ? 1 : 4, wave_indirection ? 2 : normal ? 16 : 8, 0, level);
+        if (mask || normal) return std::move(image.bytes);
+        const auto count = size_t{image.width} * image.height;
+        std::vector<uint8_t> signed_red;
+        if (white_indirection) {
+            signed_red.resize(count);
+            nx::nvn::bc_decode(0x4a, image.bytes.data(), image.width, image.height, 1, signed_red.data());
+        }
+        std::vector<uint8_t> rgba(count * 4);
+        for (size_t i = 0; i < count; ++i) {
+            // White's signed red lane is carried as biased UNORM and restored before use.
+            // Both indirection shaders use the authored green and alpha swizzle lanes.
+            const auto r = wave_indirection ? image.bytes[i * 2] :
+                static_cast<uint8_t>(std::max(-127, int(std::bit_cast<int8_t>(signed_red[i]))) + 128);
+            const auto a = wave_indirection ? image.bytes[i * 2 + 1] : uint8_t{255};
+            std::fill_n(rgba.begin() + i * 4, 3, r);
+            rgba[i * 4 + 3] = a;
+        }
+        return rgba;
+    };
+
+    Texture result{.width = width, .height = height, .rgba = decode(0), .bc5_signed = normal,
+                   .clamp_v = name == wave_foam_textures.base, .bc4 = mask};
+    result.lower_mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level) result.lower_mips.push_back(decode(level));
     return result;
 }
 
@@ -2918,6 +2969,90 @@ public:
         mesh.vertex_coverage.reserve(stream.count);
         for (uint64_t i = 0; i < stream.count; ++i)
             mesh.vertex_coverage.push_back(file_.u8(stream.offset + i * stream.stride + 3) / 255.f);
+    }
+
+    std::array<float, 4> decode_shoreline_foam(const SurfaceSection& section, Mesh& mesh,
+                                              std::shared_ptr<const ShorelineFoamClip> clip) const {
+        const auto material = section.material;
+        const auto shader = file_.u64(material + 32);
+        const bool wave = section.material_name == "mWaveFoam";
+        const auto& textures = wave ? wave_foam_textures : white_foam_textures;
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"tex_coord0_uv", "0"}, {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+            {"tex_coord1_uv", "1"}, {"tex_coord1_mtx", "1"}, {"tex_coord1_calc", "0"},
+            {"material_alpha", "200"}, {"material_alpha_channel", "3"},
+        };
+        const auto base_v = wave ? SamplerAddress::clamp : SamplerAddress::repeat;
+        if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" || file_.name(file_.u64(shader + 8)) != "park_uber" ||
+            render_string(material, "gsys_render_state_mode") != "translucent" ||
+            !std::ranges::all_of(options, [&](const auto& entry) { return shader_option(shader, entry.first) == entry.second; }) ||
+            sampler_texture(material, shader, "_a0", SamplerAddress::repeat, base_v) != textures.base ||
+            sampler_texture(material, shader, "_ex0", SamplerAddress::repeat) != textures.indirection ||
+            (wave && (sampler_texture(material, shader, "_ex2", SamplerAddress::repeat) != textures.origin ||
+                      sampler_texture(material, shader, "_ind", SamplerAddress::repeat) != textures.normal ||
+                      shader_option(shader, "tex_coord2_uv") != "0" || shader_option(shader, "tex_coord2_mtx") != "2" ||
+                      shader_option(shader, "tex_coord2_calc") != "0")))
+            throw std::invalid_argument("unsupported authored shoreline foam " + std::string(section.material_name));
+
+        decode_shoreline_coverage(section, mesh);
+        auto& foam = mesh.shoreline_foam.emplace();
+        foam.wave = wave;
+        foam.clip = std::move(clip);
+        constexpr std::array transforms{"tex_srt0", "tex_srt1", "tex_srt2"};
+        std::array<std::array<float, 4>, 3> uv{};
+        for (size_t lane = 0; lane < (wave ? 3u : 2u); ++lane) {
+            const auto at = material_parameter(material, transforms[lane], 30, sizeof(TextureSrt));
+            const TextureSrt srt{file_.u32(at), file_.f32(at + 4), file_.f32(at + 8), file_.f32(at + 12),
+                                 file_.f32(at + 16), file_.f32(at + 20)};
+            foam.translation_base[lane] = srt.translate_v;
+            // Wave's first lane has an authored identity in 3DS Max coordinates and no V animation.
+            if (srt.mode == 2 && wave && lane == 0 && srt.scale_u == 1.f && srt.scale_v == 1.f &&
+                srt.angle == 0.f && srt.translate_u == 0.f && srt.translate_v == 0.f && !foam.clip->translate_v[lane]) {
+                uv[lane] = {1.f, 1.f, 0.f, 0.f};
+                continue;
+            }
+            const auto transform = axis_aligned_texture_transform(srt);
+            if (!transform) throw std::invalid_argument("unsupported authored shoreline foam texture transform");
+            uv[lane] = *transform;
+            foam.translation_scale[lane] = srt.scale_v;
+        }
+
+        const auto scalar = [&](std::string_view name) { return file_.f32(material_parameter(material, name, 12, 4)); };
+        foam.factors = {scalar("const_float0"), scalar("const_float1"), scalar("const_float2"), scalar("const_float3")};
+        const auto indirect_scale = material_parameter(material, "indirect_scale", 13, 8);
+        const std::array scale{file_.f32(indirect_scale), file_.f32(indirect_scale + 4)};
+        const auto alpha = scalar("material_force_alpha") *
+            file_.f32(material_parameter(material, "gsys_xlu_zprepass_alpha", 15, 16));
+        const auto finite = [](float value) { return std::isfinite(value); };
+        if (!std::ranges::all_of(foam.factors, finite) || !std::ranges::all_of(scale, finite) ||
+            !(alpha >= 0.f && alpha <= 1.f))
+            throw std::invalid_argument("invalid authored shoreline foam controls");
+
+        const auto vertex = file_.u64(section.shape + 16);
+        const auto color = vertex_stream(vertex, "_c0");
+        std::vector<std::array<float, 2>> secondary_uv;
+        if (dictionary_index(file_.u64(vertex + 16), "_u1")) secondary_uv = attributes<2>(vertex, "_u1");
+        if (wave && secondary_uv.empty()) throw std::invalid_argument("missing wave foam secondary UV");
+        const auto transform = [&](const std::array<float, 2>& value, size_t lane) {
+            return std::array{value[0] * uv[lane][0] + uv[lane][2], value[1] * uv[lane][1] + uv[lane][3]};
+        };
+        mesh.shoreline_foam_vertices.reserve(mesh.positions.size());
+        for (size_t i = 0; i < mesh.positions.size(); ++i) {
+            // Some white foam shapes leave UV1 unbound. The stock generic attribute evaluates to zero.
+            const auto indirect = transform(secondary_uv.empty() ? std::array{0.f, 0.f} : secondary_uv[i], 1);
+            const auto origin = transform(mesh.texcoords[i], 2);
+            const auto blend = file_.u8(color.offset + i * color.stride) / 255.f;
+            mesh.shoreline_foam_vertices.push_back({{indirect[0], indirect[1], blend},
+                                                     {origin[0], origin[1], scale[0], scale[1]}});
+            mesh.texcoords[i] = transform(mesh.texcoords[i], 0);
+            mesh.vertex_coverage[i] *= alpha;
+        }
+        mesh.alpha_blend = true;
+        mesh.front_faces_only = true;
+        mesh.casts_directional_shadow = false;
+        mesh.rigid_wave = shader_option(shader, "enable_field") == "0";
+        const auto tint = material_parameter(material, "const_color0", 15, 16);
+        return {file_.f32(tint), file_.f32(tint + 4), file_.f32(tint + 8), 1.f};
     }
 
     std::vector<std::string_view> surface_textures(const SurfaceSection& surface) const {
@@ -7943,11 +8078,13 @@ MinimapCoast GameShoreline::minimap(const ShorelineAcres& acres, std::stop_token
 }
 
 Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, MinimapCoast* map) const {
+    enum class Foam { none, wave, white, white_no_yuragi };
     struct Material {
         std::string_view name, texture;
         std::array<float, 4> color{1, 1, 1, 1};
         WaterSurface water{WaterSurface::none};
         std::array<uint8_t, 4> map_shade{};
+        Foam foam{Foam::none};
     };
     constexpr std::array<float, 4> ocean{0.17f, 0.64f, 1.f, 1.f};
     constexpr std::string_view seabed = "mSeabedSand";
@@ -7962,10 +8099,14 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         {seabed, "mSeabedSand_AlbGry"},
         {"mSeaWave", "", ocean, WaterSurface::ocean},
         {"mSeaWaveXlu", "", ocean, WaterSurface::ocean_translucent},
+        {"mWaveFoam", wave_foam_textures.base, {1, 1, 1, 1}, {}, {}, Foam::wave},
+        {"mWhiteFoam", white_foam_textures.base, {1, 1, 1, 1}, {}, {}, Foam::white},
+        {"mWhiteFoamNoYuragi", white_foam_textures.base, {1, 1, 1, 1}, {}, {}, Foam::white_no_yuragi},
     };
     struct Surface {
         Mesh mesh;
         const Material* material;
+        std::array<float, 4> color;
     };
     struct Part {
         std::string_view archive;
@@ -7986,6 +8127,20 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         if (existing == parts.end()) parts.push_back({name->second});
     }
 
+    std::array<std::shared_ptr<const ShorelineFoamClip>, 4> foam_clips{};
+    const auto& romfs = field_.archive_->romfs;
+    if (!map && !parts.empty() && !stop.stop_requested() &&
+        std::filesystem::is_regular_file(romfs / "Model/FldOutAnim.Nin_NX_NVN.zs")) {
+        const GameAssetArchive animation(romfs, "FldOutAnim");
+        const BinaryView clip(model_member(animation.archive_->members));
+        for (const auto& material : materials) {
+            if (material.foam == Foam::none) continue;
+            auto decoded = decode_shoreline_foam_clip(clip, material.name);
+            if (!decoded) throw std::invalid_argument("missing authored shoreline foam clip " + std::string(material.name));
+            foam_clips[static_cast<size_t>(material.foam)] = std::make_shared<ShorelineFoamClip>(std::move(*decoded));
+        }
+    }
+
     // Each archive is independent. Assemble in acreage order after decoding
     // so placement IDs and material order are stable across worker schedules.
     std::atomic<size_t> next{};
@@ -7995,12 +8150,14 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             if (index >= parts.size()) return;
             auto& part = parts[index];
             try {
-                const GameAssetArchive asset(field_.archive_->romfs, part.archive);
+                const GameAssetArchive asset(romfs, part.archive);
                 const ModelFile file(model_member(asset.archive_->members));
                 const auto model = file.model_record(part.archive);
                 for (const auto& section : file.single_mesh_surfaces(model)) {
                     const auto material = std::ranges::find(materials, section.material_name, &Material::name);
                     if (material == std::end(materials) || (map && !material->map_shade[3])) continue;
+                    const auto& foam = foam_clips[static_cast<size_t>(material->foam)];
+                    if (material->foam != Foam::none && !foam) continue;
                     const bool textured = !map && !material->texture.empty();
                     if (textured) {
                         const auto refs = file.surface_textures(section);
@@ -8009,6 +8166,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                     }
                     auto mesh = file.geometry(model, section.shape, textured);
                     mesh.water = material->water;
+                    const auto color = foam ? file.decode_shoreline_foam(section, mesh, foam) : material->color;
                     if (mesh.water == WaterSurface::ocean_translucent)
                         file.decode_shoreline_coverage(section, mesh);
                     if (section.material_name == seabed) {
@@ -8018,7 +8176,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                         mesh.alpha_cutoff = 0.f;
                         mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
                     }
-                    part.surfaces.push_back({std::move(mesh), material});
+                    part.surfaces.push_back({std::move(mesh), material, color});
                 }
             } catch (...) {
                 part.error = std::current_exception();
@@ -8034,6 +8192,20 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
 
     Scene scene{};
     std::map<std::string_view, uint32_t> textures;
+    const auto texture_slot = [&](std::string_view name, bool foam) {
+        const auto [slot, inserted] = textures.try_emplace(name, static_cast<uint32_t>(scene.textures.size()));
+        if (!inserted) return slot->second;
+        if (foam) {
+            const auto* source = field_.archive_->texture(name);
+            if (!source) throw std::invalid_argument("missing shoreline foam texture " + std::string(name));
+            scene.textures.push_back(decode_shoreline_foam_texture(*source));
+        } else {
+            auto color = field_.texture(name);
+            if (!color) throw std::invalid_argument("missing shoreline albedo " + std::string(name));
+            scene.textures.push_back(std::move(*color));
+        }
+        return slot->second;
+    };
     for (auto& part : parts) {
         if (part.error) std::rethrow_exception(part.error);
         part.first_mesh = static_cast<uint32_t>(scene.meshes.size());
@@ -8041,14 +8213,16 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             const auto texture = surface.material->texture;
             if (map) {
                 map->materials.push_back(surface.material->map_shade);
-            } else if (!texture.empty()) {
-                const auto [slot, inserted] = textures.try_emplace(texture, static_cast<uint32_t>(scene.textures.size()));
-                if (inserted) {
-                    auto color = field_.texture(texture);
-                    if (!color) throw std::invalid_argument("missing shoreline albedo " + std::string(texture));
-                    scene.textures.push_back(std::move(*color));
+            } else if (auto& foam = surface.mesh.shoreline_foam) {
+                const auto& source = foam->wave ? wave_foam_textures : white_foam_textures;
+                surface.mesh.texture = texture_slot(source.base, true);
+                foam->indirection = texture_slot(source.indirection, true);
+                if (foam->wave) {
+                    foam->origin = texture_slot(source.origin, true);
+                    foam->normal = texture_slot(source.normal, true);
                 }
-                surface.mesh.texture = slot->second;
+            } else if (!texture.empty()) {
+                surface.mesh.texture = texture_slot(texture, false);
             }
             scene.meshes.push_back(std::move(surface.mesh));
         }
@@ -8060,7 +8234,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         const auto& part = parts[*assignments[i]];
         const auto x = spacing * (i % columns + 0.5f), z = spacing * (i / columns + 0.5f);
         for (size_t j = 0; j < part.surfaces.size(); ++j) {
-            scene.instances.push_back({part.first_mesh + static_cast<uint32_t>(j), part.surfaces[j].material->color,
+            scene.instances.push_back({part.first_mesh + static_cast<uint32_t>(j), part.surfaces[j].color,
                                        {1, 0, 0, x, 0, 1, 0, 0, 0, 0, 1, z}});
         }
     }

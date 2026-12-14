@@ -1,4 +1,5 @@
 #include "render.h"
+#include "shoreline_foam_clip.h"
 #include "viewer_texture_staging.h"
 #include "sky_capture/park_probe_surface.h"
 #include "sky_capture/park_probe_terrain_state.h"
@@ -914,6 +915,49 @@ void test_river_mouth_translucency() {
     later_marker.model[7] = 2.f;
     require(pixel(renderer.render(top_down, std::array{sea, nearer_edge, later_marker}), 64, 48) == red,
             "river-mouth water wrote depth and hid a later translucent draw");
+}
+
+void test_shoreline_foam_animation() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -.05f, 0, .5f,
+        0, 0, 0, 1,
+    };
+    const Mesh quad{{{-.8f, 0, -.8f}, {.8f, 0, -.8f}, {-.8f, 0, .8f}, {.8f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
+    const Texture mask{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&quad, 1), std::span(&mask, 1));
+
+    auto clip = std::make_shared<native_scene::ShorelineFoamClip>();
+    clip->frame_count = 20;
+    clip->factor[1] = native_scene::ShorelineFoamCurve{{{0, {0, 4, 0, 0}}, {10, {4, 0, 0, 0}}}, 1, 0};
+    auto foam = quad;
+    foam.texture = 0;
+    foam.texcoords.assign(4, {.5f, .5f});
+    foam.vertex_coverage = {0, 1, 0, 1};
+    foam.alpha_blend = true;
+    foam.shoreline_foam_vertices.assign(4, {{.5f, .5f, 0}, {}});
+    foam.shoreline_foam = Mesh::ShorelineFoam{.indirection = 1, .clip = clip};
+    auto back_face = foam;
+    back_face.indices = {0, 1, 2, 1, 3, 2};
+    const auto mesh = renderer.register_asset({
+        .meshes = {foam, back_face},
+        .textures = {mask, Texture{1, 1, {0, 0, 0, 255}}},
+    });
+    const auto ground = place(0, blue, 0, 0);
+    const auto coast = place(mesh, Rgba{255, 255, 255, 255}, 0, 0);
+    const auto draw = [&](Instance effect, uint64_t frame) {
+        return renderer.render(top_down, std::array{effect, ground}, {}, {}, {}, {}, {}, {}, frame);
+    };
+    const auto dark = draw(coast, 0);
+    const auto lit = draw(coast, 10);
+    require(pixel(dark, 94, 48) == blue && pixel(lit, 94, 48) != blue &&
+            pixel(lit, 94, 48)[0] > pixel(lit, 32, 48)[0],
+            "shoreline foam did not animate with interpolated authored vertex coverage");
+    require(draw(coast, 20).rgba == dark.rgba, "shoreline foam animation did not wrap");
+    auto back = coast;
+    back.mesh = mesh + 1;
+    require(draw(back, 10).rgba == dark.rgba, "shoreline foam drew the back face");
 }
 
 void test_directional_shadows() {
@@ -2108,6 +2152,7 @@ int main() {
         test_swimming_fish_water_mask();
         test_ocean_refraction_uses_opaque_scene_depth();
         test_river_mouth_translucency();
+        test_shoreline_foam_animation();
         test_directional_shadows();
         test_park_wearable_shadow_opacity();
 #ifdef _WIN32

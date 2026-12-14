@@ -6,6 +6,7 @@
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "shoreline_foam_clip.h"
 #include "television_program.h"
 #include "../../runtime/src/nvn/nvn_bc_decode.h"
 
@@ -3683,6 +3684,71 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
     }
 }
 
+void check_shoreline_foam(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    ShorelineAcres acres{};
+    acres[0] = 277;  // FldOutCenterIsland01, regular white, wave and a shape without UV1.
+    acres[1] = 41;   // FldOutSAirPortLeft00, white foam without field-wave deformation.
+    acres[2] = 297;  // FldOutSBridgeSP01, white foam around the stone bridge.
+    const GameShoreline shoreline(romfs);
+    const auto scene = shoreline.compose(acres);
+    const auto close = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
+    const auto texture = [&](std::optional<uint32_t> index, uint32_t size) -> const Texture& {
+        if (!index || *index >= scene.textures.size()) throw std::runtime_error("Missing shoreline foam texture");
+        const auto& image = scene.textures[*index];
+        if (image.width != size || image.height != size || image.lower_mips.size() + 1 != std::bit_width(size) ||
+            !valid_texture_mips(image) || image.rgba.size() != texture_payload_bytes(image))
+            throw std::runtime_error("Invalid authored shoreline foam mip chain");
+        return image;
+    };
+    bool white = false, still = false, wave = false, missing_uv1 = false;
+    for (const auto& mesh : scene.meshes) {
+        if (!mesh.shoreline_foam) continue;
+        if (!mesh.alpha_blend || !mesh.front_faces_only || mesh.casts_directional_shadow ||
+            !valid_vertex_coverage(mesh) || mesh.positions.size() != mesh.shoreline_foam_vertices.size())
+            throw std::runtime_error("Invalid authored shoreline foam geometry or draw state");
+        const auto& foam = *mesh.shoreline_foam;
+        if (!foam.clip || foam.clip->frame_count != 600.f || foam.clip->wrapped_frame(650.f) != 50.f)
+            throw std::runtime_error("Missing original shoreline foam loop");
+        const auto& base = texture(mesh.texture, 512);
+        if (!base.bc4 || base.clamp_v != foam.wave || base.clamp)
+            throw std::runtime_error("Wrong shoreline foam base format or address mode");
+        if (foam.wave) {
+            wave = true;
+            const auto& normal = texture(foam.normal, 64);
+            const auto& indirect = texture(foam.indirection, 128);
+            const auto& origin = texture(foam.origin, 256);
+            const auto& v_scale = mesh.shoreline_foam_vertices.front().origin_uv_and_indirect_scale;
+            if (!normal.bc5_signed || !origin.bc4 || indirect.bc4 || mesh.rigid_wave)
+                throw std::runtime_error("Wrong original wave foam texture format or field deformation");
+            if (!close(v_scale[2], .1f) || !close(v_scale[3], .008f) || foam.factors[3] != 10.f)
+                throw std::runtime_error("Wrong original wave foam scale or factor: " + std::to_string(v_scale[2]) +
+                    ", " + std::to_string(v_scale[3]) + ", " + std::to_string(foam.factors[3]));
+            if (foam.clip->translate_v[0] || !foam.clip->translate_v[1] || !foam.clip->translate_v[2] ||
+                !foam.clip->factor[0] || !close(foam.clip->factor[0]->sample(300.f), .96397653f))
+                throw std::runtime_error("Wave foam lost its original animation");
+        } else {
+            white = white || !mesh.rigid_wave;
+            still = still || mesh.rigid_wave;
+            const auto& indirect = texture(foam.indirection, 512);
+            if (foam.normal || foam.origin || indirect.bc4 || indirect.rgba[3] != 255 ||
+                !close(foam.factors[0], .15f) || !close(foam.factors[2], -.11f) ||
+                !foam.clip->translate_v[0] || !foam.clip->translate_v[1] || foam.clip->translate_v[2] ||
+                !close(foam.clip->translate_v[0]->sample(300.f), .56598473f))
+                throw std::runtime_error("White foam lost its original blend inputs or animation");
+            missing_uv1 = missing_uv1 || std::ranges::all_of(mesh.shoreline_foam_vertices, [](const auto& vertex) {
+                const auto& uv = vertex.indirection_uv_and_blend;
+                return uv[0] == 0.f && uv[1] == .5f;
+            });
+        }
+    }
+    if (!white || !still || !wave || !missing_uv1)
+        throw std::runtime_error("The shoreline lost an authored foam variant or its generic UV fallback");
+    const auto map = shoreline.minimap(acres);
+    if (std::ranges::any_of(map.scene.meshes, [](const Mesh& mesh) { return mesh.shoreline_foam.has_value(); }))
+        throw std::runtime_error("Animated shoreline foam leaked into minimap geometry");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3776,6 +3842,7 @@ int main(int argc, char** argv) {
             check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);
             check_shoreline_seabed(argv[1]);
+            check_shoreline_foam(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);
             check_aquarium(argv[1]);

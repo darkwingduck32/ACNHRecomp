@@ -9,11 +9,14 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace native_scene {
+
+struct ShorelineFoamClip;
 
 struct DrumParameters {
     std::array<float, 4> wave;  // X frequency, X amplitude, Z frequency, Z amplitude.
@@ -364,6 +367,19 @@ struct Mesh {
     bool casts_directional_shadow{true};
     bool directional_shadow_only{};
     bool directional_shadow_fallback{};
+    struct ShorelineFoam {
+        std::optional<uint32_t> indirection, origin, normal;
+        std::array<float, 4> factors{};
+        std::array<float, 3> translation_base{}, translation_scale{};
+        std::shared_ptr<const ShorelineFoamClip> clip;
+        bool wave{};
+    };
+    struct ShorelineFoamVertex {
+        std::array<float, 3> indirection_uv_and_blend;
+        std::array<float, 4> origin_uv_and_indirect_scale;
+    };
+    std::optional<ShorelineFoam> shoreline_foam;
+    std::vector<ShorelineFoamVertex> shoreline_foam_vertices;
 };
 
 inline void discard_park_surface(Mesh& mesh) {
@@ -378,7 +394,7 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
-    if (mesh.water == WaterSurface::ocean_translucent)
+    if (mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam)
         return mesh.vertex_coverage.size() == mesh.positions.size() &&
                std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();

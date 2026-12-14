@@ -32,7 +32,6 @@ public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, GameArchiveCache& archives, bool park_surfaces = false,
                   bool actor_block_albedo = false, bool field_block_albedo = false, HANDLE view_ready = nullptr)
         : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
-          resident_archives_(channel, false, asset_channel::RegistryUse::resident_archives),
           channel_(channel), romfs_(std::move(romfs)), archives_(archives), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
           view_ready_(view_ready),
@@ -44,35 +43,30 @@ public:
     void collect_view_requests() { collect_requests(); }
 
     void preload_loading_archives(uint64_t loading_source) {
-        const auto rooms = room_archives_.size();
-        const auto residents = resident_archives_.size();
-        if (rooms == next_room_archive_ && residents == next_resident_archive_) return;
+        const auto count = room_archives_.size();
+        if (count == next_room_archive_) return;
         // Files can open just before the source reports a sustained scene gap.
         const auto earliest = first_room_archive_cue(loading_source);
         constexpr uint32_t max_recent_cues = 48;
         constexpr size_t max_preloads = 12;
+        const auto start = std::max(next_room_archive_, count - std::min(count, max_recent_cues));
         std::lock_guard lock(mutex_);
-        const auto collect = [&](asset_channel::Registry& archives, uint32_t& next, uint32_t count) {
-            const auto start = std::max(next, count - std::min(count, max_recent_cues));
-            for (auto index = start; index < count; ++index) {
-                const auto cue = archives.at(index);
-                const auto name = asset_channel::Asset::name(cue.archive);
-                if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
-                    continue;
-                const auto priority = asset_channel::loading_archive_priority(name);
-                if (room_preloads_.size() == max_preloads) {
-                    if (priority <= room_preloads_.back().priority) continue;
-                    room_preloads_.pop_back();
-                }
-                const auto position = std::ranges::find_if(room_preloads_, [priority](const auto& pending) {
-                    return pending.priority < priority;
-                });
-                room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id, priority});
+        for (auto index = start; index < count; ++index) {
+            const auto cue = room_archives_.at(index);
+            const auto name = asset_channel::Asset::name(cue.archive);
+            if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
+                continue;
+            const auto priority = asset_channel::loading_archive_priority(name);
+            if (room_preloads_.size() == max_preloads) {
+                if (priority <= room_preloads_.back().priority) continue;
+                room_preloads_.pop_back();
             }
-            next = count;
-        };
-        collect(room_archives_, next_room_archive_, rooms);
-        collect(resident_archives_, next_resident_archive_, residents);
+            const auto position = std::ranges::find_if(room_preloads_, [priority](const auto& pending) {
+                return pending.priority < priority;
+            });
+            room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id, priority});
+        }
+        next_room_archive_ = count;
         changed_.notify_all();
     }
 
@@ -1610,9 +1604,7 @@ private:
 
     asset_channel::Registry registry_;
     asset_channel::Registry room_archives_;
-    asset_channel::Registry resident_archives_;
     uint32_t next_room_archive_{};
-    uint32_t next_resident_archive_{};
     std::wstring channel_;
     std::filesystem::path romfs_;
     GameArchiveCache& archives_;

@@ -232,15 +232,9 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         cue.model = cue.archive;
         std::lock_guard guard(lock);
         try {
-            using native_scene::asset_channel::RegistryUse;
-            const auto* channel = _wgetenv(L"NX_NATIVE_SCENE_CHANNEL");
-            if (load_priority == ArchiveLoadPriority::resident) {
-                static Registry archives(channel, true, RegistryUse::resident_archives);
-                archives.enroll(cue);
-            } else {
-                static Registry archives(channel, true, RegistryUse::room_archives);
-                archives.enroll(cue);
-            }
+            static Registry archives(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true,
+                native_scene::asset_channel::RegistryUse::room_archives);
+            archives.enroll(cue);
         } catch (const std::exception&) {
             // The placement registry still provides the normal demand-load path.
         }

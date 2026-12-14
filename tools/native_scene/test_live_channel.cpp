@@ -141,23 +141,15 @@ void check_room_archive_registry(const std::wstring& name) {
     cue.item_id = 1724;
     Asset::assign(cue.archive, "TopsTexTopTshirtsHHellofr0");
     cue.model = cue.archive;
-    Registry resident_reader(key, false, RegistryUse::resident_archives);
-    require(resident_reader.size() == 0, "resident archive reader attached to the old room registry");
-    Registry resident_writer(key, true, RegistryUse::resident_archives);
     require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::resident &&
-            !assets.enroll(cue) && !opened.enroll(cue) && reader.size() == 2 &&
-            resident_writer.enroll(cue) == dynamic_bit && resident_reader.at(0) == cue,
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 2) && reader.at(2) == cue,
             "observed resident appearance did not reach the separate archive registry");
-    Asset::assign(cue.archive, "RoomTexFloorCommon00");
-    cue.model = cue.archive;
-    require(!resident_writer.enroll(cue) && resident_reader.size() == 1,
-            "a room archive entered the resident registry");
     Asset::assign(cue.archive, "NpcNmlCat00");
     cue.model = cue.archive;
     require(!opened.enroll(cue), "an unrelated model entered the loading archive registry");
     Asset::assign(cue.archive, "ToolAnimation10300");
     cue.model = cue.archive;
-    require(!resident_writer.enroll(cue), "a game-only tool animation entered the loading archive registry");
+    require(!opened.enroll(cue), "a game-only tool animation entered the loading archive registry");
 }
 
 void check_paged_asset_registry(const std::wstring& name) {

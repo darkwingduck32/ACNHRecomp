@@ -54,7 +54,7 @@ enum class Kind : uint32_t {
     museum_exhibit = 30, animated_texture = 31, room_archive = 32,
 };
 
-enum class RegistryUse { scene_assets, room_archives, resident_archives };
+enum class RegistryUse { scene_assets, room_archives };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
     if (!archive.starts_with("Fence") || archive.size() < 6) return false;
@@ -553,19 +553,11 @@ private:
     }
 
     bool valid_entry(const Asset& asset) const {
-        if (!asset.valid()) return false;
-        if (use_ == RegistryUse::scene_assets) return asset.kind != Kind::room_archive;
-        if (asset.kind != Kind::room_archive) return false;
-        const auto priority = loading_archive_priority(Asset::name(asset.archive));
-        return (use_ == RegistryUse::resident_archives) == (priority == ArchiveLoadPriority::resident);
+        return (use_ == RegistryUse::room_archives) == (asset.kind == Kind::room_archive) && asset.valid();
     }
 
     std::wstring key() const {
-        switch (use_) {
-        case RegistryUse::room_archives: return prefix_ + L".room-archives-v1";
-        case RegistryUse::resident_archives: return prefix_ + L".resident-archives-v1";
-        default: return prefix_ + L".assets-v3";
-        }
+        return prefix_ + (use_ == RegistryUse::room_archives ? L".room-archives-v1" : L".assets-v3");
     }
 
     Asset& entry(uint32_t index) {

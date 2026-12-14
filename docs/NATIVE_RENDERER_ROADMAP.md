@@ -192,6 +192,28 @@ Both DIY scores verified the original asset bindings, both favorite toggles, own
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | [Cabinet purchase](/H:/ACNH/ACNHRecomp/private/native-shop-transaction/shop-cabinet-combined-score/receipt.json) | 245 / 245 | 33.44 ms | 45.82 ms | 16.48 ms | +21.17 ms | −3.38 ms | 11 / 0 |
 
+## Budgeted menu icon uploads (`a0d023f`)
+
+- The viewer indexes original menu archive names during startup. Worker threads decode and hash the texture requested by each evaluated sprite. Uploads use the common frame budget and private staging images. Completed descriptors publish before the next frame resolves its sprites. The same path serves recipe and ingredient artwork, Critterpedia, shop items, and Pockets. [Viewer source](../tools/native_scene/viewer_diy_thumbnails.h)
+- Both recipe favorite toggles, all four ingredient bindings, and the original butterfly and fish detail art passed. The recipe route registered 19 original icons with either viewer. The sampled thumbnail scheduler events had p99 host times of 3.15 ms on the synchronous control and 0.42 ms on the final staged route. The desktop workload and source transition gaps varied between runs. [Synchronous control](/H:/ACNH/ACNHRecomp/private/native-diy-recipes-verification/diy-hud-present-control/receipt.json) · [Recipe event trace](/H:/ACNH/ACNHRecomp/private/native-diy-recipes-verification/diy-menu-icons-publish/viewer.log)
+
+| Desktop route | Presented | P99 source interval | P99 present interval | P99 viewer work | P99 slack | P01 slack | Late / missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [DIY Recipes with staged icons](/H:/ACNH/ACNHRecomp/private/native-diy-recipes-verification/diy-menu-icons-publish/receipt.json) | 161 / 180 | 39.18 ms | 241.10 ms | 3.85 ms | +10.35 ms | −39.55 ms | 129 / 19 |
+| [Critterpedia with staged icons](/H:/ACNH/ACNHRecomp/private/native-critterpedia/critterpedia-menu-icons-publish/receipt.json) | 229 / 239 | 33.40 ms | 96.38 ms | 22.25 ms | +8.74 ms | −19.17 ms | 123 / 10 |
+| [Nook Miles claim, integrated](/H:/ACNH/ACNHRecomp/private/native-nook-miles-achievements/achievement-claim-lawn-menu-icons/receipt.json) | 250 / 250 | 33.54 ms | 38.45 ms | 8.73 ms | +10.99 ms | +3.12 ms | 0 / 0 |
+
+## Outdoor lawn wind and fishing line (`8288573`)
+
+- Thirteen original lawn and border meshes decode with their authored blade pins. The viewer uses the evaluated wind and original distance fade while preserving seasonal ground shading. The integrated route drew 405 visible grass instances on every frame. The admitted grass materials disable directional casting. Stock blade motion was too subtle to measure reliably in the available crop. [Paired lawn motion](/H:/ACNH/ACNHRecomp/private/outdoor-lawn-wind/lawn-stock-native-30fps.mp4) · [Grass source and runtime evidence](/H:/ACNH/ACNHRecomp/private/outdoor-lawn-wind/VERIFICATION.md)
+- The native line follows the original skinned rod tip and evaluated float through cast, waiting, and reel. The integrated score reproduced all 131 anchor pairs from the visually checked capture at logged precision. Stock footage verifies the rod and float phases. The stock filament's width and opacity remain unverified. [Paired fishing motion](/H:/ACNH/ACNHRecomp/private/native-fishing-line/native-authored-tip/stock-native-fishing-30fps.mp4)
+- The integrated Release passed all nine renderer tests and the original-ROMFS checks. Both scores used 30 fps with full supported fidelity, interpolation and readback off, and zero guest command recording or replay. [Renderer tests](/H:/ACNH/ACNHRecomp/private/native-menu-icon-streaming/ctest-composed.log) · [ROMFS checks](/H:/ACNH/ACNHRecomp/private/native-menu-icon-streaming/romfs-composed.log) · [Exact producer build](/H:/ACNH/ACNHRecomp/private/outdoor-lawn-wind/player/build-receipt.json)
+
+| Desktop route | Presented | P99 source interval | P99 present interval | P99 viewer work | P99 slack | P01 slack | Late / missing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Lawn wind](/H:/ACNH/ACNHRecomp/private/outdoor-lawn-wind/lawn-score-integrated/field-grass-receipt.json) | 45 / 45 | 33.37 ms | 43.62 ms | 12.93 ms | +14.08 ms | +2.79 ms | 0 / 0 |
+| [Fishing line](/H:/ACNH/ACNHRecomp/private/native-fishing-line/integrated-fishing-line-score/receipt.json) | 131 / 131 | 33.66 ms | 37.61 ms | 4.76 ms | +15.21 ms | +10.54 ms | 0 / 0 |
+
 ## Runtime HUD uploads, shovel refill, Critterpedia details, and sea catch
 
 - `7133b0a` stages C++-decoded runtime HUD textures in the shared gameplay upload budget. Referenced atlases get visible priority, and completed transfers are published before the next draw. Boot atlases can upload during the loading card. The Vulkan backend checks that partial textures stay private, reuse one GPU image across descriptors, and produce the same pixels as the existing upload path. All nine renderer tests and six original-ROMFS application checks passed. [CTest output](/H:/ACNH/ACNHRecomp/private/native-reflection-budget/ctest-budgeted-hud-ready.log) · [ROMFS checks](/H:/ACNH/ACNHRecomp/private/native-reflection-budget/romfs-budgeted-hud-final.log)

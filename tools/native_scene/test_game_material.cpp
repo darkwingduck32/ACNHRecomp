@@ -77,20 +77,24 @@ void check_diy_recipe_art(const std::filesystem::path& romfs) {
         const auto range = alpha(diy::category(i));
         if (range[0] == range[1]) throw std::runtime_error("DIY Recipes lost an authored category icon");
     }
-    for (auto cell : {diy::cursor, diy::side_cursor, diy::can_make, diy::can_cook}) {
+    for (auto cell : {diy::cursor, diy::side_cursor, diy::can_make, diy::can_cook, diy::new_left,
+                      diy::new_right, diy::favorite}) {
         const auto range = alpha(cell);
         if (range[0] == range[1]) throw std::runtime_error("DIY Recipes lost authored control artwork");
     }
     if (alpha(diy::background) != std::array<uint8_t, 2>{255, 255})
         throw std::runtime_error("DIY Recipes background must cover the scene");
-    for (const char* archive : {"Layout_DIYRecipeIcon_ToolAxe", "Layout_CookingIcon_FtrBeaglesandCarrot"}) {
+    for (const char* archive : {"Layout_DIYRecipeIcon_ToolAxe", "Layout_CookingIcon_FtrBeaglesandCarrot",
+                                "Layout_MenuIcon_DIYWoodNormal", "Layout_MenuIcon_OreClay",
+                                "Layout_MenuIcon_OreIron", "Layout_MenuIcon_Kabu"}) {
         const auto preview = native_scene::read_diy_recipe_thumbnail(romfs, archive);
         bool clear = false, opaque = false;
         for (size_t i = 3; i < preview.rgba.size(); i += 4) {
             clear |= preview.rgba[i] == 0;
             opaque |= preview.rgba[i] >= 244;
         }
-        if (preview.width != 256 || preview.height != 256 || !clear || !opaque)
+        const auto extent = std::string_view(archive).starts_with("Layout_MenuIcon_") ? 128u : 256u;
+        if (preview.width != extent || preview.height != extent || !clear || !opaque)
             throw std::runtime_error("DIY preview lost the authored cutout");
     }
 }

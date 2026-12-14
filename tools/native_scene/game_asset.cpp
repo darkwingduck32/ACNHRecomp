@@ -8631,18 +8631,18 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
         const auto content = layout_member(bytes, std::string(archive) + ".arc");
         std::vector<TextureRecord> textures;
         scan_textures(layout_member(content, "timg/__Combined.bntx"), textures);
-        visit([&](std::string_view name) {
+        visit([&](std::string_view name, uint32_t format = 0x1d01) {
             const auto found = std::ranges::find(textures, name, &TextureRecord::name);
-            if (found == textures.end() || found->file.u32(found->info + 0x1c) != 0x1d01 ||
+            if (found == textures.end() || found->file.u32(found->info + 0x1c) != format ||
                 found->file.u16(found->info + 0x18) != 1)
                 throw std::invalid_argument("invalid authored DIY texture " + std::string(name));
             return decode_color(*found, false);
         });
     };
-    const auto sample = [](const Texture& src, float u, float v) {
+    const auto sample = [](const Texture& src, float u, float v, unsigned channel = 0) {
         const auto x = std::min(unsigned(u * src.width), src.width - 1);
         const auto y = std::min(unsigned(v * src.height), src.height - 1);
-        return src.rgba[(size_t(y) * src.width + x) * 4];
+        return src.rgba[(size_t(y) * src.width + x) * 4 + channel];
     };
     const auto display = [](Rgb linear, uint8_t alpha) {
         Pixel rgba{0, 0, 0, alpha};
@@ -8720,6 +8720,13 @@ Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
         card(diy::Card::nook, normal, {168, 207, 115});
         paint_mask(diy::can_make, texture("IconCatCanMake_64^s"), {40, 31, 11});
         paint_mask(diy::can_cook, texture("IconCatCanMakeKitchen_64^s"), {40, 31, 11});
+        paint_mask(diy::new_left, texture("WorkBenchNewBaseL^s"), {255, 255, 255});
+        paint_mask(diy::new_right, texture("WorkBenchNewBaseR^s"), {255, 255, 255});
+        const auto star = texture("PocketMenuFavoriteMark^t", 0x1e01);
+        paint(diy::favorite, [&](float u, float v) {
+            const auto gray = sample(star, u, v);
+            return Pixel{gray, gray, gray, sample(star, u, v, 1)};
+        });
     });
     const GameLayout cursor_layout(romfs, "LCursor");
     for (const auto& [pane, cell] : std::array{std::pair{"P_Cursor_00", diy::cursor}, std::pair{"P_Side_00", diy::side_cursor}}) {

@@ -3,6 +3,7 @@
 #include "native_dialogue.h"
 #include "diy_recipe_atlas.h"
 #include "native_menu_art.h"
+#include "native_road_picker.h"
 
 #include <cmath>
 #include <cstdio>
@@ -135,7 +136,8 @@ struct Category {
 };
 struct Card {
     U part{};
-    Picture body, ready, thumbnail;
+    Picture body, ready, thumbnail, new_badge, favorite;
+    Text new_label;
     uint32_t texture{};
     art::Card kind{};
     bool cooking{};
@@ -150,6 +152,11 @@ struct Page {
     Picture background, paper, tab_bar, cursor, title_rule;
     bool side_cursor{};
     Text title, empty, left_button, right_button;
+    static constexpr std::array<std::string_view, 9> detail_names{
+        "T_SizeNumL_00", "T_SizeMultiply_00", "T_SizeNumR_00",
+        "T_Pocket_00", "T_PocketColon_00", "T_PocketNum_00",
+        "T_Storage_00", "T_StorageColon_00", "T_StorageNum_00"};
+    std::array<Text, detail_names.size()> details{};
     std::array<Category, 15> categories{};
     std::array<Card, 40> cards{};
     size_t card_count{};
@@ -182,10 +189,12 @@ inline void observe(U pane) {
     const auto name = field.view();
     constexpr std::array card_panes{"P_CardDIY_00", "P_CardCook_00", "P_CardTapa_00", "P_CardNook_00"};
     const auto card_kind = std::ranges::find(card_panes, name);
+    const auto detail = std::ranges::find(Page::detail_names, name);
+    const bool card_badge = name == "W_NewBase_00" || name == "T_New_00" || name == "P_Star_02";
     const bool ready = name == "P_CanMakeIcon_00" || name == "P_CanMakeIconCook_00";
     const bool cursor = name == "P_Cursor_00" || name == "P_Side_00";
     U card = 0, category = 0, ingredient = 0;
-    if (card_kind != card_panes.end() || ready) {
+    if (card_kind != card_panes.end() || ready || card_badge) {
         card = part(pane, "L_Btn_");
         if (!card || !ancestor(card, "L_BtnList_00", 5)) return;
     } else if (name == "P_Icon_00") {
@@ -196,6 +205,8 @@ inline void observe(U pane) {
     } else if (name == "P_Icon_01" || name == "T_Category_00" || name == "W_Base_00") {
         category = part(pane, "L_Category_");
         if (!category || !ancestor(category, "N_Category_00", 4)) return;
+    } else if (detail != Page::detail_names.end()) {
+        if (!ancestor(pane, "N_ItemName_00")) return;
     } else if (name == "T_Name_00" || name == "T_Num_01" || name == "T_NeedNum_00" || name == "T_Slash_00" ||
                name == "P_NumBase_00" || name == "P_NameLine_00" || name == "P_Gauge_00" || name == "P_GaugeBase_00") {
         ingredient = part(pane, "L_Material_");
@@ -236,7 +247,9 @@ inline void observe(U pane) {
         } else if (card_kind != card_panes.end()) {
             value->body = draw;
             value->kind = static_cast<art::Card>(card_kind - card_panes.begin());
-        }
+        } else if (name == "W_NewBase_00") value->new_badge = draw;
+        else if (name == "T_New_00") value->new_label = label;
+        else if (name == "P_Star_02") value->favorite = draw;
     } else if (category) {
         const auto at = index(category);
         if (at >= page.categories.size()) return;
@@ -272,6 +285,7 @@ inline void observe(U pane) {
     else if (name == "T_Empty_00") page.empty = label;
     else if (name == "T_L_00") page.left_button = label;
     else if (name == "T_R_00") page.right_button = label;
+    else if (detail != Page::detail_names.end()) page.details[size_t(detail - Page::detail_names.begin())] = label;
 }
 
 inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
@@ -300,14 +314,18 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         }
         sprites.push_back(sprite);
     };
-    const auto label = [&](const Text& text, float scale, bool centered = false, Rect color = {.31f, .235f, .155f, 1}) {
+    const auto label = [&](const Text& text, float scale, bool centered = false,
+                           Rect color = {.31f, .235f, .155f, 1}, bool fit = false) {
         if (!text.size) return;
         const auto& box = text.picture.box;
-        float left = box[0] * 1280.f, right = box[2] * 1280.f;
-        if (centered) {
-            float width = 0;
-            for (const auto code : text.view()) width += native_dialogue::find_glyph(code).box[4] * scale;
-            left += std::max(0.f, (right - left - width) * .5f);
+        float left = std::max(box[0], 0.f) * 1280.f;
+        const float right = std::min(box[2], 1.f) * 1280.f;
+        if (right <= left) return;
+        if (centered || fit) {
+            float advance = 0;
+            for (const auto code : text.view()) advance += native_dialogue::find_glyph(code).box[4];
+            if (fit && advance > 0.f) scale = std::min(scale, (right - left) / advance);
+            if (centered) left += std::max(0.f, (right - left - advance * scale) * .5f);
         }
         const auto y = (box[1] + box[3]) * 360.f + 9.f * scale;
         color[3] *= float(text.picture.alpha) / 255.f;
@@ -316,6 +334,17 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         sprites.erase(std::remove_if(sprites.begin() + first, sprites.end(), [](const auto& sprite) {
             return !std::ranges::all_of(sprite.rect, [](float v) { return v >= 0.f && v <= 1.f; });
         }), sprites.end());
+    };
+    const auto new_badge = [&](const Card& card) {
+        if (!card.new_badge) return;
+        const auto [left, top, right, bottom] = card.new_badge.box;
+        const auto cap = std::min((right - left) * .49f, (bottom - top) * (1080.f / 1920.f) * .5f);
+        const auto alpha = card.new_badge.alpha;
+        constexpr Rect red{.97f, .33f, .26f, 1.f};
+        paint({{left, top, left + cap, bottom}, alpha}, art::new_left, red);
+        paint({{left + cap, top, right - cap, bottom}, alpha}, art::solid, red);
+        paint({{right - cap, top, right, bottom}, alpha}, art::new_right, red);
+        label(card.new_label, .82f, true, white, true);
     };
 
     paint(page.background, art::background);
@@ -335,7 +364,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
             label(category.label, .85f, true);
         }
     }
-    unsigned thumbnails = 0;
+    unsigned thumbnails = 0, new_cards = 0, favorites = 0, details = 0;
     for (size_t i = 0; i < page.card_count; ++i) {
         const auto& card = page.cards[i];
         paint(card.body, art::card(card.kind));
@@ -344,10 +373,18 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
             ++thumbnails;
         }
         paint(card.ready, card.cooking ? art::can_cook : art::can_make);
+        paint(card.favorite, art::favorite, {1.f, .86f, .16f, 1.f});
+        new_badge(card);
+        favorites += bool(card.favorite);
+        new_cards += bool(card.new_badge);
         card_count += bool(card.body);
     }
     paint(page.title_rule, art::divider);
     label(page.title, 1.2f);
+    for (const auto& detail : page.details) {
+        label(detail, .82f, true, ink, true);
+        details += detail.size != 0;
+    }
     label(page.empty, 1.05f, true);
     label(page.left_button, .9f, true);
     label(page.right_button, .9f, true);
@@ -367,10 +404,20 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         ingredient_count += ingredient.name.size != 0;
     }
     paint(page.cursor, page.side_cursor ? art::side_cursor : art::cursor);
+    const auto before_guides = sprites.size();
+    native_road_picker::append_labels(frame, 0, -1, sprites, [&](const Rect& rect, const Rect& uv, const Rect& rgba) {
+        if (!std::ranges::all_of(rect, [](float value) { return value >= 0.f && value <= 1.f; })) return;
+        auto& sprite = sprites.emplace_back(NativeSceneLiveSprite{native_road_picker::atlas_texture});
+        std::ranges::copy(rect, sprite.rect);
+        std::ranges::copy(uv, sprite.uv);
+        std::ranges::copy(rgba, sprite.rgba);
+    });
     uint64_t title = 14695981039346656037ull;
     for (const auto code : page.title.view()) title = (title ^ uint64_t(code)) * 1099511628211ull;
     std::fprintf(stderr, "native scene DIY Recipes: frame %llu cards %u tabs %u selected %d title %016llx ingredients %u cursor %u thumbnails %u\n",
                  static_cast<unsigned long long>(frame), card_count, category_count, selected,
                  static_cast<unsigned long long>(title), ingredient_count, unsigned(bool(page.cursor)), thumbnails);
+    std::fprintf(stderr, "native scene DIY details: frame %llu new %u favorite %u facts %u guide_sprites %zu\n",
+                 static_cast<unsigned long long>(frame), new_cards, favorites, details, sprites.size() - before_guides);
 }
 }

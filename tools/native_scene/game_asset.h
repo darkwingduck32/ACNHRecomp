@@ -288,6 +288,7 @@ public:
                                                                 const GameAssetArchive* finish = nullptr,
                                                                 const GameAssetArchive* ceiling_finish = nullptr) const;
     ParkCloudAsset park_clouds() const;
+    std::array<Texture, 2> inland_river_normals() const;
     VrMoonAsset vr_moon() const;
     ProbeTerrainAsset probe_terrain(const GameAssetArchive& field) const;
     std::optional<ParkSurfaceInputs> park_surface_inputs(std::string_view model, std::string_view shape) const;

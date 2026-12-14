@@ -544,6 +544,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     if (report.indoor_local_light_draws)
         std::cout << "live indoor local lights=" << input.indoor_local_lights->lights.size()
                   << " draws=" << report.indoor_local_light_draws << " source=" << input.id << '\n';
+    if (report.river_wave_draws)
+        std::cout << "live river wave draws=" << report.river_wave_draws << " source=" << input.id << '\n';
     if (report.ocean_wave_draws) {
         std::cout << "live ocean wave draws=" << report.ocean_wave_draws << " source=" << input.id << '\n';
         if (input.id % 15 == 0) {
@@ -846,6 +848,11 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<LiveFurniture> furniture;
         std::optional<GameArchiveCache> streamed_archives;
         if (game_assets) streamed_archives.emplace(*game_assets);
+        std::future<std::array<Texture, 2>> river_normals;
+        if (follow && streamed_archives)
+            river_normals = std::async(std::launch::async, [&archives = *streamed_archives] {
+                return archives.open("WaterModel").inland_river_normals();
+            });
         std::optional<LiveTerrain> terrain, world_models;
         const bool structure_block_albedo = renderer.supports_streamed_block_texture(
             Texture{.width = 8192, .height = 8192, .bc1 = true});
@@ -962,6 +969,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed && !live_frame_held) break;
+                    if (river_normals.valid() && river_normals.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
+                        try {
+                            renderer.register_river_normals(river_normals.get());
+                            std::cout << "live original river normal maps uploaded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "live original river normal maps unavailable " << error.what() << '\n';
+                        }
+                    }
                     if (room_projection.valid() && room_projection.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
                         try {
                             renderer.register_room_projection_texture(room_projection.get());

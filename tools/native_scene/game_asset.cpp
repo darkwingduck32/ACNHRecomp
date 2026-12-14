@@ -7612,6 +7612,22 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     }
 }
 
+std::array<Texture, 2> GameAssetArchive::inland_river_normals() const {
+    // WaterModel binds its authored choppy and coarse normals as _ex1 and _ex2.
+    constexpr std::array names{"mWater_Nrm", "mWater_NrmOry"};
+    constexpr std::array widths{128u, 256u};
+    std::array<Texture, 2> result;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const auto* record = archive_->texture(names[i]);
+        auto normal = complete_park_room_texture(record, 0x1e02, 0x01000302) ?
+            decode_surface_normal(*record, true) : std::nullopt;
+        if (!normal || normal->width != widths[i] || normal->height != widths[i] || !normal->bc5_signed)
+            throw std::invalid_argument("invalid original inland river normal map");
+        result[i] = std::move(*normal);
+    }
+    return result;
+}
+
 std::optional<Texture> GameAssetArchive::texture(std::string_view name, bool mask) const {
     const auto* found = archive_->texture(name);
     return found ? std::optional{decode_color(*found, mask)} : std::nullopt;

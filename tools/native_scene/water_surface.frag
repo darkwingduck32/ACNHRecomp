@@ -8,13 +8,24 @@ layout(set = 2, binding = 0) uniform sampler2D opaque_color;
 layout(set = 2, binding = 4) uniform sampler2D ocean_normal;
 layout(set = 2, binding = 5) uniform sampler2D ocean_normal_ory;
 
-vec2 ocean_rotation(vec2 value, vec2 row) {
+#endif
+
+#ifdef NATIVE_SCENE_RIVER_WAVES
+layout(set = 1, binding = 0) uniform sampler2D river_normal;
+layout(set = 1, binding = 1) uniform sampler2D river_coarse_normal;
+layout(set = 1, binding = 2, std140) uniform RiverWaveView {
+    vec4 rows[4];
+} river_waves;
+#endif
+
+#if defined(NATIVE_SCENE_OCEAN_REFRACTION) || defined(NATIVE_SCENE_RIVER_WAVES)
+vec2 water_rotation(vec2 value, vec2 row) {
     return vec2(dot(value, vec2(row.x, -row.y)), dot(value, row.yx));
 }
 
-vec2 ocean_normal_layer(sampler2D map, vec2 position, vec4 origin_scale, vec4 rotation) {
-    vec2 uv = ocean_rotation(position - origin_scale.xy, rotation.xy) * origin_scale.zw;
-    return ocean_rotation(texture(map, uv).xy, rotation.xy) * rotation.z;
+vec2 water_normal_layer(sampler2D map, vec2 position, vec4 origin_scale, vec4 rotation) {
+    vec2 uv = water_rotation(position - origin_scale.xy, rotation.xy) * origin_scale.zw;
+    return water_rotation(texture(map, uv).xy, rotation.xy) * rotation.z;
 }
 #endif
 
@@ -108,8 +119,8 @@ void main() {
     if (ocean) {
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
         if (view.ocean_waves[0].z > 0.0) {
-            vec2 slopes = ocean_normal_layer(ocean_normal, position, view.ocean_waves[0], view.ocean_waves[1]) +
-                          ocean_normal_layer(ocean_normal_ory, position, view.ocean_waves[2], view.ocean_waves[3]);
+            vec2 slopes = water_normal_layer(ocean_normal, position, view.ocean_waves[0], view.ocean_waves[1]) +
+                          water_normal_layer(ocean_normal_ory, position, view.ocean_waves[2], view.ocean_waves[3]);
             wave = vec3(-slopes.x, slopes.y, 0.0);
         } else
 #endif
@@ -118,8 +129,14 @@ void main() {
                    ripple(position, vec2(-0.46, 0.12), 53.0 * time, 0.13);
         }
     } else {
+#ifdef NATIVE_SCENE_RIVER_WAVES
+        vec2 slopes = water_normal_layer(river_normal, position, river_waves.rows[0], river_waves.rows[1]) +
+                      water_normal_layer(river_coarse_normal, position, river_waves.rows[2], river_waves.rows[3]);
+        wave = vec3(-slopes.x, slopes.y, 0.0);
+#else
         wave = ripple(position, vec2(0.89, 0.37), -83.0 * time, 0.11) +
                ripple(position, vec2(-0.38, 1.12), 103.0 * time, 0.07);
+#endif
     }
     vec3 normal = normalize(vec3(-wave.x, 1.0, -wave.y));
     vec3 up = vec3(0.0, 1.0, 0.0);

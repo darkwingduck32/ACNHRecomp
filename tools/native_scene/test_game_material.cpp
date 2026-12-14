@@ -3957,6 +3957,18 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
     }
 }
 
+void check_inland_river_normals(const std::filesystem::path& romfs) {
+    const auto [choppy, coarse] = native_scene::GameAssetArchive(romfs, "WaterModel").inland_river_normals();
+    if (choppy.width != 128 || choppy.height != 128 || choppy.lower_mips.size() != 7 ||
+        coarse.width != 256 || coarse.height != 256 || coarse.lower_mips.size() != 8)
+        throw std::runtime_error("Inland river normal bindings lost their authored extents or mips");
+    for (const auto* image : {&choppy, &coarse}) {
+        if (image->clamp || image->clamp_v || image->repeat_v || image->srgb || !image->bc5_signed ||
+            !native_scene::valid_texture_mips(*image))
+            throw std::runtime_error("Inland river normals lost their repeating signed layout");
+    }
+}
+
 void check_waterfall(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -4214,6 +4226,7 @@ int main(int argc, char** argv) {
             check_diving_creatures(argv[1]);
             check_shoreline_seabed(argv[1]);
             check_shoreline_foam(argv[1]);
+            check_inland_river_normals(argv[1]);
             check_waterfall(argv[1]);
             check_swimming_fish(argv[1]);
             check_resident_services_decorations(argv[1]);

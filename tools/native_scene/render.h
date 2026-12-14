@@ -104,6 +104,7 @@ struct RenderReport {
     uint32_t museum_water_draws{};
     uint32_t waterfall_draws{};
     uint32_t ocean_wave_draws{};
+    uint32_t river_wave_draws{};
     uint32_t greenhouse_grass_draws{};
     uint32_t indoor_projected_shade_draws{};
     uint32_t mapped_particle_draws{};
@@ -194,6 +195,7 @@ public:
     std::uint32_t register_animated_texture_view(uint32_t mesh, uint32_t shape, AnimatedTextureTarget target,
                                                 const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
+    void register_river_normals(const std::array<Texture, 2>& normals);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_projection_texture(const Texture& texture);

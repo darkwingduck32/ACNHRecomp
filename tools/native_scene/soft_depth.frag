@@ -418,6 +418,19 @@ void main() {
         return;
     }
     vec4 texel = texture(albedo, uv);
+    if (material.color_mode == 38u) {
+        // The stock billboard bends its lighting normal outward from the sprite center.
+        vec3 sight = normalize(depth_view.eye.xyz - depth_view.eye.w * light_position);
+        vec2 radial = uv * 2.0 - 1.0;
+        vec3 normal = normalize(sight + radial.x * normalize(dFdx(light_position)) +
+                               radial.y * normalize(dFdy(light_position)));
+        float alpha = clamp(texel.a * instance_color.a, 0.0, 1.0);
+        if (alpha <= material.alpha_reference) discard;
+        vec3 pigment = texel.rgb * texel.rgb * instance_color.rgb;
+        vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * 0.318309886;
+        color = vec4(linear_to_display(pigment * light), alpha);
+        return;
+    }
     vec4 surface = texel * instance_color;
     if (material.color_mode == 10u || material.color_mode == 11u) {
         float alpha = clamp(surface.a, 0.0, 1.0) * intersection_fade();

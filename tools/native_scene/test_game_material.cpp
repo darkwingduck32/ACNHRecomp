@@ -3760,9 +3760,13 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
         for (uint32_t layer = 0; layer < effect.count; ++layer) {
             const auto wake = reactions.decode(effect.name, layer, 0);
             const auto& mesh = wake.meshes.at(0);
-            const bool model = effect.layers[layer].model;
-            const auto impact = model ? native_scene::FurnishingImpact::wake : native_scene::FurnishingImpact::wake_additive;
-            if (!mesh.soft_depth || mesh.soft_depth->furnishing_impact != impact || !mesh.rigid_wave ||
+            using native_scene::swimming_wake::Surface;
+            const auto surface = effect.layers[layer].surface;
+            const bool model = surface == Surface::ribbon;
+            const bool droplet = surface == Surface::droplet;
+            const auto impact = droplet ? native_scene::FurnishingImpact::none :
+                                model ? native_scene::FurnishingImpact::wake : native_scene::FurnishingImpact::wake_additive;
+            if (!mesh.soft_depth || mesh.soft_depth->furnishing_impact != impact || mesh.soft_depth->water_droplet != droplet || !mesh.rigid_wave ||
                 mesh.casts_directional_shadow || !native_scene::valid_vertex_coverage(mesh) ||
                 mesh.positions.size() != (model ? 96u : 4u) || (model && mesh.vertex_coverage.empty()) ||
                 wake.textures.size() != 1 || wake.textures[0].clamp == model ||

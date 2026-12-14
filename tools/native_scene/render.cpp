@@ -3921,6 +3921,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 parameters.color_mode = 36u;
             } else if (active_soft_depth->furnishing_impact == FurnishingImpact::wake_additive) {
                 parameters.color_mode = 37u;
+            } else if (active_soft_depth->water_droplet) {
+                parameters.color_mode = 38u;
             } else if (active_soft_depth->flame) {
                 switch (*active_soft_depth->flame) {
                 case furnishing_flame::Style::fireplace: parameters.color_mode = 6u; break;
@@ -4938,7 +4940,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                mesh.grass || mesh.foliage || emissive || surface_emission || resident_face ||
                                !std::isfinite(mesh.soft_depth->fade_range) || mesh.soft_depth->fade_range < 0.f ||
                                (mesh.soft_depth->fade_range == 0.f && !mesh.soft_depth->unlit_pigment &&
-                                !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass &&
+                                !mesh.soft_depth->optical_density && !mesh.soft_depth->view_glass && !mesh.soft_depth->water_droplet &&
                                 (!mesh.soft_depth->particle_surface ||
                                  (mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::leaf_palette &&

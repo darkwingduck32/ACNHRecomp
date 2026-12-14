@@ -1486,6 +1486,20 @@ void test_furnishing_water_refraction() {
         rippled += pixel(filtered, x, y) != pixel(pool_only, x, y);
     }
     require(rippled >= 5, "furnishing water did not use the gradients of the live impact height");
+
+    auto droplet = triangle;
+    droplet.indices = water.indices;
+    droplet.texture = 0;
+    droplet.texcoords = water.texcoords;
+    droplet.alpha_blend = true;
+    droplet.soft_depth = native_scene::SoftDepthMaterial{.water_droplet = true};
+    const auto splash = renderer.register_asset({.meshes = {droplet}, .textures = {fallback}});
+    const auto in_front = place(splash, {255, 255, 255, 128}, 0.f, .15f);
+    const auto below = place(splash, {255, 255, 255, 128}, 0.f, .25f);
+    const auto water_color = pixel(pool_only, 64, 48);
+    require(pixel(renderer.render(identity, std::array{surface, background, in_front}), 64, 48) != water_color &&
+            pixel(renderer.render(identity, std::array{surface, background, below}), 64, 48) == water_color,
+            "swimming droplet did not blend in scene color with ordinary water depth");
 }
 
 void test_normal_mapped_surface_emission() {

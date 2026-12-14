@@ -749,7 +749,7 @@ public:
         const auto resource = emitter.section.data;
         if (emitter_program(emitter) != layer.program || emitter.primitive != no_binding ||
             file_.u32(resource + 0x958) != UINT32_MAX || file_.u8(resource + 0x792) != layer.mode ||
-            file_.u64(resource + 0x910) != (layer.model ? wake_model : no_binding) ||
+            file_.u64(resource + 0x910) != (layer.surface == Surface::ribbon ? wake_model : no_binding) ||
             emitter.textures[0].identifier != layer.texture || emitter.textures[0].sampling != layer.sampling ||
             emitter.textures[1].identifier != no_binding || emitter.textures[2].identifier != no_binding)
             throw std::invalid_argument("unexpected swimming wake emitter bindings");
@@ -5843,7 +5843,9 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected swimming wake emitter set");
         const auto& emitter = emitters[layer.emitter];
         file.validate_swimming_wake(emitter, layer);
-        auto mesh = layer.model
+        const bool model = layer.surface == Surface::ribbon;
+        const bool droplet = layer.surface == Surface::droplet;
+        auto mesh = model
             ? ModelFile(file.embedded_model(wake_model_index, wake_model))
                   .particle_coverage_mesh("ripple01", "loftedSurface1__PrimitiveMap")
             : particle_quad();
@@ -5851,19 +5853,20 @@ struct GameReactionArchive::Archive {
         const auto uv_scale = file.reaction_values<2>(emitter, 0x2e0);
         for (auto& position : mesh.positions)
             for (size_t axis = 0; axis < position.size(); ++axis)
-                position[axis] = (layer.model ? position[axis] : .5f * position[axis]) + .5f * origin[axis];
+                position[axis] = (model || droplet ? position[axis] : .5f * position[axis]) + .5f * origin[axis];
         for (auto& uv : mesh.texcoords)
             for (size_t axis = 0; axis < uv.size(); ++axis)
                 uv[axis] = (uv[axis] - .5f) * uv_scale[axis] + .5f;
         const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
         if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid swimming wake alpha cutoff");
         mesh.soft_depth = SoftDepthMaterial{
-            .alpha_reference = cutoff, .unlit_pigment = true,
-            .furnishing_impact = layer.model ? FurnishingImpact::wake : FurnishingImpact::wake_additive,
+            .alpha_reference = cutoff, .unlit_pigment = !droplet, .water_droplet = droplet,
+            .furnishing_impact = droplet ? FurnishingImpact::none :
+                                 model ? FurnishingImpact::wake : FurnishingImpact::wake_additive,
         };
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
-        return particle_surface(std::move(mesh), particle_mip_image(file.texture(emitter.textures[0].name), !layer.model));
+        return particle_surface(std::move(mesh), particle_mip_image(file.texture(emitter.textures[0].name), !model));
     }
 
     Scene sprite(uint32_t ordinal, uint64_t identifier) {

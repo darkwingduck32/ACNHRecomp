@@ -4423,6 +4423,22 @@ public:
         }
     }
 
+    bool clothing_display_separate_opacity(uint64_t model, const ModelSection& part) const {
+        if (!part.alpha_cutoff || part.alpha_blend || part.opacity.empty()) return false;
+        const auto material = material_record(model, part.shape);
+        if (!material) return false;
+        const auto assignment = file_.u64(*material + 32);
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"material_alpha", "10"}, {"material_alpha_channel", "3"},
+            {"opacity_texcoord", "0"}, {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
+            {"enable_tex_coord0_parallax", "0"},
+        };
+        return assignment && file_.name(file_.u64(assignment)) == "Park_UBER" &&
+            std::ranges::all_of(options, [&](const auto& choice) {
+                return shader_option(assignment, choice.first) == choice.second;
+            });
+    }
+
     bool clothing_display_mip_sampler(uint64_t model, const ModelSection& part, bool socks) const {
         const auto material = material_record(model, part.shape);
         if (!material || !part.opacity.empty()) return false;
@@ -8128,12 +8144,14 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
     const auto resolve = [&](std::string_view name, bool mask) {
         return ((mask ? name == opacity : name == albedo) ? source : *this).texture(name, mask);
     };
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>,
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool>,
              uint32_t> textures;
     for (const auto& part : sections) {
         const bool authored_mips = (socks || cap) && !part->tint && part->material == material &&
             file.clothing_display_mip_sampler(model, *part, socks);
-        const auto key = std::tuple{part->color, part->opacity, part->tint, authored_mips};
+        const bool separate = (tops || bottoms) && part->material == material &&
+            file.clothing_display_separate_opacity(model, *part);
+        const auto key = std::tuple{part->color, part->opacity, part->tint, authored_mips, separate};
         const auto [entry, fresh] = textures.try_emplace(key, static_cast<uint32_t>(result.scene.textures.size()));
         if (fresh) {
             auto color = resolve(part->color, false);
@@ -8141,7 +8159,22 @@ std::optional<ClothingDisplay> GameAssetArchive::clothing_display(
             if (!part->opacity.empty()) {
                 const auto mask = resolve(part->opacity, true);
                 if (!mask) return std::nullopt;
-                color = part->tint ? tint_opacity(*mask, *part->tint) : apply_opacity(std::move(*color), *mask);
+                if (part->tint) {
+                    color = tint_opacity(*mask, *part->tint);
+                } else {
+                    const auto* albedo_source = separate ? source.archive_->texture(albedo) : nullptr;
+                    const auto* opacity_source = separate ? source.archive_->texture(opacity) : nullptr;
+                    if (albedo_source && opacity_source &&
+                        albedo_source->file.u32(albedo_source->info + 0x1c) == 0x2006 &&
+                        albedo_source->file.u32(albedo_source->info + 0x58) == 0x05040302 &&
+                        opacity_source->file.u32(opacity_source->info + 0x1c) == 0x1d01 &&
+                        opacity_source->file.u32(opacity_source->info + 0x58) == 0x02020202) {
+                        // Only _op0 supplies coverage. Albedo alpha must not weight its RGB in the fallback resize.
+                        color = pack_garment_opacity(std::move(*color), *mask);
+                    } else {
+                        color = apply_opacity(std::move(*color), *mask);
+                    }
+                }
             }
             if (authored_mips) {
                 const auto* original = source.archive_->texture(albedo);

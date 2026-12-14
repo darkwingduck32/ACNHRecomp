@@ -2188,6 +2188,40 @@ void check_bells_art(const std::filesystem::path& romfs) {
         throw std::runtime_error("missing original scalable Bells digit font");
 }
 
+void check_clothing_display_opacity(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    struct Fixture {
+        std::string_view model, shape, material, maps;
+        uint64_t color, opacity;
+    };
+    constexpr Fixture cases[]{
+        {"FurnitureTopsTopYshirtsH", "Body__mTops", "mTops", "TopsTexTopYshirtsHMadras0",
+         0x184f97a84f333175, 0xf5355c68b59f5eb9},
+        {"FurnitureBottomsPantsHot", "Body__mBottoms", "mBottoms", "BottomsTexPantsHotDenim4",
+         0xc36f5deb585b0e62, 0xea3db5f2f40db3a},
+    };
+    GameWorldAssets sources(romfs);
+    for (const auto& [model, shape, material, maps, color, opacity] : cases) {
+        const GameAssetArchive archive(romfs, model);
+        const std::array opened{std::string(maps)};
+        const auto display = archive.clothing_display(material, 1, color, opacity, opened);
+        if (!display || display->texture_archive != maps || display->scene.meshes.size() != 1)
+            throw std::runtime_error("Missing original separate-opacity clothing display");
+        const auto sample = [&](std::string_view suffix) {
+            WorldMeshRecipe recipe{.archive = std::string(model), .model = std::string(model),
+                .shape = std::string(shape), .material{.color = WorldTextureSource{
+                    std::string(maps), std::string(material).append(suffix)}}};
+            return sources.decode(recipe).textures.at(0);
+        };
+        const auto albedo = sample("_Alb"), mask = sample("_OP");
+        const auto expected = pack_garment_opacity(albedo, mask);
+        const auto& mesh = display->scene.meshes.front();
+        const auto& actual = display->scene.textures.at(mesh.texture.value());
+        if (mesh.alpha_cutoff != .5f || actual != expected || actual == apply_opacity(albedo, mask))
+            throw std::runtime_error("Clothing display albedo alpha affected independently masked RGB");
+    }
+}
+
 void check_clothing_display_mips(const std::filesystem::path& romfs) {
     using namespace native_scene;
     const auto verify = [](const std::optional<ClothingDisplay>& display, std::string_view archive,
@@ -3600,6 +3634,7 @@ int main(int argc, char** argv) {
             check_bells_art(argv[1]);
             check_actor_cap_visibility(argv[1]);
             check_clothing_display_mips(argv[1]);
+            check_clothing_display_opacity(argv[1]);
             check_park_villager_outfits(argv[1]);
             check_park_actor_attachments(argv[1]);
             check_actor_mix_alpha(argv[1]);

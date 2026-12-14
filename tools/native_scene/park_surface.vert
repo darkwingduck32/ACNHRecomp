@@ -8,6 +8,10 @@ layout(location = 5) in vec2 texcoord_coverage;
 layout(location = 11) in vec4 vertex_color;
 layout(location = 6) out vec2 skylight_position;
 layout(location = 7) out vec3 skylight_tint;
+#elif defined(NATIVE_SCENE_INDOOR_LIGHT_MASK)
+layout(location = 5) in vec2 texcoord_coverage;
+layout(location = 11) in uint light_mask_uv;
+layout(location = 6) out vec2 surface_light_mask_uv;
 #else
 layout(location = 5) in vec3 texcoord_coverage;
 #endif
@@ -44,6 +48,8 @@ void main() {
     // The original skylight projection uses the world position before the Drum bend.
     skylight_position = vec2(posed.x, fma(camera.drum.z, camera.drum.y, posed.z));
     skylight_tint = vertex_color.rgb;
+#elif defined(NATIVE_SCENE_INDOOR_LIGHT_MASK)
+    surface_light_mask_uv = unpackHalf2x16(light_mask_uv);
 #endif
 
     float angle = radians((posed.z + camera.drum.y) * camera.drum.x) / 160.0;

@@ -849,10 +849,21 @@ void check_museum_lobby_materials(const std::filesystem::path& romfs) {
         }
     }
 
-    const GameAssetArchive source(romfs, "IdrMuseumEnt03");
-    const auto brick = source.field_model("IdrMuseumEnt03", 1, {}, {}, 1u << 4, true);
-    if (!brick || brick->scene.meshes.size() != 1 || brick->scene.meshes.front().park_surface)
-        throw std::runtime_error("The museum brick was admitted without its secondary UV lighting");
+    const GameAssetArchive source(romfs, "IdrMuseumEnt02");
+    const auto masonry = source.field_model("IdrMuseumEnt02", 1, {}, {}, (1u << 4) | (1u << 5) | (1u << 6), true);
+    if (!masonry || masonry->scene.meshes.size() != 3)
+        throw std::runtime_error("The museum lobby lost its brick surfaces");
+    for (const auto& mesh : masonry->scene.meshes) {
+        if (!mesh.park_surface || !mesh.park_surface->indoor_light_mask || mesh.park_surface->indoor_skylight ||
+            mesh.indoor_light_uv.size() != mesh.positions.size() ||
+            !std::ranges::any_of(mesh.indoor_light_uv, [](const auto& uv) {
+                return (uv[0] & 0x8000) || (uv[1] & 0x8000) || uv[0] > 0x3c00 || uv[1] > 0x3c00;
+            }))
+            throw std::runtime_error("The museum brick lost its repeating original secondary UVs");
+        const auto& mix = masonry->scene.textures.at(mesh.park_surface->mix);
+        if (!mix.bc7 || mix.srgb || mix.clamp || mix.clamp_v || !valid_texture_mips(mix))
+            throw std::runtime_error("The museum brick lost its original Mix alpha and sampler");
+    }
 }
 
 void check_common_park_furniture(const std::filesystem::path& romfs) {

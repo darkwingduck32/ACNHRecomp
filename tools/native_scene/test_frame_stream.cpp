@@ -131,6 +131,16 @@ void check_indoor_lighting_stream() {
     frame.room_probe = probe;
     require_rejection([&] { writer.append(frame); });
     frame.indoor_surface = surface;
+    IndoorLocalLights local{};
+    local.grid = {-23.f, 24.5f, 23.f, 24.5f};
+    local.dimensions = {16, 16};
+    local.cells[89] = {1, 0};
+    local.lights.push_back({{81.f, 48.6f, 16.2f, 1.f}, {108.f, 28.52f, 222.5f, .02f},
+                            {0.f, -.886f, -.464f, .698f}, {}});
+    frame.indoor_local_lights = local;
+    frame.indoor_local_lights->cells[89][1] = 1;
+    require_rejection([&] { writer.append(frame); });
+    frame.indoor_local_lights->cells[89][1] = 0;
     frame.room_probe->placements[0].id = RoomProbeProxyId::fish2_wall;
     require_rejection([&] { writer.append(frame); });
     frame.room_probe = probe;
@@ -159,6 +169,7 @@ void check_indoor_lighting_stream() {
 
     ++frame.id;
     frame.room_probe.reset();
+    frame.indoor_local_lights.reset();
     auto& scene = frame.room_probe_scene.emplace();
     scene.room_identity = 1;
     scene.revision = frame.id;
@@ -203,11 +214,13 @@ void check_indoor_lighting_stream() {
     if (!reader.next(decoded) || !decoded.indoor_lighting || decoded.lighting ||
         std::memcmp(&*decoded.indoor_lighting, &indoor, sizeof(indoor)) != 0 ||
         !decoded.indoor_surface || std::memcmp(&*decoded.indoor_surface, &surface, sizeof(surface)) != 0 ||
+        decoded.indoor_local_lights != local ||
         decoded.room_probe != probe || !decoded.room_shade || decoded.room_shade->rows != shade.rows ||
         decoded.room_shade->strength != shade.strength || !decoded.room_shadow_camera ||
         std::memcmp(&*decoded.room_shadow_camera, &shadow, sizeof(shadow)) != 0 || decoded.room_probe_scene)
         throw std::runtime_error("indoor material inputs did not round-trip independently of outdoor lights");
     if (!reader.next(decoded) || !decoded.room_probe_scene || !decoded.room_shadow_camera || decoded.room_probe ||
+        decoded.indoor_local_lights ||
         std::memcmp(&*decoded.room_shadow_camera, &greenhouse_shadow, sizeof(greenhouse_shadow)) != 0 ||
         decoded.room_probe_scene->room_identity != greenhouse.room_identity ||
         decoded.room_probe_scene->revision != greenhouse.revision || decoded.room_probe_scene->eye != greenhouse.eye ||

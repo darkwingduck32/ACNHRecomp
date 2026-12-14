@@ -15,6 +15,7 @@
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
 #include "room_shade_projection.h"
+#include "indoor_local_lights.h"
 #include "room_probe.h"
 #include "room_probe_scene.h"
 #include "sky_capture/room_probe_opaque_asset.h"
@@ -94,6 +95,7 @@ struct RenderReport {
     uint32_t park_masked_wearable_draws{};
     uint32_t park_tool_draws{};
     uint32_t indoor_surface_draws{};
+    uint32_t indoor_local_light_draws{};
     std::optional<uint32_t> home_room_probe_face;
     bool home_room_probe_atlas_updated{};
     uint32_t home_room_probe_writer_draws{};
@@ -239,7 +241,8 @@ public:
                          const std::optional<ParkGroundLight>& ground_light = std::nullopt,
                          const std::optional<RoomShadeProjection>& room_shade = std::nullopt,
                          const RoomProbeScene* greenhouse_probe = nullptr,
-                         const std::array<float, 4>& waterfall_flow = {});
+                         const std::array<float, 4>& waterfall_flow = {},
+                         const IndoorLocalLights* indoor_local_lights = nullptr);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

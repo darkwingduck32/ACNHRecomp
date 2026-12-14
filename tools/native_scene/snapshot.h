@@ -226,6 +226,7 @@ struct ParkSurfaceMaterial {
     std::optional<uint32_t> opacity;
     std::optional<float> indoor_environment_intensity;
     std::optional<IndoorSkylight> indoor_skylight;
+    bool indoor_light_mask{};
 };
 
 struct ParkGrassMaterial {
@@ -397,6 +398,7 @@ struct Mesh {
     std::optional<ShorelineFoam> shoreline_foam;
     std::vector<ShorelineFoamVertex> shoreline_foam_vertices;
     std::vector<std::array<uint8_t, 4>> vertex_colors;
+    std::vector<std::array<uint16_t, 2>> indoor_light_uv;
 };
 
 inline void discard_park_surface(Mesh& mesh) {

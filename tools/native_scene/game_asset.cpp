@@ -4231,10 +4231,12 @@ public:
         const bool floor = section.color == "mDummyFloor_Alb";
         const bool lobby_wood = museum_lobby && section.material == "mWainscot";
         const bool lobby_fixture = museum_lobby && (section.material == "mBench" || section.material == "mStair");
+        const bool lobby_masonry = museum_lobby && (section.material == "mBrick" || section.material == "mBrickAccessory");
         const bool lobby_floor = museum_lobby && (section.material == "mEntranceInterior" ||
             section.material == "mEntranceInteriorEnt3" || section.material == "mTileMedallion");
         const bool opaque_facing = museum_lobby && section.front_faces_only && section.alpha_cutoff == 0.f;
-        if ((museum_lobby ? !lobby_wood && !lobby_fixture && !lobby_floor : !floor && section.color != "mDummyWall_Alb") ||
+        if ((museum_lobby ? !lobby_wood && !lobby_fixture && !lobby_floor && !lobby_masonry :
+                            !floor && section.color != "mDummyWall_Alb") ||
             (section.alpha_cutoff && !opaque_facing) || section.alpha_blend || section.tint || !section.opacity.empty() ||
             file_.u8(section.shape + 90) || file_.u8(section.shape + 91) != 1)
             return std::nullopt;
@@ -4246,6 +4248,7 @@ public:
         // Museum v03408 adds vertex-modulated albedo and the authored world-projected skylight.
         const auto fingerprint = lobby_wood ? 0x6c18869470850142ull : lobby_fixture ? 0x0bf5b454e03b1e03ull :
                                  lobby_floor ? 0x6d10741b8602eb17ull :
+                                 lobby_masonry ? 0x84846f1d3723d8b3ull :
                                  floor ? 0xde4c7406e6e81a51ull : 0xfb97778e040e3763ull;
         if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
             file_.name(file_.u64(assignment + 8)) != "park_uber" || park_shader_fingerprint(assignment) != fingerprint)
@@ -4298,6 +4301,13 @@ public:
                 return std::nullopt;
             result.indoor_skylight = ParkSurfaceMaterial::IndoorSkylight{UINT32_MAX, *skylight_uv};
         }
+        if (lobby_masonry) {
+            if (!linear_anisotropic_sampler(*material, assignment, "_ex0", std::string(map_prefix).append("_Mix"),
+                                            SamplerAddress::repeat, true) ||
+                vertex_stream(file_.u64(section.shape + 16), "_u2").format != VertexFormat::half2)
+                return std::nullopt;
+            result.indoor_light_mask = true;
+        }
         return result;
     }
 
@@ -4312,6 +4322,20 @@ public:
             at += color.stride;
         }
         return colors;
+    }
+
+    std::vector<std::array<uint16_t, 2>> lobby_light_mask_uv(uint64_t shape, size_t vertices) const {
+        const auto uv = vertex_stream(file_.u64(shape + 16), "_u2");
+        if (uv.count != vertices || uv.format != VertexFormat::half2)
+            throw std::invalid_argument("unsupported original lobby mask UVs");
+        std::vector<std::array<uint16_t, 2>> result(vertices);
+        auto at = uv.offset;
+        for (auto& value : result) {
+            value = {file_.u16(at), file_.u16(at + 2)};
+            for (const auto component : value) (void)half(component);
+            at += uv.stride;
+        }
+        return result;
     }
 
     std::optional<HomeRoomProbeMaterial> park_room_probe_material(uint64_t model, const ModelSection& section) const {
@@ -9905,10 +9929,13 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             if (!park) return;
             auto colors = park->indoor_skylight ? file.unorm_vertex_colors(section.shape, mesh.positions.size()) :
                                                  std::vector<std::array<uint8_t, 4>>{};
+            auto light_uv = park->indoor_light_mask ? file.lobby_light_mask_uv(section.shape, mesh.positions.size()) :
+                                                    std::vector<std::array<uint16_t, 2>>{};
             if (const auto ready = lobby_materials.find(section.material); ready != lobby_materials.end()) {
                 file.attach_surface_basis(mesh, section.shape, true);
                 mesh.park_surface = ready->second;
                 mesh.vertex_colors = std::move(colors);
+                mesh.indoor_light_uv = std::move(light_uv);
                 return;
             }
             const auto sidecar = [&](const std::string& name) -> const TextureRecord* {
@@ -9929,8 +9956,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
             }
             const std::string prefix(section.material);
             attach_park_room_maps(result.scene, mesh, file, section, *park, sidecar(prefix + "_Alb"),
-                                  sidecar(prefix + "_Nrm"), sidecar(prefix + "_Mix"), section.material == "mWainscot");
+                                  sidecar(prefix + "_Nrm"), sidecar(prefix + "_Mix"),
+                                  section.material == "mWainscot" || park->indoor_light_mask);
             if (!mesh.park_surface) return;
+            mesh.indoor_light_uv = std::move(light_uv);
             if (auto& projection = mesh.park_surface->indoor_skylight) {
                 if (skylight) {
                     skylight_slot = static_cast<uint32_t>(result.scene.textures.size());

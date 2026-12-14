@@ -525,7 +525,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.home_room_probe ? &*input.home_room_probe : nullptr,
                                         input.park_ground_light, input.room_shade,
                                         input.greenhouse_probe ? &*input.greenhouse_probe : nullptr,
-                                        input.waterfall_flow.value_or(std::array<float, 4>{})).report;
+                                        input.waterfall_flow.value_or(std::array<float, 4>{}),
+                                        input.indoor_local_lights ? &*input.indoor_local_lights : nullptr).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
@@ -539,6 +540,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " draws=" << report.indoor_surface_draws << '\n';
     if (report.indoor_surface_draws)
         std::cout << "live indoor Park surface draws=" << report.indoor_surface_draws << " source=" << input.id << '\n';
+    if (report.indoor_local_light_draws)
+        std::cout << "live indoor local lights=" << input.indoor_local_lights->lights.size()
+                  << " draws=" << report.indoor_local_light_draws << " source=" << input.id << '\n';
     if (report.greenhouse_grass_draws)
         std::cout << "live greenhouse grass preview draws=" << report.greenhouse_grass_draws << " source=" << input.id << '\n';
     if (report.room_probe_atlas_complete && input.greenhouse_probe)

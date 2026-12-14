@@ -50,6 +50,8 @@
 #include "park_indoor_surface_frag_spv.h"
 #include "park_indoor_skylight_frag_spv.h"
 #include "park_indoor_skylight_vert_spv.h"
+#include "park_indoor_light_mask_frag_spv.h"
+#include "park_indoor_light_mask_vert_spv.h"
 #include "room_probe_proxy_vert_spv.h"
 #include "room_probe_proxy_frag_spv.h"
 #include "room_probe_opaque_vert_spv.h"
@@ -368,6 +370,7 @@ struct ParkSurfaceBinding {
     std::optional<uint32_t> opacity;
     std::optional<float> indoor_environment_intensity;
     std::optional<ParkSurfaceMaterial::IndoorSkylight> indoor_skylight;
+    bool indoor_light_mask{};
 
     bool wearable() const {
         return equipment && (equipment->profile == ParkEquipmentProfile::opaque_wearable ||
@@ -454,6 +457,16 @@ bool valid_textured_vertex_colors(const Mesh& mesh) {
         return !mesh.joint_count && mesh.texture && !mesh.alpha_cutoff && mesh.alpha_blend &&
                mesh.vertex_colors.size() == mesh.positions.size();
     const bool skylight = mesh.park_surface && mesh.park_surface->indoor_skylight;
+    const bool light_mask = mesh.park_surface && mesh.park_surface->indoor_light_mask;
+    if (light_mask)
+        return !skylight && mesh.vertex_colors.empty() &&
+               mesh.park_surface->indoor_environment_intensity && !mesh.joint_count && mesh.texture &&
+               mesh.alpha_cutoff == 0.f && mesh.front_faces_only && mesh.indoor_light_uv.size() == mesh.positions.size() &&
+               std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value == 1.f; }) &&
+               std::ranges::all_of(mesh.indoor_light_uv, [](const auto& coordinates) {
+                   return std::ranges::none_of(coordinates, [](uint16_t value) { return (value & 0x7c00) == 0x7c00; });
+               });
+    if (!mesh.indoor_light_uv.empty()) return false;
     if (!skylight) return mesh.vertex_colors.empty();
     // The skylight packs the original vertex RGBA into the opaque fallback's unused coverage word.
     return mesh.park_surface->indoor_environment_intensity && !mesh.joint_count && mesh.texture &&
@@ -476,6 +489,8 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
         uv[i] = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
         if (!mesh.vertex_colors.empty())
             std::memcpy(&uv[i][2], mesh.vertex_colors[i].data(), sizeof(float));
+        if (!mesh.indoor_light_uv.empty())
+            std::memcpy(&uv[i][2], mesh.indoor_light_uv[i].data(), sizeof(float));
     }
 }
 
@@ -485,7 +500,7 @@ enum class MaterialPass {
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight,
+    park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, depth_biased_particle, museum_water, park_grass, shoreline_foam, waterfall
 };
 
@@ -868,7 +883,8 @@ public:
                          const HomeRoomProbeScene* home_room_probe,
                          const std::optional<ParkGroundLight>& ground_light,
                          const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
-                         const std::array<float, 4>& waterfall_flow);
+                         const std::array<float, 4>& waterfall_flow,
+                         const IndoorLocalLights* indoor_local_lights);
     void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
@@ -1018,7 +1034,7 @@ private:
     bool prepare_park_surface_pipelines();
     void create_indoor_surface_scene();
     void record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
-                               const std::optional<VkDescriptorImageInfo>& probe);
+                               const std::optional<VkDescriptorImageInfo>& probe, const IndoorLocalLights* local_lights);
     void record_park_surface(const std::optional<SkyAtmosphereDraw>& sky, const ParkProbeTerrainInputs& probe,
                              const std::optional<ParkFacadeControls>& facade,
                              const std::optional<SceneTone>& tone);
@@ -1055,7 +1071,8 @@ private:
                   const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
                   const std::optional<ParkFacadeControls>& park_facade, const std::optional<RoomProbeFrame>& room_probe,
                   const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
-                  const std::optional<IndoorSurfaceScene>& indoor_scene, uint64_t source_frame, RenderReport& report,
+                  const std::optional<IndoorSurfaceScene>& indoor_scene, const IndoorLocalLights* indoor_local_lights,
+                  uint64_t source_frame, RenderReport& report,
                   const std::array<float, 4>& waterfall_flow);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -1300,7 +1317,7 @@ private:
     std::array<ParkWearablePipelines, 2> park_wearables_;
     VkDescriptorSetLayout park_wearable_map_layout_{};
     std::vector<std::pair<std::array<float, 4>, Buffer>> wearable_edge_uniforms_;
-    Pipeline indoor_surface_, skinned_indoor_surface_, indoor_skylight_;
+    Pipeline indoor_surface_, skinned_indoor_surface_, indoor_skylight_, indoor_light_mask_;
     VkDescriptorSetLayout indoor_surface_layout_{};
     VkDescriptorPool indoor_surface_pool_{};
     VkDescriptorSet indoor_surface_set_{};
@@ -1308,6 +1325,9 @@ private:
     VkImageView indoor_surface_shade_view_{};
     bool indoor_projected_shade_active_{};
     Buffer indoor_surface_uniform_;
+    Buffer indoor_local_lights_buffer_;
+    std::optional<IndoorLocalLights> cached_indoor_local_lights_;
+    bool indoor_local_lights_active_{};
     VkImageView indoor_surface_probe_view_{};
     bool indoor_surface_ready_{}, indoor_surface_probe_ready_{}, indoor_surface_initialized_{};
     bool has_park_surfaces_{};
@@ -1540,10 +1560,12 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_indoor_surface_);
         destroy_pipeline(indoor_surface_);
         destroy_pipeline(indoor_skylight_);
+        destroy_pipeline(indoor_light_mask_);
         vkDestroyDescriptorPool(device_, indoor_surface_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, indoor_surface_layout_, nullptr);
         vkDestroySampler(device_, room_projection_.sampler, nullptr);
         destroy_buffer(indoor_surface_uniform_);
+        destroy_buffer(indoor_local_lights_buffer_);
         destroy_pipeline(skinned_park_surface_);
         destroy_pipeline(park_surface_);
         for (auto& material : park_wearables_)
@@ -2904,7 +2926,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool mapped_particle = material == MaterialPass::mapped_particle;
     const bool depth_biased_particle = material == MaterialPass::depth_biased_particle;
     const bool indoor_skylight = material == MaterialPass::park_indoor_skylight;
-    const bool indoor_surface = material == MaterialPass::park_indoor_surface || indoor_skylight;
+    const bool indoor_light_mask = material == MaterialPass::park_indoor_light_mask;
+    const bool indoor_surface = material == MaterialPass::park_indoor_surface || indoor_skylight || indoor_light_mask;
     const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
     const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
     const bool park_surface = material == MaterialPass::park_surface || park_wearable || indoor_surface;
@@ -2937,6 +2960,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool shadow_apply = material == MaterialPass::shadow_apply;
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
     auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_vert_spv) :
+                       indoor_light_mask ? Bytecode(park_indoor_light_mask_vert_spv) :
                              park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
@@ -2953,6 +2977,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
     auto fragment_code = park_grass ? Bytecode(park_grass_frag_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_frag_spv) :
+                         indoor_light_mask ? Bytecode(park_indoor_light_mask_frag_spv) :
                          indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
@@ -3070,10 +3095,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         surface_attributes[basis + 1] = {10, 4, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SurfaceBasis, tangent)};
         vertex_input.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
         vertex_input.vertexAttributeDescriptionCount = basis + 2;
-        if (indoor_skylight || waterfall) {
+        if (indoor_skylight || indoor_light_mask || waterfall) {
             surface_attributes[5].format = VK_FORMAT_R32G32_SFLOAT;
-            surface_attributes[vertex_input.vertexAttributeDescriptionCount++] = {11, 2, VK_FORMAT_R8G8B8A8_UNORM,
-                                                                                  2 * sizeof(float)};
+            surface_attributes[vertex_input.vertexAttributeDescriptionCount++] = {11, 2,
+                indoor_light_mask ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM, 2 * sizeof(float)};
         }
         vertex_input.pVertexAttributeDescriptions = surface_attributes.data();
     }
@@ -3404,7 +3429,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         }
         if (offsets.park_surface && !animated &&
             (offsets.park_surface->indoor_roughness_scale ?
-                indoor_surface_ready_ && (!offsets.park_surface->indoor_probe_required || indoor_surface_probe_ready_) :
+                indoor_surface_ready_ && (!offsets.park_surface->indoor_probe_required || indoor_surface_probe_ready_ ||
+                    (offsets.park_surface->indoor_environment_intensity && indoor_local_lights_active_)) :
                 park_surface_slot_.has_value())) {
             // Equipment shares its field deformation with the fallback color and shadow draws.
             const auto& draw = offsets.park_surface->equipment && !offsets.rigid_wave ? constants : rigid;
@@ -4052,6 +4078,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const std::optional<RoomProbeFrame>& room_probe,
                                        const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
                                        const std::optional<IndoorSurfaceScene>& indoor_scene,
+                                       const IndoorLocalLights* indoor_local_lights,
                                        uint64_t source_frame,
                                        RenderReport& report, const std::array<float, 4>& waterfall_flow) {
     const auto begin = Clock::now();
@@ -4105,7 +4132,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     }
     auto receiver_scene = indoor_scene;
     if (receiver_scene) receiver_scene->probe_controls[2] = float(report.greenhouse_probe_atlas_sampled);
-    record_indoor_surface(std::move(receiver_scene), indoor_probe);
+    record_indoor_surface(std::move(receiver_scene), indoor_probe, indoor_local_lights);
     fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};
@@ -4455,6 +4482,8 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             require_layout(indoor_surface_layout_, [&] { create_indoor_surface_scene(); });
             if (mesh.park_surface->indoor_skylight)
                 require_pipeline(indoor_skylight_, MaterialPass::park_indoor_skylight);
+            else if (mesh.park_surface->indoor_light_mask)
+                require_pipeline(indoor_light_mask_, MaterialPass::park_indoor_light_mask);
             else
                 require_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
         }
@@ -4947,6 +4976,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             if (valid_equipment && valid_opacity && valid_skylight && surface.albedo < textures.size() &&
                 surface.normal < textures.size() && surface.mix < textures.size() &&
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
+                (!surface.indoor_light_mask || textures[surface.mix].bc7) &&
                 !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == (wearable ? 3u : 2u) &&
                 (!wearable || (textures[surface.albedo].bc7 && textures[surface.mix].bc7)) &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
@@ -4964,7 +4994,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                         surface.opacity ? std::optional{*surface.opacity + first_texture} : std::nullopt,
                         surface.indoor_environment_intensity,
                         skylight ? std::optional{ParkSurfaceMaterial::IndoorSkylight{skylight->texture + first_texture, skylight->uv}}
-                                 : std::nullopt};
+                                 : std::nullopt, surface.indoor_light_mask};
                     ++surface_map_count;
                 }
             }
@@ -5557,8 +5587,11 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const HomeRoomProbeScene* home_room_probe,
                                               const std::optional<ParkGroundLight>& ground_light,
                                               const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
-                                              const std::array<float, 4>& waterfall_flow) {
+                                              const std::array<float, 4>& waterfall_flow,
+                                              const IndoorLocalLights* indoor_local_lights) {
     if (!finite(waterfall_flow)) throw std::invalid_argument("invalid waterfall flow");
+    if (indoor_local_lights && (!indoor_surface || !valid_indoor_local_lights(*indoor_local_lights)))
+        throw std::invalid_argument("invalid native indoor local lights");
     if (ground_light && (!lighting || !probe_surface || !valid_park_ground_light(*ground_light)))
         throw std::invalid_argument("invalid native outdoor ground light");
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
@@ -6039,8 +6072,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                             opaque_count, ring_count, refraction_count, translucent_ocean_count,
                                             shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
-                                            room_probe, home_room_probe, greenhouse_probe, indoor_scene, source_frame, frame.report,
-                                            waterfall_flow);
+                                            room_probe, home_room_probe, greenhouse_probe, indoor_scene, indoor_local_lights,
+                                            source_frame, frame.report, waterfall_flow);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -6254,11 +6287,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const HomeRoomProbeScene* home_room_probe,
                                         const std::optional<ParkGroundLight>& ground_light,
                                         const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe,
-                                        const std::array<float, 4>& waterfall_flow) {
+                                        const std::array<float, 4>& waterfall_flow,
+                                        const IndoorLocalLights* indoor_local_lights) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
-                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow);
+                         home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights);
 }
 
 }  // namespace native_scene

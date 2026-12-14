@@ -9,6 +9,7 @@
 #include "room_probe_scene.h"
 #include "home_room_probe_scene.h"
 #include "room_shade_projection.h"
+#include "indoor_local_lights.h"
 #include "room_shadow_camera.h"
 #include "scene_tone.h"
 #include "sky_capture/park_clouds.h"
@@ -71,6 +72,7 @@ struct TypedSceneFrame {
     std::optional<ParkShadowZone> park_shadow_zone{};
     std::optional<RoomProbeScene> room_probe_scene{};
     std::optional<std::array<float, 4>> waterfall_flow{};
+    std::optional<IndoorLocalLights> indoor_local_lights{};
 };
 
 struct FrameStreamInfo {
@@ -122,6 +124,7 @@ inline constexpr uint32_t has_home_room_probe_material_state = 1u << 27;
 inline constexpr uint32_t has_park_ground_light = 1u << 28;
 inline constexpr uint32_t has_park_shadow_zone = 1u << 29;
 inline constexpr uint32_t has_waterfall_flow = 1u << 30;
+inline constexpr uint32_t has_indoor_local_lights = 1u << 31;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
 
 inline bool valid_info(FrameStreamInfo info) {
@@ -452,6 +455,8 @@ public:
             (frame.home_room_probe && (!compatible_home_room_probe(frame) ||
                 !valid_home_room_probe_scene(*frame.home_room_probe))) ||
             (frame.room_shade && (!frame.indoor_surface || !valid_room_shade_projection(*frame.room_shade))) ||
+            (frame.indoor_local_lights && (!frame.indoor_surface ||
+                !valid_indoor_local_lights(*frame.indoor_local_lights))) ||
             !valid_room_shadow(frame) ||
             (frame.sky && !valid_sky_scatter(*frame.sky)) ||
             (frame.entrance && !valid_house_entrance_environment(*frame.entrance)) ||
@@ -497,6 +502,7 @@ public:
                                (frame.park_ground_light ? has_park_ground_light : 0) |
                                (frame.park_shadow_zone ? has_park_shadow_zone : 0) |
                                (frame.waterfall_flow ? has_waterfall_flow : 0) |
+                               (frame.indoor_local_lights ? has_indoor_local_lights : 0) |
                                (frame.home_room_probe ? (extended_home_probe ? has_extended_home_room_probe : has_home_room_probe) : 0);
         put(sink_, frame.id);
         put(sink_, flags);
@@ -522,6 +528,13 @@ public:
         if (frame.park_facade_controls) put(sink_, *frame.park_facade_controls);
         if (frame.indoor_lighting) put(sink_, *frame.indoor_lighting);
         if (frame.indoor_surface) put(sink_, *frame.indoor_surface);
+        if (const auto& local = frame.indoor_local_lights) {
+            put(sink_, local->grid);
+            put(sink_, local->dimensions);
+            put(sink_, local->cells);
+            put(sink_, static_cast<uint32_t>(local->lights.size()));
+            put_many(sink_, std::span(local->lights));
+        }
         if (frame.room_probe) {
             put(sink_, frame.room_probe->room_identity);
             put(sink_, frame.room_probe->eye);
@@ -600,7 +613,7 @@ public:
                        has_room_probe | has_room_shade | has_room_probe_scene | has_room_shadow_camera |
                        has_room_probe_illuminance |
                        has_home_room_probe | has_extended_home_room_probe | has_home_room_probe_material_state |
-                       has_park_ground_light | has_park_shadow_zone | has_waterfall_flow)) ||
+                       has_park_ground_light | has_park_shadow_zone | has_waterfall_flow | has_indoor_local_lights)) ||
             ((flags & (has_home_room_probe | has_extended_home_room_probe)) == (has_home_room_probe | has_extended_home_room_probe)) ||
             ((flags & has_home_room_probe_material_state) && !(flags & has_extended_home_room_probe)) ||
             ((flags & has_room_probe_scene) &&
@@ -664,6 +677,19 @@ public:
         frame.indoor_surface = flags & has_indoor_surface ? std::optional{take<IndoorSurfaceEnvironment>(source_)} : std::nullopt;
         if (frame.indoor_surface && (!frame.indoor_lighting || !valid_indoor_surface_environment(*frame.indoor_surface)))
             throw std::invalid_argument("invalid indoor surface environment in typed frame");
+        frame.indoor_local_lights.reset();
+        if (flags & has_indoor_local_lights) {
+            if (!frame.indoor_surface) throw std::invalid_argument("local lights without an indoor surface");
+            auto& local = frame.indoor_local_lights.emplace();
+            local.grid = take<decltype(local.grid)>(source_);
+            local.dimensions = take<decltype(local.dimensions)>(source_);
+            local.cells = take<decltype(local.cells)>(source_);
+            const auto count = take<uint32_t>(source_);
+            if (!count || count > max_indoor_local_lights)
+                throw std::invalid_argument("invalid indoor local light count");
+            take_many(source_, local.lights, count);
+            if (!valid_indoor_local_lights(local)) throw std::invalid_argument("invalid indoor local lights");
+        }
         frame.room_probe.reset();
         if (flags & has_room_probe) {
             auto& probe = frame.room_probe.emplace();

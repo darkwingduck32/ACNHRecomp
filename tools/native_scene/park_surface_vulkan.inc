@@ -134,26 +134,38 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     park_surface_slot_ = park_surface_atlas_;
 }
 
+constexpr uint32_t indoor_local_light_header_bytes = sizeof(float) * 4 + sizeof(int32_t) * 4;
+constexpr uint32_t indoor_local_light_cell_bytes = sizeof(IndoorLightCell) * indoor_light_cell_count;
+constexpr uint32_t indoor_local_light_storage_bytes = indoor_local_light_header_bytes + indoor_local_light_cell_bytes +
+                                                     sizeof(IndoorLocalLight) * max_indoor_local_lights;
+
 void OffscreenRenderer::Impl::create_indoor_surface_scene() {
     const std::array bindings{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, indoor_surface_layout_, indoor_surface_pool_, indoor_surface_set_);
     create_buffer(indoor_surface_uniform_, sizeof(IndoorSurfaceScene),
                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     write_buffer_descriptor(indoor_surface_set_, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, indoor_surface_uniform_,
                             sizeof(IndoorSurfaceScene));
+    create_buffer(indoor_local_lights_buffer_, indoor_local_light_storage_bytes,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    write_buffer_descriptor(indoor_surface_set_, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, indoor_local_lights_buffer_,
+                            indoor_local_light_storage_bytes, 3);
 }
 
 void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
-                                                       const std::optional<VkDescriptorImageInfo>& probe) {
+                                                       const std::optional<VkDescriptorImageInfo>& probe,
+                                                       const IndoorLocalLights* local_lights) {
     const bool update = indoor_surface_set_ && (scene || indoor_surface_ready_ || !indoor_surface_initialized_);
     indoor_projected_shade_active_ = scene && scene->shade_controls[0] > 0.f && scene->shade_controls[1] > 0.f;
     indoor_surface_ready_ = scene.has_value();
     indoor_surface_probe_ready_ = scene && probe.has_value();
+    indoor_local_lights_active_ = scene && local_lights;
     if (!update) return;
     indoor_surface_initialized_ = true;
     if (!scene) scene.emplace();
@@ -177,6 +189,27 @@ void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceS
         indoor_surface_shade_view_ = shade.imageView;
     }
     scene->probe_controls[0] = indoor_surface_probe_ready_ ? 1.f : 0.f;
+    scene->probe_controls[3] = indoor_local_lights_active_ ? 1.f : 0.f;
+    if (indoor_local_lights_active_ && (!cached_indoor_local_lights_ || *cached_indoor_local_lights_ != *local_lights)) {
+        const VkDeviceSize start = indoor_local_light_header_bytes + indoor_local_light_cell_bytes;
+        const VkDeviceSize light_bytes = local_lights->lights.size() * sizeof(IndoorLocalLight);
+        const std::array<uint32_t, 4> dimensions{local_lights->dimensions[0], local_lights->dimensions[1], 0, 0};
+        VkBufferMemoryBarrier storage{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            indoor_local_lights_buffer_.handle, 0, start + light_bytes};
+        vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 1, &storage, 0, nullptr);
+        vkCmdUpdateBuffer(commands_, storage.buffer, 0, sizeof(local_lights->grid), local_lights->grid.data());
+        vkCmdUpdateBuffer(commands_, storage.buffer, sizeof(local_lights->grid), sizeof(dimensions), dimensions.data());
+        vkCmdUpdateBuffer(commands_, storage.buffer, indoor_local_light_header_bytes,
+                          indoor_local_light_cell_bytes, local_lights->cells.data());
+        vkCmdUpdateBuffer(commands_, storage.buffer, start, light_bytes, local_lights->lights.data());
+        storage.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        storage.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 1, &storage, 0, nullptr);
+        cached_indoor_local_lights_ = *local_lights;
+    }
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr auto fragment = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
@@ -197,7 +230,8 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const bool wearable = surface.wearable();
     const bool masked = surface.opacity.has_value();
     const auto& skylight = surface.indoor_skylight;
-    const auto& program = skylight ? indoor_skylight_ : indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
+    const auto& program = skylight ? indoor_skylight_ : surface.indoor_light_mask ? indoor_light_mask_ :
+                          indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
                           wearable ? park_wearables_[masked].pipeline[skinned] : (skinned ? skinned_park_surface_ : park_surface_);
     static_assert(park_surface_material_offset == light_offset);
     const auto environment = indoors ? indoor_surface_set_ : park_surface_sets_[*park_surface_slot_];
@@ -233,6 +267,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     ++report.draws;
     if (indoors) {
         ++report.indoor_surface_draws;
+        report.indoor_local_light_draws += indoor_local_lights_active_ && surface.indoor_environment_intensity.has_value();
         report.indoor_projected_shade_draws += indoor_projected_shade_active_;
     }
     else ++report.park_surface_draws;

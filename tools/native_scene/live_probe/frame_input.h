@@ -9,6 +9,7 @@
 #include "../room_probe_scene.h"
 #include "../home_room_probe_scene.h"
 #include "../room_shade_projection.h"
+#include "../indoor_local_lights.h"
 #include "../room_shadow_camera.h"
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
@@ -55,6 +56,7 @@ struct RenderFrameInput {
     std::optional<ParkShadowZone> park_shadow_zone{};
     std::optional<RoomProbeScene> greenhouse_probe{};
     std::optional<std::array<float, 4>> waterfall_flow{};
+    std::optional<IndoorLocalLights> indoor_local_lights{};
 };
 
 template<size_t N>

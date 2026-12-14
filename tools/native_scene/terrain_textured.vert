@@ -19,7 +19,11 @@ layout(location = 4) out float vertex_coverage;
 #endif
 #endif
 #ifdef NATIVE_SCENE_FOLIAGE
+#ifdef NATIVE_SCENE_SKINNING
+layout(location = 9) in float atlas_v;
+#else
 layout(location = 6) in float atlas_v;
+#endif
 layout(location = 2) flat out float foliage_v;
 #endif
 #ifdef NATIVE_SCENE_SKINNING
@@ -30,7 +34,10 @@ layout(location = 8) in uint first_bone;
 struct BoneMatrix {
     vec4 rows[3];
 };
-layout(set = 1, binding = 0, std430) readonly buffer BonePalette {
+#ifndef NATIVE_SCENE_PALETTE_SET
+#define NATIVE_SCENE_PALETTE_SET 1
+#endif
+layout(set = NATIVE_SCENE_PALETTE_SET, binding = 0, std430) readonly buffer BonePalette {
     BoneMatrix matrices[];
 } palette;
 #endif

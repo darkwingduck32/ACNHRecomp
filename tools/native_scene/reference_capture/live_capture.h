@@ -1479,7 +1479,8 @@ struct FramePublication {
 #endif
             const auto night = motion ? native_sky_source::read_night_selector(outdoor_scene, read_metadata) : std::nullopt;
             const auto field = native_room_live::append(frame_id, std::nullopt, instances, palette_offsets, bones,
-                                                        motion, night.value_or(0.f), &foliage_v);
+                                                        motion, night.value_or(0.f), &foliage_v,
+                                                        grass ? grass->season : .5f);
             if (field.objects) {
                 if (bones.empty()) palette_offsets.clear();
                 std::fprintf(stderr, "native scene live field models: frame %llu objects %zu instances %zu skinned %zu\n",

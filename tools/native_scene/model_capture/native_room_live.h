@@ -114,6 +114,7 @@ struct AssetPose {
     U scene_parent{};
     std::array<float, 4> instance_parameters{1, 1, 1, 1};
     std::optional<float> foliage_v;
+    bool seasonal_foliage{};
     std::vector<native_scene::SurfaceEmissionMotion> surface_emission;
     bool night_emission{};
     std::optional<PoweredTelevision> television;
@@ -932,6 +933,7 @@ inline std::vector<AssetPose> find_museum_water(const native_models::EvaluatedMo
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
+    const auto* tree = field ? native_scene::interactive_tree(evaluated.name()) : nullptr;
     uint32_t shape_mask = 0;
     if (field && (native_scene::field_model_visibility(evaluated.name()) ||
                   !native_scene::museum_rooms::archive(evaluated.name()).empty())) {
@@ -940,8 +942,10 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
         const auto visible = native_models::read_visibility(wrapper, evaluated.resource, shapes);
         if (!visible || !visible->shapes.front()) return {};
         shape_mask = visible->shapes.front();
+        if (tree && shape_mask == (UINT32_MAX >> (32 - shapes))) shape_mask = 0;
     }
     AssetPose pose{};
+    pose.seasonal_foliage = tree && tree->graded;
     if (evaluated.name() == native_scene::field_feather_model) {
         pose.foliage_v = feather_palette_row(wrapper);
         if (!field || !pose.foliage_v) return {};
@@ -1852,7 +1856,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                          std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
                          std::vector<native_scene::SurfaceEmissionMotion>* surface_emission = nullptr,
                          [[maybe_unused]] float night_selector = 0.f,
-                         std::vector<float>* foliage_v = nullptr) {
+                         std::vector<float>* foliage_v = nullptr, [[maybe_unused]] float season = .5f) {
     std::array<float, 3> eye{};
     if (view)
         for (size_t col = 0; col < 3; ++col)
@@ -1992,7 +1996,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const auto append_assets = [&](const auto& assets, U island_heap = 0) {
         for (const auto& [wrapper, asset] : assets) {
             if (island_heap && asset.scene_heap != island_heap) continue;
-            if (asset.foliage_v && !foliage_v) continue;
+            const auto grade = asset.seasonal_foliage ? std::optional{season} : asset.foliage_v;
+            if (grade && !foliage_v) continue;
             if (!count.facility.empty()) {
                 // Fixed fixtures can use a sibling allocation heap under the active field scene.
                 const bool belongs = asset.scene_heap == frame.facility_heap ||
@@ -2043,9 +2048,9 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                     std::ranges::sort(std::span(*surface_emission).subspan(first_emission), {},
                                       &native_scene::SurfaceEmissionMotion::shape);
             }
-            if (asset.foliage_v) {
+            if (grade) {
                 foliage_v->resize(instances.size(), NATIVE_SCENE_LIVE_NO_FOLIAGE);
-                foliage_v->push_back(*asset.foliage_v);
+                foliage_v->push_back(*grade);
             }
             instances.push_back(instance);
             ++count.objects;

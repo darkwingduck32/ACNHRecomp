@@ -340,10 +340,17 @@ foreach(shader IN ITEMS shadow_apply.vert shadow_apply.frag shadow_mask.frag
 endforeach()
 
 set(foliage_vert "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_vert_spv.h")
+set(skinned_foliage_vert "${CMAKE_CURRENT_BINARY_DIR}/terrain_skinned_foliage_vert_spv.h")
 set(foliage_frag "${CMAKE_CURRENT_BINARY_DIR}/terrain_foliage_frag_spv.h")
 add_custom_command(OUTPUT "${foliage_vert}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_FOLIAGE=1
             --vn terrain_foliage_vert_spv -o "${foliage_vert}" "${skinned_source}"
+    DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
+    VERBATIM)
+add_custom_command(OUTPUT "${skinned_foliage_vert}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STANDALONE_DRUM=1 -DNATIVE_SCENE_FOLIAGE=1
+            -DNATIVE_SCENE_SKINNING=1 -DNATIVE_SCENE_PALETTE_SET=3
+            --vn terrain_skinned_foliage_vert_spv -o "${skinned_foliage_vert}" "${skinned_source}"
     DEPENDS "${skinned_source}" "${CMAKE_CURRENT_SOURCE_DIR}/drum.glsl"
     VERBATIM)
 add_custom_command(OUTPUT "${foliage_frag}"
@@ -351,7 +358,7 @@ add_custom_command(OUTPUT "${foliage_frag}"
             -o "${foliage_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/terrain_foliage.frag" ${lighting_deps}
     VERBATIM)
-list(APPEND shader_headers "${foliage_vert}" "${foliage_frag}")
+list(APPEND shader_headers "${foliage_vert}" "${skinned_foliage_vert}" "${foliage_frag}")
 
 set(grass_detail "${CMAKE_CURRENT_BINARY_DIR}/terrain_grass_detail_frag_spv.h")
 add_custom_command(OUTPUT "${grass_detail}"

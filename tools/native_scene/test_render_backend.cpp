@@ -2171,6 +2171,21 @@ void test_streamed_foliage() {
     require(changed.rgba != uploaded.rgba && changed.rgba == baked.render(top_down, instances, {}, {}, {}, {}, {}, light).rgba,
             "streamed foliage ignored the current atlas row");
 
+    auto skinned_leaf = leaf;
+    skinned_leaf.joint_count = 1;
+    skinned_leaf.skin.assign(leaf.positions.size(), native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    const auto skinned_mesh = streamed.register_asset({.meshes = {skinned_leaf}, .textures = textures});
+    auto posed_instances = instances;
+    posed_instances[1].mesh = skinned_mesh;
+    posed_instances[1].palette_offset = 0;
+    const auto posed_leaf = place(1, {255, 255, 255, 255}, .5f, 0).model;
+    const auto posed = streamed.render(top_down, posed_instances, {}, std::span(&posed_leaf, 1), {}, {}, {}, light);
+    auto translated_instances = instances;
+    translated_instances[1].model = posed_leaf;
+    const auto translated = baked.render(top_down, translated_instances, {}, {}, {}, {}, {}, light);
+    require(posed.rgba == translated.rgba && posed.report.shadow_draws == 2 && posed.rgba != changed.rgba,
+            "streamed skinned foliage ignored its weighted pose or masked shadow");
+
     auto distant_leaf = leaf;
     distant_leaf.texcoords = {{0, 0}, {4096, 0}, {0, 4096}, {4096, 4096}};
     Texture mip_opacity{8, 8, std::vector<uint8_t>(8 * 8 * 4, 255)};

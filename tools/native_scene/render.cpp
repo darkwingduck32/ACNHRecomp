@@ -82,6 +82,7 @@
 #include "terrain_frag_spv.h"
 #include "terrain_foliage_frag_spv.h"
 #include "terrain_foliage_vert_spv.h"
+#include "terrain_skinned_foliage_vert_spv.h"
 #include "emissive_frag_spv.h"
 #include "surface_emission_frag_spv.h"
 #include "surface_emission_edge_frag_spv.h"
@@ -1236,6 +1237,8 @@ private:
     Pipeline grass_edge_;
     Pipeline foliage_;
     Pipeline masked_foliage_;
+    Pipeline skinned_foliage_;
+    Pipeline skinned_masked_foliage_;
     Pipeline sprite_;
     static constexpr VkExtent2D sky_atlas_extent_{256, 128};
     Image sky_atlas_;
@@ -1674,6 +1677,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(grass_edge_);
         destroy_pipeline(foliage_);
         destroy_pipeline(masked_foliage_);
+        destroy_pipeline(skinned_foliage_);
+        destroy_pipeline(skinned_masked_foliage_);
         destroy_pipeline(sprite_);
         destroy_pipeline(skinned_alpha_blend_);
         destroy_pipeline(skinned_masked_);
@@ -3160,7 +3165,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_vert_spv) :
                        indoor_light_mask ? Bytecode(park_indoor_light_mask_vert_spv) :
                              park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
-                             sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
+                             sprite ? Bytecode(sprite_vert_spv) :
+                             foliage ? (skinned ? Bytecode(terrain_skinned_foliage_vert_spv) : Bytecode(terrain_foliage_vert_spv)) :
                              water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
                              ground ? Bytecode(terrain_grass_vert_spv) :
@@ -3262,6 +3268,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     }};
     const std::array foliage_attributes{attributes[0], attributes[1], attributes[2], attributes[3], attributes[4], attributes[5],
         VkVertexInputAttributeDescription{6, 1, VK_FORMAT_R32_SFLOAT, offsetof(Instance, foliage_v)}};
+    std::array<VkVertexInputAttributeDescription, 10> skinned_foliage_attributes{};
+    std::ranges::copy(attributes, skinned_foliage_attributes.begin());
+    skinned_foliage_attributes.back() = {9, 1, VK_FORMAT_R32_SFLOAT, offsetof(Instance, foliage_v)};
     std::array<VkVertexInputAttributeDescription, 12> surface_attributes{};
     auto shadow_attributes = attributes;
     auto shadow_end = std::remove_if(shadow_attributes.begin(), shadow_attributes.end(),
@@ -3282,9 +3291,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     vertex_input.vertexAttributeDescriptionCount = ground ? 4 : skinned ? 9 : (textured ? 6 : 5);
     vertex_input.pVertexAttributeDescriptions = attributes.data();
     if (foliage) {
-        vertex_input.vertexBindingDescriptionCount = 3;
-        vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(foliage_attributes.size());
-        vertex_input.pVertexAttributeDescriptions = foliage_attributes.data();
+        vertex_input.vertexBindingDescriptionCount = skinned ? 4 : 3;
+        vertex_input.vertexAttributeDescriptionCount = static_cast<uint32_t>(skinned ?
+            skinned_foliage_attributes.size() : foliage_attributes.size());
+        vertex_input.pVertexAttributeDescriptions = skinned ? skinned_foliage_attributes.data() : foliage_attributes.data();
     }
     if (surface_basis) {
         const uint32_t basis = skinned ? 9 : 6;
@@ -3395,7 +3405,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     const std::array set_layouts{texture_layout_, palette_layout_};
     const std::array grass_layouts{texture_layout_, texture_layout_, grass_layout_, texture_layout_};
-    const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_};
+    const std::array foliage_layouts{texture_layout_, texture_layout_, texture_layout_, palette_layout_};
     const std::array emissive_layouts{texture_layout_, texture_layout_};
     const std::array soft_depth_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_, soft_depth_layout_};
     const std::array furnishing_gradient_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
@@ -3443,7 +3453,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         layout.setLayoutCount = grass_edge || grass_detail ? 4 : 3;
         layout.pSetLayouts = grass_layouts.data();
     } else if (foliage) {
-        layout.setLayoutCount = static_cast<std::uint32_t>(foliage_layouts.size());
+        layout.setLayoutCount = skinned ? 4 : 3;
         layout.pSetLayouts = foliage_layouts.data();
     } else if (emissive) {
         layout.setLayoutCount = static_cast<std::uint32_t>(emissive_layouts.size());
@@ -3649,8 +3659,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &grass_;
             if (offsets.grass->normal) selected = edge_texture ? &grass_edge_ : &grass_detail_;
         }
-        else if (offsets.foliage)
-            selected = offsets.alpha_cutoff ? &masked_foliage_ : &foliage_;
+        else if (offsets.foliage) {
+            if (offsets.joint_count) selected = offsets.alpha_cutoff ? &skinned_masked_foliage_ : &skinned_foliage_;
+            else selected = offsets.alpha_cutoff ? &masked_foliage_ : &foliage_;
+        }
         else if (offsets.emissive)
             selected = &emissive_;
         else if (offsets.resident_face)
@@ -3715,7 +3727,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
                                    sizeof(lighting), &lighting);
             if (offsets.joint_count)
-                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, offsets.foliage ? 3 : 1, 1,
                                         &palette_set_, 0, nullptr);
             if (offsets.surface_emission)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
@@ -4734,9 +4746,9 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
                 require_pipeline(ocean_translucent_, MaterialPass::ocean_translucent);
         } else if (mesh.foliage) {
             if (mesh.alpha_cutoff) {
-                require_pipeline(masked_foliage_, MaterialPass::masked_foliage);
+                require_pipeline(skin ? skinned_masked_foliage_ : masked_foliage_, MaterialPass::masked_foliage, skin);
             } else {
-                require_pipeline(foliage_, MaterialPass::foliage);
+                require_pipeline(skin ? skinned_foliage_ : foliage_, MaterialPass::foliage, skin);
             }
         } else if (!mesh.texture && mesh.animated_texture_shape == UINT32_MAX) {
             continue;
@@ -4876,7 +4888,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                             std::nullopt;
         auto foliage = mesh.foliage;
         if (foliage) {
-            if (resident_materials || texture || mesh.grass || mesh.joint_count ||
+            if (resident_materials || texture || mesh.grass ||
                 bool(mesh.alpha_cutoff) != bool(foliage->opacity) || !valid_foliage_textures(*foliage, asset.textures))
                 throw std::invalid_argument("invalid streamed foliage material");
             foliage->gray += first_texture;

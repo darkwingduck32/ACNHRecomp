@@ -4023,6 +4023,44 @@ public:
         return result;
     }
 
+    std::string_view interactive_tree_gradient(uint64_t model, const ModelSection& part) const {
+        const auto material = material_record(model, part.shape);
+        if (!material) return {};
+        const auto shader = file_.u64(*material + 32);
+        if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" ||
+            shader_option(shader, "albed_texcoord") != "0" || shader_option(shader, "tex_coord0_uv") != "0" ||
+            shader_option(shader, "tev_tev0_texture_select") != "4" ||
+            shader_option(shader, "tev_tev0_texture_v_select") != "305" ||
+            shader_option(shader, "tev_tev0_texture_v_select_channel") != "2" ||
+            sampler_texture(*material, shader, "_a0") != part.color ||
+            (!part.opacity.empty() && sampler_texture(*material, shader, "_op0") != part.opacity)) return {};
+        return sampler_texture(*material, shader, "_ex0");
+    }
+
+    std::vector<ModelSection> interactive_tree_sections(uint64_t model, uint32_t mask) const {
+        const auto count = file_.u16(model + 106);
+        if (!count || count > 32 || (count < 32 && (mask >> count))) return {};
+        const auto shapes = file_.u64(model + 40);
+        file_.bytes(shapes, uint64_t{count} * 96);
+        std::vector<ModelSection> result;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (mask && !(mask & (1u << i))) continue;
+            const auto shape = shapes + uint64_t{i} * 96;
+            const auto material = material_record(model, shape);
+            if (!material || shadow_only_material(*material)) continue;
+            const auto shader = file_.u64(*material + 32);
+            if (!shader) continue;
+            const auto color = sampler_texture(*material, shader, "_a0");
+            const bool constant_alpha = shader_option(shader, "material_alpha") == "1000" &&
+                                        sampler_texture(*material, shader, "_op0").empty();
+            auto part = section(model, shape, true, SectionUse::field, color, constant_alpha ? color : std::string_view{});
+            if (!part || part->name.empty()) continue;
+            if (constant_alpha) part->alpha_cutoff.reset();
+            result.push_back(*part);
+        }
+        return result;
+    }
+
     std::optional<SurfaceEmissionSource> surface_emission(uint64_t model, const ModelSection& part,
                                                          bool furniture = false) const {
         if (part.alpha_blend || part.alpha_cutoff) return std::nullopt;
@@ -10164,6 +10202,53 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
                                                             uint32_t shape_mask, bool park_surfaces, bool greenhouse_grass,
                                                             bool block_albedo) const {
+    if (const auto* tree = interactive_tree(model)) {
+        if (archive_->name != tree->archive || bones != tree->bones || !body.archive.empty() ||
+            body.fingerprint || !fabric.archive.empty() || fabric.fingerprint) return {};
+        const ModelFile file(model_member(archive_->members));
+        const auto record = file.model_record(model);
+        const auto skeleton = file.skeleton(record, bones, false);
+        if (!skeleton) return {};
+        DecodedGameModel result;
+        result.attachment = -1;
+        size_t authored_bindings{};
+        for (const auto& section : file.interactive_tree_sections(record, shape_mask)) {
+            if (section.alpha_blend || section.tint) continue;
+            auto color = texture(section.color);
+            const auto* mask = section.opacity.empty() ? nullptr : archive_->texture(section.opacity);
+            if (!color || (section.alpha_cutoff.value_or(0.f) > 0.f && !mask)) return {};
+            auto mesh = file.geometry(record, section.shape, true);
+            file.attach_skin(mesh, section.shape, *skeleton, result.bindings, authored_bindings);
+            mesh.alpha_cutoff = section.alpha_cutoff;
+            mesh.front_faces_only = section.front_faces_only;
+            if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+            const auto first = static_cast<uint32_t>(result.scene.textures.size());
+            if (tree->graded) {
+                auto gradient = texture(file.interactive_tree_gradient(record, section));
+                if (!gradient) return {};
+                gradient->srgb = gradient->clamp = gradient->repeat_v = true;
+                result.scene.textures.push_back(std::move(*color));
+                result.scene.textures.push_back(std::move(*gradient));
+                mesh.foliage = FoliageTextures{first, first + 1, std::nullopt};
+                if (mask) {
+                    auto opacity = decode_color(*mask, false);
+                    if (complete_park_room_texture(mask, 0x1d01, 0x02020202)) attach_authored_mips(opacity, mask);
+                    opacity.anisotropic_4x = !opacity.lower_mips.empty();
+                    mesh.foliage->opacity = first + 2;
+                    mesh.foliage->authored_shadow_mips = opacity.anisotropic_4x;
+                    result.scene.textures.push_back(std::move(opacity));
+                }
+            } else {
+                mesh.texture = first;
+                if (mask) color = apply_opacity(std::move(*color), decode_color(*mask, true));
+                result.scene.textures.push_back(std::move(*color));
+            }
+            result.scene.meshes.push_back(std::move(mesh));
+        }
+        if (result.scene.meshes.empty() || result.bindings.empty()) return {};
+        for (auto& mesh : result.scene.meshes) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
+        return result;
+    }
     const auto museum = museum_rooms::archive(model);
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model)) || (!museum.empty() && archive_->name != museum))

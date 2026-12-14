@@ -1,5 +1,6 @@
 #pragma once
 
+#include "interactive_tree.h"
 #include "museum_rooms.h"
 
 #include <string_view>
@@ -71,7 +72,8 @@ inline constexpr bool diving_creature_model(std::string_view name) {
 
 inline constexpr bool field_model_visibility(std::string_view name) {
     return event_field_model(name) || bulletin_bird_model(name) || wild_insect_model(name) || swimming_fish_model(name) ||
-           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name) || name == field_wisp_model;
+           diving_creature_model(name) || seasonal_collectible_model(name) || snowball_field_model(name) ||
+           name == field_wisp_model || interactive_tree(name);
 }
 
 inline constexpr bool construction_model(std::string_view name) {

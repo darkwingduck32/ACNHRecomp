@@ -170,6 +170,27 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (stream_field()) {
+        const auto& trees = native_scene::interactive_trees;
+        if (std::ranges::find(trees, name, &native_scene::InteractiveTree::archive) != trees.end()) {
+            std::lock_guard guard(lock);
+            opened[std::string(name)].base = true;
+            return;
+        }
+        if (std::ranges::find(trees, name, &native_scene::InteractiveTree::animations) != trees.end()) {
+            std::lock_guard guard(lock);
+            for (const auto& tree : trees) {
+                if (tree.animations != name || !opened.contains(tree.archive)) continue;
+                Asset request;
+                request.kind = native_scene::asset_channel::Kind::field;
+                request.bone_count = tree.bones;
+                Asset::assign(request.archive, tree.archive);
+                Asset::assign(request.model, tree.model);
+                enroll(request);
+            }
+            return;
+        }
+    }
     if (native_scene::tree_fruit_model(name)) {
         tree_fruit_reference(name);
         return;
@@ -322,8 +343,9 @@ inline std::optional<uint32_t> model_reference(std::string_view model, uint32_t 
         !native_scene::asset_channel::valid_name(model)) return {};
     std::lock_guard guard(lock);
     const auto museum = field ? native_scene::museum_rooms::archive(model) : std::string_view{};
-    auto match = opened.find(museum.empty() ? model : museum);
-    if (field && museum.empty() && (match == opened.end() || !match->second.base))
+    const auto* tree = field ? native_scene::interactive_tree(model) : nullptr;
+    auto match = opened.find(tree ? tree->archive : museum.empty() ? model : museum);
+    if (field && !tree && museum.empty() && (match == opened.end() || !match->second.base))
         for (size_t length = model.size(); length > 3; --length) {
             const auto parent = opened.find(model.substr(0, length));
             if (parent != opened.end() && parent->second.base) {

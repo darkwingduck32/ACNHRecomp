@@ -37,6 +37,22 @@ void check_tree_fruit(const std::filesystem::path& romfs) {
     }
 }
 
+void check_interactive_trees(const std::filesystem::path& romfs) {
+    constexpr std::array expected_meshes{3u, 3u, 3u, 2u, 3u};
+    for (size_t i = 0; i < native_scene::interactive_trees.size(); ++i) {
+        const auto& tree = native_scene::interactive_trees[i];
+        const auto archive = native_scene::GameAssetArchive(romfs, tree.archive);
+        const auto model = archive.field_model(tree.model, tree.bones, {}, {});
+        if (!model || model->scene.meshes.size() != expected_meshes[i] || model->bindings.empty() || model->attachment != -1)
+            throw std::runtime_error("missing interactive tree skeleton or material sections: " + std::string(tree.model));
+        if (!std::ranges::all_of(model->scene.meshes, [&](const auto& mesh) {
+                const bool material = tree.graded ? mesh.foliage && mesh.foliage->gradient < model->scene.textures.size() &&
+                        model->scene.textures[mesh.foliage->gradient].repeat_v : mesh.texture.has_value();
+                return material && mesh.skin.size() == mesh.positions.size() && mesh.joint_count == model->bindings.size();
+            })) throw std::runtime_error("interactive tree lost its stock skin or foliage gradient: " + std::string(tree.model));
+    }
+}
+
 void check_diy_recipe_art(const std::filesystem::path& romfs) {
     namespace diy = native_scene::diy_recipe_atlas;
     const auto atlas = native_scene::read_diy_recipe_atlas(romfs);
@@ -4349,6 +4365,7 @@ int main(int argc, char** argv) {
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
             check_tree_fruit(argv[1]);
+            check_interactive_trees(argv[1]);
             check_park_clouds(argv[1]);
             check_vr_moon(argv[1]);
             check_door_ornaments(argv[1]);

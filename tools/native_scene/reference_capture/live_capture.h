@@ -104,6 +104,9 @@
 #if __has_include("native_nook_miles.h")
 #include "native_nook_miles.h"
 #endif
+#if __has_include("native_passport.h")
+#include "native_passport.h"
+#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #include "native_reaction_wheel.h"
 #if __has_include("live_reaction_list_catalog.h")
@@ -1216,6 +1219,9 @@ struct FramePublication {
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
         const auto nook_miles = native_nook_miles::append(frame_id, sprites);
 #endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+        const auto passport = native_passport::append(frame_id, sprites);
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #if __has_include("native_diy_recipes.h")
         native_diy_recipes::append(frame_id, sprites);
@@ -1272,6 +1278,9 @@ struct FramePublication {
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
         if (published) native_nook_miles::report(frame_id, nook_miles);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+        if (published) native_passport::report(frame_id, passport);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
@@ -1550,6 +1559,9 @@ struct FramePublication {
 #if __has_include("native_nook_miles.h")
         const auto nook_miles = native_nook_miles::append(frame_id, sprites);
 #endif
+#if __has_include("native_passport.h")
+        const auto passport = native_passport::append(frame_id, sprites);
+#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #if __has_include("live_reaction_list_catalog.h")
         if (!native_reaction_list::append(frame_id, sprites))
@@ -1663,6 +1675,9 @@ struct FramePublication {
 #endif
 #if __has_include("native_nook_miles.h")
         if (status == NATIVE_SCENE_LIVE_OK) native_nook_miles::report(frame_id, nook_miles);
+#endif
+#if __has_include("native_passport.h")
+        if (status == NATIVE_SCENE_LIVE_OK) native_passport::report(frame_id, passport);
 #endif
         if (road_picker && status == NATIVE_SCENE_LIVE_OK)
             std::fprintf(stderr, "native scene live road picker: frame %llu available %03x focus %d opacity %u\n",

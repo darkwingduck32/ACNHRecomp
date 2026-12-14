@@ -13,6 +13,10 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         stream.seek(0x27D6E8)
         if int.from_bytes(stream.read(4), 'little') != 0x39017268:
             raise ValueError('unexpected Island Designer pane instruction')
+        if nook_miles:
+            stream.seek(0x3DB422C)
+            if int.from_bytes(stream.read(4), 'little') != 0x94053C19:
+                raise ValueError('unexpected Passport photo decode call')
         if reaction_wheel:
             for address, instruction in ((0x30D88C0, 0xD10243FF), (0x30D8F80, 0xD10383FF)):
                 stream.seek(address)
@@ -39,7 +43,8 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         headers += '#include "native_critterpedia.h"\n'
     if nook_miles:
         capture += '\n    native_nook_miles::observe(x19);'
-        headers += '#include "native_nook_miles.h"\n'
+        headers += '#include "native_nook_miles.h"\n#include "native_passport.h"\n'
+        capture += '\n    native_passport::observe(x19);'
     if reaction_wheel:
         capture += '\n    native_reaction_wheel::observe(x19);'
         headers += '#include "native_reaction_wheel.h"\n'
@@ -67,8 +72,12 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         for header in ('native_critterpedia.h', 'critterpedia_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
     if nook_miles:
-        for header in ('native_nook_miles.h', 'nook_miles_atlas.h'):
+        for header in ('native_nook_miles.h', 'nook_miles_atlas.h', 'native_passport.h', 'passport_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
+        photo = Path(__file__).with_name('passport_photo_channel.h')
+        channel = photo.parent.parent / 'windows_channel.h'
+        (output / photo.name).write_text(photo.read_text(encoding='utf-8').replace(
+            '../windows_channel.h', channel.as_posix()), encoding='utf-8')
     if critterpedia or nook_miles:
         shutil.copyfile(Path(__file__).with_name('layout_atlas.h'), output / 'layout_atlas.h')
     mapping[unit] = str(dest)

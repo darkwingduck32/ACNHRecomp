@@ -25,6 +25,7 @@
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
+#include "hud_capture/passport_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 
@@ -8662,6 +8663,36 @@ Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned widt
 Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
     namespace book = critterpedia_atlas;
     return read_menu_layout_atlas(romfs, book::width, book::height, book::artwork);
+}
+
+Texture read_passport_atlas(const std::filesystem::path& romfs) {
+    namespace passport = passport_atlas;
+    std::vector entries(passport::artwork.begin(), passport::artwork.end());
+    for (unsigned i = 0; i < passport::fruits.size(); ++i)
+        entries.push_back({"LProfileBtn", passport::fruits[i], passport::fruit(i)});
+    for (unsigned i = 0; i < passport::zodiac.size(); ++i)
+        entries.push_back({"LProfileBtn", passport::zodiac[i], passport::birthday(i)});
+    auto atlas = read_menu_layout_atlas(romfs, passport::width, passport::height, entries);
+    for (const auto cell : {passport::card_bl, passport::card_br, passport::portrait_bl,
+                            passport::portrait_br, passport::popup_bl, passport::popup_br}) {
+        auto row = [&](unsigned y) { return atlas.rgba.begin() + ((size_t(y) * atlas.width) + cell.x - 1) * 4; };
+        for (unsigned dy = 0; dy < cell.height / 2 + 1; ++dy) {
+            const auto top = row(cell.y - 1 + dy);
+            const auto bottom = row(cell.y + cell.height - dy);
+            std::swap_ranges(top, top + (cell.width + 2) * 4, bottom);
+        }
+    }
+    const auto& palm = passport::palm;
+    for (unsigned y = palm.y - 1; y <= palm.y + palm.height; ++y) {
+        for (unsigned x = palm.x - 1; x <= palm.x + palm.width; ++x) {
+            auto* texel = &atlas.rgba[(size_t(y) * atlas.width + x) * 4];
+            const auto light = unsigned(texel[0]) + texel[1] + texel[2];
+            texel[0] = uint8_t(194 + light * 59 / 765);
+            texel[1] = uint8_t(211 + light * 39 / 765);
+            texel[2] = uint8_t(165 + light * 57 / 765);
+        }
+    }
+    return atlas;
 }
 
 Texture read_nook_miles_atlas(const std::filesystem::path& romfs) {

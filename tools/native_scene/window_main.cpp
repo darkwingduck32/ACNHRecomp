@@ -13,6 +13,7 @@
 #include "scene_status.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "viewer_clock.h"
+#include "viewer_passport_photo.h"
 #include "viewer_diy_thumbnails.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
@@ -808,7 +809,10 @@ int wmain(int argc, wchar_t** argv) {
         constexpr size_t runtime_phone_atlas_index = diy_atlas_index + 1;
         constexpr size_t critterpedia_atlas_index = runtime_phone_atlas_index + 1;
         constexpr size_t nook_miles_atlas_index = critterpedia_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, nook_miles_atlas_index + 1> hud_atlases;
+        constexpr size_t passport_atlas_index = nook_miles_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, passport_atlas_index + 1> hud_atlases;
+        std::optional<LivePassportPhoto> passport_photo;
+        if (follow) passport_photo.emplace(*channel_name);
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
             const auto manifest = catalog_path.parent_path() / filename;
             if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
@@ -1276,11 +1280,17 @@ int wmain(int argc, wchar_t** argv) {
                                          LiveHudAtlas::Kind::critterpedia);
                     start_streamed_atlas(nook_miles_atlas_index, nook_miles_atlas::texture,
                                          LiveHudAtlas::Kind::nook_miles);
+                    start_streamed_atlas(passport_atlas_index, passport_atlas::texture,
+                                         LiveHudAtlas::Kind::passport);
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
                     for (const auto& atlas : hud_atlases) {
                         if (!atlas) continue;
                         atlas->resolve(live_frame);
                         texture_limit = std::max(texture_limit, atlas->texture_limit());
+                    }
+                    if (passport_photo) {
+                        passport_photo->resolve(live_frame, renderer);
+                        texture_limit = std::max(texture_limit, passport_photo->texture_limit());
                     }
                     if (diy_thumbnails) {
                         diy_thumbnails->resolve(live_frame);

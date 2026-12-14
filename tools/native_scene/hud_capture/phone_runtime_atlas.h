@@ -65,6 +65,7 @@ inline Texture load_nook_phone_atlas(const std::filesystem::path& romfs) {
     notification(unread, {255, 24, 18});
     notification(notice, {25, 151, 136});
     for (unsigned index = 0; index < icons.size(); ++index) paint(icon(index), artwork.icons[index]);
+    paint_nook_phone_wipe_artwork(romfs, atlas);
     return atlas;
 }
 

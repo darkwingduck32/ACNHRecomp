@@ -198,6 +198,54 @@ inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSpr
 }
 #endif
 
+struct ApplicationOverlays {
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+    std::optional<native_nook_phone::Result> phone;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+    std::optional<native_critterpedia::Result> critterpedia;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+    std::optional<native_nook_miles::Result> miles;
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+    std::optional<native_passport::Result> passport;
+#endif
+
+    void report([[maybe_unused]] U frame) const {
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::report(frame, phone);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+        native_critterpedia::report(frame, critterpedia);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+        native_nook_miles::report(frame, miles);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+        native_passport::report(frame, passport);
+#endif
+    }
+};
+
+inline ApplicationOverlays append_application_overlays([[maybe_unused]] U frame,
+                                                        [[maybe_unused]] std::vector<NativeSceneLiveSprite>& sprites) {
+    ApplicationOverlays result;
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+    result.phone = native_nook_phone::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
+    result.critterpedia = native_critterpedia::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
+    result.miles = native_nook_miles::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
+    result.passport = native_passport::append(frame, sprites);
+#endif
+    return result;
+}
+
 struct TerrainSection {
     uint32_t mesh;
     std::array<float, 4> color;
@@ -1210,23 +1258,15 @@ struct FramePublication {
         if (native_hud_live::enabled())
             if (auto overlay = native_hud_live::compose(frame_id)) sprites = std::move(*overlay);
 #endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
-        const auto nook_phone = native_nook_phone::append(frame_id, sprites);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
-        const auto critterpedia = native_critterpedia::append(frame_id, sprites);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
-        const auto nook_miles = native_nook_miles::append(frame_id, sprites);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
-        const auto passport = native_passport::append(frame_id, sprites);
-#endif
+        const auto apps = append_application_overlays(frame_id, sprites);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #if __has_include("native_diy_recipes.h")
         native_diy_recipes::append(frame_id, sprites);
 #endif
         const auto ui = append_text_overlays(frame_id, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, sprites);
 #endif
         std::vector<float> foliage;
         const auto player_instances = instances.size() - room_instances;
@@ -1270,18 +1310,7 @@ struct FramePublication {
                                               std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe),
                                               std::move(greenhouse_probe), {}, std::move(local_lights));
         published = status == NATIVE_SCENE_LIVE_OK;
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
-        if (published) native_nook_phone::report(frame_id, nook_phone);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_critterpedia.h")
-        if (published) native_critterpedia::report(frame_id, critterpedia);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_miles.h")
-        if (published) native_nook_miles::report(frame_id, nook_miles);
-#endif
-#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_passport.h")
-        if (published) native_passport::report(frame_id, passport);
-#endif
+        if (published) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
 #endif
@@ -1299,6 +1328,40 @@ struct FramePublication {
     }
 #endif
 
+    bool publish_hud() {
+#if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
+        if (!native_presentation::external_scene_requested()) return false;
+        native_scene::TypedSceneFrame hud{.id = frame_id, .width = width, .height = height, .camera = {}};
+        const auto apps = append_application_overlays(frame_id, hud.sprites);
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, hud.sprites);
+#endif
+#endif
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+        const auto text = hud.sprites.empty() ? TextOverlays{} : append_text_overlays(frame_id, hud.sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, hud.sprites);
+#endif
+        // Publish only when the title evaluated a supported application this frame.
+        if (hud.sprites.empty()) return false;
+        const auto count = hud.sprites.size();
+        hud.hud_only = true;
+        published = native_presentation::frames.publish(std::move(hud), native_player_live::actor_catalog_sha256) ==
+                    NATIVE_SCENE_LIVE_OK;
+        if (published) {
+            apps.report(frame_id);
+#ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+            text.report(frame_id);
+#endif
+            std::fprintf(stderr, "native scene live HUD: frame %llu sprites %zu\n",
+                         static_cast<unsigned long long>(frame_id), count);
+        }
+#endif
+        return published;
+    }
+
     void seal(bool producer_only = false) {
         const auto started = Clock::now();
         if (grass_requested() && !grass) {
@@ -1314,11 +1377,16 @@ struct FramePublication {
         uint32_t enrolled = 0, catalog_nodes = 0;
         unsigned projection_sources = 0;
         {
-            std::lock_guard lock(record->mutex);
+            std::unique_lock lock(record->mutex);
             if (record->sealed.load(std::memory_order_relaxed))
                 return;
             record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
+            if (producer_only && !record->view && projection && !record->failed && !record->instance_count) {
+                lock.unlock();
+                if (publish_hud()) return;
+                lock.lock();
+            }
             if (!record->view || !projection || (drum_requested() && !deformation) || record->failed ||
                 record->instance_count > NATIVE_SCENE_LIVE_MAX_INSTANCES) {
                 std::fprintf(stderr, "native scene live: incomplete terrain frame %llu "
@@ -1549,19 +1617,8 @@ struct FramePublication {
                          static_cast<unsigned long long>(frame_id), unsigned(appended));
         }
 #endif
+        const auto apps = append_application_overlays(frame_id, sprites);
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
-#if __has_include("native_nook_phone.h")
-        const auto nook_phone = native_nook_phone::append(frame_id, sprites);
-#endif
-#if __has_include("native_critterpedia.h")
-        const auto critterpedia = native_critterpedia::append(frame_id, sprites);
-#endif
-#if __has_include("native_nook_miles.h")
-        const auto nook_miles = native_nook_miles::append(frame_id, sprites);
-#endif
-#if __has_include("native_passport.h")
-        const auto passport = native_passport::append(frame_id, sprites);
-#endif
 #if __has_include("live_reaction_wheel_catalog.h")
 #if __has_include("live_reaction_list_catalog.h")
         if (!native_reaction_list::append(frame_id, sprites))
@@ -1585,6 +1642,9 @@ struct FramePublication {
                 if (revision) append_full_island_map(revision, *map, sprites);
             }
         }
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
+        native_nook_phone::append_wipe(frame_id, sprites);
 #endif
         std::vector<native_scene::ParticleMaterialMotion> particle_motion;
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
@@ -1663,22 +1723,11 @@ struct FramePublication {
                                               park_probe_sky, park_probe_surface, park_facade_controls, park_ground_light, park_shadow_zone,
                                               {}, {}, {}, {}, {}, {}, {}, waterfall_flow, {}, ocean_waves);
         published = producer_only && status == NATIVE_SCENE_LIVE_OK;
+        if (status == NATIVE_SCENE_LIVE_OK) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (status == NATIVE_SCENE_LIVE_OK) ui.report(frame_id);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_ROAD_PICKER
-#if __has_include("native_nook_phone.h")
-        if (status == NATIVE_SCENE_LIVE_OK) native_nook_phone::report(frame_id, nook_phone);
-#endif
-#if __has_include("native_critterpedia.h")
-        if (status == NATIVE_SCENE_LIVE_OK) native_critterpedia::report(frame_id, critterpedia);
-#endif
-#if __has_include("native_nook_miles.h")
-        if (status == NATIVE_SCENE_LIVE_OK) native_nook_miles::report(frame_id, nook_miles);
-#endif
-#if __has_include("native_passport.h")
-        if (status == NATIVE_SCENE_LIVE_OK) native_passport::report(frame_id, passport);
-#endif
         if (road_picker && status == NATIVE_SCENE_LIVE_OK)
             std::fprintf(stderr, "native scene live road picker: frame %llu available %03x focus %d opacity %u\n",
                          static_cast<unsigned long long>(frame_id), road_picker->available, road_picker->focused,

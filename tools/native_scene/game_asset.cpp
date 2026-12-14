@@ -29,6 +29,7 @@
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/passport_atlas.h"
+#include "hud_capture/phone_atlas_layout.h"
 #include "hud_capture/software_keyboard_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -8793,9 +8794,9 @@ Texture decode_menu_astc(const TextureRecord& record) {
     return texture;
 }
 
-Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned width, unsigned height,
+void paint_menu_layout_artwork(const std::filesystem::path& romfs, Texture& atlas,
                                std::span<const layout_atlas::Artwork> entries) {
-    Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+    const auto width = atlas.width, height = atlas.height;
     std::string_view current;
     std::vector<uint8_t> data;
     std::vector<TextureRecord> records;
@@ -8812,7 +8813,7 @@ Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned widt
             throw std::invalid_argument("missing authored menu image " + std::string(artwork.name));
         const auto format = record->file.u32(record->info + 0x1c);
         const auto swizzle = record->file.u32(record->info + 0x58);
-        const auto image = format == 0x1d01 || format == 0x1e01 || format == 0x0201 ?
+        const auto image = format == 0x1c06 || format == 0x1d01 || format == 0x1e01 || format == 0x0201 ?
             decode_color(*record, false) : decode_menu_astc(*record);
         const auto [x, y, cell_width, cell_height] = artwork.cell;
         if (!x || !y || x + cell_width >= width || y + cell_height >= height)
@@ -8840,9 +8841,32 @@ Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned widt
             }
         }
     }
+}
+
+Texture read_menu_layout_atlas(const std::filesystem::path& romfs, unsigned width, unsigned height,
+                               std::span<const layout_atlas::Artwork> entries) {
+    Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};
+    paint_menu_layout_artwork(romfs, atlas, entries);
     return atlas;
 }
 
+}
+
+void paint_nook_phone_wipe_artwork(const std::filesystem::path& romfs, Texture& atlas) {
+    using namespace phone_atlas;
+    if (atlas.width != width || atlas.height != height)
+        throw std::invalid_argument("invalid phone atlas extent for original device wipe art");
+    const auto cell = [](Cell source) {
+        return layout_atlas::Cell{source.x, source.y, source.width, source.height};
+    };
+    std::array<layout_atlas::Artwork, wipe_icons.size() + wipe_effects.size()> entries;
+    for (size_t i = 0; i < wipe_icons.size(); ++i)
+        entries[i] = {i < 13 ? "WipeDevice" : "WipeDeviceLoad", wipe_icons[i], cell(wipe_icon(static_cast<unsigned>(i)))};
+    for (size_t i = 0; i < wipe_effects.size(); ++i)
+        entries[wipe_icons.size() + i] = {"WipeDevice", wipe_effects[i], cell(wipe_effect(static_cast<unsigned>(i)))};
+    paint_menu_layout_artwork(romfs, atlas, entries);
+    for (unsigned row = wipe_solid.y - 1; row <= wipe_solid.y + 1; ++row)
+        std::fill_n(atlas.rgba.begin() + (size_t(row) * width + wipe_solid.x - 1) * 4, 12, uint8_t{255});
 }
 
 Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {

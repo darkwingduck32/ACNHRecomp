@@ -105,8 +105,8 @@ void check_nook_phone_art(const std::filesystem::path& romfs) {
     const auto atlas = native_scene::load_nook_phone_atlas(romfs);
     if (atlas.width != phone::width || atlas.height != phone::height || atlas.srgb || !atlas.clamp)
         throw std::runtime_error("NookPhone atlas has the wrong dimensions or sampling mode");
-    for (const unsigned app : {7u, 12u, 13u}) {
-        const auto cell = phone::icon(app);
+    for (const auto cell : {phone::icon(7), phone::icon(12), phone::icon(13),
+                            phone::wipe_icon(10), phone::wipe_icon(11), phone::wipe_effect(0)}) {
         bool clear = false, opaque = false;
         for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
             for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {

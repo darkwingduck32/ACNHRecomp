@@ -75,6 +75,7 @@ struct TypedSceneFrame {
     std::optional<std::array<float, 4>> waterfall_flow{};
     std::optional<IndoorLocalLights> indoor_local_lights{};
     std::optional<OceanWaves> ocean_waves{};
+    bool hud_only{};
 };
 
 struct FrameStreamInfo {
@@ -129,6 +130,7 @@ inline constexpr uint32_t has_park_shadow_zone = 1u << 29;
 inline constexpr uint32_t has_waterfall_flow = 1u << 30;
 inline constexpr uint32_t has_indoor_local_lights = 1u << 31;
 inline constexpr uint32_t max_frames = 10000, max_bones = 65536, max_overlays = 4096;
+inline constexpr uint32_t hud_only_bit = 1u << 31;
 
 inline bool valid_info(FrameStreamInfo info) {
     return info.width && info.height && info.width <= 4096 && info.height <= 4096 && info.first &&
@@ -509,11 +511,13 @@ public:
                                (frame.waterfall_flow ? has_waterfall_flow : 0) |
                                (frame.indoor_local_lights ? has_indoor_local_lights : 0) |
                                (frame.home_room_probe ? (extended_home_probe ? has_extended_home_room_probe : has_home_room_probe) : 0);
+        if (frame.hud_only && (flags || instances || bones || !overlays || frame.camera != std::array<float, 16>{}))
+            throw std::invalid_argument("HUD-only frame contains world inputs or has no sprites");
         put(sink_, frame.id);
         put(sink_, flags);
         put(sink_, uint32_t(instances));
         put(sink_, uint32_t(bones));
-        put(sink_, uint32_t(overlays));
+        put(sink_, uint32_t(overlays) | (frame.hud_only ? hud_only_bit : 0));
         put(sink_, frame.camera);
         if (frame.deformation) put(sink_, *frame.deformation);
         if (frame.grass) put(sink_, *frame.grass);
@@ -610,7 +614,9 @@ public:
         const auto flags = take<uint32_t>(source_);
         const auto instances = take<uint32_t>(source_);
         const auto bones = take<uint32_t>(source_);
-        const auto overlays = take<uint32_t>(source_);
+        const auto overlay_header = take<uint32_t>(source_);
+        const auto overlays = overlay_header & ~hud_only_bit;
+        frame.hud_only = (overlay_header & hud_only_bit) != 0;
         if (frame.id != info_.first + position_ ||
             (flags & ~(has_drum | has_grass | has_palette_offsets | has_foliage | has_grass_edge | has_lighting | has_sky |
                        has_surface_emission_motion | has_house_entrance | has_park_sky | has_park_clouds |
@@ -631,6 +637,8 @@ public:
             (!instances && (flags & (has_palette_offsets | has_foliage))))
             throw std::invalid_argument("invalid typed frame key or array count");
         frame.camera = take<decltype(frame.camera)>(source_);
+        if (frame.hud_only && (flags || instances || bones || !overlays || frame.camera != std::array<float, 16>{}))
+            throw std::invalid_argument("HUD-only frame contains world inputs or has no sprites");
         frame.published_ns = 0;
         frame.deformation = flags & has_drum ? std::optional{take<NativeSceneLiveDrum>(source_)} : std::nullopt;
         frame.grass = flags & has_grass ? std::optional{take<NativeSceneLiveGrass>(source_)} : std::nullopt;

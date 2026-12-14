@@ -100,6 +100,36 @@ void check_playback() {
             "empty successor retained input from the previous frame");
     require(playback.presented() == 1381, "second present published an incorrect ID");
 
+    TypedSceneFrame hud{.id = frame.id + 1, .width = frame.width, .height = frame.height, .camera = {}};
+    hud.sprites = frame.sprites;
+    hud.sprites.front().rgba[3] = .75f;
+    hud.hud_only = true;
+    std::stringstream overlay_wire;
+    FrameStreamWriter overlay_writer(overlay_wire, {frame.width, frame.height, frame.id, 3}, digest);
+    overlay_writer.append(frame);
+    overlay_writer.append(hud);
+    auto resumed = frame;
+    resumed.id += 2;
+    resumed.camera[12] = 28;
+    overlay_writer.append(resumed);
+    overlay_writer.finish();
+    ViewerPlayback overlay_playback(overlay_wire, digest, assets);
+    require(overlay_playback.current().world_id == frame.id && overlay_playback.presented() == frame.id,
+            "full frame did not establish backdrop state");
+    const auto& retained = overlay_playback.current();
+    require(retained.id == hud.id && retained.world_id == frame.id && retained.camera[12] == 42 &&
+            retained.instances.size() == 3 && retained.park_probe_sky == frame.park_probe_sky &&
+            retained.sprites.front().rgba[3] == .75f,
+            "HUD-only frame did not preserve the native world while replacing its sprites");
+    require(overlay_playback.presented() == hud.id && overlay_playback.current().world_id == resumed.id &&
+            overlay_playback.current().camera[12] == 28, "world updates did not resume after the HUD frame");
+    std::stringstream invalid_hud;
+    FrameStreamWriter invalid_writer(invalid_hud, {frame.width, frame.height, hud.id, 1}, digest);
+    require_invalid([&] {
+        hud.camera[0] = 1.f;
+        invalid_writer.append(hud);
+    }, "HUD-only frame accepted a replacement camera");
+
     auto wrong_extent = assets;
     ++wrong_extent.width;
     auto mismatch = frame_stream_data(rich_frame());

@@ -360,6 +360,13 @@ inline void replace_instance_motion(std::vector<Record>& records, size_t instanc
 
 inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& frame,
                               std::span<const MeshUse> meshes, std::size_t texture_count) {
+    if (frame.hud_only) {
+        if (!input.world_id || !copy_sprites(input.sprites, frame.sprites.data(),
+                                             static_cast<uint32_t>(frame.sprites.size()), texture_count))
+            throw std::invalid_argument("invalid HUD-only inputs for stream frame " + std::to_string(frame.id));
+        input.id = frame.id;
+        return;
+    }
     const NativeSceneLivePose pose{frame.palette_offsets.data(), frame.bone_palette.data(),
                                    static_cast<uint32_t>(frame.bone_palette.size())};
     const NativeSceneLiveFrameInput parameters{frame.deformation ? &*frame.deformation : nullptr,
@@ -403,6 +410,7 @@ inline void copy_viewer_frame(RenderFrameInput& input, const TypedSceneFrame& fr
     input.waterfall_flow = frame.waterfall_flow;
     input.park_facade_controls = frame.park_facade_controls;
     input.id = frame.id;
+    input.world_id = frame.id;
 }
 
 // Read and convert at most one new frame per completed present. An acquire or

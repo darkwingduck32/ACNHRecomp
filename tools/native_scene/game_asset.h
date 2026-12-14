@@ -172,6 +172,7 @@ struct NookPhoneArtwork {
 };
 
 NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons);
+void paint_nook_phone_wipe_artwork(const std::filesystem::path& romfs, Texture& atlas);
 
 struct PocketArtwork {
     std::array<Texture, 3> panels;

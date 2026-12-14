@@ -532,7 +532,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
     rebuild_needed |= acquire == VK_SUBOPTIMAL_KHR;
     if (stages) stages->image_acquired = performance_counter_ns();
     const auto report = renderer.render(input.camera, input.instances, input.deformation, input.bone_palette,
-                                        input.grass, input.sprites, input.grass_edge, input.lighting, input.id,
+                                        input.grass, input.sprites, input.grass_edge, input.lighting,
+                                        input.world_id ? input.world_id : input.id,
                                         input.surface_emission_motion, input.entrance, input.park_sky,
                                         input.park_clouds, input.scene_tone, input.moon, input.park_probe_sky,
                                         input.park_probe_surface, input.park_facade_controls, input.particle_material_motion,
@@ -1068,9 +1069,10 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (furniture) furniture->collect_view_requests();
                     const auto progress = status->sample();
-                    if (progress.phase == scene_status::Phase::loading && first_view.note_loading(progress.frame))
-                        begin_asset_transition(progress.frame);
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
+                    if ((!next.frame || !live_frame.hud_only) && progress.phase == scene_status::Phase::loading &&
+                        first_view.note_loading(progress.frame))
+                        begin_asset_transition(progress.frame);
                     const auto received = performance_counter_ns();
                     if (island_layout) island_layout->collect_layout(texture_staging);
                     channel_closed = next.closed;
@@ -1086,14 +1088,15 @@ int wmain(int argc, wchar_t** argv) {
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
+                            const bool can_update_world = reflection_probe && live_input.id == live_input.world_id;
                             const bool budget_available = background_uploads.allowance(received) ||
-                                (reflection_probe && background_uploads.can_update_reflection(received));
+                                (can_update_world && background_uploads.can_update_reflection(received));
                             if (budget_available && presenter.transfer_ready()) {
                                 background_uploads.poll(background_queues.size(), received, performance_counter_ns,
                                     [&](size_t lane, LiveUploadScope scope, size_t bytes) {
                                         if (lane == background_queues.size() - 1) {
                                             const auto started = performance_counter_ns();
-                                            if (!reflection_probe || scope != LiveUploadScope::background ||
+                                            if (!can_update_world || scope != LiveUploadScope::background ||
                                                 !background_uploads.can_update_reflection(started))
                                                 return LiveBackgroundWork::idle;
                                             const ParkProbeTerrainInputs inputs{live_input.park_sky, live_input.park_probe_sky,
@@ -1141,159 +1144,167 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
-                    if (!requested_room_projection && greenhouse_preview && game_assets && live_frame.room_shade &&
-                        live_frame.room_shade->strength > 0.f) {
-                        requested_room_projection = true;
-                        room_projection = std::async(std::launch::async, [romfs = *game_assets] {
-                            return read_indoor_projection_texture(romfs);
-                        });
+                    if (live_frame.hud_only && (!live_input.world_id || title_over_scene)) {
+                        live_frame_held = false;
+                        continue;
                     }
-                    if (live_frame.room_probe && reflection_probe && game_assets) {
-                        if (!requested_room_proxies) {
-                            room_proxies = std::async(std::launch::async, [romfs = *game_assets] {
-                                GameAssetArchive archive(romfs, fish2_probe_room);
-                                RoomProxySources sources;
-                                for (size_t i = 0; i < sources.size(); ++i)
-                                    sources[i] = archive.room_probe_proxy(room_probe_proxies[i].id);
-                                return sources;
+                    if (live_frame.hud_only) {
+                        live_title = false;
+                    } else {
+                        if (!requested_room_projection && greenhouse_preview && game_assets && live_frame.room_shade &&
+                            live_frame.room_shade->strength > 0.f) {
+                            requested_room_projection = true;
+                            room_projection = std::async(std::launch::async, [romfs = *game_assets] {
+                                return read_indoor_projection_texture(romfs);
                             });
-                            requested_room_proxies = true;
                         }
-                        if (room_proxies.valid() && room_proxies.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-                            const auto sources = room_proxies.get();
-                            if (std::ranges::all_of(sources, [](const auto& source) { return source.has_value(); })) {
-                                for (size_t i = 0; i < sources.size(); ++i)
-                                    renderer.register_room_probe_proxy(room_probe_proxies[i].id, *sources[i]);
-                            } else std::cerr << "Unavailable authored room probe geometry\n";
+                        if (live_frame.room_probe && reflection_probe && game_assets) {
+                            if (!requested_room_proxies) {
+                                room_proxies = std::async(std::launch::async, [romfs = *game_assets] {
+                                    GameAssetArchive archive(romfs, fish2_probe_room);
+                                    RoomProxySources sources;
+                                    for (size_t i = 0; i < sources.size(); ++i)
+                                        sources[i] = archive.room_probe_proxy(room_probe_proxies[i].id);
+                                    return sources;
+                                });
+                                requested_room_proxies = true;
+                            }
+                            if (room_proxies.valid() && room_proxies.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                                const auto sources = room_proxies.get();
+                                if (std::ranges::all_of(sources, [](const auto& source) { return source.has_value(); })) {
+                                    for (size_t i = 0; i < sources.size(); ++i)
+                                        renderer.register_room_probe_proxy(room_probe_proxies[i].id, *sources[i]);
+                                } else std::cerr << "Unavailable authored room probe geometry\n";
+                            }
+                        } else if (!reflection_probe) live_frame.room_probe.reset();
+                        live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
+                        if (live_title) begin_asset_transition();
+                        if (!reflection_probe) live_frame.home_room_probe.reset();
+                        if (!greenhouse_probe_assets || live_title) live_frame.room_probe_scene.reset();
+                        if (greenhouse_probe_assets) {
+                            greenhouse_probe_assets->request(live_frame.room_probe_scene ? &*live_frame.room_probe_scene : nullptr);
+                            if (live_frame.room_probe_scene)
+                                greenhouse_probe_assets->poll(renderer);
                         }
-                    } else if (!reflection_probe) live_frame.room_probe.reset();
-                    live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
-                    if (live_title) begin_asset_transition();
-                    if (!reflection_probe) live_frame.home_room_probe.reset();
-                    if (!greenhouse_probe_assets || live_title) live_frame.room_probe_scene.reset();
-                    if (greenhouse_probe_assets) {
-                        greenhouse_probe_assets->request(live_frame.room_probe_scene ? &*live_frame.room_probe_scene : nullptr);
-                        if (live_frame.room_probe_scene)
-                            greenhouse_probe_assets->poll(renderer);
-                    }
-                    if (home_probe_assets) {
-                        home_probe_assets->request(!live_title && live_frame.home_room_probe ? &*live_frame.home_room_probe : nullptr);
-                        home_probe_assets->poll(renderer);
-                    }
-                    std::optional<LiveUploadView> approaching;
-                    if (furniture && !live_title) {
-                        const auto scene_view = furniture->scene_view(live_frame);
-                        const bool superseded = first_view.source_is_superseded(live_frame.id);
-                        const bool shoreline_needed = !superseded && island_layout &&
-                                                      island_layout->shoreline_transition_needed(live_frame);
-                        if (shoreline_needed) first_view.require_preparation();
-                        bool preparing = first_view.needs_readiness(scene_view);
-                        if (preparing) begin_asset_transition();
-                        if (const auto camera = lookahead.observe(live_frame.id, live_frame.camera,
-                                !preparing && !loading_objects && !superseded && !scene_view.indoors))
-                            approaching.emplace(live_frame, *camera);
-                        size_t waiting = 0;
-                        size_t manifest_waiting = 0;
-                        bool shoreline_waiting = false;
-                        bool required_readiness_progress = false;
-                        if (!superseded) {
-                            const auto prioritize = [&] {
-                                const auto* ahead = approaching && !preparing ? &*approaching : nullptr;
-                                waiting = furniture->prioritize_view(live_frame, loading_objects, ahead);
-                                manifest_waiting = 0;
-                                if (preparing) {
-                                    if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
-                                    if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                        if (home_probe_assets) {
+                            home_probe_assets->request(!live_title && live_frame.home_room_probe ? &*live_frame.home_room_probe : nullptr);
+                            home_probe_assets->poll(renderer);
+                        }
+                        std::optional<LiveUploadView> approaching;
+                        if (furniture && !live_title) {
+                            const auto scene_view = furniture->scene_view(live_frame);
+                            const bool superseded = first_view.source_is_superseded(live_frame.id);
+                            const bool shoreline_needed = !superseded && island_layout &&
+                                                          island_layout->shoreline_transition_needed(live_frame);
+                            if (shoreline_needed) first_view.require_preparation();
+                            bool preparing = first_view.needs_readiness(scene_view);
+                            if (preparing) begin_asset_transition();
+                            if (const auto camera = lookahead.observe(live_frame.id, live_frame.camera,
+                                    !preparing && !loading_objects && !superseded && !scene_view.indoors))
+                                approaching.emplace(live_frame, *camera);
+                            size_t waiting = 0;
+                            size_t manifest_waiting = 0;
+                            bool shoreline_waiting = false;
+                            bool required_readiness_progress = false;
+                            if (!superseded) {
+                                const auto prioritize = [&] {
+                                    const auto* ahead = approaching && !preparing ? &*approaching : nullptr;
+                                    waiting = furniture->prioritize_view(live_frame, loading_objects, ahead);
+                                    manifest_waiting = 0;
+                                    if (preparing) {
+                                        if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
+                                        if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                                    }
+                                };
+                                // Give the other decode workers the upcoming view before submitting coast slices.
+                                prioritize();
+                                if (island_layout) {
+                                    if (shoreline_needed) show_status(scene_status::Phase::loading, live_frame.id);
+                                    const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, texture_staging, live_frame,
+                                        visible_status == scene_status::Phase::loading);
+                                    if (shore.attempted_upload) {
+                                        // Take a fresh scene sample after synchronous transition work.
+                                        live_frame_held = true;
+                                        continue;
+                                    }
+                                    shoreline_waiting = shore.pending;
+                                    if (shoreline_waiting && !preparing) {
+                                        first_view.require_preparation();
+                                        begin_asset_transition();
+                                        preparing = true;
+                                        approaching.reset();
+                                        prioritize();
+                                    }
                                 }
-                            };
-                            // Give the other decode workers the upcoming view before submitting coast slices.
-                            prioritize();
-                            if (island_layout) {
-                                if (shoreline_needed) show_status(scene_status::Phase::loading, live_frame.id);
-                                const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, texture_staging, live_frame,
-                                    visible_status == scene_status::Phase::loading);
-                                if (shore.attempted_upload) {
-                                    // Take a fresh scene sample after synchronous transition work.
+                                if (preparing) {
+                                    const auto required = LiveUploadScope::required;
+                                    const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
+                                                                                    texture_staging);
+                                    const bool terrain_progress = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
+                                    const bool world_progress = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
+                                    required_readiness_progress = furniture_uploaded || terrain_progress || world_progress;
+                                    if (required_readiness_progress) prioritize();
+                                }
+                            }
+                            if (preparing && !superseded && !scene_view.indoors &&
+                                live_frame.park_sky && visible_status == scene_status::Phase::loading) {
+                                const auto start = performance_counter_ns();
+                                std::optional<DrumParameters> drum;
+                                if (const auto& source = live_frame.deformation)
+                                    drum = DrumParameters{std::to_array(source->wave), std::to_array(source->drum)};
+                                std::optional<GrassParameters> grass;
+                                if (const auto& source = live_frame.grass)
+                                    grass = GrassParameters{std::to_array(source->project_u), std::to_array(source->project_v),
+                                        std::to_array(source->uv0), std::to_array(source->uv1), source->season};
+                                const ParkProbeTerrainInputs probe{live_frame.park_sky, live_frame.park_probe_sky,
+                                    live_frame.park_probe_surface, live_frame.lighting, grass, drum, live_frame.entrance,
+                                    live_frame.park_ground_light};
+                                if (const auto warmed = renderer.prewarm_outdoor_scene(live_frame.camera, probe,
+                                        live_frame.park_clouds, live_frame.park_facade_controls); warmed) {
+                                    std::cout << "live outdoor prewarm source=" << live_frame.id
+                                              << " elapsed_ns=" << performance_counter_ns() - start
+                                              << " sky=" << warmed.sky << " probe_targets=" << warmed.probe_targets
+                                              << " probe_terrain=" << warmed.probe_terrain << " probe_clouds=" << warmed.probe_clouds
+                                              << " park_materials=" << warmed.park_materials
+                                              << " probe_atlas=" << warmed.probe_atlas << '\n';
+                                    // Refresh the held source after synchronous pipeline creation.
                                     live_frame_held = true;
                                     continue;
                                 }
-                                shoreline_waiting = shore.pending;
-                                if (shoreline_waiting && !preparing) {
-                                    first_view.require_preparation();
-                                    begin_asset_transition();
-                                    preparing = true;
-                                    approaching.reset();
-                                    prioritize();
-                                }
                             }
-                            if (preparing) {
-                                const auto required = LiveUploadScope::required;
-                                const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
-                                                                                texture_staging);
-                                const bool terrain_progress = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
-                                const bool world_progress = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
-                                required_readiness_progress = furniture_uploaded || terrain_progress || world_progress;
-                                if (required_readiness_progress) prioritize();
+                            const auto required_assets = waiting + manifest_waiting + shoreline_waiting;
+                            const auto decision = first_view.evaluate(live_frame.id, scene_view, required_assets);
+                            if (streamed_archives && (decision.started_wait || decision.finished_wait)) {
+                                const auto info = streamed_archives->stats();
+                                std::osyncstream(std::cout) << "live first view archives phase=" << (decision.started_wait ? "wait" : "ready")
+                                          << " frame=" << live_frame.id << " opened=" << info.opens << " reused=" << info.hits
+                                          << " retained_bytes=" << info.retained_bytes << '\n';
                             }
-                        }
-                        if (preparing && !superseded && !scene_view.indoors &&
-                            live_frame.park_sky && visible_status == scene_status::Phase::loading) {
-                            const auto start = performance_counter_ns();
-                            std::optional<DrumParameters> drum;
-                            if (const auto& source = live_frame.deformation)
-                                drum = DrumParameters{std::to_array(source->wave), std::to_array(source->drum)};
-                            std::optional<GrassParameters> grass;
-                            if (const auto& source = live_frame.grass)
-                                grass = GrassParameters{std::to_array(source->project_u), std::to_array(source->project_v),
-                                    std::to_array(source->uv0), std::to_array(source->uv1), source->season};
-                            const ParkProbeTerrainInputs probe{live_frame.park_sky, live_frame.park_probe_sky,
-                                live_frame.park_probe_surface, live_frame.lighting, grass, drum, live_frame.entrance,
-                                live_frame.park_ground_light};
-                            if (const auto warmed = renderer.prewarm_outdoor_scene(live_frame.camera, probe,
-                                    live_frame.park_clouds, live_frame.park_facade_controls); warmed) {
-                                std::cout << "live outdoor prewarm source=" << live_frame.id
-                                          << " elapsed_ns=" << performance_counter_ns() - start
-                                          << " sky=" << warmed.sky << " probe_targets=" << warmed.probe_targets
-                                          << " probe_terrain=" << warmed.probe_terrain << " probe_clouds=" << warmed.probe_clouds
-                                          << " park_materials=" << warmed.park_materials
-                                          << " probe_atlas=" << warmed.probe_atlas << '\n';
-                                // Refresh the held source after synchronous pipeline creation.
+                            if (decision.started_wait)
+                                std::osyncstream(std::cout) << "live first view waiting frame=" << live_frame.id
+                                          << " assets=" << required_assets << " indoors=" << scene_view.indoors
+                                          << " manifest=" << manifest_waiting << " shoreline=" << shoreline_waiting << std::endl;
+                            if (decision.hold) {
+                                if (channel_closed && decision.superseded) break;
                                 live_frame_held = true;
+                                show_status(scene_status::Phase::loading, live_frame.id);
+                                // Recheck the latest view while draining required uploads. A worker can
+                                // wake this wait before the producer publishes another camera frame.
+                                if (!next.frame && !required_readiness_progress)
+                                    wait_for_channel(*follow, false, first_view_changed.get());
                                 continue;
                             }
+                            if (decision.finished_wait)
+                                std::osyncstream(std::cout) << "live first view ready frame=" << live_frame.id
+                                          << " indoors=" << scene_view.indoors << std::endl;
                         }
-                        const auto required_assets = waiting + manifest_waiting + shoreline_waiting;
-                        const auto decision = first_view.evaluate(live_frame.id, scene_view, required_assets);
-                        if (streamed_archives && (decision.started_wait || decision.finished_wait)) {
-                            const auto info = streamed_archives->stats();
-                            std::osyncstream(std::cout) << "live first view archives phase=" << (decision.started_wait ? "wait" : "ready")
-                                      << " frame=" << live_frame.id << " opened=" << info.opens << " reused=" << info.hits
-                                      << " retained_bytes=" << info.retained_bytes << '\n';
-                        }
-                        if (decision.started_wait)
-                            std::osyncstream(std::cout) << "live first view waiting frame=" << live_frame.id
-                                      << " assets=" << required_assets << " indoors=" << scene_view.indoors
-                                      << " manifest=" << manifest_waiting << " shoreline=" << shoreline_waiting << std::endl;
-                        if (decision.hold) {
-                            if (channel_closed && decision.superseded) break;
-                            live_frame_held = true;
-                            show_status(scene_status::Phase::loading, live_frame.id);
-                            // Recheck the latest view while draining required uploads. A worker can
-                            // wake this wait before the producer publishes another camera frame.
-                            if (!next.frame && !required_readiness_progress)
-                                wait_for_channel(*follow, false, first_view_changed.get());
-                            continue;
-                        }
-                        if (decision.finished_wait)
-                            std::osyncstream(std::cout) << "live first view ready frame=" << live_frame.id
-                                      << " indoors=" << scene_view.indoors << std::endl;
+                        if (terrain) terrain->resolve(live_frame, approaching ? &*approaching : nullptr);
+                        if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
+                        if (island_layout) island_layout->resolve(live_frame);
+                        if (furniture) furniture->resolve(live_frame, live_meshes);
                     }
                     live_frame_held = false;
                     scene_received = received;
-                    if (terrain) terrain->resolve(live_frame, approaching ? &*approaching : nullptr);
-                    if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
-                    if (island_layout) island_layout->resolve(live_frame);
-                    if (furniture) furniture->resolve(live_frame, live_meshes);
                     const auto start_streamed_atlas = [&](size_t index, uint32_t slot, LiveHudAtlas::Kind kind) {
                         if (!hud_atlases[index] && game_assets &&
                             std::ranges::any_of(live_frame.sprites, [slot](const auto& sprite) {
@@ -1347,7 +1358,7 @@ int wmain(int argc, wchar_t** argv) {
                     if (playback) std::cout << "stream_frame=" << playback->presented() << '\n';
                     if (live_frame_pending) {
                         if (!live_title) {
-                            if (loading_objects) {
+                            if (loading_objects && !live_frame.hud_only) {
                                 loading_objects = false;
                                 if (furniture) furniture->finish_view_loading();
                                 if (terrain) terrain->set_loading(false);

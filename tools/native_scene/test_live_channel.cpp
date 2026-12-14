@@ -1,5 +1,6 @@
 #include "album_capture_channel.h"
 #include "design_channel.h"
+#include "furnishing_visibility.h"
 #include "island_layout_channel.h"
 #include "live_assets_channel.h"
 #include "live_channel.h"
@@ -17,6 +18,25 @@ constexpr std::string_view wrong = "ffffffffffffffffffffffffffffffffffffffffffff
 
 void require(bool value, const char* error) {
     if (!value) throw std::runtime_error(error);
+}
+
+void check_furnishing_visibility() {
+    namespace visibility = furnishing_visibility;
+    constexpr uint32_t asset = asset_channel::dynamic_bit | 512u;
+    const auto masked = visibility::reference(asset, 5);
+    require(masked && visibility::asset_index(*masked) == 512 && visibility::mask(*masked) == 5,
+            "furnishing visibility changed the registered asset ID");
+    require(visibility::visible(5, 0) && !visibility::visible(5, 1) && visibility::visible(5, 2) &&
+            !visibility::visible(5, UINT32_MAX), "furnishing visibility tested the wrong original section");
+    require(visibility::asset_index(asset) == 512 && !visibility::mask(asset) && visibility::visible(0, 1),
+            "unmasked references stopped retaining all sections");
+    require(!visibility::reference(asset, 0) && !visibility::reference(asset, 16) &&
+            !visibility::reference(asset | shore_contact::anchor_bit, 5),
+            "invalid or conflicting furnishing visibility was packed");
+    require(!shore_contact::pending(*masked) &&
+            !visibility::tagged(island_layout::shoreline_tag | 1u) &&
+            !visibility::tagged(asset | shore_contact::anchor_bit | shore_contact::water_bit),
+            "furnishing visibility overlaps a shoreline reference");
 }
 
 template <class F> void rejects(F action, const char* error) {
@@ -398,6 +418,7 @@ void check_status(const std::wstring& name) {
 
 int main() try {
     const auto name = L"test-" + std::to_wstring(GetCurrentProcessId());
+    check_furnishing_visibility();
     check_island_layout(name);
     check_album_capture(name);
     check_design(name);

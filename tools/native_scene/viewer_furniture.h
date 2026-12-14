@@ -3,6 +3,7 @@
 #include "design_channel.h"
 #include "game_asset.h"
 #include "furnishing_texture_motion.h"
+#include "furnishing_visibility.h"
 #include "game_world.h"
 #include "live_assets_channel.h"
 #include "render.h"
@@ -143,7 +144,7 @@ public:
         LiveSceneView result;
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
-            const auto id = instance.mesh & ~asset_channel::dynamic_bit;
+            const auto id = furnishing_visibility::asset_index(instance.mesh);
             if (id >= entries_.size() || entries_[id].role != ViewRole::room_shell) continue;
             result.indoors = true;
             const auto& room = entries_[id].scene_room;
@@ -168,12 +169,12 @@ public:
         const bool live_skin = !loading && previous_resident_[skin_slot] != missing_asset &&
             std::ranges::any_of(frame.instances, [&](const auto& instance) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) return false;
-            const auto id = instance.mesh & ~asset_channel::dynamic_bit;
+            const auto id = furnishing_visibility::asset_index(instance.mesh);
             return id < entries_.size() && entries_[id].slot == skin_slot;
         });
         for (const auto& instance : frame.instances) {
             if (!(instance.mesh & asset_channel::dynamic_bit)) continue;
-            const auto id = instance.mesh & ~asset_channel::dynamic_bit;
+            const auto id = furnishing_visibility::asset_index(instance.mesh);
             if (id >= entries_.size()) continue;
             const auto& entry = entries_[id];
             if (entry.watering_tool && watering_spray_ != missing_asset && !entries_[watering_spray_].range.finished)
@@ -243,7 +244,7 @@ public:
         const auto references = std::ranges::count_if(frame.instances, [&](const auto& item) {
             if (!(item.mesh & asset_channel::dynamic_bit)) return false;
             if (shore_contact::pending(item.mesh)) return true;
-            const auto id = item.mesh & ~asset_channel::dynamic_bit;
+            const auto id = furnishing_visibility::asset_index(item.mesh);
             if (id >= entries_.size()) collect_requests();
             if (id < entries_.size() && entries_[id].slot != no_resident_slot)
                 requested[entries_[id].slot] = id;
@@ -285,7 +286,7 @@ public:
                 foliage_.push_back(foliage);
                 continue;
             }
-            auto id = item.mesh & ~asset_channel::dynamic_bit;
+            auto id = furnishing_visibility::asset_index(item.mesh);
             if (id >= entries_.size()) continue;
             const auto animated_asset = id;
             auto animated_view = entries_[id].animated_view;
@@ -361,10 +362,12 @@ public:
                           << " frame=" << frame.id << std::endl;
             }
             entry.last_placement = frame.id;
+            const auto visible = furnishing_visibility::mask(item.mesh);
             for (uint32_t offset = 0; offset < range.count; ++offset) {
                 auto section = item;
                 section.mesh = range.first + offset;
                 const auto& base = meshes[section.mesh];
+                if (!furnishing_visibility::visible(visible, base.furnishing_shape)) continue;
                 if (entry.furnishing_texture_motion && base.furnishing_uv == FurnishingUvMotion::none)
                     std::ranges::fill(section.rgba, 1.f);
                 if (animated_view != missing_asset && base.animated_texture_shape == animated_shape)

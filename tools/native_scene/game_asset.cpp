@@ -11831,6 +11831,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     size_t authored_bindings = 0;
     for (const auto& section : sections) {
         if (section->name.empty()) continue;
+        const auto append_shape = [&](Mesh mesh) {
+            if (assembly.use == ModelUse::furniture) mesh.furnishing_shape = section->ordinal;
+            result.scene.meshes.push_back(std::move(mesh));
+        };
         if (use == SectionUse::furniture && section->alpha_cutoff && !section->tint) {
             try {
                 if (auto source = file.surface_emission(record, *section, true)) {
@@ -11864,7 +11868,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                         result.scene.textures.push_back(std::move(albedo));
                         result.scene.textures.push_back(std::move(emission));
                         result.scene.textures.push_back(std::move(mask));
-                        result.scene.meshes.push_back(std::move(mesh));
+                        append_shape(std::move(mesh));
                         continue;
                     }
                 }
@@ -11899,7 +11903,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                 result.scene.textures.push_back(std::move(ramp));
             }
             mesh.furnishing_water = water->material;
-            result.scene.meshes.push_back(std::move(mesh));
+            append_shape(std::move(mesh));
             continue;
         }
         if (use == SectionUse::furniture && section->color.empty() && section->opacity.empty()) {
@@ -11936,7 +11940,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             result.scene.textures.push_back(std::move(grade));
             result.scene.textures.push_back(std::move(*normal));
             result.scene.textures.push_back(std::move(mix));
-            result.scene.meshes.push_back(std::move(mesh));
+            append_shape(std::move(mesh));
             continue;
         }
         if (aquarium && section->material == "mWater") {
@@ -11952,7 +11956,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                                                 .fade_start = water->fog_start, .square_depth_fade = true};
             result.scene.textures.push_back({.width = 1, .height = 1,
                 .rgba = {byte(water->fog_color[0]), byte(water->fog_color[1]), byte(water->fog_color[2]), byte(water->fog_alpha)}});
-            result.scene.meshes.push_back(std::move(mesh));
+            append_shape(std::move(mesh));
             continue;
         }
         const auto glass = aquarium || insect_cage ?
@@ -11977,7 +11981,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             file.attach_skin(mesh, section->shape, *skeleton, result.bindings, authored_bindings);
             mesh.animated_texture_shape = animated->shape;
             mesh.animated_texture_unbound = true;
-            result.scene.meshes.push_back(std::move(mesh));
+            append_shape(std::move(mesh));
             continue;
         }
         const auto [material, added] = materials.try_emplace(
@@ -12082,7 +12086,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                 attach_park_surface(result.scene, mesh, model, section->name, section->color,
                                     body_archive ? &*body_archive : nullptr, fabric_archive ? &*fabric_archive : nullptr);
         }
-        result.scene.meshes.push_back(std::move(mesh));
+        append_shape(std::move(mesh));
     }
     if (result.scene.meshes.empty() || (!is_tool && ((body_archive && !used_body) || (fabric_archive && !used_fabric))) ||
         (legacy_tool && result.bindings.size() > 30))

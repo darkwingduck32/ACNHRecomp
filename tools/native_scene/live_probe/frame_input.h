@@ -82,6 +82,7 @@ struct MeshUse {
     uint32_t animated_texture_shape = UINT32_MAX;
     bool animated_texture_unbound{};
     FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
+    uint32_t furnishing_shape = UINT32_MAX;
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -92,7 +93,8 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
                           surface_emission_shape(mesh), mesh.aquarium_back_reflectance,
                           mesh.underwater_particle_ceiling.has_value() || mesh.underwater_ring.has_value() ||
                               (mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()),
-                          mesh.animated_texture_shape, mesh.animated_texture_unbound, mesh.furnishing_uv});
+                          mesh.animated_texture_shape, mesh.animated_texture_unbound, mesh.furnishing_uv,
+                          mesh.furnishing_shape});
     return result;
 }
 

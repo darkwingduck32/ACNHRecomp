@@ -10,6 +10,7 @@
 #include "surface_emission_motion.h"
 #include "animated_texture_source.h"
 #include "../furnishing_texture_motion.h"
+#include "../furnishing_visibility.h"
 #include "texture_srt.h"
 #if __has_include("park_clouds.h")
 #include "park_clouds.h"
@@ -992,6 +993,20 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     if (const auto binding = find_animated_texture_binding(evaluated, wrapper))
         if (const auto animated = native_furniture_source::animated_texture_reference(
                 evaluated.name(), evaluated.bone_count, *reference, *binding)) pose.mesh = *animated;
+    if (!field)
+        if (const auto* profile = native_scene::furnishing_visibility::profile(evaluated.name())) {
+            uint16_t shapes{};
+            if (evaluated.bone_count != profile->bones ||
+                !read(shapes, evaluated.resource + 106) || shapes != profile->shapes) return {};
+            const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, shapes);
+            if (!visibility || !visibility->shapes.front()) return {};
+            const auto mask = visibility->shapes.front();
+            if (mask != (1u << shapes) - 1) {
+                const auto masked = native_scene::furnishing_visibility::reference(pose.mesh, mask);
+                if (!masked) return {};
+                pose.mesh = *masked;
+            }
+        }
     if (shape_mask && native_scene::event_field_model(evaluated.name())) {
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {

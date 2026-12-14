@@ -5,22 +5,14 @@
 #include "park_surface_probe.glsl"
 #include "scene_tone.glsl"
 
+#include "room_shade.glsl"
+
 layout(set = 0, binding = 0) uniform sampler2D albedo_texture;
 layout(set = 1, binding = 0) uniform sampler2D normal_texture;
 layout(set = 1, binding = 1) uniform sampler2D mix_texture;
 
-layout(set = 2, binding = 0, std140) uniform ParkIndoorSurfaceScene {
-    vec4 eye;
-    vec4 hemisphere_top;
-    vec4 hemisphere_bottom;
-    vec4 light_rgb;
-    vec4 light_travel;
-    // Common[18].z, directional visibility, Common[17].x, and log exposure.
-    vec4 room_controls;
-    vec4 probe_eye_gain;
-    vec4 probe_controls; // Atlas availability and authored saturation.
-} scene;
-layout(set = 2, binding = 1) uniform sampler2D room_probe_atlas;
+#define NATIVE_SCENE_INDOOR_SET 2
+#include "park_indoor_scene.glsl"
 
 layout(push_constant) uniform ParkIndoorSurfacePush {
     layout(offset = 112) float dielectric_f0;
@@ -72,7 +64,9 @@ void main() {
         1.0, scene.room_controls.z);
 
     // Keep the depth term on the directional lobes. Ambient arrives independently of the light's depth test.
-    float visibility = park_saturate(scene.room_controls.y);
+    float projected = park_room_projected_shadow(projected_shade, world_position, scene.shade_rows,
+                                                 scene.shade_falloff, scene.shade_controls.xy);
+    float visibility = min(park_saturate(scene.room_controls.y), 1.0 - projected);
     vec3 diffuse = park_diffuse_radiance(primary.diffuse_weight * visibility, ambient, albedo, surface.r);
     vec3 radiance = diffuse + primary.specular * visibility + reflected_probe;
     color = vec4(linear_to_display(apply_scene_tone(radiance, scene.room_controls.w, 1.0)), 1.0);

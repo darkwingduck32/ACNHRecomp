@@ -121,8 +121,10 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
 
 void OffscreenRenderer::Impl::create_indoor_surface_scene() {
     const std::array bindings{
-        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     create_descriptor(bindings, indoor_surface_layout_, indoor_surface_pool_, indoor_surface_set_);
     create_buffer(indoor_surface_uniform_, sizeof(IndoorSurfaceScene),
@@ -133,12 +135,17 @@ void OffscreenRenderer::Impl::create_indoor_surface_scene() {
 
 void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
                                                        const std::optional<VkDescriptorImageInfo>& probe) {
+    const bool update = indoor_surface_set_ && (scene || indoor_surface_ready_ || !indoor_surface_initialized_);
+    indoor_projected_shade_active_ = scene && scene->shade_controls[0] > 0.f && scene->shade_controls[1] > 0.f;
     indoor_surface_ready_ = scene.has_value();
     indoor_surface_probe_ready_ = scene && probe.has_value();
-    if (!scene) return;
-    // The slot is sampled only with a current room atlas. Keep it bound for the floor's probe-free path.
-    const auto image = probe.value_or(VkDescriptorImageInfo{texture_sampler_, texture_images_.front().view,
-                                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+    if (!update) return;
+    indoor_surface_initialized_ = true;
+    if (!scene) scene.emplace();
+    // Both receiver branches always bind a valid descriptor, including outside a qualified room.
+    const VkDescriptorImageInfo fallback{texture_sampler_, texture_images_.front().view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const auto image = probe.value_or(fallback);
     if (indoor_surface_probe_view_ != image.imageView) {
         const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = indoor_surface_set_, .dstBinding = 1, .descriptorCount = 1,
@@ -146,9 +153,17 @@ void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceS
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
         indoor_surface_probe_view_ = image.imageView;
     }
+    const auto shade = room_projection_.imageView ? room_projection_ : fallback;
+    if (indoor_surface_shade_view_ != shade.imageView) {
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = indoor_surface_set_, .dstBinding = 2, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &shade};
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+        indoor_surface_shade_view_ = shade.imageView;
+    }
     scene->probe_controls[0] = indoor_surface_probe_ready_ ? 1.f : 0.f;
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    constexpr auto fragment = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
         VK_ACCESS_UNIFORM_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
         indoor_surface_uniform_.handle, 0, sizeof(IndoorSurfaceScene)};
@@ -186,7 +201,10 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                        sizeof(material), wearable ? static_cast<const void*>(wearable_material.data()) : &material);
     vkCmdDrawIndexed(commands_, mesh.index_count, count, mesh.first_index, mesh.first_vertex, first);
     ++report.draws;
-    if (indoors) ++report.indoor_surface_draws;
+    if (indoors) {
+        ++report.indoor_surface_draws;
+        report.indoor_projected_shade_draws += indoor_projected_shade_active_;
+    }
     else ++report.park_surface_draws;
     report.material_shadow_park_draws += !indoors && material_shadow_ready_;
     if (masked) ++report.park_masked_wearable_draws;

@@ -82,6 +82,16 @@ foreach(ocean_shader IN ITEMS ocean ocean_fish)
         VERBATIM)
     list(APPEND shader_headers "${header}")
 endforeach()
+set(museum_water_frag "${CMAKE_CURRENT_BINARY_DIR}/museum_water_frag_spv.h")
+add_custom_command(OUTPUT "${museum_water_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn museum_water_frag_spv
+            -o "${museum_water_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/museum_water.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/museum_water.frag" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/park_indoor_scene.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_probe.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl"
+    VERBATIM)
+list(APPEND shader_headers "${museum_water_frag}")
+
 set(furnishing_water_frag "${CMAKE_CURRENT_BINARY_DIR}/furnishing_water_frag_spv.h")
 add_custom_command(OUTPUT "${furnishing_water_frag}"
     COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 --vn furnishing_water_frag_spv
@@ -209,7 +219,13 @@ compile_native_scene_shader(sky_capture/atmosphere.vert sky_atmosphere_vert)
 compile_native_scene_shader(sky_capture/sky_tone.vert sky_tone_vert)
 compile_native_scene_shader(sky_capture/sky_tone.frag sky_tone_frag INCLUDES display_color.glsl scene_tone.glsl)
 compile_native_scene_shader(park_indoor_surface.frag park_indoor_surface_frag
-                            INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl scene_tone.glsl)
+                            INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl scene_tone.glsl room_shade.glsl park_indoor_scene.glsl)
+compile_native_scene_shader(park_grass.vert park_grass_vert
+    INCLUDES scene_vertex.glsl drum.glsl terrain_material/terrain_transform.glsl terrain_material/grass_lookup.glsl
+             park_indoor_scene.glsl park_grass_material.glsl)
+compile_native_scene_shader(park_grass.frag park_grass_frag
+    INCLUDES display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl room_shade.glsl
+             park_indoor_scene.glsl park_grass_material.glsl)
 compile_native_scene_shader(sky_capture/atmosphere.frag sky_atmosphere_frag
     INCLUDES display_color.glsl sky_capture/park_sky.glsl)
 compile_native_scene_shader(sky_capture/park_cloud.vert park_cloud_vert
@@ -420,6 +436,37 @@ compile_native_scene_shader(sky_capture/home_room_probe_shell.vert home_room_pro
     INCLUDES sky_capture/room_probe_finish_material.glsl)
 compile_native_scene_shader(sky_capture/home_room_probe_shell.frag home_room_probe_shell_frag
     INCLUDES sky_capture/room_probe_finish_material.glsl park_surface_probe.glsl park_surface_brdf.glsl)
+
+compile_native_scene_shader(sky_capture/room_probe_opaque.vert room_probe_opaque_vert)
+compile_native_scene_shader(sky_capture/room_probe_opaque.frag room_probe_opaque_frag)
+compile_native_scene_shader(sky_capture/room_probe_wall_foliage.vert room_probe_wall_vert DEFINES ROOM_PROBE_WALL=1)
+compile_native_scene_shader(sky_capture/room_probe_wall.frag room_probe_wall_frag)
+compile_native_scene_shader(sky_capture/room_probe_wall_foliage.vert room_probe_foliage_vert)
+compile_native_scene_shader(sky_capture/room_probe_foliage.frag room_probe_foliage_frag)
+compile_native_scene_shader(sky_capture/room_probe_wood_fence.vert room_probe_wood_fence_vert)
+compile_native_scene_shader(sky_capture/room_probe_wood_fence.frag room_probe_wood_fence_frag)
+compile_native_scene_shader(sky_capture/room_probe_window.vert room_probe_window_vert)
+compile_native_scene_shader(sky_capture/room_probe_window.frag room_probe_window_frag)
+compile_native_scene_shader(sky_capture/room_probe_grass.vert room_probe_grass_vert
+    DEFINES NATIVE_GRASS_ROOM_ATLAS=1 INCLUDES sky_capture/room_probe_grass_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_grass.frag room_probe_grass_frag
+    DEFINES NATIVE_GRASS_PROBE_WRITER=1 NATIVE_GRASS_ROOM_ATLAS=1
+    INCLUDES sky_capture/room_probe_grass_material.glsl display_color.glsl park_surface_probe.glsl park_surface_brdf.glsl)
+compile_native_scene_shader(sky_capture/room_probe_soil_road.vert room_probe_soil_road_vert
+    INCLUDES sky_capture/room_probe_soil_road.glsl sky_capture/room_probe_grass_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_soil_road.frag room_probe_soil_road_frag
+    INCLUDES sky_capture/room_probe_soil_road.glsl sky_capture/room_probe_grass_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_cliff_fringe.vert room_probe_cliff_fringe_vert)
+compile_native_scene_shader(sky_capture/room_probe_cliff_fringe.frag room_probe_cliff_fringe_frag
+    INCLUDES sky_capture/room_probe_cliff_fringe.glsl sky_capture/room_probe_grass_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_proc_grass.vert room_probe_proc_grass_vert
+    INCLUDES sky_capture/room_probe_proc_grass.glsl)
+compile_native_scene_shader(sky_capture/room_probe_proc_grass.frag room_probe_proc_grass_frag
+    INCLUDES sky_capture/room_probe_proc_grass.glsl park_surface_probe.glsl)
+compile_native_scene_shader(sky_capture/room_probe_grass_xlu.vert room_probe_grass_xlu_vert
+    INCLUDES sky_capture/room_probe_grass_xlu.glsl sky_capture/room_probe_grass_material.glsl)
+compile_native_scene_shader(sky_capture/room_probe_grass_xlu.frag room_probe_grass_xlu_frag
+    INCLUDES sky_capture/room_probe_grass_xlu.glsl sky_capture/room_probe_grass_material.glsl)
 
 add_library(native_scene_vulkan STATIC render.cpp sky_capture/park_probe_atlas.cpp
     sky_capture/park_probe_cube.cpp sky_capture/park_probe_cloud.cpp sky_capture/park_probe_terrain.cpp ${shader_headers})

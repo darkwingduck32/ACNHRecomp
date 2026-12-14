@@ -41,6 +41,10 @@ def generate_live(exefs, analysis, overlay, catalog):
     publisher.write_text('#include "native_room_live.h"\n' + text, encoding='utf-8')
     for name in ('native_models.h', 'native_room_live.h'):
         shutil.copyfile(Path(__file__).with_name(name), overlay / name)
+    for name in ('room_probe_source.h', 'animated_texture_source.h', 'greenhouse_room_probe_scene_source.h',
+                 'native_room_probe_visibility.h', 'greenhouse_probe_retention.h'):
+        header = Path(__file__).with_name(name)
+        (overlay / name).write_text(f'#include "{header.as_posix()}"\n', encoding='ascii')
     shutil.copyfile(Path(__file__).parents[1] / 'texture_srt.h', overlay / 'texture_srt.h')
     motion = Path(__file__).parents[1] / 'surface_emission_motion.h'
     (overlay / motion.name).write_text(f'#include "{motion.as_posix()}"\n', encoding='ascii')

@@ -32,6 +32,8 @@ public:
           actor_block_albedo_(actor_block_albedo),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
+    bool uses_greenhouse_preview() const { return greenhouse_grass_preview_; }
+
     void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         collect_requests();
         if (upload_animated_view(renderer, meshes)) return;
@@ -64,6 +66,7 @@ public:
         uint32_t first = 0;
         try {
             remove_unsupported_block_textures(renderer, *result.scene, result.texture_digests);
+            if (result.scene->meshes.empty()) return;
             first = renderer.register_asset(*result.scene, result.texture_digests);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
@@ -357,8 +360,14 @@ private:
             if (const auto& gradient = mesh.furnishing_gradient;
                 gradient && (remap.at(gradient->normal) == UINT32_MAX || remap.at(gradient->mix) == UINT32_MAX))
                 return true;
+            if (const auto& grass = mesh.park_grass;
+                grass && std::ranges::any_of(std::array{grass->normal, grass->mix, grass->gradation, grass->edge_gradation},
+                    [&](uint32_t texture) { return remap.at(texture) == UINT32_MAX; })) return true;
             const auto& water = mesh.furnishing_water;
-            return water && (remap.at(*mesh.texture) == UINT32_MAX || remap.at(water->second_normal) == UINT32_MAX);
+            const auto& museum = mesh.museum_water;
+            const auto missing = [&](uint32_t texture) { return remap.at(texture) == UINT32_MAX; };
+            return (water && (missing(*mesh.texture) || missing(water->second_normal))) ||
+                   (museum && (missing(*mesh.texture) || missing(museum->second_normal)));
         });
         for (auto& mesh : scene.meshes) {
             if (mesh.texture) *mesh.texture = remap.at(*mesh.texture);
@@ -366,6 +375,13 @@ private:
                 water->second_normal = remap.at(water->second_normal);
                 if (water->fog_ramp) *water->fog_ramp = remap.at(*water->fog_ramp);
             }
+            if (auto& grass = mesh.park_grass) {
+                grass->normal = remap.at(grass->normal);
+                grass->mix = remap.at(grass->mix);
+                grass->gradation = remap.at(grass->gradation);
+                grass->edge_gradation = remap.at(grass->edge_gradation);
+            }
+            if (auto& water = mesh.museum_water) water->second_normal = remap.at(water->second_normal);
             if (mesh.emissive) mesh.emissive->mask = remap.at(mesh.emissive->mask);
             if (mesh.foliage) {
                 mesh.foliage->gray = remap.at(mesh.foliage->gray);
@@ -954,7 +970,7 @@ private:
             auto decoded = museum ? archive.museum_exhibit(*museum_exhibits_, model, asset.bone_count, asset.item_id) :
                 sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
                 archive.field_model(model, asset.bone_count, {body, asset.body_digest},
-                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_);
+                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_, greenhouse_grass_preview_);
             if (!decoded) throw std::runtime_error(museum ? "no supported authored exhibit sections" :
                                                            "no supported authored field sections");
             if (asset.bone_count > 1)
@@ -1163,6 +1179,10 @@ private:
     std::wstring channel_;
     std::filesystem::path romfs_;
     const bool park_surfaces_;
+    const bool greenhouse_grass_preview_ = park_surfaces_ && [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_GREENHOUSE_GRASS_PREVIEW");
+        return value && std::string_view(value) == "1";
+    }();
     const bool actor_block_albedo_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;

@@ -3,6 +3,14 @@
 #include "animated_texture_binding.h"
 #include "home_room_probe_scene.h"
 #include "snapshot.h"
+#include "room_probe_visibility.h"
+#include "sky_capture/room_probe_window_asset.h"
+#include "sky_capture/room_probe_soil_road.h"
+#include "sky_capture/room_probe_cliff_fringe.h"
+#include "sky_capture/room_probe_grass_asset.h"
+#include "sky_capture/room_probe_grass_xlu.h"
+#include "sky_capture/room_probe_proc_grass_asset.h"
+#include "sky_capture/room_probe_opaque_asset.h"
 #include "room_probe.h"
 #include "texture_srt.h"
 #include "sky_capture/park_cloud_asset.h"
@@ -11,6 +19,7 @@
 
 #include <compare>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <set>
 #include <stop_token>
@@ -163,6 +172,7 @@ struct NookPhoneArtwork {
 
 NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons);
 
+Texture read_indoor_projection_texture(const std::filesystem::path& romfs);
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
 Texture read_reaction_list_atlas(const std::filesystem::path& romfs);
 
@@ -239,6 +249,22 @@ public:
     std::optional<HomeRoomProbeSurface> home_room_probe_surface(const HomeRoomProbeSurfaceKey& key,
                                                                const GameAssetArchive& finish,
                                                                const GameAssetArchive& shared_textures) const;
+    std::optional<RoomProbeWindowAsset> room_probe_windows(const GameAssetArchive& shared) const;
+    std::optional<RoomProbeSubmeshes> room_probe_submeshes(std::string_view model, uint32_t ordinal,
+                                                         uint32_t lod) const;
+    using RoomProbeArchiveLookup = std::function<GameAssetArchive(std::string_view)>;
+    std::optional<RoomProbeGrassSource> room_probe_grass(std::string_view model, uint32_t ordinal,
+        const RoomProbeArchiveLookup& lookup = {}) const;
+    std::optional<RoomProbeProcGrassSource> room_probe_proc_grass(std::string_view model, uint32_t ordinal,
+                                                               const RoomProbeArchiveLookup& lookup = {}) const;
+    std::optional<RoomProbeSoilRoadSource> room_probe_soil_road(std::string_view model, uint32_t ordinal,
+        const RoomProbeArchiveLookup& lookup = {}) const;
+    std::optional<RoomProbeCliffFringeSource> room_probe_cliff_fringe(std::string_view model, uint32_t ordinal,
+        const RoomProbeArchiveLookup& lookup = {}) const;
+    std::optional<RoomProbeGrassXluSource> room_probe_grass_xlu(std::string_view model, uint32_t ordinal,
+        const RoomProbeArchiveLookup& lookup = {}) const;
+    std::optional<RoomProbeOpaqueSource> room_probe_opaque(std::string_view model, uint32_t ordinal,
+        std::optional<RoomProbeOpaqueProfile> requested = {}, const RoomProbeArchiveLookup& lookup = {}) const;
     std::optional<HomeRoomProbeShellSource> home_room_probe_shell(const HomeRoomProbeShellKey& key,
                                                                 const GameAssetArchive* shared_textures = nullptr,
                                                                 const GameAssetArchive* finish = nullptr,
@@ -271,7 +297,7 @@ public:
                                               GameMaterialVariant fabric, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                                 GameMaterialVariant fabric, uint32_t shape_mask = 0,
-                                                bool park_surfaces = false) const;
+                                                bool park_surfaces = false, bool greenhouse_grass = false) const;
     std::optional<DecodedGameModel> museum_exhibit(const GameMuseumExhibits& exhibits, std::string_view model,
                                                   uint32_t bones, uint32_t shape_mask) const;
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
@@ -304,6 +330,7 @@ public:
     std::vector<std::array<uint64_t, 2>> actor_expression_bindings(uint32_t bones, uint32_t shape) const;
 
 private:
+    std::array<Texture, 4> park_grass_textures(const RoomProbeArchiveLookup& lookup, bool include_mix = true) const;
     friend class GameShoreline;
     friend class GameWorldAssets;
     enum class ModelUse { furniture, tool, wearable };
@@ -322,7 +349,7 @@ private:
     std::optional<DecodedGameModel> assemble_field(std::string_view model, uint32_t bones,
                                                    GameMaterialVariant body, GameMaterialVariant fabric,
                                                    const FieldSign* sign, uint32_t shape_mask = 0,
-                                                   bool park_surfaces = false) const;
+                                                   bool park_surfaces = false, bool greenhouse_grass = false) const;
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
                                                   const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,

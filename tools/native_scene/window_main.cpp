@@ -1,5 +1,6 @@
 #include "viewer_furniture.h"
 #include "viewer_home_room_probe_assets.h"
+#include "viewer_room_probe_assets.h"
 #include "viewer_minimap.h"
 #include "viewer_terrain.h"
 #define WIN32_LEAN_AND_MEAN
@@ -517,7 +518,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.room_probe,
                                         input.indoor_lighting, input.indoor_surface,
                                         input.home_room_probe ? &*input.home_room_probe : nullptr,
-                                        input.park_ground_light).report;
+                                        input.park_ground_light, input.room_shade,
+                                        input.greenhouse_probe ? &*input.greenhouse_probe : nullptr).report;
     if (report.reflection_cube_face) {
         std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
         std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
@@ -531,6 +533,17 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " draws=" << report.indoor_surface_draws << '\n';
     if (report.indoor_surface_draws)
         std::cout << "live indoor Park surface draws=" << report.indoor_surface_draws << " source=" << input.id << '\n';
+    if (report.greenhouse_grass_draws)
+        std::cout << "live greenhouse grass preview draws=" << report.greenhouse_grass_draws << " source=" << input.id << '\n';
+    if (report.room_probe_atlas_complete && input.greenhouse_probe)
+        std::cout << "live greenhouse probe atlas source=" << input.id << '\n';
+    if (report.greenhouse_probe_atlas_sampled && (report.greenhouse_grass_draws || report.museum_water_draws))
+        std::cout << "live greenhouse probe receivers grass=" << report.greenhouse_grass_draws
+                  << " water=" << report.museum_water_draws << " source=" << input.id << '\n';
+    if (report.indoor_projected_shade_draws)
+        std::cout << "live indoor projected shade draws=" << report.indoor_projected_shade_draws << " source=" << input.id << '\n';
+    if (report.museum_water_draws)
+        std::cout << "live museum water draws=" << report.museum_water_draws << " source=" << input.id << '\n';
     if (report.park_surface_draws)
         std::cout << "live Park surface draws=" << report.park_surface_draws << " source=" << input.id << '\n';
     if (report.park_wearable_draws[0] || report.park_wearable_draws[1] || report.park_masked_wearable_draws || report.park_tool_draws)
@@ -813,6 +826,9 @@ int wmain(int argc, wchar_t** argv) {
             furniture.emplace(*channel_name, *game_assets, park_surfaces,
                               renderer.supports_streamed_block_texture(actor_albedo));
         }
+        const bool greenhouse_preview = furniture && furniture->uses_greenhouse_preview();
+        std::future<Texture> room_projection;
+        bool requested_room_projection = false;
         std::future<ProbeTerrainAsset> probe_terrain;
         if (reflection_probe && game_assets)
             probe_terrain = std::async(std::launch::async, [romfs = *game_assets] {
@@ -822,7 +838,18 @@ int wmain(int argc, wchar_t** argv) {
         std::future<RoomProxySources> room_proxies;
         bool requested_room_proxies = false;
         std::optional<LiveHomeRoomProbeAssets> home_probe_assets;
-        if (reflection_probe && game_assets) home_probe_assets.emplace(*game_assets);
+        std::optional<LiveRoomProbeAssets> greenhouse_probe_assets;
+        if (reflection_probe && game_assets) {
+            home_probe_assets.emplace(*game_assets);
+        }
+        if (greenhouse_preview && reflection_probe && game_assets) {
+            try {
+                renderer.prewarm_room_probe_scene();
+                greenhouse_probe_assets.emplace(*game_assets);
+            } catch (const std::exception& error) {
+                std::cerr << "Unavailable native greenhouse probe resources: " << error.what() << '\n';
+            }
+        }
         std::future<ParkCloudAsset> clouds;
         if (game_assets)
             clouds = std::async(std::launch::async, [romfs = *game_assets] {
@@ -884,6 +911,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (follow && !live_frame_pending) {
                     if (channel_closed && !live_frame_held) break;
+                    if (room_projection.valid() && room_projection.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
+                        try {
+                            renderer.register_room_projection_texture(room_projection.get());
+                            std::cout << "live indoor projection texture uploaded\n";
+                        } catch (const std::exception& error) {
+                            std::cerr << "live indoor projection texture unavailable " << error.what() << '\n';
+                        }
+                    }
                     if (probe_terrain.valid() && probe_terrain.wait_for(std::chrono::seconds::zero()) == std::future_status::ready) {
                         try {
                             renderer.register_park_probe_terrain(probe_terrain.get());
@@ -935,6 +970,13 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if (live_frame.width != scene.width || live_frame.height != scene.height)
                         throw std::invalid_argument("typed scene channel extent differs from the asset catalog");
+                    if (!requested_room_projection && greenhouse_preview && game_assets && live_frame.room_shade &&
+                        live_frame.room_shade->strength > 0.f) {
+                        requested_room_projection = true;
+                        room_projection = std::async(std::launch::async, [romfs = *game_assets] {
+                            return read_indoor_projection_texture(romfs);
+                        });
+                    }
                     if (live_frame.room_probe && reflection_probe && game_assets) {
                         if (!requested_room_proxies) {
                             room_proxies = std::async(std::launch::async, [romfs = *game_assets] {
@@ -956,6 +998,12 @@ int wmain(int argc, wchar_t** argv) {
                     } else if (!reflection_probe) live_frame.room_probe.reset();
                     live_title = progress.phase == scene_status::Phase::title && live_frame.id >= progress.frame;
                     if (!reflection_probe) live_frame.home_room_probe.reset();
+                    if (!greenhouse_probe_assets || live_title) live_frame.room_probe_scene.reset();
+                    if (greenhouse_probe_assets) {
+                        greenhouse_probe_assets->request(live_frame.room_probe_scene ? &*live_frame.room_probe_scene : nullptr);
+                        if (live_frame.room_probe_scene)
+                            greenhouse_probe_assets->poll(renderer);
+                    }
                     if (home_probe_assets) {
                         home_probe_assets->request(!live_title && live_frame.home_room_probe ? &*live_frame.home_room_probe : nullptr);
                         home_probe_assets->poll(renderer);

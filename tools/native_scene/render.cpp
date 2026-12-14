@@ -9,6 +9,16 @@
 #include "sky_capture/park_probe_cloud.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "sky_capture/room_probe_cycle.h"
+#include "sky_capture/room_probe_scene_cycle.h"
+#include "room_probe_black_radiance.h"
+#include "sky_capture/room_probe_opaque_draw.h"
+#include "sky_capture/room_probe_proc_grass_draw.h"
+#include "sky_capture/room_probe_grass_draw.h"
+#include "sky_capture/room_probe_extended_profile.h"
+#include "sky_capture/room_probe_cliff_fringe_state.h"
+#include "sky_capture/room_probe_grass_xlu_state.h"
+#include "sky_capture/room_probe_wall_foliage_draw.h"
+#include "sky_capture/room_probe_opaque_textures.h"
 #include "sky_capture/home_room_probe_cycle.h"
 
 #include <algorithm>
@@ -38,6 +48,26 @@
 #include "park_indoor_surface_frag_spv.h"
 #include "room_probe_proxy_vert_spv.h"
 #include "room_probe_proxy_frag_spv.h"
+#include "room_probe_opaque_vert_spv.h"
+#include "room_probe_opaque_frag_spv.h"
+#include "room_probe_wall_vert_spv.h"
+#include "room_probe_wall_frag_spv.h"
+#include "room_probe_foliage_vert_spv.h"
+#include "room_probe_foliage_frag_spv.h"
+#include "room_probe_wood_fence_vert_spv.h"
+#include "room_probe_wood_fence_frag_spv.h"
+#include "room_probe_window_vert_spv.h"
+#include "room_probe_window_frag_spv.h"
+#include "room_probe_grass_vert_spv.h"
+#include "room_probe_grass_frag_spv.h"
+#include "room_probe_soil_road_vert_spv.h"
+#include "room_probe_soil_road_frag_spv.h"
+#include "room_probe_cliff_fringe_vert_spv.h"
+#include "room_probe_cliff_fringe_frag_spv.h"
+#include "room_probe_proc_grass_vert_spv.h"
+#include "room_probe_proc_grass_frag_spv.h"
+#include "room_probe_grass_xlu_vert_spv.h"
+#include "room_probe_grass_xlu_frag_spv.h"
 #include "room_probe_finish_vert_spv.h"
 #include "room_probe_finish_wall_frag_spv.h"
 #include "room_probe_finish_floor_frag_spv.h"
@@ -77,6 +107,9 @@
 #include "seabed_frag_spv.h"
 #include "ocean_frag_spv.h"
 #include "ocean_fish_frag_spv.h"
+#include "park_grass_vert_spv.h"
+#include "park_grass_frag_spv.h"
+#include "museum_water_frag_spv.h"
 #include "furnishing_water_frag_spv.h"
 #include "furnishing_flow_frag_spv.h"
 #include "furnishing_ring_frag_spv.h"
@@ -133,6 +166,7 @@ constexpr VkPipelineStageFlags depth_tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TE
                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 constexpr VkImageUsageFlags texture_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkFormat texture_format(const Texture& texture) {
+    if (texture.bc4) return VK_FORMAT_BC4_UNORM_BLOCK;
     if (texture.bc5_signed) return VK_FORMAT_BC5_SNORM_BLOCK;
     if (texture.bc1) return texture.srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     if (texture.bc7) return texture.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
@@ -501,8 +535,12 @@ struct ParkSurfaceBinding {
 struct alignas(16) IndoorSurfaceScene {
     std::array<float, 4> eye, hemisphere_top, hemisphere_bottom, light_rgb, light_travel, room_controls;
     std::array<float, 4> probe_eye_gain, probe_controls;
+    RoomShadeRows shade_rows{};
+    std::array<float, 4> shade_falloff{}, shade_controls{};
+    std::array<std::array<float, 4>, 2> grass_projection{};
+    std::array<float, 4> grass_controls{}, feature_targets{}, grass_reflection_controls{};
 };
-static_assert(sizeof(IndoorSurfaceScene) == 128);
+static_assert(sizeof(IndoorSurfaceScene) == 288);
 
 struct FurnishingGradientBinding {
     uint32_t mix, normal, material;
@@ -544,17 +582,21 @@ struct MeshOffsets {
     bool directional_shadow_only{};
     bool directional_shadow_fallback{};
     VkDescriptorSet directional_shadow_opacity{};
+    std::optional<MuseumWaterMaterial> museum_water;
+    std::optional<ParkGrassMaterial> park_grass;
+    VkDescriptorSet park_grass_set{};
+    VkDescriptorSet museum_water_set{};
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
-    return mesh.casts_directional_shadow && mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water &&
+    return mesh.casts_directional_shadow && mesh.water == WaterSurface::none && !mesh.water_mask && !mesh.furnishing_water && !mesh.museum_water &&
            !mesh.alpha_blend && !mesh.room_environment;
 }
 
 bool valid_directional_shadow_mesh(const Mesh& mesh) {
     return !mesh.directional_shadow_only ||
         (mesh.casts_directional_shadow && !mesh.directional_shadow_fallback && mesh.water == WaterSurface::none &&
-         !mesh.water_mask && !mesh.furnishing_water && !mesh.alpha_blend && !mesh.room_environment &&
+         !mesh.water_mask && !mesh.furnishing_water && !mesh.museum_water && !mesh.alpha_blend && !mesh.room_environment &&
          !mesh.surface_emission && !mesh.house_window && !mesh.soft_depth);
 }
 
@@ -579,7 +621,7 @@ enum class MaterialPass {
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface,
-    mapped_particle, depth_biased_particle
+    mapped_particle, depth_biased_particle, museum_water, park_grass
 };
 
 struct Pipeline {
@@ -804,8 +846,14 @@ struct alignas(16) FurnishingWaterView {
     std::array<float, 2> inverse_extent;
     float orthographic_scale{}, valid{};
     std::array<float, 4> eye, layer_origin, impact;
+    std::array<float, 4> screen_right, screen_down;
 };
-static_assert(sizeof(FurnishingWaterView) == 80 && sizeof(FurnishingWaterConstants) == 24);
+struct alignas(16) MuseumWaterConstants {
+    std::array<std::array<float, 4>, 4> uv_rows;
+    std::array<float, 4> color0, color1, optics, fresnel;
+};
+static_assert(sizeof(FurnishingWaterView) == 112 && offsetof(FurnishingWaterView, screen_right) == 80 &&
+              sizeof(FurnishingWaterConstants) == 24 && sizeof(MuseumWaterConstants) == 128);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
     std::array<float, 2> inverse_extent;
@@ -941,11 +989,30 @@ public:
                          const std::optional<IndoorLighting>& indoor_lighting,
                          const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
                          const HomeRoomProbeScene* home_room_probe,
-                         const std::optional<ParkGroundLight>& ground_light);
+                         const std::optional<ParkGroundLight>& ground_light,
+                         const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe);
+    void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    RoomProbeOpaqueHandle register_room_probe_opaque(RoomProbeOpaqueAssetKey key,
+        const RoomProbeOpaqueSource& source, const RoomProbeSubmeshes* submeshes = nullptr);
+    void register_room_probe_scene_material(RoomProbeOpaqueAssetKey key, const RoomProbeOpaqueSource& source,
+                                            RoomProbeSubmeshes submeshes);
+    void register_room_probe_scene_windows(const RoomProbeWindowAsset& source,
+                                           std::array<RoomProbeSubmeshes, room_probe_window_shapes.size()> submeshes);
+    void register_room_probe_scene_grass(RoomProbeOpaqueAssetKey key, const RoomProbeGrassSource& source);
+    void register_room_probe_scene_soil_road(RoomProbeOpaqueAssetKey key, const RoomProbeSoilRoadSource& source);
+    void register_room_probe_scene_cliff_fringe(RoomProbeOpaqueAssetKey key, const RoomProbeCliffFringeSource& source);
+    void register_room_probe_scene_proc_grass(RoomProbeOpaqueAssetKey key, const RoomProbeProcGrassSource& source);
+    void register_room_probe_scene_grass_xlu(RoomProbeOpaqueAssetKey key, const RoomProbeGrassXluSource& source);
+    void prewarm_room_probe_scene();
+    bool verify_room_probe_background(const RoomProbeScene& scene, size_t face,
+                                      std::span<const RoomProbeOpaqueRange> ranges) const;
+    void register_room_probe_ground(RoomProbeOpaqueAssetKey key, RoomProbeOpaqueProfile profile,
+        std::span<const std::byte> vertices, std::span<const uint32_t> indices, RoomProbeSubmeshes submeshes,
+        std::span<const std::byte> material, std::span<const Texture> textures);
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
@@ -1000,6 +1067,11 @@ private:
     void create_soft_depth_resources();
     void create_furnishing_water_resources();
     void copy_furnishing_water_inputs();
+    void create_park_grass_resources();
+    void append_park_grass_materials(std::span<MeshOffsets> meshes, std::span<const Texture> textures,
+                                      uint32_t first_texture, uint32_t count);
+    void append_museum_water_materials(std::span<MeshOffsets> meshes, std::span<const Texture> textures,
+                                        uint32_t first_texture, uint32_t count);
     void create_shadow_pipelines();
     void ensure_shadow_caster(const MeshOffsets& mesh);
     Pipeline& shadow_caster_pipeline(const MeshOffsets& mesh);
@@ -1031,6 +1103,21 @@ private:
     void record_home_room_probe_black(VkCommandBuffer command, const HomeRoomProbeIndexRange& range,
                                       const HomeRoomProbeClip& clip_from_world);
     void destroy_home_room_probe() noexcept;
+    struct RoomProbeOpaqueGpuAsset;
+    bool room_probe_opaque_ready(std::span<const RoomProbeOpaqueRange> ranges) const;
+    void create_room_probe_opaque_pipelines(VkRenderPass pass, uint32_t requested);
+    VkDescriptorSet room_probe_opaque_descriptor(RoomProbeOpaqueGpuAsset& asset, const VkDescriptorImageInfo& prior);
+    // Prepare lighting and descriptors before beginning the compatible Park cube face render pass.
+    bool prepare_room_probe_opaque_face(VkRenderPass pass, std::span<const RoomProbeOpaqueRange> ranges,
+        const VkDescriptorImageInfo& prior, const RoomProbeSceneEnvironment& environment, const RoomProbePoint& eye);
+    void record_room_probe_opaque_face(VkCommandBuffer command, std::span<const RoomProbeOpaqueRange> ranges,
+        const std::array<RoomProbeOpaqueRow, 4>& clip_from_world, const std::array<float, 3>& probe_eye,
+        const VkDescriptorImageInfo& prior, const RoomProbeWindowControls* window_lighting = nullptr);
+    void destroy_room_probe_opaque() noexcept;
+    std::optional<std::vector<RoomProbeOpaqueRange>> resolve_room_probe_scene_face(
+        const RoomProbeScene& scene, const RoomProbeSceneFace& face) const;
+    void create_room_probe_scene_targets();
+    void record_room_probe_scene(const RoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
     void record_home_room_probe(const HomeRoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
     void create_park_surface_scene();
     void create_indoor_surface_scene();
@@ -1071,7 +1158,7 @@ private:
                   const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
                   const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
                   const std::optional<ParkFacadeControls>& park_facade, const std::optional<RoomProbeFrame>& room_probe,
-                  const HomeRoomProbeScene* home_room_probe,
+                  const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
                   const std::optional<IndoorSurfaceScene>& indoor_scene, uint64_t source_frame, RenderReport& report);
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -1112,6 +1199,12 @@ private:
     Pipeline seabed_;
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
+    Pipeline park_grass_;
+    VkDescriptorSetLayout park_grass_material_layout_{};
+    std::vector<Buffer> park_grass_material_buffers_;
+    Pipeline museum_water_;
+    VkDescriptorSetLayout museum_water_layout_{};
+    std::vector<Buffer> museum_water_buffers_;
     Pipeline furnishing_flow_;
     Pipeline furnishing_ring_, furnishing_splash_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
@@ -1206,6 +1299,44 @@ private:
     std::unique_ptr<ParkProbeCube> room_probe_cube_;
     std::unique_ptr<ParkProbeAtlas> room_probe_atlas_;
     Pipeline room_probe_pipeline_;
+    RoomProbeSceneCycle room_probe_scene_cycle_;
+    std::unique_ptr<ParkProbeCube> room_probe_scene_cube_;
+    std::unique_ptr<ParkProbeAtlas> room_probe_scene_atlas_;
+    VkDescriptorImageInfo room_probe_scene_seed_{};
+    std::vector<std::optional<RoomProbeSubmeshes>> room_probe_scene_submeshes_;
+    struct RoomProbeSceneReadiness {
+        uint64_t room, revision, asset_epoch;
+        bool ready, coverage_claimed, background_observed, verified;
+    };
+    std::optional<RoomProbeSceneReadiness> room_probe_scene_readiness_;
+    uint64_t room_probe_scene_asset_epoch_{};
+    struct RoomProbeOpaqueGpuAsset {
+        struct Descriptor {
+            VkDescriptorImageInfo prior;
+            VkDescriptorSet handle;
+        };
+        Buffer geometry, material;
+        VkDeviceSize index_offset{};
+        uint32_t index_count{};
+        std::vector<RoomProbeGeometryRadius> geometry_radii;
+        RoomProbeOpaqueProfile profile{};
+        VkDeviceSize material_size{};
+        float window_intensity{};
+        std::array<VkDescriptorImageInfo, 6> maps{};
+        std::vector<Descriptor> descriptors;
+    };
+    struct RoomProbeOpaqueGpu {
+        std::array<VkPipeline, static_cast<size_t>(RoomProbeOpaqueProfile::grass_xlu) + 1> pipelines{};
+        VkPipelineLayout layout{};
+        VkDescriptorSetLayout descriptor_layout{};
+        Buffer lighting, grass_lighting, proc_grass_lighting;
+        std::optional<std::array<VkDescriptorImageInfo, 6>> grass_maps, cliff_fringe_maps;
+        std::vector<VkDescriptorPool> pools;
+        uint32_t pool_used{};
+        std::unique_ptr<RoomProbeOpaqueTextures> textures;
+        std::map<std::tuple<std::string, std::string, uint32_t>, RoomProbeOpaqueHandle> handles;
+        std::vector<RoomProbeOpaqueGpuAsset> assets;
+    } room_probe_opaque_;
     RoomProxyGeometry home_room_probe_black_{};
     Pipeline home_room_probe_black_pipeline_;
     VkRenderPass home_room_probe_black_pass_{};
@@ -1273,9 +1404,12 @@ private:
     VkDescriptorSetLayout indoor_surface_layout_{};
     VkDescriptorPool indoor_surface_pool_{};
     VkDescriptorSet indoor_surface_set_{};
+    VkDescriptorImageInfo room_projection_{};
+    VkImageView indoor_surface_shade_view_{};
+    bool indoor_projected_shade_active_{};
     Buffer indoor_surface_uniform_;
     VkImageView indoor_surface_probe_view_{};
-    bool indoor_surface_ready_{}, indoor_surface_probe_ready_{};
+    bool indoor_surface_ready_{}, indoor_surface_probe_ready_{}, indoor_surface_initialized_{};
     bool has_park_surfaces_{};
     struct ParkCloudResources {
         struct Geometry {
@@ -1456,6 +1590,7 @@ constexpr VkSpecializationInfo linear_sky_stage{1, &linear_sky_entry, sizeof(lin
 #include "sky_capture/atmosphere_vulkan.inc"
 #include "sky_capture/park_probe_vulkan.inc"
 #include "sky_capture/room_probe_vulkan.inc"
+#include "sky_capture/room_probe_opaque_vulkan.inc"
 #include "sky_capture/home_room_probe_black_vulkan.inc"
 #include "sky_capture/home_room_probe_finish_vulkan.inc"
 #include "sky_capture/home_room_probe_shell_vulkan.inc"
@@ -1483,6 +1618,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(indoor_surface_);
         vkDestroyDescriptorPool(device_, indoor_surface_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, indoor_surface_layout_, nullptr);
+        vkDestroySampler(device_, room_projection_.sampler, nullptr);
         destroy_buffer(indoor_surface_uniform_);
         destroy_pipeline(skinned_park_surface_);
         destroy_pipeline(park_surface_);
@@ -1497,6 +1633,9 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(home_room_probe_black_pipeline_);
         destroy_buffer(home_room_probe_black_.geometry);
         destroy_pipeline(room_probe_pipeline_);
+        destroy_room_probe_opaque();
+        room_probe_scene_atlas_.reset();
+        room_probe_scene_cube_.reset();
         home_room_probe_atlas_.reset();
         home_room_probe_cube_.reset();
         room_probe_atlas_.reset();
@@ -1546,11 +1685,17 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(fish_mask_);
         destroy_pipeline(furnishing_water_);
         destroy_pipeline(skinned_furnishing_water_);
+        destroy_pipeline(park_grass_);
+        vkDestroyDescriptorSetLayout(device_, park_grass_material_layout_, nullptr);
+        for (const auto& buffer : park_grass_material_buffers_) destroy_buffer(buffer);
+        destroy_pipeline(museum_water_);
         destroy_pipeline(furnishing_flow_);
         destroy_pipeline(furnishing_ring_);
         destroy_pipeline(furnishing_splash_);
         vkDestroyDescriptorPool(device_, furnishing_pool_, nullptr);
         vkDestroyDescriptorSetLayout(device_, furnishing_layout_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, museum_water_layout_, nullptr);
+        for (const auto& buffer : museum_water_buffers_) destroy_buffer(buffer);
         vkDestroySampler(device_, furnishing_color_sampler_, nullptr);
         vkDestroySampler(device_, furnishing_depth_sampler_, nullptr);
         vkDestroyRenderPass(device_, furnishing_prepare_pass_, nullptr);
@@ -1678,6 +1823,7 @@ bool OffscreenRenderer::Impl::supports_image(VkPhysicalDevice device, VkFormat f
 
 bool OffscreenRenderer::Impl::supports_textures(VkPhysicalDevice device, std::span<const Texture> textures) const {
     constexpr std::array formats{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC5_SNORM_BLOCK,
+                                 VK_FORMAT_BC4_UNORM_BLOCK,
                                  VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
                                  VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK};
     std::array<VkExtent2D, formats.size()> extents{};
@@ -1950,7 +2096,8 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             has_masked_foliage_ |= mesh.alpha_cutoff.has_value();
         }
         if (!valid_water_mesh(mesh)) throw std::invalid_argument("invalid native water surface mesh");
-        if (mesh.water_mask || mesh.furnishing_water) throw std::invalid_argument("water material requires a streamed asset");
+        if (mesh.water_mask || mesh.furnishing_water || mesh.museum_water)
+            throw std::invalid_argument("water material requires a streamed asset");
         if (mesh.emissive || mesh.surface_emission)
             throw std::invalid_argument("emission material requires a streamed asset");
         if (mesh.resident_face)
@@ -2760,6 +2907,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool surface_emission = material == MaterialPass::surface_emission || surface_edge;
     const bool resident_face = material == MaterialPass::resident_face;
     const bool furnishing_water = material == MaterialPass::furnishing_water;
+    const bool park_grass = material == MaterialPass::park_grass;
+    const bool museum_water = material == MaterialPass::museum_water;
     const bool furnishing_flow = material == MaterialPass::furnishing_flow;
     const bool furnishing_ring = material == MaterialPass::furnishing_ring;
     const bool furnishing_splash = material == MaterialPass::furnishing_splash;
@@ -2774,7 +2923,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool park_surface = material == MaterialPass::park_surface || park_wearable || indoor_surface;
     const bool view_glass = material == MaterialPass::view_glass;
     const bool furnishing_gradient = material == MaterialPass::furnishing_gradient;
-    const bool surface_basis = furnishing_gradient || view_glass || surface_edge || resident_face || furnishing_water || furnishing_flow || furnishing_splash || wisp || park_surface;
+    const bool surface_basis = furnishing_gradient || view_glass || surface_edge || resident_face || furnishing_water || museum_water || park_grass || furnishing_flow || furnishing_splash || wisp || park_surface;
     const bool house_entrance = material == MaterialPass::house_entrance;
     const bool house_window = material == MaterialPass::house_window;
     const bool room_environment = material == MaterialPass::room_environment;
@@ -2786,7 +2935,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
     const bool textured = furnishing_gradient || material == MaterialPass::masked || material == MaterialPass::textured || alpha_blend || seabed ||
-                          surface_emission || resident_face || house_window || room_environment || furnishing_water || wisp || park_surface;
+                          surface_emission || resident_face || house_window || room_environment || furnishing_water || museum_water || wisp || park_surface;
     const bool grass_detail = material == MaterialPass::grass_detail;
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
@@ -2796,7 +2945,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool water = material == MaterialPass::water || water_fish || ocean;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
-    auto vertex_code = park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
+    auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
                              water ? Bytecode(water_surface_vert_spv) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
@@ -2808,12 +2957,13 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              depth_biased_particle ? Bytecode(depth_biased_particle_vert_spv) :
                              skinned ? Bytecode(terrain_skinned_vert_spv) :
                              textured ? Bytecode(terrain_textured_vert_spv) : Bytecode(terrain_vert_spv);
-    auto fragment_code = indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
+    auto fragment_code = park_grass ? Bytecode(park_grass_frag_spv) : indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
                                      ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
+                                     museum_water ? Bytecode(museum_water_frag_spv) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
                                      furnishing_flow ? Bytecode(furnishing_flow_frag_spv) :
                                      furnishing_ring ? Bytecode(furnishing_ring_frag_spv) :
@@ -2966,8 +3116,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     VkPipelineDepthStencilStateCreateInfo depth{};
     depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depth.depthTestEnable = !sprite && !shadow_apply && !furnishing_ring;
-    depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend;
-    depth.depthCompareOp = (furnishing_gradient || masked || alpha_blend || resident_face || house_window || wisp || park_surface) ?
+    depth.depthWriteEnable = !sprite && !shadow_apply && !alpha_blend && !museum_water;
+    depth.depthCompareOp = (furnishing_gradient || masked || alpha_blend || resident_face || house_window || wisp || park_surface || museum_water || park_grass) ?
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     if (material_shadows_ && !depth_only && (shadow_apply || depth.depthWriteEnable)) {
         // The nearest opaque surface owns this stencil bit, even when a fallback draw covers a native receiver.
@@ -3027,14 +3177,19 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array house_window_layouts{texture_layout_, house_window_layout_};
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                         furnishing_layout_, surface_map_layout_};
+    const std::array museum_water_layouts{texture_layout_, indoor_surface_layout_, furnishing_layout_, museum_water_layout_};
     const std::array rings_layouts{texture_layout_, texture_layout_, furnishing_layout_};
     const std::array surface_layouts{texture_layout_, palette_layout_, surface_basis ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     const std::array ocean_layouts{water_fish ? fish_layout_ : furnishing_layout_,
                                    furnishing_layout_, furnishing_layout_};
+    const std::array park_grass_layouts{park_grass_material_layout_, indoor_surface_layout_};
     const std::array park_layouts{texture_layout_, park_wearable ? park_wearable_map_layout_ : surface_map_layout_,
         indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, palette_layout_};
-    if (park_surface) {
+    if (park_grass) {
+        layout.setLayoutCount = static_cast<uint32_t>(park_grass_layouts.size());
+        layout.pSetLayouts = park_grass_layouts.data();
+    } else if (park_surface) {
         layout.setLayoutCount = skinned ? 4 : 3;
         layout.pSetLayouts = park_layouts.data();
     } else if (shadow_apply) {
@@ -3058,6 +3213,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (emissive) {
         layout.setLayoutCount = static_cast<std::uint32_t>(emissive_layouts.size());
         layout.pSetLayouts = emissive_layouts.data();
+    } else if (museum_water) {
+        layout.setLayoutCount = static_cast<uint32_t>(museum_water_layouts.size());
+        layout.pSetLayouts = museum_water_layouts.data();
     } else if (furnishing_water) {
         layout.setLayoutCount = static_cast<uint32_t>(furnishing_layouts.size());
         layout.pSetLayouts = furnishing_layouts.data();
@@ -3209,6 +3367,26 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             geometry_batch = offsets.geometry_batch;
             bind_geometry(geometry_batch, instances_.handle);
         }
+        if (offsets.park_grass) {
+            if (indoor_surface_ready_) {
+                vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, park_grass_.handle);
+                const std::array sets{offsets.park_grass_set, indoor_surface_set_};
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, park_grass_.layout,
+                                        0, static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
+                vkCmdPushConstants(commands_, park_grass_.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(rigid), &rigid);
+                vkCmdDrawIndexed(commands_, offsets.index_count, end - first, offsets.first_index,
+                                 offsets.first_vertex, first_instance + first);
+                ++report.draws;
+                ++report.greenhouse_grass_draws;
+                report.indoor_projected_shade_draws += indoor_projected_shade_active_;
+                report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
+                vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset,
+                                   sizeof(lighting), &lighting);
+                active = nullptr;
+            }
+            first = end;
+            continue;
+        }
         if (offsets.park_surface && !animated &&
             (offsets.park_surface->indoor_roughness_scale ?
                 indoor_surface_ready_ && (!offsets.park_surface->indoor_probe_required || indoor_surface_probe_ready_) :
@@ -3239,6 +3417,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = &house_window_;
         else if (offsets.room_environment)
             selected = &room_environment_;
+        else if (offsets.museum_water)
+            selected = &museum_water_;
         else if (offsets.furnishing_water)
             selected = offsets.joint_count ? &skinned_furnishing_water_ : &furnishing_water_;
         else if (offsets.wisp)
@@ -3302,7 +3482,11 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (selected == &water_fish_ || selected == &ocean_fish_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                         &fish_set_, 0, nullptr);
-            if (offsets.furnishing_water || offsets.water == WaterSurface::ocean || selected == &furnishing_ring_)
+            if (offsets.museum_water)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
+                                        &indoor_surface_set_, 0, nullptr);
+            if (offsets.furnishing_water || offsets.museum_water || offsets.water == WaterSurface::ocean ||
+                selected == &furnishing_ring_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &furnishing_set_, 0, nullptr);
             active = &program;
@@ -3364,6 +3548,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(VertexConstants),
                                sizeof(params), params.data());
         }
+        if (offsets.museum_water)
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                    &offsets.museum_water_set, 0, nullptr);
         if (const auto& water = offsets.furnishing_water) {
             const auto pack = [](const std::array<float, 3>& color) {
                 const auto channel = [](float value) { return static_cast<uint32_t>(std::lround(value * 1023.f)); };
@@ -3498,6 +3685,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                          first_instance + first);
         ++report.draws;
         report.material_shadow_terrain_draws += material_shadow_ready_ && offsets.grass.has_value();
+        report.museum_water_draws += offsets.museum_water.has_value();
         report.mapped_particle_draws += mapped != nullptr;
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
@@ -3802,7 +3990,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& probe_clouds,
                                        const std::optional<ParkFacadeControls>& park_facade,
                                        const std::optional<RoomProbeFrame>& room_probe,
-                                       const HomeRoomProbeScene* home_room_probe,
+                                       const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
                                        const std::optional<IndoorSurfaceScene>& indoor_scene,
                                        uint64_t source_frame,
                                        RenderReport& report) {
@@ -3835,6 +4023,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (sky) record_sky_atlas(sky->parameters.scatter);
     record_park_probe(sky.has_value(), probe, probe_clouds, source_frame, report);
     record_room_probe(room_probe, source_frame, report);
+    record_room_probe_scene(greenhouse_probe, source_frame, report);
     record_home_room_probe(home_room_probe, source_frame, report);
     record_park_surface(sky, probe, park_facade, scene_tone);
     std::optional<VkDescriptorImageInfo> indoor_probe;
@@ -3848,7 +4037,15 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
             indoor_probe = room_probe_atlas_->sampled(*slot);
         }
     }
-    record_indoor_surface(indoor_scene, indoor_probe);
+    if (indoor_scene && greenhouse_probe) {
+        if (const auto slot = room_probe_scene_cycle_.active_greenhouse_atlas(*greenhouse_probe, indoor_scene->probe_eye_gain)) {
+            indoor_probe = room_probe_scene_atlas_->sampled(*slot);
+            report.greenhouse_probe_atlas_sampled = true;
+        }
+    }
+    auto receiver_scene = indoor_scene;
+    if (receiver_scene) receiver_scene->probe_controls[2] = float(report.greenhouse_probe_atlas_sampled);
+    record_indoor_surface(std::move(receiver_scene), indoor_probe);
     fish_mask_active_ = draw_fish_mask(constants, instances);
 
     std::array<VkClearValue, 2> clear{};
@@ -4100,6 +4297,9 @@ void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) 
     vkCmdBindIndexBuffer(commands_, geometry_.handle, index_offset_, VK_INDEX_TYPE_UINT32);
 }
 
+#include "park_grass_vulkan.inc"
+#include "sky_capture/room_probe_scene_vulkan.inc"
+
 uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials,
                                                 std::span<const StreamedTextureDigest> digests) {
     if ((!texture_layout_ && (!asset.textures.empty() || !std::ranges::all_of(asset.meshes, &Mesh::water_mask))) ||
@@ -4136,7 +4336,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         return index;
     };
     uint32_t vertices = 0, indices = 0;
-    uint32_t surface_map_count = 0;
+    uint32_t surface_map_count = 0, museum_water_count = 0, park_grass_count = 0;
     bool skinned = false;
     for (const auto& mesh : asset.meshes) {
         const bool textured = mesh.texture || mesh.foliage || mesh.animated_texture_unbound;
@@ -4146,7 +4346,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             mesh.joint_count > 256 || mesh.skin.size() != (mesh.joint_count ? mesh.positions.size() : 0) ||
             !std::ranges::all_of(mesh.skin, [&](const auto& influence) { return valid_influence(influence, mesh.joint_count); }) ||
             (mesh.texture && (*mesh.texture >= texture_limit ||
-                             (!resident_materials && asset.textures[*mesh.texture].bc5_signed != bool(mesh.furnishing_water)))) ||
+                             (!resident_materials && asset.textures[*mesh.texture].bc5_signed != (mesh.furnishing_water.has_value() || mesh.museum_water.has_value())))) ||
             (mesh.animated_texture_unbound && (mesh.animated_texture_shape == UINT32_MAX || mesh.texture ||
                                                mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage)) ||
             (!textured && !mesh.water_mask && (mesh.joint_count || mesh.alpha_cutoff)) ||
@@ -4360,6 +4560,41 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         offsets.back().directional_shadow_only = mesh.directional_shadow_only;
         offsets.back().directional_shadow_fallback = mesh.directional_shadow_fallback;
         if (!valid_directional_shadow_mesh(mesh)) throw std::invalid_argument("invalid streamed directional shadow geometry");
+        if (mesh.park_grass) {
+            if (resident_materials || !valid_park_grass(mesh, asset.textures))
+                throw std::invalid_argument("invalid streamed greenhouse grass material");
+            auto grass = *mesh.park_grass;
+            grass.normal += first_texture;
+            grass.mix += first_texture;
+            grass.gradation += first_texture;
+            grass.edge_gradation += first_texture;
+            offsets.back().park_grass = grass;
+            ++park_grass_count;
+        }
+        if (mesh.museum_water) {
+            auto water = *mesh.museum_water;
+            const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0.f; };
+            if (resident_materials || !texture || mesh.water != WaterSurface::none || mesh.water_mask ||
+                mesh.alpha_blend || mesh.alpha_cutoff || mesh.room_environment || mesh.emissive || mesh.surface_emission ||
+                mesh.grass || mesh.foliage || mesh.resident_face || mesh.house_window || mesh.soft_depth ||
+                mesh.furnishing_water || mesh.furnishing_gradient || mesh.park_surface || mesh.seabed || mesh.wisp || mesh.joint_count ||
+                !mesh.front_faces_only || !valid_surface_basis(mesh) || water.second_normal == *mesh.texture ||
+                water.second_normal >= asset.textures.size() || asset.textures[*mesh.texture].clamp ||
+                asset.textures[water.second_normal].clamp ||
+                !asset.textures[water.second_normal].bc5_signed || !finite(water.uv0) || !finite(water.uv1) ||
+                !finite(water.color0) || !finite(water.color1) ||
+                !nonnegative(water.refraction) || !nonnegative(water.normal_base_gain) ||
+                !nonnegative(water.normal_second_gain) || !std::isfinite(water.fog_start) ||
+                !std::isfinite(water.fog_end) || water.fog_start >= water.fog_end ||
+                !(water.fog_alpha >= 0.f && water.fog_alpha <= 1.f) ||
+                !(water.roughness >= 0.f && water.roughness <= 1.f) ||
+                !nonnegative(water.fresnel_power) || !nonnegative(water.fresnel_scale) ||
+                !nonnegative(water.specular_lod) || !nonnegative(water.coverage_multiplier))
+                throw std::invalid_argument("invalid streamed museum water material");
+            water.second_normal += first_texture;
+            offsets.back().museum_water = water;
+            ++museum_water_count;
+        }
         if (mesh.seabed && (!texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid streamed seabed material");
         if (const auto& soft_depth = mesh.soft_depth; soft_depth && soft_depth->view_glass) {
@@ -4530,7 +4765,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
     const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
-    const bool surface_basis = surface_map_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
+    const bool surface_basis = surface_map_count || museum_water_count || park_grass_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
         return mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
                                    mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     });
@@ -4580,11 +4815,25 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &surface_map_layout_),
               "vkCreateDescriptorSetLayout (mapped surface textures)");
     }
+    if (park_grass_count && !park_grass_material_layout_) create_park_grass_resources();
+    if (museum_water_count && !museum_water_layout_) {
+        if (!indoor_surface_layout_) create_indoor_surface_scene();
+        const std::array bindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        const VkDescriptorSetLayoutCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
+        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &museum_water_layout_),
+              "vkCreateDescriptorSetLayout (museum water)");
+    }
     for (const auto& mesh : offsets) {
         if (options_.shadows) ensure_shadow_caster(mesh);
         if (mesh.directional_shadow_only) continue;
         const bool skin = mesh.joint_count != 0;
-        if (mesh.park_surface && mesh.park_surface->indoor_roughness_scale) {
+        if (mesh.park_grass) {
+            ensure_pipeline(park_grass_, MaterialPass::park_grass);
+        } else if (mesh.park_surface && mesh.park_surface->indoor_roughness_scale) {
             if (!indoor_surface_layout_) create_indoor_surface_scene();
             ensure_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
         }
@@ -4595,6 +4844,9 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
             if (ocean_.handle) ensure_pipeline(ocean_fish_, MaterialPass::ocean_fish);
         } else if (mesh.furnishing_gradient) {
             ensure_pipeline(skin ? skinned_furnishing_gradient_ : furnishing_gradient_, MaterialPass::furnishing_gradient, skin);
+        } else if (mesh.museum_water) {
+            if (!furnishing_layout_) create_furnishing_water_resources();
+            ensure_pipeline(museum_water_, MaterialPass::museum_water);
         } else if (mesh.furnishing_water) {
             if (!furnishing_layout_) create_furnishing_water_resources();
             ensure_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
@@ -4681,7 +4933,7 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
                         mesh.skin.size() * sizeof(SkinInfluence));
-        if (offset.park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water || mesh.wisp ||
+        if (mesh.park_grass || offset.park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water || mesh.museum_water || mesh.wisp ||
             (mesh.surface_emission && mesh.surface_emission->edge) ||
             (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
                                  mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
@@ -4700,6 +4952,8 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         append_texture_descriptors(asset.textures);
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
+    if (park_grass_count) append_park_grass_materials(offsets, asset.textures, first_texture, park_grass_count);
+    if (museum_water_count) append_museum_water_materials(offsets, asset.textures, first_texture, museum_water_count);
     park_surface_grazing_.insert(park_surface_grazing_.end(), park_grazing.begin(), park_grazing.end());
     has_park_surfaces_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
         return mesh.park_surface && !mesh.park_surface->indoor_roughness_scale;
@@ -4900,6 +5154,81 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
     }
 }
 
+void OffscreenRenderer::Impl::append_museum_water_materials(std::span<MeshOffsets> meshes,
+                                                            std::span<const Texture> textures,
+                                                            uint32_t first_texture, uint32_t count) {
+    const std::array sizes{VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count},
+                           VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count}};
+    VkDescriptorPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool.maxSets = count;
+    pool.poolSizeCount = static_cast<uint32_t>(sizes.size());
+    pool.pPoolSizes = sizes.data();
+    auto& descriptor_pool = asset_descriptor_pools_.emplace_back();
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &descriptor_pool), "vkCreateDescriptorPool (museum water)");
+
+    const std::vector layouts(count, museum_water_layout_);
+    std::vector<VkDescriptorSet> sets(count);
+    VkDescriptorSetAllocateInfo allocation{};
+    allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocation.descriptorPool = descriptor_pool;
+    allocation.descriptorSetCount = count;
+    allocation.pSetLayouts = layouts.data();
+    check(vkAllocateDescriptorSets(device_, &allocation, sets.data()), "vkAllocateDescriptorSets (museum water)");
+
+    const auto alignment = std::max<VkDeviceSize>(1, properties_.limits.minUniformBufferOffsetAlignment);
+    const auto stride = (sizeof(MuseumWaterConstants) + alignment - 1) / alignment * alignment;
+    auto& constants = museum_water_buffers_.emplace_back();
+    create_buffer(constants, count * stride, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, constants.memory, 0, count * stride, 0, &mapped), "vkMapMemory (museum water)");
+    const auto uv_row = [](const std::array<float, 6>& affine, size_t offset) {
+        return std::array{affine[offset], affine[offset + 1], affine[offset + 2], 0.f};
+    };
+    uint32_t index = 0;
+    for (auto& mesh : meshes) {
+        if (!mesh.museum_water) continue;
+        const auto& water = *mesh.museum_water;
+        const MuseumWaterConstants material{
+            {uv_row(water.uv0, 0), uv_row(water.uv0, 3), uv_row(water.uv1, 0), uv_row(water.uv1, 3)},
+            water.color0, water.color1,
+            {water.refraction, water.normal_base_gain, water.normal_second_gain, water.roughness},
+            {water.fresnel_power, water.fresnel_scale, water.specular_lod, water.coverage_multiplier}
+        };
+        const auto offset = index * stride;
+        std::memcpy(static_cast<std::byte*>(mapped) + offset, &material, sizeof(material));
+        const auto set = sets[index++];
+        mesh.museum_water_set = set;
+        write_texture_descriptor(set, 0, water.second_normal,
+                                 sampler_for(textures[water.second_normal - first_texture]));
+        const VkDescriptorBufferInfo info{constants.handle, offset, sizeof(material)};
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        write.pBufferInfo = &info;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+    vkUnmapMemory(device_, constants.memory);
+    live_asset_bytes_ += count * stride;
+}
+
+void OffscreenRenderer::Impl::register_room_projection_texture(const Texture& texture) {
+    if (room_projection_.imageView) return;
+    if (!texture.bc4 || texture.width != 2048 || texture.height != 2048 || texture.lower_mips.size() != 11)
+        throw std::invalid_argument("invalid authored room projection texture");
+    const VkSamplerCreateInfo sampler{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT, .maxLod = 15.f};
+    const auto slot = register_texture(texture, true);
+    check(vkCreateSampler(device_, &sampler, nullptr, &room_projection_.sampler), "create room shade sampler");
+    room_projection_.imageView = texture_images_[slot].view;
+    room_projection_.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
 uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool allow_block_texture) {
     if (!texture_layout_ || !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
         (texture_block_bytes(texture) && (!allow_block_texture || !supports_streamed_block_texture(texture))) ||
@@ -4948,7 +5277,7 @@ uint32_t OffscreenRenderer::Impl::register_animated_texture_view(uint32_t origin
     auto view = offsets_[original];
     if (view.animated_texture_shape != shape || view.alpha_cutoff || view.alpha_blend ||
         view.park_surface || view.foliage || view.grass || view.water != WaterSurface::none ||
-        view.resident_face || view.soft_depth || view.furnishing_water ||
+        view.resident_face || view.soft_depth || view.furnishing_water || view.museum_water ||
         (emission && (!view.surface_emission || view.surface_emission->edge_textures)))
         throw std::invalid_argument("animated texture is not supported by this shape's material");
     const auto bounds = bounds_[original];
@@ -4989,7 +5318,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<IndoorLighting>& indoor_lighting,
                                               const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
                                               const HomeRoomProbeScene* home_room_probe,
-                                              const std::optional<ParkGroundLight>& ground_light) {
+                                              const std::optional<ParkGroundLight>& ground_light,
+                                              const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe) {
     if (ground_light && (!lighting || !probe_surface || !valid_park_ground_light(*ground_light)))
         throw std::invalid_argument("invalid native outdoor ground light");
     if (scene_tone && (!park_sky || !valid_scene_tone(*scene_tone)))
@@ -4998,11 +5328,19 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         throw std::invalid_argument("invalid native home room probe scene");
     if (room_probe && !valid_room_probe_frame(*room_probe))
         throw std::invalid_argument("invalid native room probe frame");
+    if (greenhouse_probe && (room_probe || home_room_probe || !indoor_surface ||
+        greenhouse_probe->revision > source_frame || !valid_room_probe_scene(*greenhouse_probe)))
+        throw std::invalid_argument("invalid native greenhouse probe scene");
+    if (greenhouse_probe && (lighting || !indoor_lighting || !room_probe_matches_receiver_eye(*greenhouse_probe,
+                                                                                  indoor_surface->probe_eye_gain)))
+        greenhouse_probe = nullptr;
     const auto light = light_constants(lighting);
     if (submission_unfinished_) {
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
         wait_for_submission();
     }
+    if (room_probe_scene_seed_.imageView && room_probe_opaque_.textures)
+        room_probe_opaque_.textures->release_staging();
     if (!finite(camera))
         throw std::invalid_argument("invalid native scene view projection");
     std::optional<IndoorSurfaceScene> indoor_scene;
@@ -5020,6 +5358,20 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 {travel[0], travel[1], travel[2], 0.f}, {controls[2], 1.f, controls[1], 0.f},
                 indoor_surface->probe_eye_gain, {0.f, indoor_surface->probe_saturation, 0.f, 0.f}};
         }
+    }
+    if (indoor_scene) {
+        const auto& room = *indoor_surface;
+        indoor_scene->grass_projection = {room.grass_u, room.grass_v};
+        indoor_scene->grass_controls = {room.season, room.grass_edge_ratio, room.probe_saturation,
+                                        room.normal_and_bounce_controls[0]};
+        indoor_scene->feature_targets = room.diffuse_controls;
+        indoor_scene->grass_reflection_controls = {room.normal_and_bounce_controls[1],
+            room.normal_and_bounce_controls[2], room.normal_and_bounce_controls[3], 0.f};
+    }
+    if (indoor_scene && room_projection_.imageView && room_shade && valid_room_shade_projection(*room_shade)) {
+        indoor_scene->shade_rows = room_shade->rows;
+        indoor_scene->shade_falloff = indoor_surface->shadow_falloff;
+        indoor_scene->shade_controls = {room_shade->strength, indoor_surface->shadow_weight, 0.f, 0.f};
     }
     const VertexConstants constants{camera, drum.value_or(DrumParameters{})};
     const auto& [wave, bend] = constants.deformation;
@@ -5098,7 +5450,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.height = extent_.height;
     const auto source_instances = instances;
     const auto refracts = [](const MeshOffsets& mesh) {
-        return mesh.furnishing_water.has_value() || mesh.water == WaterSurface::ocean;
+        return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || mesh.water == WaterSurface::ocean;
     };
     const auto draws_furnishing_ring = [](const MeshOffsets& mesh) {
         return mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring;
@@ -5359,6 +5711,15 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         const auto b = phase(55.96751 + 0.008682 * elapsed, 59.076843 - 0.049241 * elapsed,
                              -0.2588190, -0.9659258, 50.0, 70.0);
         view.layer_origin = {a[0], a[1], b[0], b[1]};
+        if (museum_water_.handle) {
+            const auto screen_axis = [&](size_t row) -> std::array<float, 4> {
+                const auto x = camera[row], y = camera[row + 1], z = camera[row + 2];
+                const auto length = std::hypot(x, y, z);
+                return length > 0.f ? std::array{x / length, y / length, z / length, 0.f} : std::array<float, 4>{};
+            };
+            view.screen_right = screen_axis(0);
+            view.screen_down = screen_axis(4);
+        }
         std::memcpy(furnishing_mapping_, &view, sizeof(view));
     }
     upload_instances(instances);
@@ -5429,7 +5790,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
                                             opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
-                                            room_probe, home_room_probe, indoor_scene, source_frame, frame.report);
+                                            room_probe, home_room_probe, greenhouse_probe, indoor_scene, source_frame, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -5489,6 +5850,10 @@ std::uint32_t OffscreenRenderer::register_terrain(std::span<Mesh> geometry,
     return impl_->register_terrain(geometry, placeholders);
 }
 
+void OffscreenRenderer::register_room_projection_texture(const Texture& texture) {
+    impl_->register_room_projection_texture(texture);
+}
+
 std::uint32_t OffscreenRenderer::register_texture(const Texture& texture) {
     return impl_->register_texture(texture);
 }
@@ -5532,6 +5897,46 @@ void OffscreenRenderer::register_vr_moon(const VrMoonAsset& asset) {
     impl_->register_vr_moon(asset);
 }
 
+void OffscreenRenderer::register_room_probe_scene_material(RoomProbeOpaqueAssetKey key,
+                                                           const RoomProbeOpaqueSource& source,
+                                                           RoomProbeSubmeshes submeshes) {
+    impl_->register_room_probe_scene_material(key, source, std::move(submeshes));
+}
+
+void OffscreenRenderer::register_room_probe_scene_windows(
+    const RoomProbeWindowAsset& source, std::array<RoomProbeSubmeshes, room_probe_window_shapes.size()> submeshes) {
+    impl_->register_room_probe_scene_windows(source, std::move(submeshes));
+}
+
+void OffscreenRenderer::register_room_probe_scene_grass(RoomProbeOpaqueAssetKey key,
+                                                        const RoomProbeGrassSource& source) {
+    impl_->register_room_probe_scene_grass(key, source);
+}
+
+void OffscreenRenderer::register_room_probe_scene_soil_road(RoomProbeOpaqueAssetKey key,
+                                                            const RoomProbeSoilRoadSource& source) {
+    impl_->register_room_probe_scene_soil_road(key, source);
+}
+
+void OffscreenRenderer::register_room_probe_scene_cliff_fringe(RoomProbeOpaqueAssetKey key,
+                                                                const RoomProbeCliffFringeSource& source) {
+    impl_->register_room_probe_scene_cliff_fringe(key, source);
+}
+
+void OffscreenRenderer::register_room_probe_scene_proc_grass(RoomProbeOpaqueAssetKey key,
+                                                             const RoomProbeProcGrassSource& source) {
+    impl_->register_room_probe_scene_proc_grass(key, source);
+}
+
+void OffscreenRenderer::register_room_probe_scene_grass_xlu(RoomProbeOpaqueAssetKey key,
+                                                            const RoomProbeGrassXluSource& source) {
+    impl_->register_room_probe_scene_grass_xlu(key, source);
+}
+
+void OffscreenRenderer::prewarm_room_probe_scene() {
+    impl_->prewarm_room_probe_scene();
+}
+
 std::string_view OffscreenRenderer::device_name() const noexcept {
     return impl_->device_name();
 }
@@ -5567,11 +5972,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<IndoorLighting>& indoor_lighting,
                                         const std::optional<IndoorSurfaceEnvironment>& indoor_surface,
                                         const HomeRoomProbeScene* home_room_probe,
-                                        const std::optional<ParkGroundLight>& ground_light) {
+                                        const std::optional<ParkGroundLight>& ground_light,
+                                        const std::optional<RoomShadeProjection>& room_shade, const RoomProbeScene* greenhouse_probe) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
-                         home_room_probe, ground_light);
+                         home_room_probe, ground_light, room_shade, greenhouse_probe);
 }
 
 }  // namespace native_scene

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../home_room_probe_scene.h"
+#include "../room_probe_scene.h"
 #include "../indoor_lighting.h"
 #include "../indoor_surface_environment.h"
 #include "../model_capture/room_probe_source.h"
@@ -342,7 +343,8 @@ struct Channel {
                     [[maybe_unused]] std::optional<native_scene::RoomProbeFrame> room_probe = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::RoomShadeProjection>& room_shade = std::nullopt,
                     [[maybe_unused]] const std::optional<native_scene::RoomShadowCamera>& room_shadow_camera = std::nullopt,
-                    [[maybe_unused]] std::optional<native_scene::HomeRoomProbeScene> home_room_probe = std::nullopt) {
+                    [[maybe_unused]] std::optional<native_scene::HomeRoomProbeScene> home_room_probe = std::nullopt,
+                    [[maybe_unused]] std::optional<native_scene::RoomProbeScene> room_probe_scene = std::nullopt) {
 #ifdef NX_COMPILED_NATIVE_PRESENT
         if (native_presentation::enabled() || native_presentation::external_scene_requested())
             return native_presentation::frames.publish({id, width, height, camera, std::move(instances), deformation,
@@ -352,7 +354,8 @@ struct Channel {
                                                          scene_tone, moon, park_probe_sky, park_probe_surface,
                                                          park_facade_controls, std::move(particle_motion), indoor_lighting,
                                                          indoor_surface, std::move(room_probe), room_shade, room_shadow_camera,
-                                                         std::move(home_room_probe), park_ground_light, park_shadow_zone}, digest);
+                                                         std::move(home_room_probe), park_ground_light, park_shadow_zone,
+                                                         std::move(room_probe_scene)}, digest);
 #endif
         if (!sprites.empty() || !foliage_v.empty() || !emission_motion.empty() || !particle_motion.empty())
             return NATIVE_SCENE_LIVE_INVALID_ARGUMENT;
@@ -1091,6 +1094,9 @@ struct FramePublication {
                 record = {};
                 return;
             }
+#ifdef NX_LIVE_FURNITURE
+            native_room_live::leave_greenhouse_probe();
+#endif
 #endif
             if (drum_requested()) {
                 deformation = read_deformation(base);
@@ -1193,6 +1199,10 @@ struct FramePublication {
         std::optional<native_scene::RoomShadeProjection> room_shade;
         if (indoor_surface && room.facility == "IdrMuseumInsect_0")
             room_shade = native_scene::read_room_shade_projection(module_base, active_renderer, read_metadata);
+        std::optional<native_scene::RoomProbeScene> greenhouse_probe;
+#ifdef NX_LIVE_FURNITURE
+        greenhouse_probe = native_room_live::publish_greenhouse_probe(room, indoor_surface);
+#endif
         std::optional<native_scene::HomeRoomProbeScene> home_room_probe;
 #if defined(NX_COMPILED_NATIVE_HOME_ROOM_PROBE) && defined(NX_LIVE_FURNITURE)
         if (room.facility.empty() && !room.probe)
@@ -1202,7 +1212,8 @@ struct FramePublication {
                                               {}, sprites, foliage, native_player_live::actor_catalog_sha256, {}, {}, {},
                                               std::move(emission_motion), std::move(particle_motion),
                                               {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, indoor_lighting, indoor_surface,
-                                              std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe));
+                                              std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe),
+                                              std::move(greenhouse_probe));
         published = status == NATIVE_SCENE_LIVE_OK;
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);

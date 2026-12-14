@@ -13,6 +13,7 @@ namespace native_scene {
 class ParkProbeCube {
 public:
     using DrawScene = std::function<void(VkCommandBuffer)>;
+    enum class BackgroundClear { transparent_black, opaque_black };
 
     static constexpr uint32_t face_size = 256;
     static constexpr VkFormat color_format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -40,6 +41,7 @@ public:
                      const DrawScene& draw_scene = {}) const;
     // Clear the HDR face and draw explicitly supplied room proxy geometry.
     void record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene) const;
+    void record_face(VkCommandBuffer command, uint32_t layer, const DrawScene& draw_scene, BackgroundClear background) const;
 
 private:
     struct Image {

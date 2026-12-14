@@ -14,7 +14,17 @@
 #include "sky_capture/vr_moon_asset.h"
 #include "surface_emission_motion.h"
 #include "particle_material_motion.h"
+#include "room_shade_projection.h"
 #include "room_probe.h"
+#include "room_probe_scene.h"
+#include "sky_capture/room_probe_opaque_asset.h"
+#include "sky_capture/room_probe_opaque_ranges.h"
+#include "sky_capture/room_probe_window_asset.h"
+#include "sky_capture/room_probe_grass_asset.h"
+#include "sky_capture/room_probe_soil_road.h"
+#include "sky_capture/room_probe_cliff_fringe.h"
+#include "sky_capture/room_probe_proc_grass_asset.h"
+#include "sky_capture/room_probe_grass_xlu.h"
 #include "home_room_probe_scene.h"
 #include "indoor_lighting.h"
 #include "indoor_surface_environment.h"
@@ -88,10 +98,18 @@ struct RenderReport {
     bool home_room_probe_atlas_updated{};
     uint32_t home_room_probe_writer_draws{};
     bool home_room_probe_atlas_sampled{};
+    uint32_t museum_water_draws{};
+    uint32_t greenhouse_grass_draws{};
+    uint32_t indoor_projected_shade_draws{};
     uint32_t mapped_particle_draws{};
     std::optional<uint32_t> room_probe_face;
     bool room_probe_atlas_updated{};
     bool room_probe_atlas_ready{};
+    bool room_probe_atlas_complete{};
+    bool greenhouse_probe_atlas_sampled{};
+    uint32_t room_probe_authored_draws{};
+    uint32_t room_probe_blended_draws{};
+    uint32_t room_probe_animated_draws{};
 };
 
 struct RenderedFrame {
@@ -145,7 +163,18 @@ public:
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_vr_moon(const VrMoonAsset& asset);
     void register_park_probe_terrain(ProbeTerrainAsset asset);
+    void register_room_projection_texture(const Texture& texture);
     void register_room_probe_proxy(RoomProbeProxyId id, const RoomProbeProxySource& source);
+    void register_room_probe_scene_material(RoomProbeOpaqueAssetKey key, const RoomProbeOpaqueSource& source,
+                                            RoomProbeSubmeshes submeshes);
+    void register_room_probe_scene_windows(const RoomProbeWindowAsset& source,
+                                           std::array<RoomProbeSubmeshes, room_probe_window_shapes.size()> submeshes);
+    void register_room_probe_scene_grass(RoomProbeOpaqueAssetKey key, const RoomProbeGrassSource& source);
+    void register_room_probe_scene_soil_road(RoomProbeOpaqueAssetKey key, const RoomProbeSoilRoadSource& source);
+    void register_room_probe_scene_cliff_fringe(RoomProbeOpaqueAssetKey key, const RoomProbeCliffFringeSource& source);
+    void register_room_probe_scene_proc_grass(RoomProbeOpaqueAssetKey key, const RoomProbeProcGrassSource& source);
+    void register_room_probe_scene_grass_xlu(RoomProbeOpaqueAssetKey key, const RoomProbeGrassXluSource& source);
+    void prewarm_room_probe_scene();
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);
@@ -175,7 +204,9 @@ public:
                          const std::optional<IndoorLighting>& indoor_lighting = std::nullopt,
                          const std::optional<IndoorSurfaceEnvironment>& indoor_surface = std::nullopt,
                          const HomeRoomProbeScene* home_room_probe = nullptr,
-                         const std::optional<ParkGroundLight>& ground_light = std::nullopt);
+                         const std::optional<ParkGroundLight>& ground_light = std::nullopt,
+                         const std::optional<RoomShadeProjection>& room_shade = std::nullopt,
+                         const RoomProbeScene* greenhouse_probe = nullptr);
     // After a successful frame on a supplied device, provides the renderer-owned
     // transfer source. In queue-ordered mode enqueue the copy on that same queue.
     // Finish reading the image before rendering another frame or destroying the renderer.

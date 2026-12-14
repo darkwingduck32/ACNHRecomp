@@ -1408,6 +1408,35 @@ void test_indoor_surfaces() {
     room.lights.direction[2] = -1.f;
     const auto ambient = shade(room);
 
+    Texture mask{.width = 2048, .height = 2048, .bc4 = true};
+    mask.rgba.resize(texture_payload_bytes(mask));
+    for (uint32_t size = 1024; size; size >>= 1)
+        mask.lower_mips.emplace_back(texture_payload_bytes(mask, size, size));
+    if (renderer.supports_streamed_block_texture(mask)) {
+        renderer.register_room_projection_texture(mask);
+        const RoomShadeProjection projection{room_shade_identity, 1.f};
+        auto projected_environment = environment;
+        projected_environment.shadow_weight = 1.f;
+        projected_environment.shadow_falloff = {0.f, 0.f, 2.f, 1.f};
+        room.lights.direction[2] = 1.f;
+        const float direct_intensity = room.lights.direct_intensity;
+        room.lights.direct_intensity = 0.f;
+        const auto indirect_only = shade(room);
+        room.lights.direct_intensity = direct_intensity;
+        const auto projected = [&](const auto& evaluated) {
+            return renderer.render(identity, instances, {}, {}, {}, {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+                                   {}, room, evaluated, nullptr, {}, projection);
+        };
+        const auto masked = projected(projected_environment);
+        require(masked.report.indoor_projected_shade_draws == 1 && pixel(masked, 34, 48) == pixel(indirect_only, 34, 48),
+                "a black indoor projector changed ambient radiance or failed to attenuate direct light");
+        projected_environment.shadow_falloff[2] = 0.f;
+        projected_environment.shadow_falloff[3] = .01f;
+        require(projected(projected_environment).rgba == lit.rgba && shade(room).rgba == lit.rgba,
+                "the room projector ignored its radial bounds or leaked into the next frame");
+        room.lights.direction[2] = -1.f;
+    }
+
     const RoomProbeProxySource proxy{
         {{-8, -8, -8}, {8, -8, -8}, {8, 8, -8}, {-8, 8, -8},
          {-8, -8, 8}, {8, -8, 8}, {8, 8, 8}, {-8, 8, 8}},

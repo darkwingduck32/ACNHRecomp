@@ -3,6 +3,8 @@
 #include "native_capture.h"
 #include "native_models.h"
 #include "room_probe_source.h"
+#include "greenhouse_room_probe_scene_source.h"
+#include "native_room_probe_visibility.h"
 #include "live_render.h"
 #include "live_window.h"
 #include "surface_emission_motion.h"
@@ -18,6 +20,9 @@
 #else
 #include "../sky_capture/vr_moon.h"
 #endif
+
+#include "greenhouse_probe_retention.h"
+#include <nx/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -129,6 +134,10 @@ struct VillagerPose {
     std::array<char, 3> species{};
     bool special_outfit{};
 };
+struct GreenhouseProbePose {
+    U scene_heap{}, scene_parent{};
+    native_scene::EvaluatedGreenhouseProbeModel evaluated;
+};
 #endif
 struct Frame {
     U id = UINT64_MAX;
@@ -142,10 +151,11 @@ struct Frame {
     std::map<U, Pose> field_poses;
 #ifdef NX_LIVE_FURNITURE
     std::map<U, AssetPose> furniture, field_assets, facility_assets, field_designs, placed_designs;
-    std::multimap<U, AssetPose> countdown;
+    std::multimap<U, AssetPose> countdown, facility_water;
     std::map<U, RoomShellPose> room_shells, field_signs;
     std::map<U, Affine> home_probe_extras;
     std::map<U, VillagerPose> villagers;
+    std::map<U, GreenhouseProbePose> greenhouse_probe;
     U island_heap{};
     bool conflicting_island_heaps{};
 #endif
@@ -170,6 +180,25 @@ inline std::mutex lock;
 inline std::array<Frame, 3> frames;
 #ifdef NX_LIVE_FURNITURE
 inline std::array<std::map<U, AssetPose>, frames.size()> construction_snow_frames;
+inline native_scene::GreenhouseNameboardHistory greenhouse_nameboard_history;
+inline native_scene::GreenhouseBlackVrHistory greenhouse_black_vr_history;
+inline thread_local native_scene::GreenhouseProbeRetention greenhouse_retained;
+inline U greenhouse_heap{}, greenhouse_epoch{};
+
+inline bool greenhouse_probe_enabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("NX_NATIVE_SCENE_GREENHOUSE_PROBE");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline void leave_greenhouse_probe() {
+    if (!greenhouse_probe_enabled()) return;
+    greenhouse_retained.clear();
+    std::lock_guard guard(lock);
+    greenhouse_heap = 0;
+}
 #endif
 
 inline bool enabled() {
@@ -227,6 +256,43 @@ inline bool read_asset_world(const native_models::EvaluatedModel& evaluated, Aff
         if (i == 0) transform = world;
     }
     return true;
+}
+
+inline std::optional<GreenhouseProbePose> find_greenhouse_probe_pose(
+    const native_models::EvaluatedModel& evaluated, const native_scene::GreenhouseProbeModel& original,
+    U wrapper, U scene_heap) {
+    const uint32_t candidates = original.opaque_shapes | original.black_ground_shapes | original.window_shapes |
+        native_scene::room_probe_grass_shape_mask(original.archive, original.model);
+    uint16_t count{};
+    if (!scene_heap || !read(count, evaluated.resource + 106) || !count ||
+        count < std::bit_width(candidates))
+        return {};
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, count);
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    // The profiled ROMFS sections use the rigid first-bone transform.
+    if (!visibility || !read_asset_world(evaluated, transform, unused, false)) return {};
+    return GreenhouseProbePose{scene_heap, scene_heap_parent(scene_heap), {&original, visibility->shapes.front(), transform, count}};
+}
+
+inline const std::optional<native_scene::GreenhouseNameboardRoster>& original_greenhouse_nameboards() {
+    static const auto roster = [] {
+        auto result = native_scene::decode_greenhouse_nameboard_roster(nx::read_game_file("Bcsv/MuseumNameboardInfo.bcsv"));
+        return result;
+    }();
+    return roster;
+}
+
+inline std::optional<native_scene::GreenhouseNameboardPose> find_greenhouse_nameboard_pose(
+    const native_models::EvaluatedModel& evaluated, size_t model, U wrapper, U scene_heap) {
+    const auto sphere = native_scene::read_room_probe_nameboard_sphere(evaluated.resource, native_capture::read_metadata);
+    const auto visibility = native_models::read_visibility(wrapper, evaluated.resource, 1);
+    Affine transform{};
+    std::vector<NativeSceneLiveBone> unused;
+    const bool world = read_asset_world(evaluated, transform, unused, false);
+    if (!scene_heap || !sphere || !visibility || !world) return {};
+    return native_scene::GreenhouseNameboardPose{scene_heap, scene_heap_parent(scene_heap),
+                                  {model, visibility->visible(0), transform, *sphere}};
 }
 
 inline std::optional<AssetPose> find_museum_exhibit_pose(const native_models::EvaluatedModel& model, U wrapper, U heap) {
@@ -802,6 +868,67 @@ inline std::optional<PoweredTelevision> television_power(const native_models::Ev
     return {};
 }
 
+inline std::array<float, 4> museum_water_offsets(U material) {
+    constexpr std::array<float, 4> identity{1, 1, 1, 1};
+    const auto parameters = material_parameters(material);
+    native_scene::TextureSrt first{}, second{};
+    if (!parameters || parameters->count <= 64 ||
+        !read_material_parameter(first, parameters->records + 32 * 63, parameters->values, "tex_srt0", 30, 388) ||
+        !read_material_parameter(second, parameters->records + 32 * 64, parameters->values, "tex_srt1", 30, 412))
+        return identity;
+    const auto uv0 = native_scene::axis_aligned_texture_transform(first);
+    const auto uv1 = native_scene::axis_aligned_texture_transform(second);
+    if (!uv0 || !uv1 || (*uv0)[0] != 1.f || (*uv0)[1] != 1.f || (*uv1)[0] != 1.f || (*uv1)[1] != 1.f)
+        return identity;
+    // The material animation changes translation only. The viewer uses one as the zero-offset value.
+    return {1.f + (*uv0)[2], 1.f + (*uv0)[3], 1.f + (*uv1)[2], 1.f + (*uv1)[3]};
+}
+
+inline std::vector<AssetPose> find_museum_water(const native_models::EvaluatedModel& model, U wrapper, U heap,
+                                              const native_scene::museum_rooms::Water& water) {
+    uint16_t shape_count{};
+    U shapes{};
+    if (model.bone_count != 1 || !read(shape_count, model.resource + 106) || !shape_count || shape_count > 32 ||
+        !read(shapes, model.resource + 40) || !shapes) return {};
+    const auto visible = native_models::read_visibility(wrapper, model.resource, shape_count);
+    const uint32_t active = visible ? visible->shapes.front() & water.shape_mask : 0;
+    if (!active) return {};
+
+    AssetPose root{};
+    if (!read_asset_world(model, root.transform, root.palette, false)) return {};
+    root.scene_heap = heap;
+    root.scene_parent = scene_heap_parent(heap);
+    std::vector<AssetPose> result;
+    auto add = [&](uint32_t mask, std::array<float, 4> offsets) {
+        const auto reference = native_furniture_source::model_reference(water.model, 1, {}, true, mask);
+        if (!reference) return;
+        result.push_back(root);
+        result.back().mesh = *reference;
+        result.back().instance_parameters = offsets;
+    };
+
+    U materials{};
+    uint16_t material_count{};
+    std::array<uint32_t, 64> masks{};
+    if (!read(materials, wrapper + 0x120) || !materials || !read(material_count, model.resource + 108) ||
+        !material_count || material_count > masks.size()) {
+        add(active, {1, 1, 1, 1});
+        return result;
+    }
+    uint32_t ungrouped = 0;
+    for (uint16_t shape = 0; shape < shape_count; ++shape) {
+        const uint32_t bit = 1u << shape;
+        if (!(active & bit)) continue;
+        uint16_t material{};
+        if (!read(material, shapes + 96 * shape + 82) || material >= material_count) ungrouped |= bit;
+        else masks[material] |= bit;
+    }
+    for (uint16_t material = 0; material < material_count; ++material)
+        if (masks[material]) add(masks[material], museum_water_offsets(materials + 0x80 * material));
+    if (ungrouped) add(ungrouped, {1, 1, 1, 1});
+    return result;
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
@@ -1343,6 +1470,20 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto evaluated = native_models::read(wrapper);
     if (!evaluated) return;
 #ifdef NX_LIVE_FURNITURE
+    if (greenhouse_probe_enabled() && evaluated->name() == native_scene::room_black_vr_model) {
+        if (enabled() && native_furniture_source::stream_facilities() && scene_owner) {
+            // scene_owner verifies the wrapper, component, assembly and live actor handle.
+            const U heap = scene_owner(wrapper, component, assembly, base);
+            const U parent = scene_heap_parent(heap);
+            U actor{};
+            if (parent && read(actor, component + 0x48)) {
+                const auto exact = native_scene::read_evaluated_room_black_vr(base, wrapper, actor, native_capture::read_metadata);
+                std::lock_guard guard(lock);
+                greenhouse_black_vr_history.observe_actor(id, {wrapper, heap, parent, exact});
+            }
+        }
+        return;
+    }
     if (evaluated->name() == native_scene::vr_moon_model) {
         observe_vr_moon(*evaluated, wrapper, id);
         return;
@@ -1422,10 +1563,23 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     const auto shell = stream_facilities ? native_scene::asset_channel::facility_shell(evaluated->name()) : std::string_view{};
     const bool fixture = stream_facilities && (evaluated->name().starts_with("IdrObj") ||
         (!native_scene::museum_rooms::archive(evaluated->name()).empty() && shell.empty()));
-    const U scene_heap = scene_owner && (attachment || facility_actor || facility_shell || !shell.empty() || fixture)
-        ? scene_owner(wrapper, component, assembly, base) : 0;
+    const auto* greenhouse_model = stream_facilities && greenhouse_probe_enabled()
+        ? native_scene::greenhouse_probe_model(evaluated->name()) : nullptr;
+    const auto greenhouse_nameboard = stream_facilities && greenhouse_probe_enabled()
+        ? native_scene::greenhouse_nameboard_model(evaluated->name()) : std::nullopt;
+    const bool needs_heap = attachment || facility_actor || facility_shell ||
+        !shell.empty() || fixture || greenhouse_model || greenhouse_nameboard;
+    const U scene_heap = scene_owner && needs_heap ? scene_owner(wrapper, component, assembly, base) : 0;
     const auto streamed_shell = scene_heap ? shell : std::string_view{};
-    if (scene_heap && (!streamed_shell.empty() || fixture)) {
+    const auto greenhouse_probe = greenhouse_model
+        ? find_greenhouse_probe_pose(*evaluated, *greenhouse_model, wrapper, scene_heap) : std::nullopt;
+    const auto nameboard_pose = greenhouse_nameboard
+        ? find_greenhouse_nameboard_pose(*evaluated, *greenhouse_nameboard, wrapper, scene_heap) : std::nullopt;
+    const auto* water = stream_facilities ? native_scene::museum_rooms::water(evaluated->name()) : nullptr;
+    std::vector<AssetPose> water_poses;
+    if (scene_heap && water) {
+        water_poses = find_museum_water(*evaluated, wrapper, scene_heap, *water);
+    } else if (scene_heap && (!streamed_shell.empty() || fixture)) {
         facility_asset = find_asset_pose(*evaluated, wrapper, true);
         if (facility_asset) {
             facility_asset->scene_heap = scene_heap;
@@ -1478,8 +1632,8 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
                 aquarium_reflection(*furniture, base);
         }
     }
-    if (!furniture && !villager && !facility_asset && !museum_exhibit && !room_shell && !home_probe_extra &&
-        !signs && !flag && !easel && !display && !countdown_model &&
+    if (!furniture && !villager && !facility_asset && !museum_exhibit && !water && !room_shell && !home_probe_extra &&
+        !signs && !flag && !easel && !display && !countdown_model && !greenhouse_model && !greenhouse_nameboard &&
         !construction && !island_heap && streamed_shell.empty())
 #endif
     if (!room && !field && std::ranges::none_of(facilities, [](const auto& pose) { return pose.has_value(); }))
@@ -1503,6 +1657,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.field_assets.clear();
         construction_snow_frames[id % frames.size()].clear();
         frame.countdown.clear();
+        frame.facility_water.clear();
         frame.facility_assets.clear();
         frame.field_designs.clear();
         frame.placed_designs.clear();
@@ -1510,6 +1665,7 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
         frame.home_probe_extras.clear();
         frame.field_signs.clear();
         frame.villagers.clear();
+        frame.greenhouse_probe.clear();
         frame.island_heap = 0;
         frame.conflicting_island_heaps = false;
 #endif
@@ -1544,9 +1700,23 @@ inline void observe(U wrapper, U component = 0, U assembly = 0, U base = 0,
     if (easel) frame.placed_designs.insert_or_assign(wrapper, std::move(*easel));
     if (display) frame.placed_designs.insert_or_assign(wrapper, std::move(*display));
     if (villager) frame.villagers.insert_or_assign(wrapper, std::move(*villager));
+    if (greenhouse_model) {
+        if (greenhouse_probe) frame.greenhouse_probe.insert_or_assign(wrapper, *greenhouse_probe);
+        else frame.greenhouse_probe.erase(wrapper);
+    }
+    if (greenhouse_nameboard) {
+        if (auto* history = greenhouse_nameboard_history.capture(id)) {
+            if (nameboard_pose) history->boards.insert_or_assign(wrapper, *nameboard_pose);
+            else history->boards.erase(wrapper);
+        }
+    }
     if (!streamed_shell.empty()) {
         frame.set_facility(streamed_shell, scene_heap);
         frame.facility_parent = scene_heap_parent(scene_heap);
+    }
+    if (water) {
+        frame.facility_water.erase(wrapper);
+        for (auto& pose : water_poses) frame.facility_water.emplace(wrapper, std::move(pose));
     }
     if (facility_asset)
         frame.facility_assets.insert_or_assign(wrapper, std::move(*facility_asset));
@@ -1578,7 +1748,105 @@ struct RoomCounts {
     size_t objects{}, skinned_meshes{};
     std::string_view facility;
     std::optional<native_scene::RoomProbeFrame> probe;
+    std::optional<native_scene::GreenhouseProbeRoomModels> greenhouse_probe;
+    U greenhouse_heap{};
 };
+
+inline native_scene::GreenhouseProbeNameboardFaces greenhouse_probe_nameboards(
+    const native_scene::RoomProbeVolumeFrame& volume, [[maybe_unused]] U heap,
+    [[maybe_unused]] U first_room_frame, [[maybe_unused]] native_scene::GreenhouseProbeWriterEvidence& writers) {
+    native_scene::GreenhouseProbeNameboardFaces result;
+#ifdef NX_LIVE_FURNITURE
+    if (!heap || !first_room_frame) return result;
+    const auto& roster = original_greenhouse_nameboards();
+    std::lock_guard guard(lock);
+    for (size_t face = 0; face < result.size(); ++face) {
+        const auto source_frame = volume.face_source_frames[face];
+        if (source_frame < first_room_frame) continue;
+        const auto& observed = greenhouse_nameboard_history.lookup(source_frame);
+        const bool same_room = observed.owns(source_frame, heap);
+        if (same_room)
+            for (const auto& [wrapper, pose] : observed.boards)
+                if (pose.scene_heap == heap || (observed.room_parent && pose.scene_parent == observed.room_parent))
+                    result[face].push_back(pose.evaluated);
+        if (same_room) {
+            writers.source_frames[face] = source_frame;
+            writers.fixed_writers[face] = observed.fixed_writers;
+            writers.nameboard_writers[face] = roster && native_scene::valid_greenhouse_nameboard_writers(
+                *roster, result[face], volume.faces[face].culling);
+        }
+    }
+#endif
+    return result;
+}
+
+#ifdef NX_LIVE_FURNITURE
+inline std::optional<native_scene::RoomProbeScene> publish_greenhouse_probe(
+    const RoomCounts& room, const std::optional<native_scene::IndoorSurfaceEnvironment>& receiver) {
+    auto& retained = greenhouse_retained;
+    if (!room.greenhouse_probe) {
+        retained.clear();
+        return {};
+    }
+    const auto& observed = *room.greenhouse_probe;
+    const auto evaluation = native_scene::room_probe_volume_publisher().latest_evaluation(
+        observed.source_frame, observed.first_room_frame);
+    const U revision = evaluation ? evaluation->volume.last_source_frame : 0;
+    const auto report = [&](std::string_view status, U reused = 0) {
+        static thread_local U last_room{}, last_revision{}, last_reused{};
+        static thread_local std::string_view last_status;
+        if (last_room == observed.room_identity && last_revision == revision && last_status == status &&
+            last_reused == reused) return;
+        last_room = observed.room_identity;
+        last_revision = revision;
+        last_status = status;
+        last_reused = reused;
+        if (reused) {
+            std::fprintf(stderr, "native greenhouse probe room=%llu revision=%llu status=retained attempted=%llu reason=%.*s\n",
+                static_cast<unsigned long long>(observed.room_identity), static_cast<unsigned long long>(reused),
+                static_cast<unsigned long long>(revision), static_cast<int>(status.size()), status.data());
+        } else {
+            std::fprintf(stderr, "native greenhouse probe room=%llu revision=%llu status=%.*s\n",
+                static_cast<unsigned long long>(observed.room_identity), static_cast<unsigned long long>(revision),
+                static_cast<int>(status.size()), status.data());
+        }
+    };
+    if (!receiver) {
+        retained.clear();
+        report("receiver_lighting");
+        return {};
+    }
+    const auto& eye = receiver->probe_eye_gain;
+    const std::array receiver_eye{eye[0], eye[1], eye[2]};
+    const auto* previous = retained.current(observed.room_identity, observed.source_frame, receiver_eye);
+    if (previous && previous->revision == revision) {
+        report("complete");
+        return *previous;
+    }
+    const auto reject = [&](std::string_view reason) -> std::optional<native_scene::RoomProbeScene> {
+        report(reason, previous ? previous->revision : 0);
+        return previous ? std::optional{*previous} : std::nullopt;
+    };
+    if (!evaluation) return reject("cube_faces");
+    const auto& volume = evaluation->volume;
+    if (receiver_eye != volume.eye) return reject("receiver_probe_eye");
+
+    const auto resources = native_scene::collected_room_probe_resources(*evaluation);
+    if (!resources) return reject("cube_pass_resources");
+    const auto lighting = native_scene::bind_room_probe_resources(*evaluation, *resources);
+    if (!lighting) return reject("cube_face_lighting");
+
+    native_scene::GreenhouseProbeWriterEvidence writers{observed.room_identity};
+    const auto nameboards = greenhouse_probe_nameboards(volume, room.greenhouse_heap, observed.first_room_frame, writers);
+    auto scene = native_scene::make_greenhouse_probe_scene(observed, volume,
+        {resources->first_source_frame, resources->last_source_frame, *lighting}, nameboards, &writers);
+    if (const auto rejection = native_scene::greenhouse_probe_writer_rejection(observed, volume, writers, scene))
+        return reject(*rejection);
+    retained.remember(*scene);
+    report("complete");
+    return scene;
+}
+#endif
 
 inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<NativeSceneLiveInstance>& instances,
                          std::vector<uint32_t>& palette_offsets, std::vector<NativeSceneLiveBone>& bones,
@@ -1596,6 +1864,15 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     };
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
+#ifdef NX_LIVE_FURNITURE
+    if (greenhouse_probe_enabled() && frame.id == id && frame.facility_name == native_scene::greenhouse_probe_room) {
+        if (auto* history = greenhouse_nameboard_history.capture(id)) {
+            history->room_heap = view && !frame.conflicting_interiors() ? frame.facility_heap : 0;
+            history->room_parent = history->room_heap ? frame.facility_parent : 0;
+            history->fixed_writers = false;
+        }
+    }
+#endif
     if (frame.id != id || frame.conflicting_interiors() || frame.interior() != view.has_value()) return {};
     const auto original_instances = instances.size(), original_offsets = palette_offsets.size(), original_bones = bones.size();
     const auto original_emission = surface_emission ? surface_emission->size() : 0;
@@ -1619,6 +1896,39 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
     const bool fish2 = view && count.facility == native_scene::fish2_probe_room && frame.facility_heap;
     if (fish2 && frame.facility_heap != probe_heap) probe_epoch = id;
     probe_heap = fish2 ? frame.facility_heap : 0;
+    const bool greenhouse = greenhouse_probe_enabled() && view && count.facility == native_scene::greenhouse_probe_room && frame.facility_heap;
+    if (greenhouse && frame.facility_heap != greenhouse_heap) greenhouse_epoch = id;
+    greenhouse_heap = greenhouse ? frame.facility_heap : 0;
+    if (greenhouse && greenhouse_epoch) {
+        count.greenhouse_heap = greenhouse_heap;
+        auto& observed = count.greenhouse_probe.emplace(native_scene::GreenhouseProbeRoomModels{id, greenhouse_epoch,
+                                                                                               greenhouse_epoch, {}});
+        for (const auto& [wrapper, model] : frame.greenhouse_probe)
+            if (model.scene_heap == frame.facility_heap ||
+                (frame.facility_parent && model.scene_parent == frame.facility_parent))
+                observed.placements.push_back(model.evaluated);
+        if (auto* history = greenhouse_nameboard_history.capture(id))
+            history->fixed_writers = native_scene::valid_greenhouse_fixed_writers(observed.placements);
+        // Only the original evaluated shell from the current active facility heap can own the room.
+        constexpr auto* shell = native_scene::greenhouse_probe_model(native_scene::greenhouse_probe_room);
+        static_assert(shell);
+        std::optional<native_scene::GreenhouseBlackVrRoom> black_room;
+        for (const auto& [wrapper, model] : frame.greenhouse_probe) {
+            if (model.evaluated.original != shell) continue;
+            const auto owner = native_scene::greenhouse_black_vr_room_owner(greenhouse_epoch, wrapper, shell->model,
+                model.evaluated.world_from_model, model.scene_heap, model.scene_parent, frame.facility_heap, frame.facility_parent);
+            if (!owner) continue;
+            if (black_room) {
+                black_room.reset();
+                break;
+            }
+            black_room = owner;
+        }
+        if (black_room) {
+            greenhouse_black_vr_history.observe_room(id, *black_room);
+            observed.black_background = greenhouse_black_vr_history.evidence(id, *black_room);
+        }
+    }
     std::array<native_scene::RoomProbePlacement, native_scene::max_room_probe_placements> room_proxies{};
     size_t proxy_count = 0;
     const auto* shells = view ? (frame.floor ? &frame.room_shells : nullptr) : &frame.field_signs;
@@ -1742,7 +2052,8 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
         }
         return true;
     };
-    if (!append_assets(dynamic) || (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown) ||
+    if (!append_assets(dynamic) || (view && !count.facility.empty() && !append_assets(frame.facility_water)) ||
+        (!view && (!append_assets(frame.field_designs) || !append_assets(frame.countdown) ||
         !append_assets(construction_snow_frames[id % frames.size()]))) ||
         (!view && frame.island_heap && !frame.conflicting_island_heaps &&
          !append_assets(frame.furniture, frame.island_heap)) ||

@@ -471,6 +471,133 @@ void check_common_park_exteriors(const std::filesystem::path& romfs) {
     check(enabled->scene, fallback->scene, static_cast<size_t>(roof - enabled->scene.meshes.begin()), office);
 }
 
+void check_room_projection_texture(const std::filesystem::path& romfs) {
+    constexpr std::array<uint64_t, 12> original_mips{
+        0xe78fd53b733b1cb6, 0x9d0b5f02d5940c77, 0x5e0c231d3e34704e, 0x2a0f6b3a73f35e5a,
+        0xaed7c359172da948, 0x8a2248078a493cd1, 0x1a5e7de5b0fc49d1, 0x0d3801c82db0b9ba,
+        0xc42106b949d70f11, 0x35691e91a3e3e316, 0x18dea49ef2165f90, 0xb4d542ed9ea157cb,
+    };
+    const auto mask = native_scene::read_indoor_projection_texture(romfs);
+    if (!mask.bc4 || mask.srgb || mask.clamp || mask.width != 2048 || mask.height != 2048 ||
+        mask.lower_mips.size() + 1 != original_mips.size() || !native_scene::valid_texture_mips(mask))
+        throw std::runtime_error("Indoor projection lost its original BC4 layout or mip chain");
+    const auto fingerprint = [](std::span<const uint8_t> bytes) {
+        uint64_t hash = 14695981039346656037ull;
+        for (const auto byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+        return hash;
+    };
+    if (fingerprint(mask.rgba) != original_mips.front())
+        throw std::runtime_error("Indoor projection base level differs from original texels");
+    for (size_t i = 0; i < mask.lower_mips.size(); ++i)
+        if (fingerprint(mask.lower_mips[i]) != original_mips[i + 1])
+            throw std::runtime_error("Indoor projection mip differs from original texels");
+}
+
+void require_greenhouse_grass(bool value, std::string_view message) {
+    if (!value) throw std::runtime_error(std::string(message));
+}
+
+uint64_t greenhouse_texture_fingerprint(const native_scene::Texture& texture) {
+    uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&](std::span<const uint8_t> bytes) {
+        for (const uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+    };
+    mix(texture.rgba);
+    for (const auto& level : texture.lower_mips) mix(level);
+    return hash;
+}
+
+struct GreenhouseShape {uint32_t ordinal, triangles;};
+
+void check_greenhouse_grass_model(const native_scene::GameAssetArchive& archive, std::string_view name,
+                 std::array<GreenhouseShape, 2> shapes) {
+    const uint32_t mask = (1u << shapes[0].ordinal) | (1u << shapes[1].ordinal);
+    const auto decoded = archive.field_model(name, 1, {}, {}, mask, false, true);
+    require_greenhouse_grass(decoded && decoded->scene.meshes.size() == 2 && decoded->scene.textures.size() == 4,
+            "did not decode both authored meshes with shared texture slots");
+    const auto& textures = decoded->scene.textures;
+    const auto& normal = textures[0];
+    const auto& mix = textures[1];
+    const auto& gradation = textures[2];
+    const auto& edge = textures[3];
+    require_greenhouse_grass(normal.bc5_signed && !normal.clamp && !normal.srgb && normal.width == 256 && normal.height == 256 &&
+            normal.lower_mips.size() == 8 && mix.bc7 && !mix.clamp && !mix.srgb && mix.width == 256 &&
+            mix.height == 256 && mix.lower_mips.size() == 8 && gradation.srgb && gradation.clamp &&
+            gradation.width == 64 && gradation.height == 48 && gradation.lower_mips.empty() &&
+            edge.srgb && edge.clamp && edge.width == 32 && edge.height == 48 && edge.lower_mips.empty(),
+            "authored sampler or BNTX format changed");
+    constexpr std::array<uint64_t, 4> hashes{0xef526834f2c2b13f, 0xaf2fa36f454ad101,
+                                             0xf9a97e4f115be18d, 0x8ea611263e4fe725};
+    for (uint32_t i = 0; i < hashes.size(); ++i) {
+        const auto& source = decoded->scene.textures[i];
+        require_greenhouse_grass(source.anisotropic_4x && source.rgba.size() == texture_payload_bytes(source) &&
+                valid_texture_encoding(source) && valid_texture_mips(source) && greenhouse_texture_fingerprint(source) == hashes[i],
+                "original texture bytes or authored lower mips changed");
+    }
+    for (uint32_t i = 0; i < shapes.size(); ++i) {
+        const auto& mesh = decoded->scene.meshes[i];
+        require_greenhouse_grass(mesh.park_grass && mesh.front_faces_only && !mesh.alpha_blend && !mesh.alpha_cutoff && !mesh.texture &&
+                mesh.positions.size() == mesh.surface_normals.size() && !mesh.positions.empty() &&
+                mesh.indices.size() == shapes[i].triangles * 3 && mesh.texcoords.empty() && mesh.surface_tangents.size() == mesh.positions.size() &&
+                mesh.skin.empty() && valid_vertex_coverage(mesh), "authored rigid geometry, normals or raster state changed");
+        const auto& grass = *mesh.park_grass;
+        require_greenhouse_grass(grass.normal == 0 && grass.mix == 1 && grass.gradation == 2 && grass.edge_gradation == 3 &&
+                grass.uv_transform[0] == std::array{1.f, 1.f, 0.f, 0.f} &&
+                grass.uv_transform[1] == std::array{.2f, .2f, 0.f, .8f} &&
+                grass.edge_exponent == 6.f && grass.normal_bias == .2f && grass.dielectric_f0 == .04f &&
+                grass.metalness == 0.f && grass.environment_response == 1.f && grass.inside_ao_multiply == .5f &&
+                grass.edge_width == 4.7f && grass.edge_specular_width == 4.f && grass.edge_specular_intensity == .015f,
+                "original Park grass material parameters changed");
+        const auto one = archive.field_model(name, 1, {}, {}, 1u << shapes[i].ordinal, false, true);
+        require_greenhouse_grass(one && one->scene.meshes.size() == 1 && one->scene.meshes[0].indices == mesh.indices,
+                "shape visibility did not select the expected authored section");
+    }
+    const auto room = archive.field_model(name, 1, {}, {}, mask | 1u, false, true);
+    require_greenhouse_grass(room && room->scene.meshes.size() == 3 && room->scene.meshes[0].texture &&
+            room->scene.meshes[1].park_grass && *room->scene.meshes[0].texture < room->scene.meshes[1].park_grass->normal,
+            "ordinary room geometry and grass lost their authored order or texture ownership");
+}
+
+void check_greenhouse_grass(const std::filesystem::path& romfs) {
+    const native_scene::GameAssetArchive greenhouse(romfs, "IdrMuseumInsect_0");
+    check_greenhouse_grass_model(greenhouse, "IdrMuseumInsect_0", {GreenhouseShape{5, 5414}, GreenhouseShape{17, 85}});
+    check_greenhouse_grass_model(greenhouse, "IdrMuseumInsect0DV01", {GreenhouseShape{2, 685}, GreenhouseShape{6, 633}});
+    const native_scene::GameAssetArchive wrong_room(romfs, "IdrMuseumInsect_1");
+    require_greenhouse_grass(!wrong_room.field_model("IdrMuseumInsect0DV01", 1, {}, {}, 0x44, false, true),
+                              "wrong original archive accepted greenhouse grass");
+    const auto legacy = greenhouse.field_model("IdrMuseumInsect_0", 1, {}, {}, 1u | (1u << 5), true);
+    require_greenhouse_grass(legacy && legacy->scene.meshes.size() == 1 && !legacy->scene.meshes[0].park_grass,
+                              "greenhouse preview became active without the explicit admission flag");
+}
+
+void check_museum_water(const std::filesystem::path& romfs) {
+    constexpr std::string_view aquarium = "IdrMuseumFish2Water00", greenhouse = "IdrMuseumInsect0Water00";
+    struct Fixture {
+        std::string_view archive, model;
+        uint32_t mask, rejected, sections;
+        float refraction;
+    };
+    constexpr Fixture fixtures[]{
+        {"IdrMuseumFish_2", aquarium, 0x19, 0x02, 3, 0.003f},
+        {"IdrMuseumInsect_0", greenhouse, 0x02, 0x01, 1, 0.f},
+    };
+    for (const auto& [archive, model, mask, rejected, sections, refraction] : fixtures) {
+        const native_scene::GameAssetArchive source(romfs, archive);
+        const auto water = source.field_model(model, 1, {}, {}, mask);
+        if (!water || water->scene.meshes.size() != sections || water->scene.textures.size() != 2 ||
+            source.field_model(model, 1, {}, {}, rejected))
+            throw std::runtime_error("The museum water path lost its authored section selection");
+        for (const auto& texture : water->scene.textures)
+            if (!texture.bc5_signed || texture.srgb || texture.clamp || texture.lower_mips.size() < 7)
+                throw std::runtime_error("Museum water lost the signed repeating normal mip chain");
+        for (const auto& mesh : water->scene.meshes)
+            if (!mesh.texture || !mesh.museum_water || !mesh.front_faces_only || !native_scene::valid_vertex_coverage(mesh) ||
+                mesh.museum_water->refraction != refraction ||
+                mesh.museum_water->second_normal == *mesh.texture)
+                throw std::runtime_error("Museum water lost the separate authored normals or refraction");
+    }
+}
+
 void check_museum_room_color_pass(const std::filesystem::path& romfs) {
     using native_scene::GameAssetArchive;
     struct Fixture {
@@ -3368,6 +3495,9 @@ int main(int argc, char** argv) {
             check_park_facade_admission(argv[1]);
             check_common_park_exteriors(argv[1]);
             check_museum_room_color_pass(argv[1]);
+            check_room_projection_texture(argv[1]);
+            check_greenhouse_grass(argv[1]);
+            check_museum_water(argv[1]);
             check_common_park_furniture(argv[1]);
             check_park_equipment_admission(argv[1]);
             check_park_masked_garments(argv[1]);

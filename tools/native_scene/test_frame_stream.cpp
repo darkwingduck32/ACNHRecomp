@@ -1,6 +1,7 @@
 #include "frame_stream.h"
 #include "model_capture/home_room_probe_source.h"
 #include "sky_capture/native_sky_source.h"
+#include "sky_capture/room_probe_scene_cycle.h"
 
 #include <cstddef>
 #include <cstring>
@@ -72,6 +73,36 @@ void check_particle_material_stream() {
     if (!reader.next(decoded) || decoded.particle_material_motion != std::vector{motion} ||
         !reader.next(decoded) || !decoded.particle_material_motion.empty() || reader.next(decoded))
         throw std::runtime_error("particle material wire records did not round-trip and clear");
+}
+
+void check_greenhouse_probe_cycle(RoomProbeScene scene, std::array<float, 4> receiver) {
+    for (auto& face : scene.faces) {
+        face.environment.lighting.probe_controls[2] = 1.f;
+        face.environment.horizon_probe_only = 1.f;
+    }
+    RoomProbeSceneCycle cycle;
+    for (uint32_t face = 0; face <= room_probe_face_count; ++face) {
+        const auto work = cycle.next(&scene, true, scene.revision + face);
+        if (!work || work->face != face || work->prior_slot)
+            throw std::runtime_error("a new greenhouse atlas did not start with a clean cube");
+        cycle.recorded(*work);
+    }
+    const auto active = cycle.active_greenhouse_atlas(scene, receiver);
+    if (!active) throw std::runtime_error("a completed greenhouse atlas was unavailable");
+    ++scene.revision;
+    const auto refresh = cycle.next(&scene, true, scene.revision + room_probe_face_count);
+    if (!refresh || refresh->prior_slot != active || cycle.active_greenhouse_atlas(scene, receiver) != active)
+        throw std::runtime_error("a same-eye refresh lost its completed atlas");
+    cycle.recorded(*refresh);
+
+    ++scene.revision;
+    scene.eye[1] = ++receiver[1];
+    if (cycle.next(&scene, false, scene.revision + room_probe_face_count) || cycle.building() ||
+        cycle.active_slot(scene.room_identity))
+        throw std::runtime_error("a moved greenhouse probe eye retained its old cube");
+    const auto moved = cycle.next(&scene, true, scene.revision + room_probe_face_count);
+    if (!moved || moved->revision != scene.revision || moved->face != 0 || moved->prior_slot)
+        throw std::runtime_error("a moved greenhouse probe eye started with stale cube feedback");
 }
 
 void check_indoor_lighting_stream() {
@@ -154,6 +185,7 @@ void check_indoor_lighting_stream() {
     scene.faces[0].ranges[0].model = 0;
     writer.append(frame);
     const auto greenhouse = scene;
+    check_greenhouse_probe_cycle(greenhouse, surface.probe_eye_gain);
 
     ++frame.id;
     frame.indoor_lighting.reset();

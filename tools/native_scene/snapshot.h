@@ -30,17 +30,20 @@ struct Texture {
     bool clamp_v{};  // Repeat U, clamp V and W.
     bool bc1{};  // rgba holds the original unsigned color blocks.
     bool bc7{};
+    bool bc4{};  // rgba holds unsigned red blocks.
     bool operator==(const Texture&) const = default;
 };
 
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
 inline uint32_t texture_block_bytes(const Texture& texture) {
-    return texture.bc5_signed || texture.bc7 ? 16 : texture.bc1 ? 8 : 0;
+    return texture.bc5_signed || texture.bc7 ? 16 : (texture.bc1 || texture.bc4) ? 8 : 0;
 }
 
 inline bool valid_texture_encoding(const Texture& texture) {
-    return texture.bc5_signed ? (!texture.srgb && !texture.bc1 && !texture.bc7) : !(texture.bc1 && texture.bc7);
+    const unsigned encodings = unsigned(texture.bc1) + unsigned(texture.bc4) + unsigned(texture.bc5_signed) +
+                               unsigned(texture.bc7);
+    return encodings <= 1 && (!texture.srgb || !(texture.bc4 || texture.bc5_signed));
 }
 
 inline uint64_t texture_payload_bytes(const Texture& texture, uint64_t width, uint64_t height) {
@@ -208,6 +211,13 @@ struct ParkSurfaceMaterial {
     std::optional<uint32_t> opacity;
 };
 
+struct ParkGrassMaterial {
+    uint32_t normal, mix, gradation, edge_gradation;
+    std::array<std::array<float, 4>, 2> uv_transform;  // Scale U/V and bias U/V after the room projection.
+    float edge_exponent, normal_bias, dielectric_f0, metalness, environment_response, inside_ao_multiply;
+    float edge_width, edge_specular_width, edge_specular_intensity;
+};
+
 struct ResidentFaceMaterial {
     uint32_t albedo, mix, normal;
     std::array<float, 3> skin, rim, iris;
@@ -234,6 +244,14 @@ struct FurnishingWaterMaterial {
     std::optional<uint32_t> fog_ramp;
     std::array<float, 3> transmission, fog_color;
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
+};
+
+struct MuseumWaterMaterial {
+    uint32_t second_normal;
+    std::array<float, 4> color0, color1;
+    std::array<float, 6> uv0, uv1;
+    float refraction, normal_base_gain, normal_second_gain, fog_start, fog_end, fog_alpha, roughness;
+    float fresnel_power, fresnel_scale, specular_lod, coverage_multiplier;
 };
 
 struct WispMaterial {
@@ -326,6 +344,8 @@ struct Mesh {
     bool room_environment{};
     float aquarium_back_reflectance{};
     bool water_mask{};
+    std::optional<ParkGrassMaterial> park_grass;
+    std::optional<MuseumWaterMaterial> museum_water;
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
     std::optional<WispMaterial> wisp;
@@ -350,7 +370,7 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
-    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value();
+    if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
          mesh.soft_depth->reaction_wind == ReactionWind::wisp);

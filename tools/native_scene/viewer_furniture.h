@@ -365,7 +365,7 @@ public:
                 auto section = item;
                 section.mesh = range.first + offset;
                 const auto& base = meshes[section.mesh];
-                if (entry.furnishing_texture_motion && !base.animated_furnishing_uv)
+                if (entry.furnishing_texture_motion && base.furnishing_uv == FurnishingUvMotion::none)
                     std::ranges::fill(section.rgba, 1.f);
                 if (animated_view != missing_asset && base.animated_texture_shape == animated_shape)
                     section.mesh = animated_view;

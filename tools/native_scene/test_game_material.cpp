@@ -1896,6 +1896,30 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
         check_map(emission->texture, fixture.color_width, true);
         check_map(*emission->opacity, fixture.opacity_width, false);
     }
+
+    using native_scene::FurnishingUvMotion;
+    for (const auto remake : {"FtrWashingmachineDrumReBody0", "FtrWashingmachineDrumReBody5"}) {
+        const native_scene::GameAssetArchive archive(romfs, "FtrWashingmachineDrum");
+        const auto asset = archive.furniture("FtrWashingmachineDrum", 2, {remake}, {}, true);
+        if (!asset || asset->scene.meshes.size() != 3)
+            throw std::runtime_error("Missing original drum washer");
+        const auto& meshes = asset->scene.meshes;
+        const auto& drum = meshes[0];
+        if (!drum.texture || drum.joint_count == 0 || drum.furnishing_uv != FurnishingUvMotion::uniform_rotation ||
+            meshes[1].furnishing_uv != FurnishingUvMotion::none || meshes[2].furnishing_uv != FurnishingUvMotion::none ||
+            drum.surface_emission || meshes[1].surface_emission || !meshes[2].surface_emission ||
+            meshes[2].surface_emission->shape != 2)
+            throw std::runtime_error("Washer motion affected a different material");
+        const auto& texture = asset->scene.textures.at(*drum.texture);
+        if (texture.width != 192 || texture.height != 192 || texture.lower_mips.size() != 7 ||
+            !texture.anisotropic_4x || !valid_texture_mips(texture))
+            throw std::runtime_error("Washer drum lost its authored repeating mip chain");
+    }
+    const native_scene::GameAssetArchive intercom(romfs, "FtrIntercom");
+    const auto monitor = intercom.furniture("FtrIntercom", 1, {}, {});
+    if (!monitor || monitor->scene.meshes.size() != 2 || monitor->scene.meshes[0].surface_emission ||
+        !monitor->scene.meshes[1].surface_emission || monitor->scene.meshes[1].surface_emission->intensity != 0.f)
+        throw std::runtime_error("Intercom lost the authored unlit display state");
 }
 
 void check_festive_bulb_emission(const std::filesystem::path& romfs) {

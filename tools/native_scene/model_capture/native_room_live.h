@@ -585,9 +585,10 @@ inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_
         std::array<float, 4> color{};
         if (!read_material_parameter(color, parameters->records + 32 * (edge ? 55 : 52), parameters->values,
                                      edge ? "const_color4" : "const_color0", 15, edge ? 260 : 212) ||
-            (alpha == EmissionAlpha::color0 && !(color[3] >= 0 && color[3] <= 1)))
+            (alpha == EmissionAlpha::color0 && (!std::isfinite(color[3]) || color[3] > 1.f)))
             return {};
-        intensity *= color[3];
+        // The original RGB program clamps the sampled contribution before applying intensity.
+        intensity *= alpha == EmissionAlpha::color0 ? std::max(color[3], 0.f) : color[3];
     }
     const auto uv = native_scene::axis_aligned_texture_transform(transform);
     if (!uv) return {};
@@ -679,7 +680,7 @@ inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resou
         uint32_t magic{};
         if (!read(material, materials + 0x80 * slot) || !material || !read(magic, material) || magic != 0x54414d46 ||
             !read(label, material + 8)) continue;
-        constexpr std::array<std::string_view, 3> rgb_materials{"mLight", "mBody", "mReBody"};
+        const auto& rgb_materials = native_scene::furnishing_rgb_emission_materials;
         const auto name = std::ranges::find_if(rgb_materials, [&](auto candidate) { return material_name(label, candidate); });
         if (name == rgb_materials.end()) continue;
         const auto alpha = furniture_emission_alpha(material, *name == "mReBody");
@@ -946,7 +947,7 @@ inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
     U shapes{}, materials{}, label{};
     uint16_t shape_count{}, material_count{}, slot{};
     uint32_t magic{};
-    if (model.bone_count != 1 || !read(shape_count, model.resource + 106) || shape_count != profile.shapes ||
+    if (model.bone_count != profile.bones || !read(shape_count, model.resource + 106) || shape_count != profile.shapes ||
         !read(shapes, model.resource + 40) || !shapes || !read(material_count, model.resource + 108) ||
         !read(materials, wrapper + 0x120) || !materials) return {};
     const auto shape = shapes + 96 * profile.shape;
@@ -957,7 +958,7 @@ inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
     native_scene::TextureSrt transform{};
     for (uint16_t i = 0; i < parameters->count; ++i) {
         if (read_material_parameter(transform, parameters->records + 32 * i, parameters->values, "tex_srt0", 30))
-            return native_scene::axis_aligned_texture_transform(transform);
+            return native_scene::furnishing_uv_transform(transform, profile.motion);
     }
     return {};
 }
@@ -996,7 +997,7 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     } else if (!field && evaluated.name().starts_with("Ftr")) {
         if (const auto* profile = native_scene::furnishing_texture_motion_profile(evaluated.name()))
             pose.instance_parameters = find_furnishing_texture_motion(*profile, evaluated, wrapper)
-                .value_or(native_scene::identity_furnishing_uv);
+                .value_or(native_scene::identity_furnishing_uv(profile->motion));
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
         pose.television = television_power(evaluated, wrapper, remakes);
     }

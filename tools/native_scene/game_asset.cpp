@@ -38,6 +38,7 @@
 #include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/tool_ring_atlas.h"
 #include "hud_capture/home_storage_atlas.h"
+#include "hud_capture/wardrobe_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
@@ -4307,7 +4308,7 @@ public:
                 {"enable_tev5_color", "0"}, {"enable_tev5_texture", "0"}, {"enable_tev6_color", "0"},
                 {"enable_tev6_texture", "0"}, {"enable_tev7_color", "0"}, {"enable_tev7_texture", "0"},
             };
-            if ((part.material != "mLight" && part.material != "mBody" && part.material != "mReBody") ||
+            if (std::ranges::find(furnishing_rgb_emission_materials, part.material) == furnishing_rgb_emission_materials.end() ||
                 !matches(rgb_options)) return std::nullopt;
             const auto color = material_parameter(*material, "const_color0", 15, 16);
             const auto weight = file_.f32(color + 12);
@@ -9239,6 +9240,10 @@ Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
     return atlas;
 }
 
+Texture read_wardrobe_atlas(const std::filesystem::path& romfs) {
+    return read_menu_layout_atlas(romfs, wardrobe_atlas::width, wardrobe_atlas::height, wardrobe_atlas::artwork);
+}
+
 Texture read_home_storage_atlas(const std::filesystem::path& romfs) {
     namespace storage = home_storage_atlas;
     return read_menu_layout_atlas(romfs, storage::width, storage::height, storage::artwork);
@@ -11962,7 +11967,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         const bool animated_emission = animated_section && animated->emission();
         const auto* texture_motion = furnishing_texture_motion_profile(model);
         const bool animated_uv = use == SectionUse::furniture && texture_motion && model == archive_->name &&
-            bones == 1 && section->ordinal == texture_motion->shape && section->name == texture_motion->section &&
+            bones == texture_motion->bones && section->ordinal == texture_motion->shape &&
+            section->name == texture_motion->section &&
             section->material == texture_motion->material && !section->alpha_blend && !section->alpha_cutoff &&
             !section->color.empty() && section->opacity.empty() && file.animated_furnishing_uv(record, *section);
         if (animated_albedo && !archive_->texture(section->color)) {
@@ -12031,7 +12037,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.alpha_cutoff = pigment ? (section->front_faces_only ? std::optional{0.f} : std::nullopt) : section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
-        mesh.animated_furnishing_uv = animated_uv;
+        if (animated_uv) mesh.furnishing_uv = texture_motion->motion;
         mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};

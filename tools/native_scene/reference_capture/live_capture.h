@@ -106,6 +106,10 @@
 #if __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
 #include "native_home_storage.h"
 #endif
+#if __has_include("native_wardrobe.h") && __has_include("native_home_storage.h")
+#include "native_wardrobe.h"
+#define NX_NATIVE_WARDROBE_ROOM 1
+#endif
 #if __has_include("native_nook_phone.h")
 #include "native_nook_phone.h"
 #endif
@@ -247,6 +251,9 @@ inline ApplicationOverlays append_application_overlays([[maybe_unused]] U frame,
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
     native_home_storage::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_wardrobe.h") && __has_include("native_home_storage.h")
+    native_wardrobe::append(frame, sprites);
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
     result.phone = native_nook_phone::append(frame, sprites);
@@ -1242,15 +1249,27 @@ struct FramePublication {
 
 #if defined(NX_COMPILED_NATIVE_LIVE_ROOM) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
     void publish_room(U active_renderer, std::optional<native_scene::RoomShadowCamera> room_shadow_camera) {
+#ifdef NX_NATIVE_WARDROBE_ROOM
+        static std::atomic<uint64_t> published_extent{};
+#endif
         Mat34 view;
         Mat44 camera;
         {
-            std::lock_guard lock(record->mutex);
+            std::unique_lock lock(record->mutex);
             if (record->sealed.load(std::memory_order_relaxed)) return;
             record->sealed.store(true, std::memory_order_relaxed);
             const auto* projection = primary_projection(*record, double(width) / height);
-            if (!record->view || !projection || record->failed)
+            if (!record->view || !projection || record->failed) {
+#ifdef NX_NATIVE_WARDROBE_ROOM
+                // This UI continues evaluating while the title suspends the room camera.
+                const auto hud_extent = published_extent.load(std::memory_order_acquire);
+                if (!record->failed && hud_extent && native_wardrobe::active(frame_id)) {
+                    lock.unlock();
+                    if (publish_hud(uint32_t(hud_extent >> 32), uint32_t(hud_extent))) return;
+                }
+#endif
                 throw std::runtime_error("the room camera was unavailable at the scene pass");
+            }
             view = *record->view;
             camera = view_projection(view, projection->matrix);
         }
@@ -1329,6 +1348,10 @@ struct FramePublication {
                                               std::move(room.probe), room_shade, room_shadow_camera, std::move(home_room_probe),
                                               std::move(greenhouse_probe), {}, std::move(local_lights));
         published = status == NATIVE_SCENE_LIVE_OK;
+#ifdef NX_NATIVE_WARDROBE_ROOM
+        if (published)
+            published_extent.store(uint64_t(width) << 32 | height, std::memory_order_release);
+#endif
         if (published) apps.report(frame_id);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
         if (published) ui.report(frame_id);
@@ -1347,10 +1370,12 @@ struct FramePublication {
     }
 #endif
 
-    bool publish_hud() {
+    bool publish_hud([[maybe_unused]] uint32_t view_width = 0,
+                     [[maybe_unused]] uint32_t view_height = 0) {
 #if defined(NX_COMPILED_NATIVE_PRESENT) && defined(NX_COMPILED_NATIVE_LIVE_PLAYER)
         if (!native_presentation::external_scene_requested()) return false;
-        native_scene::TypedSceneFrame hud{.id = frame_id, .width = width, .height = height, .camera = {}};
+        native_scene::TypedSceneFrame hud{.id = frame_id, .width = view_width ? view_width : width,
+                                           .height = view_height ? view_height : height, .camera = {}};
         const auto apps = append_application_overlays(frame_id, hud.sprites);
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #if __has_include("native_diy_recipes.h")
@@ -1362,6 +1387,9 @@ struct FramePublication {
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
         native_nook_phone::append_wipe(frame_id, hud.sprites);
+#endif
+#ifdef NX_NATIVE_WARDROBE_ROOM
+        if (hud.sprites.empty()) native_wardrobe::append_cleared_background(frame_id, hud.sprites);
 #endif
         // Publish only when the title evaluated a supported application this frame.
         if (hud.sprites.empty()) return false;

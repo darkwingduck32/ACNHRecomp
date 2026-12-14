@@ -8,11 +8,16 @@ layout(location = 1) in vec2 uv;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) in float vertex_coverage;
 layout(location = 0) out vec4 color;
-layout(constant_id = 0) const bool animated_furnishing_uv = false;
+layout(constant_id = 0) const uint furnishing_uv_motion = 0u;
 
 void main() {
-    vec4 tint = animated_furnishing_uv ? vec4(1.0) : instance_color;
-    vec2 sample_uv = animated_furnishing_uv ? uv * instance_color.xy + instance_color.zw : uv;
+    vec4 tint = furnishing_uv_motion != 0u ? vec4(1.0) : instance_color;
+    vec2 sample_uv = uv;
+    if (furnishing_uv_motion == 1u)
+        sample_uv = uv * instance_color.xy + instance_color.zw;
+    else if (furnishing_uv_motion == 2u)
+        sample_uv = vec2(dot(uv, instance_color.xy), dot(uv, vec2(-instance_color.y, instance_color.x))) +
+                    instance_color.zw;
     vec4 texel = texture(albedo, sample_uv);
     vec3 lit = light_surface(texel.rgb * tint.rgb, light_position);
 #ifdef NATIVE_SCENE_MASK_ALPHA

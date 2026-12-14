@@ -1,5 +1,7 @@
 #pragma once
 
+#include "furnishing_texture_motion.h"
+
 #include "furnishing_flame.h"
 #include "fountain_effects.h"
 #include "plant_wind.h"
@@ -397,7 +399,7 @@ struct Mesh {
     std::optional<ParkSurfaceMaterial> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;
     bool animated_texture_unbound{};
-    bool animated_furnishing_uv{};
+    FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
     std::optional<FurnishingGradientMaterial> furnishing_gradient;
     bool casts_directional_shadow{true};
     bool directional_shadow_only{};

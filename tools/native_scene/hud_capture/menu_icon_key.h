@@ -9,7 +9,7 @@ namespace native_scene::menu_icon {
 
 inline constexpr uint32_t tag = 0x50000000, tag_mask = 0xf0000000;
 // The furnishing seed keeps the original ROMFS icon selectors distinct.
-enum class Family : uint8_t { recipe, cooking, pocket, gardening, furnishing = 5, bug, fish, sea_creature, daily_quest };
+enum class Family : uint8_t { recipe, cooking, pocket, gardening, furnishing = 5, bug, fish, sea_creature, daily_quest, wardrobe = 13 };
 
 inline constexpr std::array critterpedia_prefixes{
     std::pair<std::string_view, Family>{"Layout_BookInsectIcon_", Family::bug},
@@ -34,7 +34,8 @@ constexpr uint32_t archive_key(std::string_view archive) {
     constexpr std::array prefixes{
         Entry{"Layout_DIYRecipeIcon_", Family::recipe}, Entry{"Layout_CookingIcon_", Family::cooking},
         Entry{"Layout_MenuIcon_", Family::pocket}, Entry{"Layout_GardeningIcon_", Family::gardening},
-        Entry{"Layout_FtrIcon_", Family::furnishing}, Entry{"Layout_DailyQuestIcon_", Family::daily_quest}
+        Entry{"Layout_FtrIcon_", Family::furnishing}, Entry{"Layout_DailyQuestIcon_", Family::daily_quest},
+        Entry{"Layout_ClosetIcon_", Family::wardrobe}
     };
     for (const auto& [prefix, family] : prefixes) {
         if (archive.starts_with(prefix) && archive.size() > prefix.size())

@@ -519,8 +519,13 @@ void check_stream() {
     ParkSkyAtmosphere park_sky{};
     park_sky.scatter = sky;
     park_sky.tint = {1, .8f, .7f, 0};
+    // Evaluated at the museum threshold before the first outdoor step.
+    park_sky.lookup[0] = -.502486706f;
     park_sky.light_direction = {0, -1, 0, 0};
     park_sky.exposure = {0, 1, .5f, 0};
+    frame.park_sky = park_sky;
+    frame.park_sky->lookup[0] = std::numeric_limits<float>::quiet_NaN();
+    require_rejection([&] { writer.append(frame); });
     frame.park_sky = park_sky;
     ParkCloudState park_clouds{.model = ParkCloudModel::summer, .fingerprints = {11, 22, 33, 44}};
     park_clouds.uv[3][0] = -3.1419f;

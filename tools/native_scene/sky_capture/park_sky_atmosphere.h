@@ -31,10 +31,11 @@ inline bool valid_park_sky_atmosphere(const ParkSkyAtmosphere& sky) {
     };
     const auto& [x, y, z, _] = sky.light_direction;
     const auto direction_squared = x * x + y * y + z * z;
+    // The lookup tilt is a rotation angle in radians. The shader uses its sine and cosine.
     return valid_sky_scatter(sky.scatter) && finite(sky.tint) && finite(sky.lookup) &&
         finite(sky.light) && finite(sky.light_direction) && finite(sky.lobes) &&
         finite(sky.exposure) && finite(sky.transition) && direction_squared >= .95f && direction_squared <= 1.05f &&
-        std::abs(sky.lookup[0]) <= .5f && std::abs(sky.lookup[1]) <= 4000.f &&
+        std::abs(sky.lookup[1]) <= 4000.f &&
         sky.lookup[2] >= 0.f && sky.lookup[2] <= 1.f &&
         sky.exposure[2] > 0.f && sky.transition[0] >= 0.f && sky.transition[0] <= 1.f;
 }

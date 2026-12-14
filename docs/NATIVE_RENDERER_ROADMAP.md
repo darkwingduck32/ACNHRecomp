@@ -732,4 +732,10 @@ The combined Release passed all nine renderer tests and the full original-ROMFS 
 | Held fruit | 68 / 68 | 59.43 ms | 59.92 ms | 4.79 ms | −20.12 ms | −52.20 ms | 68 / 0 |
 | Inland river | 96 / 96 | 33.55 ms | 55.97 ms | 52.95 ms | +6.53 ms | −61.69 ms | 8 / 0 |
 
+## 2026-12-15 Menu producer pacing
+
+Commit `bd5e374c` rejects panes that cannot contribute to DIY Recipes or Workbench before walking the title's parent hierarchy. The matched Workbench route kept 30 recipe cards, 30 original thumbnails, both ingredients, and the crafted axe in Pockets. Source p99 fell from 65.54 to 44.82 ms in the grid, from 65.78 to 42.62 ms in recipe detail, and from 59.07 to 35.97 ms in confirmation. Pockets presented all 54 frames on time with 33.35 ms source p99. [Matched phase comparison](/H:/ACNH/ACNHRecomp/private/native-ui-pacing/workbench-comparison.json)
+
+The Workbench route presented 510 of 515 frames, with 139 late and five missing. P99 source interval was 42.84 ms, presentation interval 50.65 ms, viewer work 17.89 ms, and deadline slack +19.16 ms. P01 slack was −39.94 ms. The separate DIY route verified recipe facts, ingredients, and both title-owned favorite toggles. Workbench and DIY source pacing still need work. [Workbench score](/H:/ACNH/ACNHRecomp/private/native-workbench-craft/native-workbench-pane-gate-score/receipt.json) · [DIY regression](/H:/ACNH/ACNHRecomp/private/native-diy-recipes-verification/diy-pane-gate-combined-score/receipt.json)
+
 For each follow-up, record the change, what remains, and a receipt or commit. Compare representative scenes against stock in motion at 30 fps with interpolation off and full supported fidelity. Record p99 presentation interval, p99 viewer work time, p99 deadline slack, and missed deadlines from background desktop runs. Favor coverage across asset families and complete interactions before tuning minor color differences.

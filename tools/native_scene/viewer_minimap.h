@@ -25,7 +25,7 @@ public:
           map_worker_(minimap ? std::jthread([this](std::stop_token stop) { decode_maps(stop); }) : std::jthread{}),
           shore_worker_(shoreline ? std::jthread([this](std::stop_token stop) { decode_shores(stop); }) : std::jthread{}) {}
 
-    void poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
+    void collect_layout() {
         if (auto update = mailbox_.updated(requested_)) {
             std::lock_guard lock(mutex_);
             requested_ = update->revision;
@@ -45,25 +45,78 @@ public:
             }
             if (minimap_) {
                 ready_map_.reset();
+                staged_map_.reset();
                 pending_map_.emplace(std::move(*update));
             }
             changed_.notify_all();
         }
+    }
+
+    void poll_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes) {
         std::optional<ShoreResult> shore;
-        std::optional<MapResult> map;
         {
             std::lock_guard lock(mutex_);
             if (ready_shore_ && ready_shore_->acres == requested_acres_ && shore_revision_ != requested_)
                 shore = std::exchange(ready_shore_, std::nullopt);
-            else if (ready_map_ && ready_map_->revision == requested_)
-                map = std::exchange(ready_map_, std::nullopt);
         }
         try {
             if (shore) upload_shoreline(renderer, meshes, *shore);
-            else if (map) upload_minimap(renderer, *map);
         } catch (const std::length_error& error) {
             std::cerr << "live island asset unavailable " << error.what() << std::endl;
         }
+    }
+
+    bool poll_minimap(OffscreenRenderer& renderer, size_t budget) {
+        std::optional<uint32_t> slot;
+        {
+            std::lock_guard lock(mutex_);
+            if (!staged_map_ && ready_map_ && ready_map_->revision == requested_)
+                staged_map_ = std::exchange(ready_map_, std::nullopt);
+            if (!staged_map_) return false;
+            if (const auto match = uploaded_maps_.find(staged_map_->key); match != uploaded_maps_.end())
+                slot = match->second;
+        }
+
+        auto& map = *staged_map_;
+        bool attempted = false;
+        if (!slot) {
+            if (!map.texture) throw std::logic_error("missing new minimap texture");
+            if (!budget || texture_storage_bytes(*map.texture) > budget) return false;
+            slot = register_minimap_texture(renderer, *map.texture);
+            if (!slot) {
+                staged_map_.reset();
+                return true;
+            }
+            {
+                std::lock_guard lock(mutex_);
+                uploaded_maps_.emplace(map.key, *slot);
+            }
+            map.texture.reset();
+            attempted = true;
+        }
+
+        if (!icons_texture_ && !icons_unavailable_ && map.icons) {
+            if (attempted || !budget || texture_storage_bytes(map.icons->texture) > budget) return attempted;
+            const auto icons_slot = register_minimap_texture(renderer, map.icons->texture);
+            {
+                std::lock_guard lock(mutex_);
+                icons_texture_ = icons_slot;
+                icons_unavailable_ = !icons_slot;
+            }
+            if (icons_slot) {
+                texture_limit_ = std::max(texture_limit_, size_t(*icons_slot) + 1);
+                icons_ = std::move(map.icons->uv);
+                std::cout << "live minimap icons registered count=" << icons_.size() << std::endl;
+            }
+            attempted = true;
+        }
+
+        texture_ = *slot;
+        texture_limit_ = std::max(texture_limit_, size_t(texture_) + 1);
+        map_revision_ = map.revision;
+        staged_map_.reset();
+        std::cout << "live minimap registered revision=" << map_revision_ << " texture=" << texture_ << std::endl;
+        return attempted;
     }
 
     void resolve(TypedSceneFrame& frame) {
@@ -117,29 +170,12 @@ private:
     };
     using UploadedShores = std::map<ShorelineAcres, std::vector<NativeSceneLiveInstance>>;
 
-    void upload_minimap(OffscreenRenderer& renderer, const MapResult& ready) {
-        std::optional<uint32_t> cached;
-        {
-            std::lock_guard lock(mutex_);
-            if (const auto match = uploaded_maps_.find(ready.key); match != uploaded_maps_.end()) cached = match->second;
-        }
-        if (cached) texture_ = *cached;
-        else {
-            if (!ready.texture) throw std::logic_error("missing new minimap texture");
-            texture_ = renderer.register_texture(*ready.texture);
-            std::lock_guard lock(mutex_);
-            uploaded_maps_.emplace(ready.key, texture_);
-        }
-        texture_limit_ = std::max(texture_limit_, size_t(texture_) + 1);
-        map_revision_ = ready.revision;
-        std::cout << "live minimap registered revision=" << map_revision_ << " texture=" << texture_ << std::endl;
-        if (!icons_texture_ && ready.icons) {
-            const auto texture = renderer.register_texture(ready.icons->texture);
-            std::lock_guard lock(mutex_);
-            icons_texture_ = texture;
-            texture_limit_ = std::max(texture_limit_, size_t(*icons_texture_) + 1);
-            icons_ = ready.icons->uv;
-            std::cout << "live minimap icons registered count=" << icons_.size() << std::endl;
+    static std::optional<uint32_t> register_minimap_texture(OffscreenRenderer& renderer, const Texture& texture) {
+        try {
+            return renderer.register_texture(texture);
+        } catch (const std::length_error& error) {
+            std::cerr << "live island asset unavailable " << error.what() << std::endl;
+            return std::nullopt;
         }
     }
 
@@ -228,7 +264,7 @@ private:
                 {
                     std::lock_guard lock(mutex_);
                     has_map = uploaded_maps_.contains(asset.key);
-                    has_icons = icons_texture_.has_value();
+                    has_icons = icons_texture_.has_value() || icons_unavailable_;
                 }
                 if (!resources) resources.emplace(romfs_);
                 if (!has_map) {
@@ -299,10 +335,12 @@ private:
     std::condition_variable_any changed_;
     std::optional<island_layout::Update> pending_map_;
     std::optional<MapResult> ready_map_;
+    std::optional<MapResult> staged_map_;
     std::optional<ShorelineAcres> pending_shore_, decoding_shore_;
     std::optional<ShoreResult> ready_shore_;
     std::map<std::string, uint32_t> uploaded_maps_;
     std::optional<uint32_t> icons_texture_;
+    bool icons_unavailable_{};
     std::vector<std::array<float, 4>> icons_;
     UploadedShores uploaded_shores_;
     std::optional<ShorelineAcres> requested_acres_, shore_acres_;

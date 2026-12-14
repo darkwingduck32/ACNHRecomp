@@ -883,6 +883,7 @@ int wmain(int argc, wchar_t** argv) {
         LiveFirstViewGate first_view;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
+        constexpr std::array background_queues{"objects", "terrain", "world", "minimap"};
         size_t next_background = 0;
         const auto begin_asset_transition = [&] {
             if (loading_objects) return;
@@ -969,7 +970,10 @@ int wmain(int argc, wchar_t** argv) {
                     for (auto& atlas : hud_atlases)
                         if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->collect_view_requests();
-                    if (island_layout) island_layout->poll(renderer, live_meshes);
+                    if (island_layout) {
+                        island_layout->collect_layout();
+                        island_layout->poll_shoreline(renderer, live_meshes);
+                    }
                     const auto progress = status->sample();
                     if (progress.phase == scene_status::Phase::loading) {
                         first_view.note_loading(progress.frame);
@@ -989,24 +993,28 @@ int wmain(int argc, wchar_t** argv) {
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
                             const bool budget_available = background_uploads.allowance(received) != 0;
                             if (budget_available && presenter.transfer_ready()) {
-                                for (size_t i = 0; i < 3; ++i) {
+                                for (size_t i = 0; i < background_queues.size(); ++i) {
                                     // A declined candidate can still spend time on CPU validation.
                                     const auto start = performance_counter_ns();
                                     const auto bytes = background_uploads.allowance(start);
                                     if (!bytes) break;
-                                    const auto lane = (next_background + i) % 3;
+                                    const auto lane = (next_background + i) % background_queues.size();
                                     const auto after = LiveUploadScope::background;
-                                    const bool uploaded = lane == 0 ? furniture && furniture->poll(renderer, live_meshes, after, bytes) :
-                                        lane == 1 ? terrain && terrain->poll(renderer, live_meshes, after, bytes) :
-                                                    world_models && world_models->poll(renderer, live_meshes, after, bytes);
+                                    bool uploaded = false;
+                                    switch (lane) {
+                                    case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, after, bytes); break;
+                                    case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, after, bytes); break;
+                                    case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, after, bytes); break;
+                                    case 3: uploaded = island_layout && island_layout->poll_minimap(renderer, bytes); break;
+                                    }
                                     if (!uploaded) continue;
                                     const auto complete = performance_counter_ns();
                                     background_uploads.uploaded(received, complete);
                                     if (deadline_path)
                                         std::cout << "live background upload source=" << live_input.id
-                                                  << " queue=" << std::array{"objects", "terrain", "world"}[lane]
+                                                  << " queue=" << background_queues[lane]
                                                   << " allowance=" << bytes << " elapsed_ns=" << complete - received << '\n';
-                                    next_background = (lane + 1) % 3;
+                                    next_background = (lane + 1) % background_queues.size();
                                     break;
                                 }
                             } else waiting_for_transfer = budget_available;

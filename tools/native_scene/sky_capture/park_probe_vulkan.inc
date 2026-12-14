@@ -94,6 +94,7 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     // render() waits for the prior submission before starting this one.
     if (probe_terrain_) probe_terrain_->release_uploads();
     if (!source_frame || !sky_ready || !inputs.probe) {
+        probe_after_present_frame_.reset();
         probe_last_frame_.reset();
         probe_next_face_ = 0;
         return;
@@ -101,7 +102,27 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     if (probe_last_frame_ == source_frame) return;
     if (!probe_last_frame_ || source_frame - 1 != *probe_last_frame_) probe_next_face_ = 0;
     probe_last_frame_ = source_frame;
+    if (options_.defer_outdoor_probe && park_surface_atlas_) {
+        probe_after_present_frame_ = source_frame;
+        return;
+    }
     record_park_probe_step(inputs, clouds, report);
+}
+
+std::optional<RenderReport> OffscreenRenderer::Impl::advance_outdoor_probe(const ParkProbeTerrainInputs& inputs,
+    const std::optional<ParkCloudState>& clouds, uint64_t source_frame) {
+    if (probe_after_present_frame_ != source_frame) return std::nullopt;
+    probe_after_present_frame_.reset();
+    wait_for_submission();
+    check(vkResetCommandPool(device_, command_pool_, 0), "reset deferred Park probe commands");
+    const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    check(vkBeginCommandBuffer(commands_, &begin), "begin deferred Park probe commands");
+    RenderReport report;
+    record_park_probe_step(inputs, clouds, report);
+    submit_commands();
+    if (probe_terrain_) probe_terrain_->release_uploads();
+    return report;
 }
 
 void OffscreenRenderer::Impl::record_park_probe_step(const ParkProbeTerrainInputs& inputs,

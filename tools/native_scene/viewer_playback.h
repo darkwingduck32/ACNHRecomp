@@ -150,6 +150,8 @@ inline size_t live_scene_upload_bytes(const Scene& scene) {
     return bytes;
 }
 
+enum class LiveBackgroundWork : uint8_t { idle, transfer, reflection };
+
 class LiveBackgroundUploads {
 public:
     static constexpr size_t max_bytes = 4 * 1024 * 1024;
@@ -158,16 +160,18 @@ public:
         received_ = received;
         used_ = false;
         estimated_ns_ = minimum_ns + (estimated_ns_ - minimum_ns) * 7 / 8;
+        reflection_ns_ = minimum_reflection_ns + (reflection_ns_ - minimum_reflection_ns) * 7 / 8;
     }
 
     void pause() { used_ = true; }
 
     size_t allowance(uint64_t now) const {
-        if (used_ || now < received_ || now - received_ >= frame_window_ns) return 0;
-        const auto remaining = frame_window_ns - (now - received_);
+        const auto remaining = remaining_ns(now);
         if (remaining < estimated_ns_) return 0;
         return static_cast<size_t>(std::min<uint64_t>(max_bytes, remaining * bytes_per_ms / 1'000'000));
     }
+
+    bool can_update_reflection(uint64_t now) const { return remaining_ns(now) >= reflection_ns_; }
 
     void uploaded(uint64_t start, uint64_t end) {
         used_ = true;
@@ -178,11 +182,19 @@ public:
     void poll(size_t lane_count, uint64_t start, Clock now, Upload upload) {
         for (const auto scope : {LiveUploadScope::visible, LiveUploadScope::background}) {
             for (size_t offset = 0; offset < lane_count; ++offset) {
-                const auto bytes = allowance(now());
-                if (!bytes) return;
+                const auto attempt = now();
+                const auto bytes = allowance(attempt);
+                if (!bytes && !can_update_reflection(attempt)) return;
                 const auto lane = (next_lane_ + offset) % lane_count;
-                if (!upload(lane, scope, bytes)) continue;
-                uploaded(start, now());
+                const auto work = upload(lane, scope, bytes);
+                if (work == LiveBackgroundWork::idle) continue;
+                if (work == LiveBackgroundWork::reflection) {
+                    // Probe rendering shares the frame allowance but has an independent cost estimate.
+                    reflection_ns_ = std::max(reflection_ns_, now() - attempt);
+                    used_ = true;
+                } else {
+                    uploaded(start, now());
+                }
                 next_lane_ = (lane + 1) % lane_count;
                 return;
             }
@@ -190,12 +202,18 @@ public:
     }
 
 private:
+    uint64_t remaining_ns(uint64_t now) const {
+        if (used_ || now < received_ || now - received_ >= frame_window_ns) return 0;
+        return frame_window_ns - (now - received_);
+    }
+
     // A local estimate for a 30 Hz feed. Reserve time for source-to-viewer
     // delivery and the next frame. An archive upload is synchronous once begun.
     static constexpr uint64_t frame_window_ns = 33'333'334 - 8'000'000;
     static constexpr uint64_t minimum_ns = 2'000'000;
+    static constexpr uint64_t minimum_reflection_ns = 5'000'000;
     static constexpr uint64_t bytes_per_ms = 256 * 1024;
-    uint64_t received_{}, estimated_ns_{minimum_ns};
+    uint64_t received_{}, estimated_ns_{minimum_ns}, reflection_ns_{minimum_reflection_ns};
     size_t next_lane_{};
     bool used_{true};
 };

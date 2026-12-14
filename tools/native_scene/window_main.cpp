@@ -496,6 +496,16 @@ void Presenter::record(VulkanSceneImage source, std::uint32_t index) {
     check(vkEndCommandBuffer(commands), "vkEndCommandBuffer");
 }
 
+void log_outdoor_probe(uint64_t source, const RenderReport& report) {
+    if (report.reflection_cube_face) {
+        std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << source << '\n';
+        std::cout << "live reflection layers source=" << source << " terrain=" << report.reflection_terrain_drawn
+                  << " clouds=" << report.reflection_clouds_drawn << '\n';
+    }
+    if (report.reflection_atlas_updated)
+        std::cout << "live reflection atlas source=" << source << '\n';
+}
+
 bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input, bool& rebuild_needed,
                       PresentStages* stages) {
     if (stages) stages->begin = performance_counter_ns();
@@ -528,11 +538,7 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.greenhouse_probe ? &*input.greenhouse_probe : nullptr,
                                         input.waterfall_flow.value_or(std::array<float, 4>{}),
                                         input.indoor_local_lights ? &*input.indoor_local_lights : nullptr, input.ocean_waves).report;
-    if (report.reflection_cube_face) {
-        std::cout << "live reflection face=" << *report.reflection_cube_face << " source=" << input.id << '\n';
-        std::cout << "live reflection layers source=" << input.id << " terrain=" << report.reflection_terrain_drawn
-                  << " clouds=" << report.reflection_clouds_drawn << '\n';
-    }
+    log_outdoor_probe(input.id, report);
     if (report.home_room_probe_atlas_updated)
         std::cout << "live home room probe atlas source=" << input.id
                   << " writers=" << report.home_room_probe_writer_draws << '\n';
@@ -582,8 +588,6 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " source=" << input.id << '\n';
     if (stages && report.mapped_particle_draws)
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
-    if (report.reflection_atlas_updated)
-        std::cout << "live reflection atlas source=" << input.id << '\n';
     if (report.room_probe_face)
         std::cout << "live room probe face=" << *report.room_probe_face << " source=" << input.id << '\n';
     if (report.room_probe_atlas_updated)
@@ -849,7 +853,7 @@ int wmain(int argc, wchar_t** argv) {
                                    {.frustum_culling = frustum_cull, .read_pixels = false, .queue_ordered = true,
                                     .shadows = shadows, .soft_depth = game_assets.has_value(), .sky_tone = sky_tone,
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
-                                    .material_shadows = material_shadows});
+                                    .material_shadows = material_shadows, .defer_outdoor_probe = follow.has_value()});
         LiveTextureStaging texture_staging(renderer);
         std::optional<LiveFurniture> furniture;
         std::optional<GameArchiveCache> streamed_archives;
@@ -924,7 +928,8 @@ int wmain(int argc, wchar_t** argv) {
         LiveUploadLookahead lookahead;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
-        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "DIY thumbnails"};
+        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "DIY thumbnails",
+                                                "reflection"};
         std::optional<LiveDiyThumbnails> diy_thumbnails;
         if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
         const auto begin_asset_transition = [&] {
@@ -1041,10 +1046,28 @@ int wmain(int argc, wchar_t** argv) {
                         if (loading && furniture) furniture->preload_room_archives(progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
-                            const bool budget_available = background_uploads.allowance(received) != 0;
+                            const bool budget_available = background_uploads.allowance(received) ||
+                                (reflection_probe && background_uploads.can_update_reflection(received));
                             if (budget_available && presenter.transfer_ready()) {
                                 background_uploads.poll(background_queues.size(), received, performance_counter_ns,
                                     [&](size_t lane, LiveUploadScope scope, size_t bytes) {
+                                        if (lane == background_queues.size() - 1) {
+                                            const auto started = performance_counter_ns();
+                                            if (!reflection_probe || scope != LiveUploadScope::background ||
+                                                !background_uploads.can_update_reflection(started))
+                                                return LiveBackgroundWork::idle;
+                                            const ParkProbeTerrainInputs inputs{live_input.park_sky, live_input.park_probe_sky,
+                                                live_input.park_probe_surface, live_input.lighting, live_input.grass, live_input.deformation,
+                                                live_input.entrance, live_input.park_ground_light};
+                                            const auto report = renderer.advance_outdoor_probe(inputs, live_input.park_clouds, live_input.id);
+                                            if (!report) return LiveBackgroundWork::idle;
+                                            log_outdoor_probe(live_input.id, *report);
+                                            if (deadline_path)
+                                                std::cout << "live background reflection source=" << live_input.id
+                                                          << " elapsed_ns=" << performance_counter_ns() - started << '\n';
+                                            return LiveBackgroundWork::reflection;
+                                        }
+                                        if (!bytes) return LiveBackgroundWork::idle;
                                         bool uploaded = false;
                                         switch (lane) {
                                         case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, scope, bytes, texture_staging); break;
@@ -1063,7 +1086,7 @@ int wmain(int argc, wchar_t** argv) {
                                                       << " allowance=" << bytes
                                                       << " elapsed_ns=" << performance_counter_ns() - received
                                                       << " visible=" << (scope == LiveUploadScope::visible) << '\n';
-                                        return uploaded;
+                                        return uploaded ? LiveBackgroundWork::transfer : LiveBackgroundWork::idle;
                                     });
                             } else waiting_for_transfer = budget_available;
                         }

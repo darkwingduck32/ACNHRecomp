@@ -361,6 +361,7 @@ void check_background_lane_priority() {
     LiveBackgroundUploads uploads;
     constexpr uint64_t ms = 1'000'000;
     using Scope = LiveUploadScope;
+    using Work = LiveBackgroundWork;
     using Pick = std::pair<size_t, Scope>;
     std::vector<Pick> accepted;
     uint64_t now = 100 * ms;
@@ -369,9 +370,9 @@ void check_background_lane_priority() {
         uploads.presented(now);
         uploads.poll(3, now, clock, [&](size_t lane, Scope scope, size_t budget) {
             require(budget > 0, "speculation ran without an upload permit");
-            if (scope == Scope::visible && visible != lane) return false;
+            if (scope == Scope::visible && visible != lane) return Work::idle;
             accepted.emplace_back(lane, scope);
-            return true;
+            return Work::transfer;
         });
         now += 34 * ms;
     };
@@ -389,9 +390,33 @@ void check_background_lane_priority() {
         ++attempted;
         require(scope == Scope::visible, "speculation ran after visible checks used the budget");
         now += 25 * ms;
-        return false;
+        return Work::idle;
     });
     require(attempted == 1, "queue polling failed to recheck time after a declined candidate");
+}
+
+void check_background_reflection_budget() {
+    LiveBackgroundUploads uploads;
+    using Work = LiveBackgroundWork;
+    constexpr uint64_t ms = 1'000'000;
+    uint64_t now = 100 * ms;
+    const auto clock = [&] { return now; };
+    uploads.presented(now);
+    now += 4 * ms;
+    uploads.poll(1, now, clock, [&](size_t, LiveUploadScope scope, size_t) {
+        if (scope == LiveUploadScope::visible) return Work::idle;
+        require(uploads.can_update_reflection(now), "a warm reflection was rejected while the frame had slack");
+        now += 15 * ms;
+        return Work::reflection;
+    });
+    require(!uploads.allowance(now) && !uploads.can_update_reflection(now),
+            "another background job could run after submitting a probe step");
+    uploads.presented(134 * ms);
+    now = 146 * ms;
+    require(uploads.allowance(now) && !uploads.can_update_reflection(now),
+            "a slow probe reduced the upload allowance or failed to reserve its own time");
+    uploads.pause();
+    require(!uploads.can_update_reflection(now), "a probe continued after a scene transition");
 }
 
 void check_actor_expression_demand() {
@@ -598,6 +623,7 @@ int main() {
         check_manifest_approach_queue();
         check_background_upload_budget();
         check_background_lane_priority();
+        check_background_reflection_budget();
         check_texture_upload_rows();
         check_texture_upload_batch();
         check_actor_expression_demand();

@@ -59,6 +59,7 @@ struct RenderOptions {
     bool reflection_probe{};  // Generate the native daylight probe for verification.
     bool park_surfaces{};      // Use the live probe for eligible Park materials.
     bool material_shadows{};  // Let supported terrain and Park materials shade their directional light.
+    bool defer_outdoor_probe{};  // The live viewer advances warm reflection cycles after presentation.
 };
 
 struct RenderReport {
@@ -224,6 +225,10 @@ public:
     OutdoorPrewarmResult prewarm_outdoor_scene(const std::array<float, 16>& camera,
         const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
         const std::optional<ParkFacadeControls>& facade);
+    // Advance at most one warm probe step for the last rendered source frame.
+    // The caller waits for presentation transfer and reserves the time for this GPU work.
+    std::optional<RenderReport> advance_outdoor_probe(const ParkProbeTerrainInputs& inputs,
+        const std::optional<ParkCloudState>& clouds, uint64_t source_frame);
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);

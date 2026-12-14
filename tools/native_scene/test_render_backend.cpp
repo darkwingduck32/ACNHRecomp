@@ -436,7 +436,7 @@ void test_textures() {
     require(first.rgba == second.rgba, "mixed textured and flat output changed after fenced reuse");
 }
 
-void test_park_sky_atmosphere() {
+void test_park_sky_atmosphere(bool deferred = false) {
     constexpr std::array<float, 16> camera{
         1, 0, 0, 0,
         0, 1, 0, 0,
@@ -451,7 +451,7 @@ void test_park_sky_atmosphere() {
     const std::array bootstrap{marker, ground};
     const std::array textures{fallback, Texture{1, 1, {255, 255, 255, 255}, true, true}};
     OffscreenRenderer renderer(64, 64, bootstrap, textures,
-                               {.reflection_probe = true, .park_surfaces = true});
+                               {.reflection_probe = true, .park_surfaces = true, .defer_outdoor_probe = deferred});
     const native_scene::ParkSkyAtmosphere daytime{
         {{10.f, .0349616371f, .187979534f, 0.f}, {-.150993526f, -.985023797f, -.0832404718f, 0.f}},
         {81.3554993f, 75.7584076f, 62.0257645f, 0.f},
@@ -583,6 +583,34 @@ void test_park_sky_atmosphere() {
         return renderer.render(camera, std::span(&furniture, 1), DrumParameters{}, palette, grass, {}, {}, light,
                                id, {}, entrance, daytime, {}, {}, {}, probe, surface, facade);
     };
+    if (deferred) {
+        const auto advance = [&](uint64_t id) { return renderer.advance_outdoor_probe(full_inputs, {}, id); };
+        const auto rendered = pose(-1.1f, 8).report;
+        require(rendered.park_surface_draws == 1 && !rendered.reflection_cube_face && !rendered.reflection_atlas_updated &&
+                !advance(7), "warm reflections ran inside a live frame or used an older presentation");
+        const auto first_step = advance(8);
+        require(first_step && first_step->reflection_cube_face == 0 && first_step->reflection_terrain_drawn && !advance(8),
+                "the same presentation advanced more than one probe face");
+        require(pose(-1.1f, 9).report.park_surface_draws == 1, "a budget pause dropped the previous atlas");
+        for (uint64_t id = 10; id <= 14; ++id) {
+            const auto visible = pose(-1.1f, id).report;
+            const auto step = advance(id);
+            require(visible.park_surface_draws == 1 && !visible.reflection_cube_face && step &&
+                    step->reflection_cube_face == id - 9 && !step->reflection_atlas_updated,
+                    "a deferred cycle lost a face after a budget pause or published a partial cube");
+        }
+        pose(-1.1f, 15);
+        const auto published = advance(15);
+        require(published && published->reflection_atlas_updated && !published->reflection_cube_face,
+                "the complete deferred cube did not publish");
+        pose(-1.1f, 16);
+        renderer.render(camera, {});
+        require(!advance(16) && pose(-1.1f, 30).report.park_surface_draws == 1,
+                "a loading card retained a probe request or discarded the displayed atlas");
+        const auto returned = advance(30);
+        require(returned && returned->reflection_cube_face == 0, "a probe resumed a partial outdoor cycle through loading");
+        return;
+    }
     for (uint64_t id = 8; id < 14; ++id) {
         const auto first_view = pose(-1.1f, id).report;
         require(first_view.reflection_terrain_drawn && first_view.park_surface_draws == 1,
@@ -2266,6 +2294,7 @@ int main() {
         test_sliced_asset_geometry();
         test_shared_texture_staging();
         test_park_sky_atmosphere();
+        test_park_sky_atmosphere(true);
         test_frustum_culling();
         test_texture_alpha_mask();
         test_drum_bending();

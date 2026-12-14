@@ -960,6 +960,8 @@ public:
     OutdoorPrewarmResult prewarm_outdoor_scene(const std::array<float, 16>& camera,
         const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
         const std::optional<ParkFacadeControls>& facade);
+    std::optional<RenderReport> advance_outdoor_probe(const ParkProbeTerrainInputs& inputs,
+        const std::optional<ParkCloudState>& clouds, uint64_t source_frame);
     bool verify_room_probe_background(const RoomProbeScene& scene, size_t face,
                                       std::span<const RoomProbeOpaqueRange> ranges) const;
     void register_room_probe_ground(RoomProbeOpaqueAssetKey key, RoomProbeOpaqueProfile profile,
@@ -1364,6 +1366,7 @@ private:
     bool probe_face_has_terrain_{};
     std::optional<std::pair<ParkCloudModel, size_t>> probe_face_clouds_;
     std::optional<uint64_t> probe_last_frame_;
+    std::optional<uint64_t> probe_after_present_frame_;
     uint32_t probe_next_face_{}, probe_next_atlas_{};
     std::array<bool, 2> probe_atlas_initialized_{};
     std::optional<uint32_t> park_surface_atlas_, park_surface_slot_;
@@ -6565,6 +6568,11 @@ OutdoorPrewarmResult OffscreenRenderer::prewarm_outdoor_scene(const std::array<f
     const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
     const std::optional<ParkFacadeControls>& facade) {
     return impl_->prewarm_outdoor_scene(camera, inputs, clouds, facade);
+}
+
+std::optional<RenderReport> OffscreenRenderer::advance_outdoor_probe(const ParkProbeTerrainInputs& inputs,
+    const std::optional<ParkCloudState>& clouds, uint64_t source_frame) {
+    return impl_->advance_outdoor_probe(inputs, clouds, source_frame);
 }
 
 std::string_view OffscreenRenderer::device_name() const noexcept {

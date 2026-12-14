@@ -631,7 +631,17 @@ void test_swimming_fish_water_mask() {
     fish.joint_count = 1;
     fish.skin.assign(fish.positions.size(), native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
     asset.meshes.push_back(std::move(fish));
-    const auto slot = renderer.register_asset(asset);
+    const auto cold_generation = renderer.asset_material_generation();
+    require(!renderer.register_ready_asset(asset) && !renderer.streamed_asset_usage().bytes &&
+            renderer.asset_material_generation() == cold_generation,
+            "cold fish mask changed graphics state");
+    renderer.prepare_asset_pipelines(asset);
+    const auto prepared_generation = renderer.asset_material_generation();
+    require(!renderer.streamed_asset_usage().bytes && prepared_generation > cold_generation,
+            "fish mask pipeline preparation changed the wrong resources");
+    const auto slot = renderer.register_ready_asset(asset).value_or(UINT32_MAX);
+    require(slot == 1 && renderer.asset_material_generation() == prepared_generation,
+            "ready fish mask changed its registration slot or created a pipeline");
     auto swimmer = place(slot, red, 0, 0);
     swimmer.palette_offset = 0;
     const std::array instances{place(0, {54, 128, 204, 255}, 0, 0), swimmer};
@@ -1389,6 +1399,22 @@ void test_streamed_soft_depth() {
     };
     require(crosses_depth(identity, .6f, .8f) && crosses_depth(perspective, 2.4f, 2.6f),
             "authored particle depth did not reach both the hardware test and soft intersection");
+
+    faded.joint_count = 1;
+    faded.skin.assign(3, native_scene::SkinInfluence{{0, 0, 0, 0}, {255, 0, 0, 0}});
+    const native_scene::Scene skinned{.meshes = {faded}, .textures = {white}};
+    const auto before = renderer.streamed_asset_usage().bytes;
+    require(!renderer.register_ready_asset(skinned) && renderer.streamed_asset_usage().bytes == before,
+            "a warm rigid soft-depth pass concealed a cold skinned pass");
+    renderer.prepare_asset_pipelines(skinned);
+    require(renderer.streamed_asset_usage().bytes == before, "soft-depth pipeline preparation uploaded asset data");
+    const auto slot = renderer.register_ready_asset(skinned).value_or(UINT32_MAX);
+    require(slot == first + asset.meshes.size(), "prepared soft depth lost its normal registration slot");
+    auto skinned_shell = place(slot, red, 0, .2f);
+    skinned_shell.palette_offset = 0;
+    const std::array<native_scene::BoneMatrix, 1> pose{place(0, red, 0, 0).model};
+    require(half(pixel(renderer.render(identity, std::array{background, skinned_shell}, {}, pose), 64, 48)),
+            "prepared skinned soft depth did not preserve intersection shading");
 }
 
 void test_indoor_surfaces() {

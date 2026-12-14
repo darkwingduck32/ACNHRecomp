@@ -624,6 +624,13 @@ enum class MaterialPass {
     mapped_particle, depth_biased_particle, museum_water, park_grass
 };
 
+enum class AssetRegistrationMode { immediate, ready_only, prepare_pipelines };
+
+struct AssetMaterialLayouts {
+    bool palette{}, surface_emission{}, furnishing_gradient{}, resident_face{}, house_window{};
+    bool surface_maps{}, park_grass{}, museum_water{};
+};
+
 struct Pipeline {
     VkShaderModule vertex{};
     VkShaderModule fragment{};
@@ -960,8 +967,11 @@ public:
     Impl& operator=(const Impl&) = delete;
 
     void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
-    uint32_t register_asset(const Scene& asset, bool resident_materials = false,
-                            std::span<const StreamedTextureDigest> digests = {});
+    std::optional<uint32_t> register_asset(const Scene& asset, bool resident_materials,
+                                           std::span<const StreamedTextureDigest> digests = {},
+                                           AssetRegistrationMode mode = AssetRegistrationMode::immediate);
+    bool asset_materials_ready(std::span<const MeshOffsets> meshes, const AssetMaterialLayouts& layouts, bool create);
+    uint64_t asset_material_generation() const noexcept { return asset_material_generation_; }
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
     uint32_t register_terrain(std::span<Mesh> geometry, std::span<const uint32_t> placeholders);
     uint32_t register_texture(const Texture& texture, bool allow_block_texture = false);
@@ -1076,7 +1086,7 @@ private:
     void append_museum_water_materials(std::span<MeshOffsets> meshes, std::span<const Texture> textures,
                                         uint32_t first_texture, uint32_t count);
     void create_shadow_pipelines();
-    void ensure_shadow_caster(const MeshOffsets& mesh);
+    bool shadow_caster_ready(const MeshOffsets& mesh, bool create);
     Pipeline& shadow_caster_pipeline(const MeshOffsets& mesh);
     void create_sky_resources();
     void create_sky_display_pipeline();
@@ -1506,6 +1516,7 @@ private:
     std::vector<GeometryBatch> geometry_batches_;
     std::vector<VkDescriptorPool> asset_descriptor_pools_;
     VkDeviceSize live_asset_bytes_{};
+    uint64_t asset_material_generation_{};
     uint64_t reused_live_textures_{};
     std::map<StreamedTextureKey, uint32_t> streamed_texture_images_;
     VkDeviceSize texcoords_offset_{};
@@ -3276,6 +3287,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     pipeline.subpass = (reads_opaque_depth() && !furnishing_ring && (sprite || shadow_apply || alpha_blend)) ? 1 : 0;
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &program.handle),
           "vkCreateGraphicsPipelines");
+    ++asset_material_generation_;
 }
 
 void OffscreenRenderer::Impl::create_commands() {
@@ -3717,7 +3729,7 @@ void OffscreenRenderer::Impl::draw_sprites(std::span<const Sprite> sprites, Rend
 }
 
 void OffscreenRenderer::Impl::create_shadow_pipelines() {
-    for (const auto& mesh : offsets_) ensure_shadow_caster(mesh);
+    for (const auto& mesh : offsets_) shadow_caster_ready(mesh, true);
     create_pipeline(shadow_apply_, MaterialPass::shadow_apply);
 }
 
@@ -3726,11 +3738,13 @@ Pipeline& OffscreenRenderer::Impl::shadow_caster_pipeline(const MeshOffsets& mes
     return mesh.alpha_cutoff ? shadow_masked_ : shadow_flat_;
 }
 
-void OffscreenRenderer::Impl::ensure_shadow_caster(const MeshOffsets& mesh) {
-    if (!casts_shadow(mesh)) return;
+bool OffscreenRenderer::Impl::shadow_caster_ready(const MeshOffsets& mesh, bool create) {
+    if (!casts_shadow(mesh)) return true;
+    auto& pipeline = shadow_caster_pipeline(mesh);
     const bool skinned = mesh.joint_count != 0;
     const auto pass = mesh.alpha_cutoff ? MaterialPass::masked : skinned ? MaterialPass::textured : MaterialPass::flat;
-    ensure_pipeline(shadow_caster_pipeline(mesh), pass, skinned, true);
+    if (create) ensure_pipeline(pipeline, pass, skinned, true);
+    return pipeline.handle != VK_NULL_HANDLE;
 }
 
 std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const VertexConstants& constants,
@@ -4308,8 +4322,166 @@ void OffscreenRenderer::Impl::bind_geometry(uint32_t batch, VkBuffer instances) 
 #include "park_grass_vulkan.inc"
 #include "sky_capture/room_probe_scene_vulkan.inc"
 
-uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials,
-                                                std::span<const StreamedTextureDigest> digests) {
+bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets> meshes,
+    const AssetMaterialLayouts& layouts, bool create) {
+    bool ready = true;
+    const auto require_layout = [&](VkDescriptorSetLayout handle, auto create_layout) {
+        if (handle) return;
+        if (create) {
+            create_layout();
+            ++asset_material_generation_;
+        } else {
+            ready = false;
+        }
+    };
+    const auto require_pipeline = [&](Pipeline& pipeline, MaterialPass pass, bool skinned = false) {
+        if (pipeline.handle) return;
+        if (create) ensure_pipeline(pipeline, pass, skinned);
+        else ready = false;
+    };
+    if (layouts.palette) require_layout(palette_layout_, [&] {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
+        create_descriptor(bindings, palette_layout_, palette_pool_, palette_set_);
+    });
+    if (layouts.surface_emission) require_layout(surface_emission_layout_, [&] {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, surface_emission_layout_, surface_emission_pool_, surface_emission_set_);
+    });
+    if (layouts.furnishing_gradient) require_layout(furnishing_gradient_layout_, [&] {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, furnishing_gradient_layout_, furnishing_gradient_pool_, furnishing_gradient_set_);
+    });
+    if (layouts.resident_face) require_layout(resident_face_layout_, [&] {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, resident_face_layout_, resident_face_pool_, resident_face_set_);
+    });
+    if (layouts.house_window) require_layout(house_window_layout_, [&] {
+        const std::array bindings{VkDescriptorSetLayoutBinding{
+            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+        create_descriptor(bindings, house_window_layout_, house_window_pool_, house_window_set_);
+    });
+    if (layouts.surface_maps) require_layout(surface_map_layout_, [&] {
+        const std::array bindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        };
+        VkDescriptorSetLayoutCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        info.bindingCount = static_cast<uint32_t>(bindings.size());
+        info.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &surface_map_layout_),
+              "vkCreateDescriptorSetLayout (mapped surface textures)");
+    });
+    if (layouts.park_grass) require_layout(park_grass_material_layout_, [&] { create_park_grass_resources(); });
+    if (layouts.museum_water) require_layout(museum_water_layout_, [&] {
+        require_layout(indoor_surface_layout_, [&] { create_indoor_surface_scene(); });
+        const std::array bindings{
+            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        };
+        const VkDescriptorSetLayoutCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
+        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &museum_water_layout_),
+              "vkCreateDescriptorSetLayout (museum water)");
+    });
+    for (const auto& mesh : meshes) {
+        if (options_.shadows && !shadow_caster_ready(mesh, create)) ready = false;
+        if (mesh.directional_shadow_only) continue;
+        const bool skin = mesh.joint_count != 0;
+        if (mesh.park_grass) {
+            require_pipeline(park_grass_, MaterialPass::park_grass);
+        } else if (mesh.park_surface && mesh.park_surface->indoor_roughness_scale) {
+            require_layout(indoor_surface_layout_, [&] { create_indoor_surface_scene(); });
+            require_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
+        }
+        if (mesh.water_mask) {
+            require_layout(fish_layout_, [&] { create_fish_targets(); });
+            require_pipeline(fish_mask_, MaterialPass::fish_mask, true);
+            require_pipeline(water_fish_, MaterialPass::water_fish);
+            if (ocean_.handle) require_pipeline(ocean_fish_, MaterialPass::ocean_fish);
+        } else if (mesh.furnishing_gradient) {
+            require_pipeline(skin ? skinned_furnishing_gradient_ : furnishing_gradient_, MaterialPass::furnishing_gradient, skin);
+        } else if (mesh.museum_water) {
+            require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
+            require_pipeline(museum_water_, MaterialPass::museum_water);
+        } else if (mesh.furnishing_water) {
+            require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
+            require_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
+        } else if (mesh.water != WaterSurface::none) {
+            require_pipeline(water_, MaterialPass::water);
+            if (mesh.water == WaterSurface::ocean) {
+                require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
+                require_pipeline(ocean_, MaterialPass::ocean);
+                if (fish_layout_) require_pipeline(ocean_fish_, MaterialPass::ocean_fish);
+            }
+        } else if (mesh.foliage) {
+            if (mesh.alpha_cutoff) {
+                require_pipeline(masked_foliage_, MaterialPass::masked_foliage);
+            } else {
+                require_pipeline(foliage_, MaterialPass::foliage);
+            }
+        } else if (!mesh.texture && mesh.animated_texture_shape == UINT32_MAX) {
+            continue;
+        } else if (mesh.emissive) {
+            require_pipeline(emissive_, MaterialPass::emissive);
+        } else if (mesh.resident_face) {
+            require_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
+        } else if (mesh.house_window) {
+            require_pipeline(house_window_, MaterialPass::house_window);
+        } else if (mesh.room_environment) {
+            require_pipeline(room_environment_, MaterialPass::room_environment);
+        } else if (mesh.wisp) {
+            require_layout(soft_depth_layout_, [&] { create_soft_depth_resources(); });
+            if (mesh.alpha_blend) require_pipeline(wisp_inner_, MaterialPass::wisp_inner);
+            else require_pipeline(wisp_outer_, MaterialPass::wisp_outer);
+        } else if (options_.soft_depth && mesh.soft_depth) {
+            require_layout(soft_depth_layout_, [&] { create_soft_depth_resources(); });
+            if (mesh.soft_depth->house_entrance)
+                require_pipeline(house_entrance_, MaterialPass::house_entrance);
+            else if (mesh.soft_depth->view_glass)
+                require_pipeline(skin ? skinned_view_glass_ : view_glass_, MaterialPass::view_glass, skin);
+            else if (mesh.soft_depth->wisp_flame)
+                require_pipeline(wisp_flame_, MaterialPass::wisp_flame);
+            else if (mesh.soft_depth->particle_surface)
+                require_pipeline(mapped_particle_, MaterialPass::mapped_particle);
+            else if (mesh.soft_depth->oops_star_depth_bias)
+                require_pipeline(depth_biased_particle_, MaterialPass::depth_biased_particle);
+            else if (mesh.soft_depth->furnishing_flow)
+                require_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
+            else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
+                require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
+                require_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);
+            } else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::splash)
+                require_pipeline(furnishing_splash_, MaterialPass::furnishing_splash);
+            else if (mesh.soft_depth->multiply_tint)
+                require_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
+            else
+                require_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
+        } else if (mesh.surface_emission) {
+            if (mesh.surface_emission->normal != UINT32_MAX)
+                require_pipeline(skin ? skinned_surface_emission_edge_ : surface_emission_edge_,
+                                MaterialPass::surface_emission_edge, skin);
+            else
+                require_pipeline(skin ? skinned_surface_emission_ : surface_emission_, MaterialPass::surface_emission, skin);
+        } else if (mesh.alpha_blend) {
+            require_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
+        } else {
+            auto& color = mesh.seabed ? seabed_ : mesh.alpha_cutoff ? (skin ? skinned_masked_ : masked_) :
+                                            (skin ? skinned_textured_ : textured_);
+            const auto material = mesh.seabed ? MaterialPass::seabed :
+                                  mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured;
+            require_pipeline(color, material, skin);
+        }
+    }
+    return ready;
+}
+
+std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials,
+    std::span<const StreamedTextureDigest> digests, AssetRegistrationMode mode) {
     if ((!texture_layout_ && (!asset.textures.empty() || !std::ranges::all_of(asset.meshes, &Mesh::water_mask))) ||
         asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
         asset.textures.size() > UINT32_MAX - texture_images_.size() ||
@@ -4784,146 +4956,24 @@ uint32_t OffscreenRenderer::Impl::register_asset(const Scene& asset, bool reside
         live_asset_bytes_ + texture_bytes + geometry_bytes > (512ull << 20))
         throw std::length_error("streamed asset exceeds the graphics cache budget");
 
+    const AssetMaterialLayouts layouts{
+        .palette = skinned || !surface_emission_materials.empty() || !resident_face_materials.empty(),
+        .surface_emission = !surface_emission_materials.empty(),
+        .furnishing_gradient = !furnishing_gradient_materials.empty(),
+        .resident_face = !resident_face_materials.empty(),
+        .house_window = !house_window_materials.empty(),
+        .surface_maps = surface_map_count != 0,
+        .park_grass = park_grass_count != 0,
+        .museum_water = museum_water_count != 0,
+    };
+    if (mode == AssetRegistrationMode::ready_only && !asset_materials_ready(offsets, layouts, false))
+        return std::nullopt;
+
     // The graphics thread owns Vulkan queue submissions. The worker supplies only decoded CPU data.
     wait_for_submission();
-    if ((skinned || !surface_emission_materials.empty() || !resident_face_materials.empty()) && !palette_layout_) {
-        const std::array bindings{VkDescriptorSetLayoutBinding{
-            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
-        create_descriptor(bindings, palette_layout_, palette_pool_, palette_set_);
-    }
-    if (!surface_emission_materials.empty() && !surface_emission_layout_) {
-        const std::array bindings{VkDescriptorSetLayoutBinding{
-            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        create_descriptor(bindings, surface_emission_layout_, surface_emission_pool_, surface_emission_set_);
-    }
-    if (!furnishing_gradient_materials.empty() && !furnishing_gradient_layout_) {
-        const std::array bindings{VkDescriptorSetLayoutBinding{
-            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        create_descriptor(bindings, furnishing_gradient_layout_, furnishing_gradient_pool_, furnishing_gradient_set_);
-    }
-    if (!resident_face_materials.empty() && !resident_face_layout_) {
-        const std::array bindings{VkDescriptorSetLayoutBinding{
-            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        create_descriptor(bindings, resident_face_layout_, resident_face_pool_, resident_face_set_);
-    }
-    if (!house_window_materials.empty() && !house_window_layout_) {
-        const std::array bindings{VkDescriptorSetLayoutBinding{
-            0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
-        create_descriptor(bindings, house_window_layout_, house_window_pool_, house_window_set_);
-    }
-    if (surface_map_count && !surface_map_layout_) {
-        const std::array bindings{
-            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-        };
-        VkDescriptorSetLayoutCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        info.bindingCount = static_cast<uint32_t>(bindings.size());
-        info.pBindings = bindings.data();
-        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &surface_map_layout_),
-              "vkCreateDescriptorSetLayout (mapped surface textures)");
-    }
-    if (park_grass_count && !park_grass_material_layout_) create_park_grass_resources();
-    if (museum_water_count && !museum_water_layout_) {
-        if (!indoor_surface_layout_) create_indoor_surface_scene();
-        const std::array bindings{
-            VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        };
-        const VkDescriptorSetLayoutCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            .bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
-        check(vkCreateDescriptorSetLayout(device_, &info, nullptr, &museum_water_layout_),
-              "vkCreateDescriptorSetLayout (museum water)");
-    }
-    for (const auto& mesh : offsets) {
-        if (options_.shadows) ensure_shadow_caster(mesh);
-        if (mesh.directional_shadow_only) continue;
-        const bool skin = mesh.joint_count != 0;
-        if (mesh.park_grass) {
-            ensure_pipeline(park_grass_, MaterialPass::park_grass);
-        } else if (mesh.park_surface && mesh.park_surface->indoor_roughness_scale) {
-            if (!indoor_surface_layout_) create_indoor_surface_scene();
-            ensure_pipeline(skin ? skinned_indoor_surface_ : indoor_surface_, MaterialPass::park_indoor_surface, skin);
-        }
-        if (mesh.water_mask) {
-            if (!fish_layout_) create_fish_targets();
-            ensure_pipeline(fish_mask_, MaterialPass::fish_mask, true);
-            ensure_pipeline(water_fish_, MaterialPass::water_fish);
-            if (ocean_.handle) ensure_pipeline(ocean_fish_, MaterialPass::ocean_fish);
-        } else if (mesh.furnishing_gradient) {
-            ensure_pipeline(skin ? skinned_furnishing_gradient_ : furnishing_gradient_, MaterialPass::furnishing_gradient, skin);
-        } else if (mesh.museum_water) {
-            if (!furnishing_layout_) create_furnishing_water_resources();
-            ensure_pipeline(museum_water_, MaterialPass::museum_water);
-        } else if (mesh.furnishing_water) {
-            if (!furnishing_layout_) create_furnishing_water_resources();
-            ensure_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
-        } else if (mesh.water != WaterSurface::none) {
-            ensure_pipeline(water_, MaterialPass::water);
-            if (mesh.water == WaterSurface::ocean) {
-                if (!furnishing_layout_) create_furnishing_water_resources();
-                ensure_pipeline(ocean_, MaterialPass::ocean);
-                if (fish_layout_) ensure_pipeline(ocean_fish_, MaterialPass::ocean_fish);
-            }
-        } else if (mesh.foliage) {
-            if (mesh.alpha_cutoff) {
-                ensure_pipeline(masked_foliage_, MaterialPass::masked_foliage);
-            } else {
-                ensure_pipeline(foliage_, MaterialPass::foliage);
-            }
-        } else if (!mesh.texture && mesh.animated_texture_shape == UINT32_MAX) {
-            continue;
-        } else if (mesh.emissive) {
-            ensure_pipeline(emissive_, MaterialPass::emissive);
-        } else if (mesh.resident_face) {
-            ensure_pipeline(skin ? skinned_resident_face_ : resident_face_, MaterialPass::resident_face, skin);
-        } else if (mesh.house_window) {
-            ensure_pipeline(house_window_, MaterialPass::house_window);
-        } else if (mesh.room_environment) {
-            ensure_pipeline(room_environment_, MaterialPass::room_environment);
-        } else if (mesh.wisp) {
-            if (!soft_depth_layout_) create_soft_depth_resources();
-            if (mesh.alpha_blend) ensure_pipeline(wisp_inner_, MaterialPass::wisp_inner);
-            else ensure_pipeline(wisp_outer_, MaterialPass::wisp_outer);
-        } else if (options_.soft_depth && mesh.soft_depth) {
-            if (!soft_depth_layout_) create_soft_depth_resources();
-            if (mesh.soft_depth->house_entrance)
-                ensure_pipeline(house_entrance_, MaterialPass::house_entrance);
-            else if (mesh.soft_depth->view_glass)
-                ensure_pipeline(skin ? skinned_view_glass_ : view_glass_, MaterialPass::view_glass, skin);
-            else if (mesh.soft_depth->wisp_flame)
-                ensure_pipeline(wisp_flame_, MaterialPass::wisp_flame);
-            else if (mesh.soft_depth->particle_surface)
-                ensure_pipeline(mapped_particle_, MaterialPass::mapped_particle);
-            else if (mesh.soft_depth->oops_star_depth_bias)
-                ensure_pipeline(depth_biased_particle_, MaterialPass::depth_biased_particle);
-            else if (mesh.soft_depth->furnishing_flow)
-                ensure_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
-            else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
-                if (!furnishing_layout_) create_furnishing_water_resources();
-                ensure_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);
-            } else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::splash)
-                ensure_pipeline(furnishing_splash_, MaterialPass::furnishing_splash);
-            else if (mesh.soft_depth->multiply_tint)
-                ensure_pipeline(soft_depth_multiply_, MaterialPass::soft_depth_multiply);
-            else
-                ensure_pipeline(skin ? skinned_soft_depth_ : soft_depth_, MaterialPass::soft_depth, skin);
-        } else if (mesh.surface_emission) {
-            if (mesh.surface_emission->normal != UINT32_MAX)
-                ensure_pipeline(skin ? skinned_surface_emission_edge_ : surface_emission_edge_,
-                                MaterialPass::surface_emission_edge, skin);
-            else
-                ensure_pipeline(skin ? skinned_surface_emission_ : surface_emission_, MaterialPass::surface_emission, skin);
-        } else if (mesh.alpha_blend) {
-            ensure_pipeline(skin ? skinned_alpha_blend_ : alpha_blend_, MaterialPass::alpha_blend, skin);
-        } else {
-            auto& color = mesh.seabed ? seabed_ : mesh.alpha_cutoff ? (skin ? skinned_masked_ : masked_) :
-                                            (skin ? skinned_textured_ : textured_);
-            const auto material = mesh.seabed ? MaterialPass::seabed :
-                                  mesh.alpha_cutoff ? MaterialPass::masked : MaterialPass::textured;
-            ensure_pipeline(color, material, skin);
-        }
-    }
+    if (mode != AssetRegistrationMode::ready_only) asset_materials_ready(offsets, layouts, true);
+    if (mode == AssetRegistrationMode::prepare_pipelines) return std::nullopt;
+
     auto& geometry = geometry_batches_.emplace_back(
         GeometryBatch{{}, position_bytes, position_bytes + uv_bytes, position_bytes + uv_bytes + skin_bytes, vertex_bytes});
     create_buffer(geometry.buffer, geometry_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -5009,7 +5059,7 @@ uint32_t OffscreenRenderer::Impl::register_terrain(std::span<Mesh> geometry,
         mesh.grass = material.grass;
         mesh.water = material.water;
     }
-    return register_asset(asset, true);
+    return register_asset(asset, true).value();
 }
 
 void OffscreenRenderer::Impl::append_texture_descriptors(std::span<const Texture> textures) {
@@ -5842,7 +5892,20 @@ OffscreenRenderer::OffscreenRenderer(const VulkanDeviceContext& context, std::ui
 OffscreenRenderer::~OffscreenRenderer() = default;
 
 std::uint32_t OffscreenRenderer::register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests) {
-    return impl_->register_asset(asset, false, digests);
+    return impl_->register_asset(asset, false, digests).value();
+}
+
+std::optional<uint32_t> OffscreenRenderer::register_ready_asset(
+    const Scene& asset, std::span<const StreamedTextureDigest> digests) {
+    return impl_->register_asset(asset, false, digests, AssetRegistrationMode::ready_only);
+}
+
+std::uint64_t OffscreenRenderer::asset_material_generation() const noexcept {
+    return impl_->asset_material_generation();
+}
+
+void OffscreenRenderer::prepare_asset_pipelines(const Scene& asset, std::span<const StreamedTextureDigest> digests) {
+    impl_->register_asset(asset, false, digests, AssetRegistrationMode::prepare_pipelines);
 }
 
 std::uint32_t OffscreenRenderer::register_shadow_suppressed_view(std::uint32_t mesh) {

@@ -161,6 +161,12 @@ public:
     // Optional digests cover each texture's base and mip payloads in order.
     // Call on the render thread after the bootstrap's texture layout exists.
     std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    // Returns no ID while a registration layout or pipeline is cold. A successful call still uploads asset data.
+    std::optional<uint32_t> register_ready_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    // A layout or pipeline created since a declined registration may make it ready.
+    std::uint64_t asset_material_generation() const noexcept;
+    // Prepare registration layouts and pipelines on the render thread without registering geometry or textures.
+    void prepare_asset_pipelines(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
     // Keep the visible mesh and its material while replacing a provisional caster.
     std::uint32_t register_shadow_suppressed_view(std::uint32_t mesh);
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept;

@@ -158,7 +158,8 @@
 #include "sprite_frag_spv.h"
 #include "sprite_vert_spv.h"
 #include "shadow_apply_frag_spv.h"
-#include "camera_monochrome_frag_spv.h"
+#include "camera_filter_frag_spv.h"
+#include "hud_capture/camera_filter_atlas.h"
 #include "shadow_apply_vert_spv.h"
 #include "shadow_mask_frag_spv.h"
 #include "shadow_rigid_vert_spv.h"
@@ -591,7 +592,7 @@ enum class MaterialPass {
     furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
-    park_grass, shoreline_foam, waterfall, field_grass, camera_monochrome
+    park_grass, shoreline_foam, waterfall, field_grass, camera_filter
 };
 
 enum class AssetRegistrationMode { immediate, ready_only, prepare_pipelines };
@@ -990,7 +991,7 @@ public:
                          const std::array<float, 4>& waterfall_flow,
                          const IndoorLocalLights* indoor_local_lights, const std::optional<OceanWaves>& ocean_waves,
                          const PlantWindFrame* plant_wind, const std::optional<FieldGrassWind>& field_grass_wind,
-                         std::optional<uint32_t> camera_monochrome);
+                         std::optional<CameraFilter> camera_filter);
     void register_room_projection_texture(const Texture& texture);
     void register_park_clouds(const ParkCloudAsset& asset);
     void register_river_normals(const std::array<Texture, 2>& normals);
@@ -1185,7 +1186,7 @@ private:
                   const HomeRoomProbeScene* home_room_probe, const RoomProbeScene* greenhouse_probe,
                   const std::optional<IndoorSurfaceScene>& indoor_scene, const IndoorLocalLights* indoor_local_lights,
                   uint64_t source_frame, RenderReport& report,
-                  const std::array<float, 4>& waterfall_flow, std::optional<uint32_t> camera_monochrome);
+                  const std::array<float, 4>& waterfall_flow, std::optional<CameraFilter> camera_filter);
     void copy_postprocess_color();
     void draw_instances(const VertexConstants& constants, std::span<const Instance> instances, uint32_t first_instance,
                         std::optional<uint32_t> edge_texture, const LightConstants& lighting,
@@ -1500,7 +1501,7 @@ private:
     Pipeline shadow_skinned_;
     Pipeline shadow_skinned_masked_;
     Pipeline shadow_apply_;
-    Pipeline camera_monochrome_;
+    Pipeline camera_filter_;
     Image shadow_depth_;
     VkRenderPass shadow_pass_{};
     VkFramebuffer shadow_framebuffer_{};
@@ -1765,7 +1766,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_foliage_);
         destroy_pipeline(skinned_masked_foliage_);
         destroy_pipeline(sprite_);
-        destroy_pipeline(camera_monochrome_);
+        destroy_pipeline(camera_filter_);
         destroy_pipeline(skinned_alpha_blend_);
         destroy_pipeline(skinned_masked_);
         destroy_pipeline(skinned_textured_);
@@ -3302,8 +3303,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool water_fish = material == MaterialPass::water_fish || material == MaterialPass::ocean_fish || river_fish;
     const bool water = material == MaterialPass::water || water_fish || ocean || river_wave;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
-    const bool camera_monochrome = material == MaterialPass::camera_monochrome;
-    const bool fullscreen = shadow_apply || camera_monochrome;
+    const bool camera_filter = material == MaterialPass::camera_filter;
+    const bool fullscreen = shadow_apply || camera_filter;
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
     auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_vert_spv) :
                        indoor_light_mask ? Bytecode(park_indoor_light_mask_vert_spv) :
@@ -3381,9 +3382,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     if (shadow_apply) {
         vertex_code = Bytecode(shadow_apply_vert_spv);
         fragment_code = Bytecode(shadow_apply_frag_spv);
-    } else if (camera_monochrome) {
+    } else if (camera_filter) {
         vertex_code = Bytecode(sky_tone_vert_spv);
-        fragment_code = Bytecode(camera_monochrome_frag_spv);
+        fragment_code = Bytecode(camera_filter_frag_spv);
     } else if (material_shadow_receiver && ground) {
         if (!field_grass)
             vertex_code = grass_edge ? Bytecode(material_shadow_grass_edge_vert_spv) : Bytecode(material_shadow_grass_vert_spv);
@@ -3621,7 +3622,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (shadow_apply) {
         layout.setLayoutCount = 1;
         layout.pSetLayouts = &shadow_layout_;
-    } else if (camera_monochrome) {
+    } else if (camera_filter) {
         layout.setLayoutCount = static_cast<uint32_t>(postprocess_layouts.size());
         layout.pSetLayouts = postprocess_layouts.data();
     } else if (ocean) {
@@ -3682,8 +3683,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
     }
-    layout.pushConstantRangeCount = sprite || fullscreen ? 0 : uint32_t(constants.size());
-    layout.pPushConstantRanges = constants.data();
+    constexpr VkPushConstantRange filter_constants{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(uint32_t)};
+    layout.pushConstantRangeCount = camera_filter ? 1 : sprite || fullscreen ? 0 : uint32_t(constants.size());
+    layout.pPushConstantRanges = camera_filter ? &filter_constants : constants.data();
     check(vkCreatePipelineLayout(device_, &layout, nullptr, &program.layout), "vkCreatePipelineLayout");
 
     VkGraphicsPipelineCreateInfo pipeline{};
@@ -4627,7 +4629,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        const IndoorLocalLights* indoor_local_lights,
                                        uint64_t source_frame,
                                        RenderReport& report, const std::array<float, 4>& waterfall_flow,
-                                       std::optional<uint32_t> camera_monochrome) {
+                                       std::optional<CameraFilter> camera_filter) {
     const auto begin = Clock::now();
     begin_frame_commands();
     // Material receivers have a statically bound depth descriptor, including on a first unlit frame.
@@ -4760,7 +4762,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
     if (first_alpha != instances.size())
         draw_instances(constants, instances.subspan(first_alpha), first_alpha, std::nullopt, lighting, {}, report,
                        source_frame, waterfall_flow);
-    if (camera_monochrome) {
+    if (camera_filter) {
         vkCmdEndRenderPass(commands_);
         copy_postprocess_color();
         pass.renderPass = postprocess_resume_pass_;
@@ -4768,12 +4770,14 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         pass.pClearValues = nullptr;
         vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
         if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, camera_monochrome_.handle);
-        const std::array sets{furnishing_set_, texture_sets_[*camera_monochrome]};
-        vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, camera_monochrome_.layout, 0,
+        vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, camera_filter_.handle);
+        const std::array sets{furnishing_set_, texture_sets_[camera_filter->texture]};
+        vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, camera_filter_.layout, 0,
                                 static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
+        vkCmdPushConstants(commands_, camera_filter_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(camera_filter->preset), &camera_filter->preset);
         vkCmdDraw(commands_, 3, 1, 0, 0);
-        report.camera_monochrome_applied = true;
+        report.camera_filter_applied = true;
     }
     if (!sprites.empty())
         draw_sprites(sprites, report);
@@ -6370,7 +6374,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                               const std::optional<OceanWaves>& ocean_waves,
                                               const PlantWindFrame* plant_wind,
                                               const std::optional<FieldGrassWind>& field_grass_wind,
-                                              std::optional<uint32_t> camera_monochrome) {
+                                              std::optional<CameraFilter> camera_filter) {
     if (!finite(waterfall_flow)) throw std::invalid_argument("invalid waterfall flow");
     if (indoor_local_lights && (!indoor_surface || !valid_indoor_local_lights(*indoor_local_lights)))
         throw std::invalid_argument("invalid native indoor local lights");
@@ -6507,10 +6511,12 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         std::memcpy(grass_mapping_, &uniform, sizeof(uniform));
     }
     upload_sprites(sprites);
-    if (camera_monochrome) {
-        if (*camera_monochrome >= texture_sets_.size()) throw std::invalid_argument("invalid Camera filter texture");
+    if (camera_filter) {
+        if (camera_filter->texture >= texture_sets_.size() || camera_filter->preset == 0 ||
+            camera_filter->preset > camera_filter_atlas::recipes.size())
+            throw std::invalid_argument("invalid Camera filter");
         if (!furnishing_layout_) create_furnishing_water_resources();
-        ensure_pipeline(camera_monochrome_, MaterialPass::camera_monochrome);
+        ensure_pipeline(camera_filter_, MaterialPass::camera_filter);
     }
 
     RenderedFrame frame;
@@ -6933,7 +6939,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                                             shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
                                             room_probe, home_room_probe, greenhouse_probe, indoor_scene, indoor_local_lights,
-                                            source_frame, frame.report, waterfall_flow, camera_monochrome);
+                                            source_frame, frame.report, waterfall_flow, camera_filter);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;
     if (!options_.queue_ordered)
         if (const auto timing = gpu_timing()) frame.report.gpu_render_ms = timing->frame_ms;
@@ -7176,12 +7182,12 @@ RenderedFrame OffscreenRenderer::render(const std::array<float, 16>& view_projec
                                         const std::optional<OceanWaves>& ocean_waves,
                                         const PlantWindFrame* plant_wind,
                                         const std::optional<FieldGrassWind>& field_grass_wind,
-                                        std::optional<uint32_t> camera_monochrome) {
+                                        std::optional<CameraFilter> camera_filter) {
     return impl_->render(view_projection, instances, drum, palette, grass, sprites, grass_edge, lighting, source_frame,
                          surface_emission_motion, entrance, park_sky, park_clouds, scene_tone, moon, probe, probe_surface,
                          park_facade, particle_material_motion, room_probe, indoor_lighting, indoor_surface,
                          home_room_probe, ground_light, room_shade, greenhouse_probe, waterfall_flow, indoor_local_lights,
-                         ocean_waves, plant_wind, field_grass_wind, camera_monochrome);
+                         ocean_waves, plant_wind, field_grass_wind, camera_filter);
 }
 
 RenderReport OffscreenRenderer::render_opaque_hud(std::span<const Sprite> sprites) {

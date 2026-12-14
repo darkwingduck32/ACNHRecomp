@@ -9201,36 +9201,38 @@ Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
     return atlas;
 }
 
-Texture read_camera_monochrome_atlas(const std::filesystem::path& romfs) {
+namespace {
+#include "camera_color_operations.inc"
+}
+
+Texture read_camera_filter_atlas(const std::filesystem::path& romfs) {
+    namespace filter = camera_filter_atlas;
     const auto archive = load_yaz0_asset(romfs / "Env/GameEnv.szs");
-    const BinaryView recipe(layout_member(layout_member(archive, "GameEnv.genvb"), "mono.baglccr"));
-    if (!recipe.is(0, "AAMP") || recipe.u32(4) != 2 || !recipe.is(0x30, "aglccr"))
-        throw std::invalid_argument("unsupported Camera Monochrome color correction recipe");
-    const auto root = 0x30ull + recipe.u32(0x14);
-    const auto first = root + 4ull * recipe.u16(root + 8);
-    const auto last = first + 8ull * recipe.u16(root + 10);
-    const auto parameter = [&](uint32_t object, uint32_t key, unsigned type) {
-        for (auto obj = first; obj < last; obj += 8) {
-            if (recipe.u32(obj) != object) continue;
-            const auto begin = obj + 4ull * recipe.u16(obj + 4);
-            const auto end = begin + 8ull * recipe.u16(obj + 6);
-            for (auto entry = begin; entry < end; entry += 8) {
-                const auto value = recipe.u32(entry + 4);
-                if (recipe.u32(entry) == key && (value >> 24) == type)
-                    return entry + 4ull * (value & 0xffffff);
+    const auto environment = layout_member(archive, "GameEnv.genvb");
+    auto atlas = read_menu_layout_atlas(romfs, filter::width, filter::height, filter::artwork);
+    constexpr auto extent = filter::lut_extent;
+    for (unsigned preset = 0; preset < filter::recipes.size(); ++preset) {
+        const auto member = std::string(filter::recipes[preset]) + ".baglccr";
+        const auto operations = read_grade_operations(layout_member(environment, member));
+        for (unsigned blue = 0; blue < extent; ++blue) {
+            for (unsigned green = 0; green < extent; ++green) {
+                for (unsigned red = 0; red < extent; ++red) {
+                    GradeColor color{float(red) / (extent - 1), float(green) / (extent - 1), float(blue) / (extent - 1)};
+                    for (const auto& operation : operations) {
+                        color = apply_grade(operation, color);
+                        if (!std::ranges::all_of(color, [](float value) { return std::isfinite(value); }))
+                            throw std::invalid_argument("nonfinite original Camera grade sample");
+                    }
+                    const auto row = filter::lut_first_row + preset * extent + green;
+                    auto* pixel = &atlas.rgba[4 * (size_t(row) * atlas.width + blue * extent + red)];
+                    for (unsigned i = 0; i < color.size(); ++i)
+                        pixel[i] = static_cast<uint8_t>(std::lround(255 * std::clamp(color[i], 0.f, 1.f)));
+                    pixel[3] = 255;
+                }
             }
         }
-        throw std::invalid_argument("missing Camera Monochrome recipe parameter");
-    };
-    constexpr uint32_t correction = 0x070f1a76;  // color_correction
-    const auto saturation = parameter(correction, 0x601b1ed9, 5);  // param0
-    if (!recipe.u32(parameter(correction, 0xf3a0c832, 0)) ||  // enable
-        recipe.u32(parameter(correction, 0x94a59d5f, 2)) != 0 ||  // data_index1
-        recipe.u32(parameter(0x20cd1c30, 0x8cde5729, 2)) != 3 ||  // data0.type
-        recipe.u32(saturation) != 0)
-        throw std::invalid_argument("unsupported Camera Monochrome saturation operation");
-    namespace filter = camera_filter_atlas;
-    return read_menu_layout_atlas(romfs, filter::width, filter::height, filter::artwork);
+    }
+    return atlas;
 }
 
 Texture read_map_facility_atlas(const std::filesystem::path& romfs) {

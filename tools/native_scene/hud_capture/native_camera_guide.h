@@ -195,8 +195,11 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     const auto manager = slot && slot == module_base + 0x55b6f18 ? read<U>(slot) : 0;
     constexpr uint32_t composing = 3, shutter_exposing = 7;
     const auto state = manager ? read<uint32_t>(manager + 0x588) : 0;
-    if ((state == composing || state == shutter_exposing) && read<uint32_t>(manager + 0x5d0) == 6) {
-        sprites.push_back({native_scene::camera_filter_atlas::monochrome, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}});
+    if (state == composing || state == shutter_exposing) {
+        const auto preset = read<uint32_t>(manager + 0x5d0);
+        const auto marker = native_scene::camera_filter_atlas::marker_base + preset;
+        if (preset <= native_scene::camera_filter_atlas::recipes.size() && native_scene::camera_filter_atlas::is_marker(marker))
+            sprites.push_back({marker, {0, 0, 1, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}});
     }
     if (painted_frame.load(std::memory_order_relaxed) != frame) return;
     Guide guide;

@@ -90,7 +90,7 @@ struct RenderReport {
     bool clouds_drawn{};
     bool moon_drawn{};
     bool sky_tone_applied{};
-    bool camera_monochrome_applied{};
+    bool camera_filter_applied{};
     std::optional<uint32_t> reflection_cube_face;
     bool reflection_terrain_drawn{};
     bool reflection_clouds_drawn{};
@@ -280,7 +280,7 @@ public:
                          const std::optional<OceanWaves>& ocean_waves = std::nullopt,
                          const PlantWindFrame* plant_wind = nullptr,
                          const std::optional<FieldGrassWind>& field_grass_wind = std::nullopt,
-                         std::optional<uint32_t> camera_monochrome = std::nullopt);
+                         std::optional<CameraFilter> camera_filter = std::nullopt);
     // Render a viewport-covering HUD to the supplied viewer device without advancing the world passes.
     RenderReport render_opaque_hud(std::span<const Sprite> sprites);
     // After a successful frame on a supplied device, provides the renderer-owned

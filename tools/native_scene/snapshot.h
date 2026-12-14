@@ -41,6 +41,11 @@ struct Texture {
     bool operator==(const Texture&) const = default;
 };
 
+struct CameraFilter {
+    uint32_t texture;
+    uint32_t preset;
+};
+
 inline constexpr uint32_t max_snapshot_textures = 1024;
 
 inline uint32_t texture_block_bytes(const Texture& texture) {

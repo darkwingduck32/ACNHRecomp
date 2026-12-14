@@ -334,10 +334,28 @@ void check_full_map_art(const std::filesystem::path& romfs) {
 
 void check_camera_guide_art(const std::filesystem::path& romfs) {
     namespace camera = native_scene::camera_guide_atlas;
-    const auto monochrome = native_scene::read_camera_monochrome_atlas(romfs);
-    if (monochrome.width != native_scene::camera_filter_atlas::width ||
-        monochrome.height != native_scene::camera_filter_atlas::height)
-        throw std::runtime_error("Camera Monochrome artwork has an unexpected extent");
+    namespace filter = native_scene::camera_filter_atlas;
+    const auto grades = native_scene::read_camera_filter_atlas(romfs);
+    if (grades.width != filter::width || grades.height != filter::height)
+        throw std::runtime_error("Camera filter atlas has an unexpected extent");
+    constexpr auto extent = filter::lut_extent;
+    constexpr unsigned monochrome = uint32_t(filter::Preset::monochrome) - 1;
+    for (unsigned preset = 0; preset < filter::recipes.size(); ++preset) {
+        const auto row = [&](unsigned y) {
+            const auto at = size_t(filter::lut_first_row + preset * extent + y) * grades.width * 4;
+            return std::span(grades.rgba).subspan(at, extent * extent * 4);
+        };
+        if (std::ranges::equal(row(0).first(4), row(extent - 1).last(4)))
+            throw std::runtime_error("Camera color correction became constant");
+        for (unsigned y = 0; y < extent; ++y) {
+            const auto pixels = row(y);
+            for (unsigned x = 0; x < pixels.size(); x += 4) {
+                if (pixels[x + 3] != 255 || (preset == monochrome &&
+                    (pixels[x] != pixels[x + 1] || pixels[x + 1] != pixels[x + 2])))
+                    throw std::runtime_error("invalid Camera color correction sample");
+            }
+        }
+    }
 #ifdef _WIN32
     const auto atlas = native_scene::load_camera_guide_atlas(romfs);
     for (unsigned index = 0; index < camera::buttons.size(); ++index) {

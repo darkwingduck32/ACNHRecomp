@@ -62,7 +62,7 @@ struct RenderFrameInput {
     std::optional<OceanWaves> ocean_waves{};
     std::optional<PlantWindFrame> plant_wind{};
     std::optional<FieldGrassWind> field_grass_wind{};
-    std::optional<uint32_t> camera_monochrome{};
+    std::optional<CameraFilter> camera_filter{};
     // The presentation ID can advance while the last world state is retained.
     uint64_t world_id{};
 };

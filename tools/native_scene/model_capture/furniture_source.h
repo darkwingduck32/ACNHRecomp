@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../live_assets_channel.h"
+#include "../field_excavation.h"
 #include "../tree_fruits.h"
 
 #include <atomic>
@@ -143,6 +144,21 @@ inline std::optional<uint32_t> tree_fruit_reference(std::string_view model) {
     return mesh;
 }
 
+inline std::optional<uint32_t> excavation_reference(std::string_view model) {
+    const auto archive = native_scene::field_excavation::archive(model);
+    if (!enabled() || archive.empty()) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::field;
+    request.bone_count = 1;
+    if (!Asset::assign(request.archive, archive) || !Asset::assign(request.model, model)) return {};
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
 inline void opened_archive(std::string_view path, uint32_t source = 0) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
@@ -193,6 +209,11 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
     }
     if (native_scene::tree_fruit_model(name)) {
         tree_fruit_reference(name);
+        return;
+    }
+    if (name == native_scene::field_excavation::hole_archive) {
+        excavation_reference(native_scene::field_excavation::hole_open);
+        excavation_reference(native_scene::field_excavation::hole_closed);
         return;
     }
     if (source && stream_rooms() && native_scene::asset_channel::room_archive_name(name)) {

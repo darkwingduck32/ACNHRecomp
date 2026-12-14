@@ -3,6 +3,7 @@
 #include "live_render.h"
 #include "live_window.h"
 #include "native_foreground.h"
+#include "../field_excavation.h"
 #include "../tree_fruits.h"
 
 #include <bitset>
@@ -42,6 +43,11 @@ struct FruitPlacement {
     const ObjectMesh* fallback;
 };
 
+struct ExcavationPlacement {
+    std::string_view model;
+    Affine matrix;
+};
+
 struct Frame {
     U id = UINT64_MAX, owner = 0, pool = 0;
     bool conflict = false;
@@ -49,6 +55,7 @@ struct Frame {
     std::vector<NativeSceneLiveInstance> instances;
     std::vector<float> grades;
     std::vector<FruitPlacement> fruit;
+    std::vector<ExcavationPlacement> excavation;
 };
 
 inline std::mutex lock;
@@ -129,6 +136,7 @@ inline void observe(U owner, U stack) {
     frame.instances.clear();
     frame.grades.clear();
     frame.fruit.clear();
+    frame.excavation.clear();
     auto& winter = winter_frames[id % frames.size()];
     winter.clear();
     const auto append_section = [&](uint32_t mesh, const Affine& matrix, float grade) {
@@ -160,6 +168,21 @@ inline void observe(U owner, U stack) {
     const bool winter_plants = native_foreground::winter_plants_enabled();
     native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
         if (included.test(item.index)) return;
+        if (nx::ld<U>(item.slot + 0x108) & 0x80000000u) {
+            using namespace native_scene::field_excavation;
+            // Buried contents retain their own item ID. Both models have evaluated foreground poses.
+            const auto model = item.id == 60025 ? hole_open : hole_closed;
+            if (slot_model(item.slot, model)) {
+                Affine matrix{};
+                native_capture::copy(matrix.data(), item.slot + 8, sizeof(matrix));
+                if (native_foreground::rigid(matrix)) {
+                    included.set(item.index);
+                    ++frame.objects;
+                    frame.excavation.push_back({model, matrix});
+                }
+                return;
+            }
+        }
         if (const auto* fruit = native_scene::tree_fruit(item.id)) {
             fruit_placement(item, *fruit, false);
             return;
@@ -229,7 +252,8 @@ inline void observe(U owner, U stack) {
 using ModelReference = std::optional<uint32_t>(*)(std::string_view);
 
 inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std::vector<float>& grades,
-                     ModelReference winter_reference = nullptr, ModelReference fruit_reference = nullptr) {
+                     ModelReference winter_reference = nullptr, ModelReference fruit_reference = nullptr,
+                     ModelReference excavation_reference = nullptr) {
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
     if (frame.id != id || frame.conflict || !frame.objects ||
@@ -246,6 +270,15 @@ inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std:
         std::ranges::copy(fruit.matrix, instance.model);
         instances.push_back(instance);
         grades.push_back(NATIVE_SCENE_LIVE_NO_FOLIAGE);
+    }
+    if (excavation_reference) for (const auto& entry : frame.excavation) {
+        if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) break;
+        if (const auto mesh = excavation_reference(entry.model)) {
+            NativeSceneLiveInstance instance{*mesh, {1, 1, 1, 1}, {}};
+            std::ranges::copy(entry.matrix, instance.model);
+            instances.push_back(instance);
+            grades.push_back(NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        }
     }
     if (winter_reference) for (const auto& plant : winter_frames[id % frames.size()]) {
         if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) break;

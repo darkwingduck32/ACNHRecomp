@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
+#include "field_excavation.h"
 #include "tree_fruits.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
@@ -10248,6 +10249,12 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
         if (result.scene.meshes.empty() || result.bindings.empty()) return {};
         for (auto& mesh : result.scene.meshes) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
         return result;
+    }
+    const auto excavation = field_excavation::archive(model);
+    if (!excavation.empty()) {
+        if (archive_->name != excavation || bones != 1 || shape_mask || !body.archive.empty() ||
+            body.fingerprint || !fabric.archive.empty() || fabric.fingerprint) return {};
+        return assemble_field(model, bones, {}, {}, nullptr, 0, park_surfaces, greenhouse_grass, block_albedo);
     }
     const auto museum = museum_rooms::archive(model);
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||

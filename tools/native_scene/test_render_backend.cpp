@@ -495,13 +495,23 @@ void test_park_sky_atmosphere() {
     const native_scene::GrassParameters grass{{1, 0, 0, 0}, {0, 0, 1, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}, 0};
     const native_scene::HouseEntranceEnvironment entrance{.dark_fog_plane = {0, 0, -1, 0},
         .sun_direction = {0, 0, -1, 0}, .scatter_range = {1, 0, 0, 0}};
+    const native_scene::ParkProbeTerrainInputs full_inputs{
+        outdoor, probe, std::optional{surface}, std::optional{light}, std::optional{grass},
+        std::optional{DrumParameters{}}, std::optional{entrance}};
+    require(renderer.prewarm_outdoor_scene(camera, full_inputs, {}, facade).probe_atlas,
+            "loading did not finish the first exterior terrain reflection");
+    require(!renderer.prewarm_outdoor_scene(camera, full_inputs, {}, facade).probe_atlas,
+            "a warm exterior started another synchronous reflection cycle");
     const auto pose = [&](float x, uint64_t id = 14) {
         const std::array palette{place(0, white, 0, 0).model, place(0, white, x, 0).model};
         return renderer.render(camera, std::span(&furniture, 1), DrumParameters{}, palette, grass, {}, {}, light,
                                id, {}, entrance, daytime, {}, {}, {}, probe, surface, facade);
     };
-    for (uint64_t id = 8; id < 14; ++id)
-        require(pose(-1.1f, id).report.reflection_terrain_drawn, "animated furniture fixture did not seed its terrain probe");
+    for (uint64_t id = 8; id < 14; ++id) {
+        const auto first_view = pose(-1.1f, id).report;
+        require(first_view.reflection_terrain_drawn && first_view.park_surface_draws == 1,
+                "exterior materials fell back while the next reflection was incomplete");
+    }
     const auto left = pose(-1.1f);
     const auto right = pose(1.1f);
     require(left.report.reflection_atlas_updated && left.report.park_surface_draws == 1 &&
@@ -509,6 +519,13 @@ void test_park_sky_atmosphere() {
     require(pixel(left, 14, 32) != pixel(right, 14, 32) && pixel(left, 50, 32) != pixel(right, 50, 32),
             "opaque Park furniture did not follow the current bone palette");
     require(pose(-1.1f).rgba == left.rgba, "Park furniture retained the preceding frame's pose");
+    require(renderer.render(camera, {}).report.park_surface_draws == 0,
+            "outdoor materials leaked into the loading card");
+    require(pose(-1.1f, 30).report.park_surface_draws == 1,
+            "returning outside drew fallback materials after the loading card");
+    for (uint64_t id = 50; id < 56; ++id) reflection(id);
+    require(reflection(56).report.reflection_atlas_updated && pose(-1.1f, 57).report.park_surface_draws == 1,
+            "an incomplete outdoor input replaced the last terrain atlas with a sky-only reflection");
 }
 
 void test_frustum_culling() {

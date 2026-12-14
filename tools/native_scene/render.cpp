@@ -948,6 +948,8 @@ private:
     void create_park_probe_cloud();
     void record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& clouds,
                            uint64_t source_frame, RenderReport& report);
+    void record_park_probe_step(const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
+                                RenderReport& report);
     struct RoomProxyGeometry;
     void upload_room_probe_proxy(RoomProxyGeometry& proxy, const RoomProbeProxySource& source);
     void create_room_probe_proxy_pipeline(Pipeline& program, VkRenderPass pass, VkBool32 write_depth);

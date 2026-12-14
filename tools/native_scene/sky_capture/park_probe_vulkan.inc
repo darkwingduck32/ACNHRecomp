@@ -65,8 +65,25 @@ OutdoorPrewarmResult OffscreenRenderer::Impl::prewarm_outdoor_scene(const std::a
     const std::array eye{(*view)[2] / (*view)[14], (*view)[6] / (*view)[14], (*view)[10] / (*view)[14]};
     if (probe_terrain_ && options_.park_surfaces && has_park_surfaces_ && inputs.surface && inputs.lighting &&
         facade && valid_park_facade_controls(*facade) && facade->edge_curve[1] >= 0.f && facade->edge_curve[2] >= 0.f &&
-        finite(eye))
+        finite(eye)) {
         result.park_materials = prepare_park_surface_pipelines();
+        if (!park_surface_atlas_ && inputs.probe && make_park_probe_terrain_draw(0, inputs, *probe_terrain_asset_)) {
+            // Finish the cold atlas from one evaluated outdoor state while the loading card is up.
+            wait_for_submission();
+            check(vkResetCommandPool(device_, command_pool_, 0), "reset outdoor reflection warmup commands");
+            const VkCommandBufferBeginInfo warmup{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            check(vkBeginCommandBuffer(commands_, &warmup), "begin outdoor reflection warmup");
+            record_sky_atlas(inputs.sky->scatter);
+            probe_next_face_ = 0;
+            probe_last_frame_.reset();
+            RenderReport report;
+            for (uint32_t step = 0; step <= park_probe_face_count; ++step)
+                record_park_probe_step(inputs, clouds, report);
+            submit_commands();
+            result.probe_atlas = park_surface_atlas_.has_value();
+        }
+    }
     return result;
 }
 
@@ -78,18 +95,21 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
     if (probe_terrain_) probe_terrain_->release_uploads();
     if (!source_frame || !sky_ready || !inputs.probe) {
         probe_last_frame_.reset();
-        park_surface_atlas_.reset();
         probe_next_face_ = 0;
         return;
     }
     if (probe_last_frame_ == source_frame) return;
     if (!probe_last_frame_ || source_frame - 1 != *probe_last_frame_) probe_next_face_ = 0;
     probe_last_frame_ = source_frame;
+    record_park_probe_step(inputs, clouds, report);
+}
 
+void OffscreenRenderer::Impl::record_park_probe_step(const ParkProbeTerrainInputs& inputs,
+                                                    const std::optional<ParkCloudState>& clouds,
+                                                    RenderReport& report) {
     const uint32_t layer = probe_next_face_ % park_probe_face_count;
     const auto face = make_park_probe_atmosphere_face(layer, inputs.sky, inputs.probe);
     if (!face) {
-        park_surface_atlas_.reset();
         probe_next_face_ = 0;
         return;
     }
@@ -106,7 +126,8 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
         if (terrain && !probe_terrain_) create_park_probe_terrain();
         if (cloud && !probe_cloud_) create_park_probe_cloud();
         const auto previous_slot = 1 - probe_next_atlas_;
-        const auto previous_atlas = probe_atlas_initialized_[previous_slot] ? std::optional{previous_slot} : std::nullopt;
+        const auto previous_atlas = park_surface_atlas_ ? park_surface_atlas_ :
+            (probe_atlas_initialized_[previous_slot] ? std::optional{previous_slot} : std::nullopt);
         if (terrain) probe_terrain_->record_updates(commands_, layer, *terrain);
         if (cloud) probe_cloud_->prepare_face(commands_, layer, *face, *clouds);
         probe_cube_->record_face(commands_, layer, face->draw, [&](VkCommandBuffer command) {
@@ -123,13 +144,14 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
 
     // Each complete cycle replaces the older slot. An interrupted cube never
     // reaches the atlas stage, so material consumers can retain the last result.
-    const auto slot = probe_next_atlas_;
+    // Keep the last terrain atlas intact across cards, indoor views, and sky-only cycles.
+    const auto slot = park_surface_atlas_ ? 1 - *park_surface_atlas_ : probe_next_atlas_;
     probe_atlas_->record(commands_, slot, probe_atlas_initialized_[slot],
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     probe_atlas_initialized_[slot] = true;
     probe_next_atlas_ = 1 - slot;
     // The evaluated atmosphere and terrain can light materials while a cloud layer is unavailable.
-    park_surface_atlas_ = probe_face_has_terrain_ ? std::optional{slot} : std::nullopt;
+    if (probe_face_has_terrain_) park_surface_atlas_ = slot;
     probe_next_face_ = 0;
     report.reflection_atlas_updated = true;
 }

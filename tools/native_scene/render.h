@@ -140,9 +140,11 @@ struct StreamedTextureStage {
 struct ParkProbeTerrainInputs;
 
 struct OutdoorPrewarmResult {
-    bool sky{}, probe_targets{}, probe_terrain{}, probe_clouds{}, park_materials{};
+    bool sky{}, probe_targets{}, probe_terrain{}, probe_clouds{}, park_materials{}, probe_atlas{};
 
-    explicit operator bool() const { return sky || probe_targets || probe_terrain || probe_clouds || park_materials; }
+    explicit operator bool() const {
+        return sky || probe_targets || probe_terrain || probe_clouds || park_materials || probe_atlas;
+    }
 };
 
 // Owns the render targets and immutable uploaded assets at a fixed extent.

@@ -1123,7 +1123,8 @@ int wmain(int argc, wchar_t** argv) {
                                           << " elapsed_ns=" << performance_counter_ns() - start
                                           << " sky=" << warmed.sky << " probe_targets=" << warmed.probe_targets
                                           << " probe_terrain=" << warmed.probe_terrain << " probe_clouds=" << warmed.probe_clouds
-                                          << " park_materials=" << warmed.park_materials << '\n';
+                                          << " park_materials=" << warmed.park_materials
+                                          << " probe_atlas=" << warmed.probe_atlas << '\n';
                                 // Refresh the held source after synchronous pipeline creation.
                                 live_frame_held = true;
                                 continue;

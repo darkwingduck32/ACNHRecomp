@@ -132,6 +132,14 @@ struct StreamedAssetCacheUsage {
     uint64_t reused_textures{};
 };
 
+struct ParkProbeTerrainInputs;
+
+struct OutdoorPrewarmResult {
+    bool sky{}, probe_targets{}, probe_terrain{}, probe_clouds{}, park_materials{};
+
+    explicit operator bool() const { return sky || probe_targets || probe_terrain || probe_clouds || park_materials; }
+};
+
 // Owns the render targets and immutable uploaded assets at a fixed extent.
 // Call render serially. The default waits for completion and can return independently owned pixels.
 class OffscreenRenderer {
@@ -175,6 +183,9 @@ public:
     void register_room_probe_scene_proc_grass(RoomProbeOpaqueAssetKey key, const RoomProbeProcGrassSource& source);
     void register_room_probe_scene_grass_xlu(RoomProbeOpaqueAssetKey key, const RoomProbeGrassXluSource& source);
     void prewarm_room_probe_scene();
+    OutdoorPrewarmResult prewarm_outdoor_scene(const std::array<float, 16>& camera,
+        const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
+        const std::optional<ParkFacadeControls>& facade);
     void register_home_room_probe_black(const RoomProbeProxySource& source);
     uint32_t register_home_room_probe_surface(const HomeRoomProbeSurfaceKey& key, const HomeRoomProbeSurface& source);
     uint32_t register_home_room_probe_shell(const HomeRoomProbeShellKey& key, const HomeRoomProbeShellSource& source);

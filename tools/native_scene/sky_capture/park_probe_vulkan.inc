@@ -5,6 +5,71 @@ void OffscreenRenderer::Impl::register_park_probe_terrain(ProbeTerrainAsset asse
     probe_terrain_asset_.emplace(std::move(asset));
 }
 
+void OffscreenRenderer::Impl::create_park_probe_targets() {
+    const VkDescriptorImageInfo scatter{sky_sampler_, sky_atlas_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    auto cube = std::make_unique<ParkProbeCube>(physical_, device_, scatter, sky_atmosphere_vert_spv,
+                                                park_probe_atmosphere_frag_spv);
+    probe_atlas_ = std::make_unique<ParkProbeAtlas>(device_, physical_, cube->sampled_cube());
+    probe_cube_ = std::move(cube);
+}
+
+void OffscreenRenderer::Impl::create_park_probe_terrain() {
+    const std::array prior_atlases{probe_atlas_->sampled(0), probe_atlas_->sampled(1)};
+    probe_terrain_ = std::make_unique<ParkProbeTerrain>(physical_, device_, probe_cube_->render_pass(),
+        commands_, *probe_terrain_asset_, prior_atlases, park_probe_terrain_vert_spv,
+        park_probe_terrain_frag_spv, sampler_anisotropy_);
+}
+
+void OffscreenRenderer::Impl::create_park_probe_cloud() {
+    ParkProbeCloud::Sources sources;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& mesh = park_cloud_.geometry[i];
+        sources[i] = {park_cloud_.descriptors[i], mesh.vertices.handle, mesh.indices.handle, mesh.index_count};
+    }
+    probe_cloud_ = std::make_unique<ParkProbeCloud>(physical_, device_, probe_cube_->render_pass(),
+        sources, park_cloud_vert_spv, park_cloud_frag_spv);
+}
+
+OutdoorPrewarmResult OffscreenRenderer::Impl::prewarm_outdoor_scene(const std::array<float, 16>& camera,
+    const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
+    const std::optional<ParkFacadeControls>& facade) {
+    OutdoorPrewarmResult result;
+    const auto view = inverse(camera);
+    if (!inputs.sky || !valid_park_sky_atmosphere(*inputs.sky) || !view || (*view)[14] == 0.f) return result;
+    if (!sky_graphics_.handle) {
+        create_sky_resources();
+        result.sky = true;
+    }
+    if (!options_.reflection_probe || !make_park_probe_atmosphere_face(0, inputs.sky, inputs.probe)) return result;
+
+    if (!probe_cube_) {
+        create_park_probe_targets();
+        result.probe_targets = true;
+    }
+    if (!probe_terrain_ && probe_terrain_asset_ && make_park_probe_terrain_draw(0, inputs, *probe_terrain_asset_)) {
+        // Retire the loading card's renderer submission before reusing this command pool.
+        wait_for_submission();
+        check(vkResetCommandPool(device_, command_pool_, 0), "reset Park probe terrain upload commands");
+        const VkCommandBufferBeginInfo upload{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        check(vkBeginCommandBuffer(commands_, &upload), "begin Park probe terrain upload");
+        create_park_probe_terrain();
+        submit_commands();
+        probe_terrain_->release_uploads();
+        result.probe_terrain = true;
+    }
+    if (!probe_cloud_ && clouds && valid_park_clouds(*clouds) && ready_park_cloud_seed(clouds)) {
+        create_park_probe_cloud();
+        result.probe_clouds = true;
+    }
+    const std::array eye{(*view)[2] / (*view)[14], (*view)[6] / (*view)[14], (*view)[10] / (*view)[14]};
+    if (probe_terrain_ && options_.park_surfaces && has_park_surfaces_ && inputs.surface && inputs.lighting &&
+        facade && valid_park_facade_controls(*facade) && facade->edge_curve[1] >= 0.f && facade->edge_curve[2] >= 0.f &&
+        finite(eye))
+        result.park_materials = prepare_park_surface_pipelines();
+    return result;
+}
+
 void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& inputs,
                                                const std::optional<ParkCloudState>& clouds, uint64_t source_frame,
                                                RenderReport& report) {
@@ -37,28 +102,9 @@ void OffscreenRenderer::Impl::record_park_probe(bool sky_ready, const ParkProbeT
         return;
     }
     if (probe_next_face_ < park_probe_face_count) {
-        if (!probe_cube_) {
-            const VkDescriptorImageInfo scatter{sky_sampler_, sky_atlas_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            auto cube = std::make_unique<ParkProbeCube>(physical_, device_, scatter,
-                                                       sky_atmosphere_vert_spv, park_probe_atmosphere_frag_spv);
-            probe_atlas_ = std::make_unique<ParkProbeAtlas>(device_, physical_, cube->sampled_cube());
-            probe_cube_ = std::move(cube);
-        }
-        if (terrain && !probe_terrain_) {
-            const std::array prior_atlases{probe_atlas_->sampled(0), probe_atlas_->sampled(1)};
-            probe_terrain_ = std::make_unique<ParkProbeTerrain>(physical_, device_, probe_cube_->render_pass(),
-                commands_, *probe_terrain_asset_, prior_atlases, park_probe_terrain_vert_spv,
-                park_probe_terrain_frag_spv, sampler_anisotropy_);
-        }
-        if (cloud && !probe_cloud_) {
-            ParkProbeCloud::Sources sources;
-            for (size_t i = 0; i < sources.size(); ++i) {
-                const auto& mesh = park_cloud_.geometry[i];
-                sources[i] = {park_cloud_.descriptors[i], mesh.vertices.handle, mesh.indices.handle, mesh.index_count};
-            }
-            probe_cloud_ = std::make_unique<ParkProbeCloud>(physical_, device_, probe_cube_->render_pass(),
-                sources, park_cloud_vert_spv, park_cloud_frag_spv);
-        }
+        if (!probe_cube_) create_park_probe_targets();
+        if (terrain && !probe_terrain_) create_park_probe_terrain();
+        if (cloud && !probe_cloud_) create_park_probe_cloud();
         const auto previous_slot = 1 - probe_next_atlas_;
         const auto previous_atlas = probe_atlas_initialized_[previous_slot] ? std::optional{previous_slot} : std::nullopt;
         if (terrain) probe_terrain_->record_updates(commands_, layer, *terrain);

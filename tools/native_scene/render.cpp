@@ -1008,6 +1008,9 @@ public:
     void register_room_probe_scene_proc_grass(RoomProbeOpaqueAssetKey key, const RoomProbeProcGrassSource& source);
     void register_room_probe_scene_grass_xlu(RoomProbeOpaqueAssetKey key, const RoomProbeGrassXluSource& source);
     void prewarm_room_probe_scene();
+    OutdoorPrewarmResult prewarm_outdoor_scene(const std::array<float, 16>& camera,
+        const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
+        const std::optional<ParkFacadeControls>& facade);
     bool verify_room_probe_background(const RoomProbeScene& scene, size_t face,
                                       std::span<const RoomProbeOpaqueRange> ranges) const;
     void register_room_probe_ground(RoomProbeOpaqueAssetKey key, RoomProbeOpaqueProfile profile,
@@ -1078,6 +1081,9 @@ private:
     void create_sky_resources();
     void create_sky_display_pipeline();
     void record_sky_atlas(const SkyScatterParameters& parameters);
+    void create_park_probe_targets();
+    void create_park_probe_terrain();
+    void create_park_probe_cloud();
     void record_park_probe(bool sky_ready, const ParkProbeTerrainInputs& probe, const std::optional<ParkCloudState>& clouds,
                            uint64_t source_frame, RenderReport& report);
     struct RoomProxyGeometry;
@@ -1119,7 +1125,9 @@ private:
     void create_room_probe_scene_targets();
     void record_room_probe_scene(const RoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
     void record_home_room_probe(const HomeRoomProbeScene* scene, uint64_t source_frame, RenderReport& report);
+    void create_park_surface_layout();
     void create_park_surface_scene();
+    bool prepare_park_surface_pipelines();
     void create_indoor_surface_scene();
     void record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
                                const std::optional<VkDescriptorImageInfo>& probe);
@@ -5935,6 +5943,12 @@ void OffscreenRenderer::register_room_probe_scene_grass_xlu(RoomProbeOpaqueAsset
 
 void OffscreenRenderer::prewarm_room_probe_scene() {
     impl_->prewarm_room_probe_scene();
+}
+
+OutdoorPrewarmResult OffscreenRenderer::prewarm_outdoor_scene(const std::array<float, 16>& camera,
+    const ParkProbeTerrainInputs& inputs, const std::optional<ParkCloudState>& clouds,
+    const std::optional<ParkFacadeControls>& facade) {
+    return impl_->prewarm_outdoor_scene(camera, inputs, clouds, facade);
 }
 
 std::string_view OffscreenRenderer::device_name() const noexcept {

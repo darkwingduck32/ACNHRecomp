@@ -1,5 +1,6 @@
 #include "render.h"
 #include "sky_capture/park_probe_surface.h"
+#include "sky_capture/park_probe_terrain_state.h"
 #ifdef _WIN32
 #include "viewer_status_card.h"
 #endif
@@ -264,7 +265,7 @@ void test_park_sky_atmosphere() {
     };
     const Mesh marker{{{-.35f, -.35f, 0}, {.35f, -.35f, 0}, {0, .35f, 0}}, {0, 1, 2}};
     const std::array instances{place(0, red, 0, -2.f)};
-    OffscreenRenderer renderer(64, 64, std::span(&marker, 1));
+    OffscreenRenderer renderer(64, 64, std::span(&marker, 1), {}, {.reflection_probe = true});
     const native_scene::ParkSkyAtmosphere daytime{
         {{10.f, .0349616371f, .187979534f, 0.f}, {-.150993526f, -.985023797f, -.0832404718f, 0.f}},
         {81.3554993f, 75.7584076f, 62.0257645f, 0.f},
@@ -279,6 +280,15 @@ void test_park_sky_atmosphere() {
         return renderer.render(camera, instances, {}, {}, {}, {}, {}, {}, 0, {}, {}, sky);
     };
     const auto clean = renderer.render(camera, instances);
+    const std::optional<native_scene::ParkSkyAtmosphere> outdoor{daytime};
+    const std::optional<native_scene::ParkProbeSkyState> probe{
+        native_scene::ParkProbeSkyState{{0, 20, 0}, {721.8368f, -31.431412f, -123.826904f}, 1.f, 2.5f}};
+    const native_scene::ParkProbeTerrainInputs inputs{
+        outdoor, probe, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt};
+    require(!renderer.prewarm_outdoor_scene(identity, inputs, {}, {}), "non-perspective view warmed outdoor resources");
+    const auto warmed = renderer.prewarm_outdoor_scene(camera, inputs, {}, {});
+    require(warmed.sky && warmed.probe_targets && !warmed.probe_terrain && !warmed.park_materials &&
+            !renderer.prewarm_outdoor_scene(camera, inputs, {}, {}), "outdoor prewarm repeated or created unused resources");
     const auto sky = render(daytime);
     require(sky.report.sky_drawn && pixel(sky, 5, 5) != black && pixel(sky, 5, 5) != pixel(sky, 50, 30),
             "authored atmosphere did not shade a perspective background");
@@ -332,6 +342,16 @@ void test_park_sky_atmosphere() {
     ++clouds.fingerprints[3];
     require(!show_clouds().report.clouds_drawn && show_clouds().rgba == sky.rgba,
             "the cloud ignored an unavailable source texture");
+
+    const auto reflection = [&](uint64_t frame) {
+        return renderer.render(camera, instances, {}, {}, {}, {}, {}, {}, frame, {}, {}, daytime, {}, {}, {}, probe);
+    };
+    for (uint32_t face = 0; face < native_scene::park_probe_face_count; ++face) {
+        const auto rendered = reflection(face + 1);
+        require(rendered.report.reflection_cube_face == face && !rendered.report.reflection_atlas_updated,
+                "a prewarmed reflection skipped a face or published a partial cube");
+    }
+    require(reflection(7).report.reflection_atlas_updated, "a prewarmed reflection cube did not publish after six faces");
 }
 
 void test_frustum_culling() {

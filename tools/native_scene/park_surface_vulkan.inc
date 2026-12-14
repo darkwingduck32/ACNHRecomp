@@ -1,6 +1,6 @@
 // Included from render.cpp after OffscreenRenderer::Impl is defined.
 
-void OffscreenRenderer::Impl::create_park_surface_scene() {
+void OffscreenRenderer::Impl::create_park_surface_layout() {
     const std::array bindings{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
         VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
@@ -11,6 +11,9 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
         nullptr, 0, material_shadows_ ? 4u : 2u, bindings.data()};
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
           "create Park surface scene layout");
+}
+
+void OffscreenRenderer::Impl::create_park_surface_scene() {
     const uint32_t slots = material_shadows_ ? 4 : 2;
     const VkDescriptorPoolSize sizes[]{
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, slots}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slots},
@@ -35,6 +38,25 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
         vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
         if (material_shadows_) write_material_shadow_descriptors(park_surface_sets_[slot], 4, 5);
     }
+}
+
+bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
+    if (!park_surface_scene_layout_) create_park_surface_layout();
+    bool created = false;
+    const auto prepare = [&](Pipeline& program, MaterialPass material, bool skinned = false) {
+        if (program.handle) return;
+        ensure_pipeline(program, material, skinned);
+        created = true;
+    };
+    prepare(park_surface_, MaterialPass::park_surface);
+    if (palette_layout_) prepare(skinned_park_surface_, MaterialPass::park_surface, true);
+    for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
+        auto& material = park_wearables_[masked];
+        const auto pass = masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
+        for (size_t skinned = 0; skinned < material.pipeline.size(); ++skinned)
+            if (material.used[skinned]) prepare(material.pipeline[skinned], pass, skinned != 0);
+    }
+    return created;
 }
 
 void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosphereDraw>& sky,
@@ -90,15 +112,8 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
             std::array<float, 4>{},
         .ground_bounce = ground_bounce,
     };
-    if (!park_surface_scene_layout_) create_park_surface_scene();
-    ensure_pipeline(park_surface_, MaterialPass::park_surface);
-    if (palette_layout_) ensure_pipeline(skinned_park_surface_, MaterialPass::park_surface, true);
-    for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
-        auto& material = park_wearables_[masked];
-        const auto pass = masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
-        for (size_t skinned = 0; skinned < material.pipeline.size(); ++skinned)
-            if (material.used[skinned]) ensure_pipeline(material.pipeline[skinned], pass, skinned != 0);
-    }
+    prepare_park_surface_pipelines();
+    if (!park_surface_pool_) create_park_surface_scene();
 
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;

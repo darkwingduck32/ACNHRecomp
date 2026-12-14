@@ -11,6 +11,7 @@
 #include "render_vulkan.h"
 #include "hud_capture/bell_runtime_atlas.h"
 #include "scene_status.h"
+#include "sky_capture/park_probe_terrain_state.h"
 #include "viewer_clock.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
@@ -1069,6 +1070,31 @@ int wmain(int argc, wchar_t** argv) {
                             const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required);
                             const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required);
                             if (preparing && (furniture_uploaded || terrain_uploaded || world_uploaded)) prioritize();
+                        }
+                        if (preparing && !first_view.source_is_superseded(live_frame.id) && !scene_view.indoors &&
+                            live_frame.park_sky && visible_status == scene_status::Phase::loading) {
+                            const auto start = performance_counter_ns();
+                            std::optional<DrumParameters> drum;
+                            if (const auto& source = live_frame.deformation)
+                                drum = DrumParameters{std::to_array(source->wave), std::to_array(source->drum)};
+                            std::optional<GrassParameters> grass;
+                            if (const auto& source = live_frame.grass)
+                                grass = GrassParameters{std::to_array(source->project_u), std::to_array(source->project_v),
+                                    std::to_array(source->uv0), std::to_array(source->uv1), source->season};
+                            const ParkProbeTerrainInputs probe{live_frame.park_sky, live_frame.park_probe_sky,
+                                live_frame.park_probe_surface, live_frame.lighting, grass, drum, live_frame.entrance,
+                                live_frame.park_ground_light};
+                            if (const auto warmed = renderer.prewarm_outdoor_scene(live_frame.camera, probe,
+                                    live_frame.park_clouds, live_frame.park_facade_controls); warmed) {
+                                std::cout << "live outdoor prewarm source=" << live_frame.id
+                                          << " elapsed_ns=" << performance_counter_ns() - start
+                                          << " sky=" << warmed.sky << " probe_targets=" << warmed.probe_targets
+                                          << " probe_terrain=" << warmed.probe_terrain << " probe_clouds=" << warmed.probe_clouds
+                                          << " park_materials=" << warmed.park_materials << '\n';
+                                // Refresh the held source after synchronous pipeline creation.
+                                live_frame_held = true;
+                                continue;
+                            }
                         }
                         const auto decision = first_view.evaluate(live_frame.id, scene_view, waiting + manifest_waiting);
                         if (decision.started_wait)

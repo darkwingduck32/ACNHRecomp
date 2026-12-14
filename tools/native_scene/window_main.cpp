@@ -122,7 +122,8 @@ private:
             SetWindowLongPtrW(handle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
         }
         auto* window = reinterpret_cast<Window*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
-        if (window && (message == WM_CLOSE || (message == WM_KEYDOWN && wparam == VK_ESCAPE))) {
+        if (window && (message == WM_CLOSE || (message == WM_KEYDOWN && wparam == VK_ESCAPE &&
+            (!window->input_ || !window->input_->editing())))) {
             // Keep the HWND alive while the presenter drains and destroys the surface.
             if (window->input_) window->input_->clear();
             window->closed = true;
@@ -130,7 +131,9 @@ private:
         }
         if (window && window->input_) {
             if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && !wparam)) window->input_->clear();
-            if ((message == WM_KEYDOWN || message == WM_KEYUP) && window->input_->key(wparam, message == WM_KEYDOWN))
+            const bool down = message == WM_KEYDOWN || (window->input_->editing() && message == WM_SYSKEYDOWN);
+            const bool up = message == WM_KEYUP || (window->input_->editing() && message == WM_SYSKEYUP);
+            if ((down || up) && window->input_->key(wparam, down, lparam))
                 return 0;
         }
         if (window && message == WM_SIZE)
@@ -815,7 +818,8 @@ int wmain(int argc, wchar_t** argv) {
         constexpr size_t critterpedia_atlas_index = runtime_phone_atlas_index + 1;
         constexpr size_t nook_miles_atlas_index = critterpedia_atlas_index + 1;
         constexpr size_t passport_atlas_index = nook_miles_atlas_index + 1;
-        std::array<std::optional<LiveHudAtlas>, passport_atlas_index + 1> hud_atlases;
+        constexpr size_t software_keyboard_atlas_index = passport_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, software_keyboard_atlas_index + 1> hud_atlases;
         std::optional<LivePassportPhoto> passport_photo;
         if (follow) passport_photo.emplace(*channel_name);
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
@@ -1288,6 +1292,12 @@ int wmain(int argc, wchar_t** argv) {
                                          LiveHudAtlas::Kind::nook_miles);
                     start_streamed_atlas(passport_atlas_index, passport_atlas::texture,
                                          LiveHudAtlas::Kind::passport);
+                    start_streamed_atlas(software_keyboard_atlas_index, software_keyboard_atlas::texture,
+                                         LiveHudAtlas::Kind::software_keyboard);
+                    if (keyboard)
+                        keyboard->editing(std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
+                            return sprite.texture == software_keyboard_atlas::texture;
+                        }));
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
                     for (const auto& atlas : hud_atlases) {
                         if (!atlas) continue;

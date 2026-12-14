@@ -8,6 +8,7 @@
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/passport_atlas.h"
+#include "hud_capture/software_keyboard_atlas.h"
 #include "hud_capture/phone_runtime_atlas.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
@@ -156,6 +157,25 @@ void check_passport_art(const std::filesystem::path& romfs) {
         check_art(cell);
     for (unsigned i = 0; i < passport::fruits.size(); ++i) check_art(passport::fruit(i));
     for (unsigned i = 0; i < passport::zodiac.size(); ++i) check_art(passport::birthday(i));
+}
+
+void check_software_keyboard_art(const std::filesystem::path& romfs) {
+    namespace keyboard = native_scene::software_keyboard_atlas;
+    const auto atlas = native_scene::read_software_keyboard_atlas(romfs);
+    if (atlas.width != keyboard::width || atlas.height != keyboard::height || atlas.srgb || !atlas.clamp)
+        throw std::runtime_error("Software keyboard artwork has the wrong dimensions or sampling mode");
+    for (const auto cell : {keyboard::board_tl, keyboard::board_bl, keyboard::key_tl, keyboard::key_br,
+                            keyboard::profile, keyboard::shift, keyboard::erase, keyboard::switch_keys}) {
+        bool clear = false, visible = false;
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                const auto alpha = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3];
+                clear |= alpha < 20;
+                visible |= alpha > 220;
+            }
+        }
+        if (!clear || !visible) throw std::runtime_error("Software keyboard lost authored artwork coverage");
+    }
 }
 
 void check_critterpedia_art(const std::filesystem::path& romfs) {
@@ -4366,6 +4386,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--software-keyboard") {
+        try {
+            check_software_keyboard_art(argv[2]);
+            std::cout << "Software keyboard artwork decoded from the original archives\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--passport") {
         try {
             check_passport_art(argv[2]);

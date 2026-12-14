@@ -17,6 +17,9 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
             stream.seek(0x3DB422C)
             if int.from_bytes(stream.read(4), 'little') != 0x94053C19:
                 raise ValueError('unexpected Passport photo decode call')
+            stream.seek(0x31E6688)
+            if int.from_bytes(stream.read(4), 'little') != 0x943476AA:
+                raise ValueError('unexpected software keyboard HID poll')
         if reaction_wheel:
             for address, instruction in ((0x30D88C0, 0xD10243FF), (0x30D8F80, 0xD10383FF)):
                 stream.seek(address)
@@ -73,8 +76,13 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
             shutil.copyfile(Path(__file__).with_name(header), output / header)
     if nook_miles:
         for header in ('native_nook_miles.h', 'nook_miles_atlas.h', 'native_passport.h',
-                       'native_passport_title.h', 'passport_atlas.h'):
+                       'native_passport_title.h', 'passport_atlas.h',
+                       'software_keyboard_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
+        keyboard = Path(__file__).with_name('native_software_keyboard.h')
+        bridge = keyboard.parent.parent / 'viewer_keyboard.h'
+        (output / keyboard.name).write_text(keyboard.read_text(encoding='utf-8').replace(
+            '../viewer_keyboard.h', bridge.as_posix()), encoding='utf-8')
         photo = Path(__file__).with_name('passport_photo_channel.h')
         channel = photo.parent.parent / 'windows_channel.h'
         (output / photo.name).write_text(photo.read_text(encoding='utf-8').replace(

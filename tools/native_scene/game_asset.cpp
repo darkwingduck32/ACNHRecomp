@@ -28,6 +28,7 @@
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/passport_atlas.h"
+#include "hud_capture/software_keyboard_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 
@@ -8800,6 +8801,27 @@ Texture read_critterpedia_atlas(const std::filesystem::path& romfs) {
     return read_menu_layout_atlas(romfs, book::width, book::height, book::artwork);
 }
 
+namespace {
+
+void mirror_menu_atlas_rows(Texture& atlas, layout_atlas::Cell cell) {
+    const auto row = [&](unsigned y) { return atlas.rgba.begin() + ((size_t(y) * atlas.width) + cell.x - 1) * 4; };
+    for (unsigned dy = 0; dy < cell.height / 2 + 1; ++dy) {
+        const auto top = row(cell.y - 1 + dy);
+        const auto bottom = row(cell.y + cell.height - dy);
+        std::swap_ranges(top, top + (cell.width + 2) * 4, bottom);
+    }
+}
+
+}
+
+Texture read_software_keyboard_atlas(const std::filesystem::path& romfs) {
+    namespace keyboard = software_keyboard_atlas;
+    auto atlas = read_menu_layout_atlas(romfs, keyboard::width, keyboard::height, keyboard::artwork);
+    for (const auto cell : {keyboard::board_bl, keyboard::board_br, keyboard::key_bl, keyboard::key_br})
+        mirror_menu_atlas_rows(atlas, cell);
+    return atlas;
+}
+
 Texture read_passport_atlas(const std::filesystem::path& romfs) {
     namespace passport = passport_atlas;
     std::vector entries(passport::artwork.begin(), passport::artwork.end());
@@ -8809,14 +8831,8 @@ Texture read_passport_atlas(const std::filesystem::path& romfs) {
         entries.push_back({"LProfileBtn", passport::zodiac[i], passport::birthday(i)});
     auto atlas = read_menu_layout_atlas(romfs, passport::width, passport::height, entries);
     for (const auto cell : {passport::card_bl, passport::card_br, passport::portrait_bl,
-                            passport::portrait_br, passport::popup_bl, passport::popup_br, passport::editor_down}) {
-        auto row = [&](unsigned y) { return atlas.rgba.begin() + ((size_t(y) * atlas.width) + cell.x - 1) * 4; };
-        for (unsigned dy = 0; dy < cell.height / 2 + 1; ++dy) {
-            const auto top = row(cell.y - 1 + dy);
-            const auto bottom = row(cell.y + cell.height - dy);
-            std::swap_ranges(top, top + (cell.width + 2) * 4, bottom);
-        }
-    }
+                            passport::portrait_br, passport::popup_bl, passport::popup_br, passport::editor_down})
+        mirror_menu_atlas_rows(atlas, cell);
     const auto& palm = passport::palm;
     for (unsigned y = palm.y - 1; y <= palm.y + palm.height; ++y) {
         for (unsigned x = palm.x - 1; x <= palm.x + palm.width; ++x) {

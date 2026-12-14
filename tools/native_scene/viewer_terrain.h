@@ -6,6 +6,7 @@
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
 #include "viewer_texture_staging.h"
+#include "windows_channel.h"
 
 #include <condition_variable>
 #include <atomic>
@@ -28,11 +29,12 @@ namespace native_scene {
 class LiveTerrain {
 public:
     LiveTerrain(GameArchiveCache& archive_cache, const std::filesystem::path& manifest, size_t bootstrap_meshes,
-                bool world = false, bool park_surfaces = false, bool directional_shadows = false, bool block_albedo = false)
+                HANDLE view_ready, bool world = false, bool park_surfaces = false,
+                bool directional_shadows = false, bool block_albedo = false)
         : archive_cache_(archive_cache), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
           requested_(resident_.size()), bounds_started_(resident_.size()), world_(world), park_surfaces_(park_surfaces),
           directional_shadows_(directional_shadows),
-          block_albedo_(block_albedo), worker_([this](std::stop_token stop) { decode(stop); }) {}
+          block_albedo_(block_albedo), view_ready_(view_ready), worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void set_loading(bool loading) {
         std::lock_guard lock(mutex_);
@@ -737,6 +739,7 @@ private:
                                   << " sources=" << ids.size() << '\n';
         std::lock_guard lock(mutex_);
         upload_bounds_updates_.insert(upload_bounds_updates_.end(), updates.begin(), updates.end());
+        if (view_ready_ && loading_) SetEvent(view_ready_);
     }
 
     void decode(std::stop_token stop) {
@@ -782,6 +785,7 @@ private:
             std::erase_if(pending_bounds_, [&](uint32_t id) { return bounds_started_[id]; });
             upload_bounds_updates_.insert(upload_bounds_updates_.end(), bounds_updates.begin(), bounds_updates.end());
             ready_.insert(ready_.end(), std::make_move_iterator(ready.begin()), std::make_move_iterator(ready.end()));
+            if (view_ready_ && loading_) SetEvent(view_ready_);
         }
     }
 
@@ -790,6 +794,7 @@ private:
     std::vector<ResidentSection> resident_;
     std::vector<bool> requested_, bounds_started_;
     const bool world_, park_surfaces_, directional_shadows_, block_albedo_;
+    const HANDLE view_ready_;
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
     bool has_view_demand_{}, loading_{true};
     std::mutex mutex_;

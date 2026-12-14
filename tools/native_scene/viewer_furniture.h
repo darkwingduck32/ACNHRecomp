@@ -30,10 +30,11 @@ namespace native_scene {
 class LiveFurniture {
 public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false,
-                  bool actor_block_albedo = false, bool field_block_albedo = false)
+                  bool actor_block_albedo = false, bool field_block_albedo = false, HANDLE view_ready = nullptr)
         : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
           channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
+          view_ready_(view_ready),
           worker_([this](std::stop_token stop) { decode(stop, DecodeLane::main); }),
           room_worker_([this](std::stop_token stop) { decode(stop, DecodeLane::room); }) {}
 
@@ -1575,6 +1576,7 @@ private:
                 result.has_upload_bounds = bounds.has_value();
                 ready_.push_back(std::move(result));
                 --decoding_;
+                if (view_ready_ && loading_ && required_result(ready_.back())) SetEvent(view_ready_);
             }
             changed_.notify_all();
         }
@@ -1591,6 +1593,7 @@ private:
         return value && std::string_view(value) == "1";
     }();
     const bool actor_block_albedo_, field_block_albedo_;
+    const HANDLE view_ready_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;

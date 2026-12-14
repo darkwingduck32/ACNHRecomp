@@ -665,10 +665,12 @@ std::uint64_t frame_count(std::wstring_view value) {
     return count;
 }
 
-void wait_for_channel(SceneChannelReader& follow, bool waiting_for_transfer = false) {
+void wait_for_channel(SceneChannelReader& follow, bool waiting_for_transfer = false, HANDLE view_ready = nullptr) {
     const HANDLE changed = follow.notification();
+    std::array events{changed, view_ready};
+    const auto count = static_cast<DWORD>(std::remove(events.begin(), events.end(), nullptr) - events.begin());
     // Poll periodically for an older publisher, a second reader or producer exit.
-    MsgWaitForMultipleObjects(changed ? 1 : 0, changed ? &changed : nullptr,
+    MsgWaitForMultipleObjects(count, count ? events.data() : nullptr,
                               FALSE, waiting_for_transfer ? 2 : changed ? 32 : 8, QS_ALLINPUT);
 }
 }
@@ -856,6 +858,7 @@ int wmain(int argc, wchar_t** argv) {
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
                                     .material_shadows = material_shadows, .defer_outdoor_probe = follow.has_value()});
         LiveTextureStaging texture_staging(renderer);
+        const win32_channel::Handle first_view_changed(follow ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr);
         std::optional<LiveFurniture> furniture;
         std::optional<GameArchiveCache> streamed_archives;
         if (game_assets) streamed_archives.emplace(*game_assets);
@@ -868,8 +871,10 @@ int wmain(int argc, wchar_t** argv) {
         const bool structure_block_albedo = renderer.supports_streamed_block_texture(
             Texture{.width = 8192, .height = 8192, .bc1 = true});
         if (world_manifest) world_models.emplace(*streamed_archives, *world_manifest, live_meshes.size(),
-                                                 true, park_surfaces, shadows, structure_block_albedo);
-        if (terrain_manifest) terrain.emplace(*streamed_archives, *terrain_manifest, live_meshes.size());
+                                                 first_view_changed.get(), true, park_surfaces, shadows,
+                                                 structure_block_albedo);
+        if (terrain_manifest) terrain.emplace(*streamed_archives, *terrain_manifest, live_meshes.size(),
+                                               first_view_changed.get());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
             island_layout.emplace(*channel_name, *game_assets, live_minimap, live_shoreline);
@@ -877,7 +882,7 @@ int wmain(int argc, wchar_t** argv) {
             const Texture actor_albedo{.width = 8192, .height = 8192, .bc7 = true};
             furniture.emplace(*channel_name, *game_assets, park_surfaces,
                               renderer.supports_streamed_block_texture(actor_albedo),
-                              structure_block_albedo);
+                              structure_block_albedo, first_view_changed.get());
         }
         const bool greenhouse_preview = furniture && furniture->uses_greenhouse_preview();
         std::future<Texture> room_projection;
@@ -1150,6 +1155,7 @@ int wmain(int argc, wchar_t** argv) {
                         size_t waiting = 0;
                         size_t manifest_waiting = 0;
                         bool shoreline_waiting = false;
+                        bool required_upload_progress = false;
                         if (!superseded) {
                             const auto prioritize = [&] {
                                 const auto* ahead = approaching && !preparing ? &*approaching : nullptr;
@@ -1186,7 +1192,8 @@ int wmain(int argc, wchar_t** argv) {
                                                                                 texture_staging);
                                 const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
                                 const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
-                                if (furniture_uploaded || terrain_uploaded || world_uploaded) prioritize();
+                                required_upload_progress = furniture_uploaded || terrain_uploaded || world_uploaded;
+                                if (required_upload_progress) prioritize();
                             }
                         }
                         if (preparing && !superseded && !scene_view.indoors &&
@@ -1231,7 +1238,10 @@ int wmain(int argc, wchar_t** argv) {
                             if (channel_closed && decision.superseded) break;
                             live_frame_held = true;
                             show_status(scene_status::Phase::loading, live_frame.id);
-                            if (!next.frame) wait_for_channel(*follow);
+                            // Recheck the latest view while draining required uploads. A worker can
+                            // wake this wait before the producer publishes another camera frame.
+                            if (!next.frame && !required_upload_progress)
+                                wait_for_channel(*follow, false, first_view_changed.get());
                             continue;
                         }
                         if (decision.finished_wait)

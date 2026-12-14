@@ -270,7 +270,8 @@ public:
     std::optional<RoomProbeWindowAsset> room_probe_windows(const GameAssetArchive& shared) const;
     std::optional<RoomProbeSubmeshes> room_probe_submeshes(std::string_view model, uint32_t ordinal,
                                                          uint32_t lod) const;
-    using RoomProbeArchiveLookup = std::function<GameAssetArchive(std::string_view)>;
+    using ArchiveLookup = std::function<GameAssetArchive(std::string_view)>;
+    using RoomProbeArchiveLookup = ArchiveLookup;
     std::optional<RoomProbeGrassSource> room_probe_grass(std::string_view model, uint32_t ordinal,
         const RoomProbeArchiveLookup& lookup = {}) const;
     std::optional<RoomProbeProcGrassSource> room_probe_proc_grass(std::string_view model, uint32_t ordinal,
@@ -312,9 +313,10 @@ public:
     Scene design_easel(uint32_t shapes, std::span<const uint8_t> pixels) const;
     std::optional<DecodedGameModel> room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                  std::string_view finish, bool park_surfaces = false,
-                                                 const std::function<GameAssetArchive(std::string_view)>& open = {}) const;
+                                                 const ArchiveLookup& lookup = {}) const;
     std::optional<DecodedGameModel> furniture(std::string_view model, uint32_t bones, GameMaterialVariant body,
-                                              GameMaterialVariant fabric, bool park_surfaces = false) const;
+                                              GameMaterialVariant fabric, bool park_surfaces = false,
+                                              const ArchiveLookup& lookup = {}) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                                 GameMaterialVariant fabric, uint32_t shape_mask = 0,
                                                 bool park_surfaces = false, bool greenhouse_grass = false,
@@ -373,9 +375,9 @@ private:
                                                    bool park_surfaces = false, bool greenhouse_grass = false,
                                                    bool block_albedo = false) const;
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
-                                                  const Assembly& assembly) const;
+                                                  const Assembly& assembly, const ArchiveLookup& lookup = {}) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,
-                                                  bool first_match) const;
+                                                  bool first_match, const ArchiveLookup& lookup = {}) const;
     bool matches_outfit(std::string_view color, std::string_view opacity,
                         uint64_t color_binding, uint64_t opacity_binding) const;
     std::optional<GameAssetArchive> find_outfit_archive(std::span<const std::string> opened, std::string_view prefix,

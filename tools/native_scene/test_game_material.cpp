@@ -979,7 +979,17 @@ void check_common_park_furniture(const std::filesystem::path& romfs) {
     for (const auto& fixture : fixtures) {
         const GameAssetArchive archive(romfs, fixture.model);
         const auto fallback = archive.furniture(fixture.model, 1, {fixture.body}, {fixture.fabric});
-        const auto enabled = archive.furniture(fixture.model, 1, {fixture.body}, {fixture.fabric}, true);
+        std::vector<std::string> variants_opened;
+        const auto enabled = archive.furniture(fixture.model, 1, {fixture.body}, {fixture.fabric}, true,
+            [&](std::string_view name) {
+                variants_opened.emplace_back(name);
+                return GameAssetArchive(romfs, name);
+            });
+        std::vector<std::string> expected_opens;
+        if (!fixture.body.empty()) expected_opens.emplace_back(fixture.body);
+        if (!fixture.fabric.empty()) expected_opens.emplace_back(fixture.fabric);
+        if (variants_opened != expected_opens)
+            throw std::runtime_error(std::string("Park furniture bypassed the remake archive lookup for ") + fixture.model);
         if (!enabled || !fallback || enabled->scene.meshes.size() != fallback->scene.meshes.size() ||
             enabled->scene.textures.size() != fallback->scene.textures.size() + 3 ||
             enabled->variants[0] != fixture.body ||
@@ -1383,8 +1393,16 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
     for (const auto& fixture : fixtures) {
         const native_scene::GameAssetArchive archive(romfs, fixture.model);
         const auto selected = std::string(fixture.remake);
-        const auto decoded = archive.furniture(fixture.model, 2, {{}, fixture.albedo_fingerprint}, {});
-        if (!decoded || decoded->variants[0] != fixture.remake || decoded->scene.meshes.size() != fixture.meshes)
+        std::string_view witnessed;
+        if (fixture.model == "FtrIllumiPresent")
+            witnessed = fixture.remake.ends_with('0') ? "FtrIllumiPresentReBody3" : "FtrIllumiPresentReBody0";
+        bool opened_match = false;
+        const auto decoded = archive.furniture(fixture.model, 2, {witnessed, fixture.albedo_fingerprint}, {}, false,
+            [&](std::string_view name) {
+                opened_match |= name == fixture.remake;
+                return native_scene::GameAssetArchive(romfs, name);
+            });
+        if (!opened_match || !decoded || decoded->variants[0] != fixture.remake || decoded->scene.meshes.size() != fixture.meshes)
             throw std::runtime_error("Could not select the original lamp remake " + selected);
         const auto& scene = decoded->scene;
         const auto& mesh = scene.meshes.front();

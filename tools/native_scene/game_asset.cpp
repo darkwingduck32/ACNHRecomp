@@ -9347,7 +9347,7 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
 
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,
                                                              std::string_view finish, bool park_surfaces,
-                                                             const std::function<GameAssetArchive(std::string_view)>& open) const {
+                                                             const ArchiveLookup& lookup) const {
     if (!model.starts_with("RoomMdl") || (!finish.empty() && !finish.starts_with("RoomTex")))
         return std::nullopt;
     const ModelFile file(model_member(archive_->members));
@@ -9357,7 +9357,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     const auto section = file.room_section(record, shape, bones > 1);
     if (!section || section->name.empty()) return std::nullopt;
     const auto room_archive = [&](std::string_view name) {
-        return open ? open(name) : GameAssetArchive(archive_->romfs, name);
+        return lookup ? lookup(name) : GameAssetArchive(archive_->romfs, name);
     };
     std::optional<GameAssetArchive> shared;
     const auto room_texture = [&](std::string_view name, bool mask) {
@@ -9977,10 +9977,10 @@ std::optional<HomeRoomProbeShellSource> GameAssetArchive::home_room_probe_shell(
 
 std::optional<DecodedGameModel> GameAssetArchive::furniture(std::string_view model, uint32_t bones,
                                                            GameMaterialVariant body, GameMaterialVariant fabric,
-                                                           bool park_surfaces) const {
+                                                           bool park_surfaces, const ArchiveLookup& lookup) const {
     if (!model.starts_with("Ftr") || !archive_->name.starts_with("Ftr")) return std::nullopt;
     return assemble_model(model, bones, {.use = ModelUse::furniture, .body = body, .fabric = fabric,
-                                         .park_surfaces = park_surfaces});
+                                         .park_surfaces = park_surfaces}, lookup);
 }
 
 static bool valid_animated_texture(const TextureRecord& record, const AnimatedTextureProfile& profile) {
@@ -10556,17 +10556,20 @@ std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model
 }
 
 std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVariant request, std::string_view tag,
-                                                                bool first_match) const {
+                                                                bool first_match, const ArchiveLookup& lookup) const {
     const auto prefix = archive_->name + std::string(tag);
     const auto valid_variant = [&](std::string_view name) {
         if (!name.starts_with(prefix)) return false;
         name.remove_prefix(prefix.size());
         return !name.empty() && name.find_first_not_of("0123456789") == std::string_view::npos;
     };
+    const auto open_variant = [&](std::string_view name) {
+        return lookup ? lookup(name) : GameAssetArchive(archive_->romfs, name);
+    };
     const auto albedo = "m" + std::string(tag) + "_Alb";
     if (!request.archive.empty()) {
         if (!valid_variant(request.archive)) throw std::invalid_argument("remake archive differs from the model");
-        GameAssetArchive witnessed(archive_->romfs, request.archive);
+        auto witnessed = open_variant(request.archive);
         if (!request.fingerprint || witnessed.matches_texture(albedo, request.fingerprint)) return witnessed;
     }
     if (!request.fingerprint || matches_texture(albedo, request.fingerprint)) return std::nullopt;
@@ -10581,7 +10584,7 @@ std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVar
     if (first_match) std::ranges::sort(variants);
     std::optional<GameAssetArchive> selected;
     for (const auto& name : variants) {
-        GameAssetArchive candidate(archive_->romfs, name);
+        auto candidate = open_variant(name);
         if (!candidate.matches_texture(albedo, request.fingerprint)) continue;
         if (first_match) return candidate;
         if (selected) throw std::invalid_argument("ambiguous remake fingerprint");
@@ -10592,7 +10595,7 @@ std::optional<GameAssetArchive> GameAssetArchive::select_variant(GameMaterialVar
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_view model, uint32_t bones,
-                                                                const Assembly& assembly) const {
+                                                                const Assembly& assembly, const ArchiveLookup& lookup) const {
     const auto mask = assembly.mask;
     const bool is_tool = assembly.use == ModelUse::tool, legacy_tool = is_tool && !mask;
     const bool is_wearable = assembly.use == ModelUse::wearable;
@@ -10623,8 +10626,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             body.archive = legacy_variant;
         }
     }
-    const auto body_archive = select_variant(body, "ReBody", is_tool);
-    const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool);
+    const auto body_archive = select_variant(body, "ReBody", is_tool, lookup);
+    const auto fabric_archive = select_variant(assembly.fabric, "ReFabric", is_tool, lookup);
     bool used_body = false, used_fabric = false;
     const auto texture_owner = [&](std::string_view name) -> const GameAssetArchive& {
         if (body_archive && name.starts_with("mReBody_") && body_archive->archive_->texture(name)) return *body_archive;

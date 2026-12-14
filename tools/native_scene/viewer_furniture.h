@@ -166,14 +166,15 @@ public:
             if (entry.range.count) continue;
             const auto role = entry.role;
             const bool required = role == ViewRole::room_shell || role == ViewRole::resident || near_view(frame, instance);
+            const auto substitute = entry.compatible_view_variant();
             if (required && !loading && !entry.range.finished) {
                 demand.add(id, true);
-            } else if (required && entry.villager_neutral != missing_asset) {
-                const auto& neutral = entries_[entry.villager_neutral].range;
+            } else if (required && substitute != missing_asset) {
+                const auto& neutral = entries_[substitute].range;
                 auto readiness = LiveAssetReadiness::pending;
                 if (neutral.count) readiness = LiveAssetReadiness::ready;
                 else if (neutral.finished) readiness = LiveAssetReadiness::unavailable;
-                demand.require_variant(id, !entry.range.finished, entry.villager_neutral, readiness);
+                demand.require_variant(id, !entry.range.finished, substitute, readiness);
             } else if (!entry.range.finished) {
                 // A large mesh can be visible even when its origin is outside the view.
                 demand.add(id, required);
@@ -249,10 +250,8 @@ public:
                 id = appearance[entries_[id].slot];
                 if (id == missing_asset) continue;
             }
-            if (!entries_[id].range.count && entries_[id].villager_neutral != missing_asset)
-                id = entries_[id].villager_neutral;
-            if (!entries_[id].range.count && entries_[id].television_neutral != missing_asset)
-                id = entries_[id].television_neutral;
+            const auto substitute = entries_[id].compatible_view_variant();
+            if (!entries_[id].range.count && substitute != missing_asset) id = substitute;
             auto& entry = entries_[id];
             const auto& range = entry.range;
             if (!range.count || range.count > remaining) continue;
@@ -662,6 +661,9 @@ private:
         std::optional<LiveRoomIdentity> scene_room;
         ResidentSlot slot{no_resident_slot};
         uint32_t villager_neutral{missing_asset}, television_neutral{missing_asset};
+        uint32_t compatible_view_variant() const {
+            return villager_neutral != missing_asset ? villager_neutral : television_neutral;
+        }
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
     };

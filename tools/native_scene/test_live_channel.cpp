@@ -194,6 +194,18 @@ void check_paged_asset_registry(const std::wstring& name) {
     require(id == (dynamic_bit | (2 * page_capacity + 17)), "a late expression failed to register");
     require(Asset::assign(face.body, "PlayerEyeBite00") && writer.enroll(face) == id,
             "a different search hint duplicated an expression on a later page");
+
+    Asset crop;
+    crop.kind = Kind::rooted_crop;
+    crop.bone_count = 1;
+    Asset::assign(crop.archive, "PltVgtPumpkin");
+    Asset::assign(crop.model, "PltVgtPumpkin3Lv2");
+    const auto crop_slot = reader.size();
+    require(writer.enroll(crop) == (dynamic_bit | crop_slot) && reader.at(crop_slot) == crop,
+            "the evaluated crop growth model did not reach the viewer");
+    Asset::assign(crop.archive, "PltVgtCarrot");
+    require(!writer.enroll(crop), "a crop model registered against the wrong archive");
+
     Asset particle;
     particle.kind = Kind::reaction_particle;
     particle.bone_count = 1;

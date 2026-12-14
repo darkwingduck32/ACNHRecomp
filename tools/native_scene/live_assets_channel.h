@@ -19,6 +19,7 @@
 #include "furnishing_flow.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "rooted_crops.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
 #include "flower_contact.h"
@@ -55,7 +56,7 @@ enum class Kind : uint32_t {
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
     television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
-    museum_exhibit = 30, animated_texture = 31, room_archive = 32,
+    museum_exhibit = 30, animated_texture = 31, room_archive = 32, rooted_crop = 33,
 };
 
 enum class RegistryUse { scene_assets, room_archives };
@@ -377,6 +378,9 @@ struct Asset {
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::winter_plant && !item_id && bone_count == 1 &&
                                      winter_plant_model(name(archive), name(model)) && !body.front() && !fabric.front() &&
+                                     !body_digest && !fabric_digest) ||
+                                    (kind == Kind::rooted_crop && !item_id && bone_count == 1 &&
+                                     rooted_crop_archive(name(model)) == name(archive) && !body.front() && !fabric.front() &&
                                      !body_digest && !fabric_digest) ||
                                     (kind == Kind::museum_exhibit && item_id && bone_count <= 256 &&
                                      name(archive) == museum_exhibits::archive_for_model(name(model)) &&

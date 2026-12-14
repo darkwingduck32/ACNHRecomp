@@ -366,7 +366,9 @@ public:
                     section.mesh = animated_view;
                 else if (base.animated_texture_unbound)
                     continue;
-                if (!valid_foliage_ordinate(foliage, meshes[section.mesh].foliage))
+                const auto uses_foliage = meshes[section.mesh].foliage;
+                const auto ordinate = entry.rooted_crop && !uses_foliage ? no_foliage : foliage;
+                if (!valid_foliage_ordinate(ordinate, uses_foliage))
                     throw std::invalid_argument("invalid live asset palette ordinate");
                 if (range.aquarium) {
                     const float reflection = meshes[section.mesh].aquarium_back_reflectance;
@@ -390,7 +392,7 @@ public:
                 place_particle(section.mesh);
                 instances_.push_back(section);
                 palettes_.push_back(skinned ? palette_start : UINT32_MAX);
-                foliage_.push_back(foliage);
+                foliage_.push_back(ordinate);
             }
         }
         if (line_mesh && remaining) {
@@ -658,6 +660,7 @@ private:
             entry.watering_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolWatering");
             entry.net_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolNet");
             entry.shovel_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolScoop");
+            entry.rooted_crop = asset.kind == asset_channel::Kind::rooted_crop;
             entry.outdoor_fire = asset.kind == asset_channel::Kind::furniture &&
                 std::ranges::any_of(furnishing_flame::effects, [&](const auto& effect) {
                     return effect.style != furnishing_flame::Style::fireplace && model == effect.model;
@@ -756,7 +759,7 @@ private:
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
-        bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{};
+        bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{}, rooted_crop{};
     };
 
     struct PlacedAnimatedView {
@@ -1245,6 +1248,12 @@ private:
             const auto model = Asset::name(asset.model);
             auto scene = open_archive(Asset::name(asset.archive)).winter_plant(model);
             std::cout << "live winter plant decoded " << model << " in C++\n" << std::flush;
+            return scene;
+        }
+        if (asset.kind == Kind::rooted_crop) {
+            const auto model = Asset::name(asset.model);
+            auto scene = open_archive(Asset::name(asset.archive)).rooted_crop(model);
+            std::cout << "live rooted crop decoded " << model << " in C++\n" << std::flush;
             return scene;
         }
         if (asset.kind == Kind::reaction_particle) {

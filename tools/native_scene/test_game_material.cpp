@@ -15,6 +15,7 @@
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
 #include "room_environment.h"
+#include "rooted_crops.h"
 #include "river_ripples.h"
 #include "swimming_wake.h"
 #include "fire_smoke.h"
@@ -40,6 +41,38 @@ void check_tree_fruit(const std::filesystem::path& romfs) {
         if (!mesh.texture || mesh.alpha_blend || mesh.alpha_cutoff || !mesh.skin.empty())
             throw std::runtime_error("unexpected fruit material or skeleton: " + std::string(fruit.model));
     }
+}
+
+void check_rooted_crops(const std::filesystem::path& romfs) {
+    for (const auto family : native_scene::rooted_crop_families) {
+        const native_scene::GameAssetArchive archive(romfs, family);
+        for (const auto stage : native_scene::rooted_crop_stages) {
+            const auto model = std::string(family) + std::string(stage);
+            const auto scene = archive.rooted_crop(model);
+            const bool mature = stage.starts_with("3Lv");
+            const bool fruit = mature && (family == "PltVgtPumpkin" || family == "PltVgtPotato" ||
+                                           family == "PltVgtTomato" || family == "PltVgtCarrot");
+            const bool buried_fruit = stage == "2" && (family == "PltVgtTomato" || family == "PltVgtCarrot");
+            const auto cutout = std::ranges::count_if(scene.meshes, [](const auto& mesh) {
+                return mesh.texture && mesh.alpha_cutoff == .5f && mesh.skin.empty();
+            });
+            const auto graded = std::ranges::count_if(scene.meshes, [&](const auto& mesh) {
+                return mesh.foliage && native_scene::valid_foliage_textures(*mesh.foliage, scene.textures) &&
+                       !scene.textures[mesh.foliage->gradient].repeat_v && !mesh.alpha_cutoff &&
+                       native_scene::valid_vertex_coverage(mesh);
+            });
+            if (scene.meshes.size() != 1u + (fruit || buried_fruit) || cutout != 1 ||
+                graded != (mature && family == "PltVgtPumpkin"))
+                throw std::runtime_error("missing rooted crop model or material: " + model);
+        }
+    }
+    const auto soil = native_scene::GameAssetArchive(romfs, native_scene::rooted_crop_soil)
+        .rooted_crop(native_scene::rooted_crop_soil);
+    const auto& mesh = soil.meshes.front();
+    if (soil.meshes.size() != 1 || !mesh.foliage || !mesh.foliage->opacity || mesh.alpha_cutoff != .5f ||
+        !native_scene::valid_vertex_coverage(mesh) ||
+        mesh.casts_directional_shadow || !soil.textures[mesh.foliage->gradient].repeat_v)
+        throw std::runtime_error("missing authored crop soil cutout or seasonal ramp");
 }
 
 void check_interactive_trees(const std::filesystem::path& romfs) {
@@ -4681,6 +4714,7 @@ int main(int argc, char** argv) {
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
             check_tree_fruit(argv[1]);
+            check_rooted_crops(argv[1]);
             check_interactive_trees(argv[1]);
             check_park_clouds(argv[1]);
             check_vr_moon(argv[1]);

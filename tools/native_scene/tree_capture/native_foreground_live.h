@@ -7,6 +7,7 @@
 #include "../field_excavation.h"
 #include "../tree_fruits.h"
 #include "../harvested_produce.h"
+#include "../rooted_crops.h"
 
 #include <bitset>
 #include <mutex>
@@ -50,6 +51,14 @@ struct ExcavationPlacement {
     Affine matrix;
 };
 
+struct RootedCropPlacement {
+    std::array<char, 33> model{};
+    Affine matrix;
+    Affine soil;
+    float palette;
+    std::optional<float> season;
+};
+
 struct Frame {
     U id = UINT64_MAX, owner = 0, pool = 0;
     bool conflict = false;
@@ -58,6 +67,7 @@ struct Frame {
     std::vector<float> grades;
     std::vector<ItemPlacement> items;
     std::vector<ExcavationPlacement> excavation;
+    std::vector<RootedCropPlacement> crops;
 };
 
 inline std::mutex lock;
@@ -139,6 +149,7 @@ inline void observe(U owner, U stack) {
     frame.grades.clear();
     frame.items.clear();
     frame.excavation.clear();
+    frame.crops.clear();
     auto& winter = winter_frames[id % frames.size()];
     winter.clear();
     const auto append_section = [&](uint32_t mesh, const Affine& matrix, float grade) {
@@ -245,9 +256,40 @@ inline void observe(U owner, U stack) {
         native_flower_contact::apply_scale(slot, matrix);
         emit(mesh, matrix, grade);
     });
+    if (winter_plants) {
+        // Type-1 registrations carry the evaluated growth/yield model and the plot's authored grade inputs.
+        native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
+            if (included.test(item.index)) return;
+            RootedCropPlacement crop{};
+            const auto slot = item.slot;
+            native_capture::copy(crop.model.data(), slot + 0x4c, crop.model.size() - 1);
+            const std::string_view name(crop.model.data());
+            if (native_scene::rooted_crop_archive(name).empty() || name == native_scene::rooted_crop_soil) return;
+            native_capture::copy(crop.matrix.data(), slot + 8, sizeof(crop.matrix));
+            crop.palette = nx::ld<float>(slot + 0xdc);
+            if (!native_foreground::rigid(crop.matrix) || !(crop.palette >= 0.f && crop.palette <= 1.f)) return;
+            const auto flags = nx::ld<U>(slot + 0x108);
+            const auto season = nx::ld<float>(slot + 0xe4);
+            if ((flags & (U{1} << 22)) && season >= 0.f && season <= 1.f) crop.season = season;
+            crop.soil = crop.matrix;
+            if (nx::ld<int8_t>(slot + 0x11a) >= 0) {
+                native_flower_contact::apply_scale(slot, crop.matrix);
+                // PlantStep deforms the crop above the soil without deforming its mound.
+                if (!(flags & (U{1} << 36))) crop.soil = crop.matrix;
+            } else {
+                const auto scale = nx::ld<float>(slot + 0xec);
+                if (!(scale > 0.f && scale <= 4.f)) return;
+                for (size_t row = 0; row < 3; ++row)
+                    for (size_t axis = 0; axis < 3; ++axis) crop.matrix[row * 4 + axis] *= scale;
+                crop.soil = crop.matrix;
+            }
+            included.set(item.index);
+            ++frame.objects;
+            frame.crops.push_back(crop);
+        }, 0x48);
+    }
 #ifdef NX_LIVE_CROP_CATALOG
-    // The primary foreground pool keeps the crop's evaluated growth and yield model.
-    native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
+    if (!winter_plants) native_foreground::visit(source, [](uint16_t) { return true; }, [&](const auto& item) {
         auto mesh = std::lower_bound(std::begin(crop_meshes), std::end(crop_meshes), item.id,
                                      [](const CropMesh& entry, uint16_t key) { return entry.item < key; });
         if (mesh == std::end(crop_meshes) || mesh->item != item.id || included.test(item.index)) return;
@@ -278,7 +320,7 @@ using ModelReference = std::optional<uint32_t>(*)(std::string_view);
 
 inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std::vector<float>& grades,
                      ModelReference winter_reference = nullptr, ModelReference item_reference = nullptr,
-                     ModelReference excavation_reference = nullptr) {
+                     ModelReference excavation_reference = nullptr, ModelReference crop_reference = nullptr) {
     std::lock_guard guard(lock);
     const auto& frame = frames[id % frames.size()];
     if (frame.id != id || frame.conflict || !frame.objects ||
@@ -312,6 +354,21 @@ inline size_t append(U id, std::vector<NativeSceneLiveInstance>& instances, std:
             std::ranges::copy(plant.matrix, instance.model);
             instances.push_back(instance);
             grades.push_back(NATIVE_SCENE_LIVE_NO_FOLIAGE);
+        }
+    }
+    if (crop_reference) {
+        const auto place = [&](std::string_view model, const Affine& matrix, float grade) {
+            if (instances.size() == NATIVE_SCENE_LIVE_MAX_INSTANCES) return;
+            if (const auto mesh = crop_reference(model)) {
+                NativeSceneLiveInstance instance{*mesh, {1, 1, 1, 1}, {}};
+                std::ranges::copy(matrix, instance.model);
+                instances.push_back(instance);
+                grades.push_back(grade);
+            }
+        };
+        for (const auto& crop : frame.crops) {
+            place(crop.model.data(), crop.matrix, crop.palette);
+            if (crop.season) place(native_scene::rooted_crop_soil, crop.soil, *crop.season);
         }
     }
     return frame.objects;

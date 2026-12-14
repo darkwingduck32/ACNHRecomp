@@ -130,7 +130,7 @@ inline bool valid_foliage_textures(const FoliageTextures& ids, std::span<const T
             return false;
     }
     return plain(ids.gray) && (!ids.opacity || plain(*ids.opacity)) && ids.gradient < textures.size() &&
-           textures[ids.gradient].srgb && textures[ids.gradient].clamp && textures[ids.gradient].repeat_v &&
+           textures[ids.gradient].srgb && textures[ids.gradient].clamp &&
            !textures[ids.gradient].bc5_signed;
 }
 

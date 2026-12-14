@@ -25,6 +25,7 @@
 #include "texture_srt.h"
 #include "tree_leaf_particles.h"
 #include "flower_contact.h"
+#include "rooted_crops.h"
 #include "river_ripples.h"
 #include "swimming_wake.h"
 #include "hud_capture/diy_recipe_atlas.h"
@@ -4166,7 +4167,7 @@ public:
         return result;
     }
 
-    std::string_view interactive_tree_gradient(uint64_t model, const ModelSection& part) const {
+    std::string_view field_gradient(uint64_t model, const ModelSection& part, std::string_view ordinate_channel) const {
         const auto material = material_record(model, part.shape);
         if (!material) return {};
         const auto shader = file_.u64(*material + 32);
@@ -4174,7 +4175,7 @@ public:
             shader_option(shader, "albed_texcoord") != "0" || shader_option(shader, "tex_coord0_uv") != "0" ||
             shader_option(shader, "tev_tev0_texture_select") != "4" ||
             shader_option(shader, "tev_tev0_texture_v_select") != "305" ||
-            shader_option(shader, "tev_tev0_texture_v_select_channel") != "2" ||
+            shader_option(shader, "tev_tev0_texture_v_select_channel") != ordinate_channel ||
             sampler_texture(*material, shader, "_a0") != part.color ||
             (!part.opacity.empty() && sampler_texture(*material, shader, "_op0") != part.opacity)) return {};
         return sampler_texture(*material, shader, "_ex0");
@@ -7820,6 +7821,64 @@ Scene GameAssetArchive::winter_plant(std::string_view model) const {
     return scene;
 }
 
+Scene GameAssetArchive::rooted_crop(std::string_view model) const {
+    if (rooted_crop_archive(model) != archive_->name) throw std::invalid_argument("invalid rooted crop archive");
+    const ModelFile file(model_member(archive_->members));
+    const auto record = file.model_record(model);
+    if (!file.rigid_plant_root(record)) throw std::invalid_argument("invalid rooted crop skeleton");
+
+    Scene scene;
+    const bool soil = model == rooted_crop_soil;
+    for (const auto& section : file.field_sections(record, false, false, {}, {}, 0)) {
+        if (!file.root_surface(section.shape) || section.alpha_blend)
+            throw std::invalid_argument("unsupported rooted crop section");
+        const auto* albedo = archive_->texture(section.color);
+        const auto* mask = section.opacity.empty() ? nullptr : archive_->texture(section.opacity);
+        if (!albedo || (section.alpha_cutoff.value_or(0.f) > 0.f && !mask))
+            throw std::invalid_argument("missing rooted crop albedo or cutout");
+
+        auto color = decode_color(*albedo, false);
+        auto mesh = file.geometry(record, section.shape, true);
+        mesh.alpha_cutoff = section.alpha_cutoff;
+        mesh.front_faces_only = section.front_faces_only;
+        mesh.casts_directional_shadow = !soil;
+        try {
+            mesh.plant_wind = file.field_plant_wind(record, section.shape, mesh.positions.size());
+        } catch (const std::invalid_argument&) {
+            // Some crop sections enable wave shading without a compatible vertex stream.
+        }
+
+        const auto first = static_cast<uint32_t>(scene.textures.size());
+        const bool pumpkin = section.material == "mPltVgtPumpkin";
+        if (soil || pumpkin) {
+            // Soil reads the seasonal coordinate, while fruit reads the evaluated pumpkin pigment row.
+            auto ramp = texture(file.field_gradient(record, section, soil ? "2" : "0"));
+            if (!ramp) throw std::invalid_argument("missing rooted crop color ramp");
+            ramp->srgb = ramp->clamp = true;
+            ramp->repeat_v = soil;
+            attach_authored_mips(color, albedo);
+            scene.textures.push_back(std::move(color));
+            scene.textures.push_back(std::move(*ramp));
+            mesh.foliage = FoliageTextures{first, first + 1, std::nullopt};
+            if (mask) {
+                auto opacity = decode_color(*mask, false);
+                attach_authored_mips(opacity, mask);
+                mesh.foliage->opacity = first + 2;
+                scene.textures.push_back(std::move(opacity));
+            } else mesh.alpha_cutoff.reset();
+        } else {
+            if (mask) color = apply_opacity(std::move(color), decode_color(*mask, true));
+            attach_authored_mips(color, albedo, mask);
+            mesh.texture = first;
+            if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
+            scene.textures.push_back(std::move(color));
+        }
+        scene.meshes.push_back(std::move(mesh));
+    }
+    if (scene.meshes.empty()) throw std::invalid_argument("missing rooted crop geometry");
+    return scene;
+}
+
 std::optional<DecodedGameModel> GameAssetArchive::house_curtain(std::string_view model, uint32_t bones) const {
     if (archive_->name != model || !model.starts_with("HouseWall") || bones < 4) return std::nullopt;
     const ModelFile file(model_member(archive_->members));
@@ -10988,7 +11047,7 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
             if (mesh.front_faces_only) mesh.vertex_coverage.assign(mesh.positions.size(), 1.f);
             const auto first = static_cast<uint32_t>(result.scene.textures.size());
             if (tree->graded) {
-                auto gradient = texture(file.interactive_tree_gradient(record, section));
+                auto gradient = texture(file.field_gradient(record, section, "2"));
                 if (!gradient) return {};
                 gradient->srgb = gradient->clamp = gradient->repeat_v = true;
                 result.scene.textures.push_back(std::move(*color));

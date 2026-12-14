@@ -145,6 +145,21 @@ inline std::optional<uint32_t> world_item_reference(std::string_view model) {
     return mesh;
 }
 
+inline std::optional<uint32_t> crop_reference(std::string_view model) {
+    const auto archive = native_scene::rooted_crop_archive(model);
+    if (!enabled() || archive.empty()) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::rooted_crop;
+    request.bone_count = 1;
+    if (!Asset::assign(request.archive, archive) || !Asset::assign(request.model, model)) return {};
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
 inline std::optional<uint32_t> excavation_reference(std::string_view model) {
     const auto archive = native_scene::field_excavation::archive(model);
     if (!enabled() || archive.empty()) return {};

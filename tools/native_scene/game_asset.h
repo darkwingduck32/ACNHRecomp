@@ -312,6 +312,7 @@ public:
                          bool park_surfaces = false) const;
     Scene house_snow(std::string_view model) const;
     Scene winter_plant(std::string_view model) const;
+    Scene rooted_crop(std::string_view model) const;
     Scene fence_snow(std::string_view model) const;
     std::optional<DecodedGameModel> house_curtain(std::string_view model, uint32_t bones) const;
     Scene road_surface(const GameRoadModel& road, const GameAssetArchive& field) const;

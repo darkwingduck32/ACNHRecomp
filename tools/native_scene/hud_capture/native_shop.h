@@ -27,7 +27,7 @@ struct Sample {
     std::optional<Rect> panel, clip, wallet, wallet_icon;
     std::optional<Label> category, selected, balance;
     std::array<Item, 64> items;
-    uint8_t opacity{};
+    uint8_t opacity{}, wallet_opacity{};
 };
 
 inline std::mutex mutex;
@@ -189,7 +189,10 @@ inline void observe(U frame, U pane, U type, uint8_t opacity) {
         sample.opacity = opacity;
         read_catalog(pane, panel, sample);
     }
-    if (wallet) sample.wallet = box(pane, false);
+    if (wallet) {
+        sample.wallet = box(pane, false);
+        sample.wallet_opacity = opacity;
+    }
     if (wallet_icon) sample.wallet_icon = box(pane, false);
     if (balance) sample.balance = read_label(pane, box(pane, false));
     if (category) sample.category = read_label(pane, box(pane, true));
@@ -245,13 +248,48 @@ inline std::optional<Rect> cabinet_cursor(U frame, const Rect& clip) {
     return current->cursor_rect;
 }
 
-inline bool append(U frame, NativeSceneLiveSpriteList& sprites) {
+inline void append_wallet(const Sample& sample, NativeSceneLiveSpriteList& sprites) {
+    if (!sample.balance || !sample.wallet) return;
+    const float alpha = sample.wallet_opacity / 255.f;
+    native_dialogue::sprite(sprites, window_clip(*sample.wallet), art::uv(art::wallet_base), {.65f, .52f, .19f, alpha});
+    if (sample.wallet_icon)
+        native_dialogue::sprite(sprites, window_clip(*sample.wallet_icon), art::uv(art::wallet_icon), {1, 1, 1, alpha});
+    label(sprites, *sample.balance, {1.f, .97f, .85f, alpha}, 1.f);
+}
+
+inline void report_market(U frame, const Sample& sample) {
+    uint64_t speech = 0;
+    {
+        std::lock_guard lock(native_dialogue::dialogue_mutex);
+        const auto& dialogue = native_dialogue::samples[frame % native_dialogue::samples.size()];
+        if (dialogue.frame == frame && !dialogue.conflict && dialogue.message)
+            speech = native_dialogue::page_key(*dialogue.message);
+    }
+    const unsigned bells = sample.balance ? amount(sample.balance->page) : 0;
+    static U last{};
+    static unsigned last_bells{};
+    static uint64_t last_speech{};
+    if (frame != last && (frame - last > 60 || bells != last_bells || speech != last_speech)) {
+        std::fprintf(stderr, "native scene live market: frame %llu bells %u dialogue %016llx\n",
+                     static_cast<unsigned long long>(frame), bells, static_cast<unsigned long long>(speech));
+        last = frame;
+        last_bells = bells;
+        last_speech = speech;
+    }
+}
+
+inline bool append(U frame, NativeSceneLiveSpriteList& sprites, bool market = false) {
     Sample sample;
     {
         std::lock_guard lock(mutex);
         const auto* current = native_pockets::latest_pane_sample(samples, frame);
-        if (!current || !current->panel) return false;
+        if (!current || (!current->panel && !market)) return false;
         sample = *current;
+    }
+    if (market) report_market(frame, sample);
+    if (!sample.panel) {
+        if (market) append_wallet(sample, sprites);
+        return false;
     }
     const auto panel = window_clip(*sample.panel);
     const auto clip = window_clip(sample.clip.value_or(panel));
@@ -310,12 +348,7 @@ inline bool append(U frame, NativeSceneLiveSpriteList& sprites) {
         native_dialogue::sprite(sprites, title.rect, art::uv(art::item_balloon), {.07f, .62f, .56f, alpha});
         label(sprites, title, cream, scale);
     }
-    if (sample.balance && sample.wallet) {
-        native_dialogue::sprite(sprites, window_clip(*sample.wallet), art::uv(art::wallet_base), {.65f, .52f, .19f, alpha});
-        if (sample.wallet_icon)
-            native_dialogue::sprite(sprites, window_clip(*sample.wallet_icon), art::uv(art::wallet_icon), {1, 1, 1, alpha});
-        label(sprites, *sample.balance, cream, 1.f);
-    }
+    append_wallet(sample, sprites);
     const uint64_t selection = sample.selected ? native_dialogue::page_key(sample.selected->page) : 0;
     const unsigned bells = sample.balance ? amount(sample.balance->page) : 0;
     static U last{};

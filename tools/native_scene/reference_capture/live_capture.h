@@ -189,13 +189,13 @@ struct TextOverlays {
     }
 };
 
-inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+inline TextOverlays append_text_overlays(U frame, std::vector<NativeSceneLiveSprite>& sprites, bool market = false) {
     TextOverlays ui;
     native_dialogue::append(frame, sprites);
 #if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
-    native_bell::append(frame, sprites);
+    if (!market || !native_pockets::pocket_art_enabled()) native_bell::append(frame, sprites);
 #endif
-    ui.choices = native_dialogue_choices::append(frame, sprites);
+    ui.choices = native_dialogue_choices::append(frame, sprites, native_dialogue_choices::Menu::dialogue, market);
     ui.pockets = native_pockets::append(frame, sprites);
     if (ui.pockets)
         ui.actions = native_dialogue_choices::append(frame, sprites, native_dialogue_choices::Menu::item_actions);
@@ -1270,7 +1270,7 @@ struct FramePublication {
 #if __has_include("native_diy_recipes.h")
         native_diy_recipes::append(frame_id, sprites);
 #endif
-        const auto ui = append_text_overlays(frame_id, sprites);
+        const auto ui = append_text_overlays(frame_id, sprites, room.facility.starts_with("IdrMarket"));
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
         native_nook_phone::append_wipe(frame_id, sprites);

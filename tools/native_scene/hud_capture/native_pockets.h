@@ -6,6 +6,7 @@
 
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace native_pockets {
@@ -96,6 +97,16 @@ struct Control {
 
 struct Wallet : Control { std::optional<Page> amount; };
 
+struct SelectionLabel { Rect rect; Page text; uint8_t opacity; };
+
+struct Selection {
+    uint64_t checked{};
+    bool plus{};
+    std::optional<SelectionLabel> action, focused, disabled;
+    std::array<std::optional<SelectionLabel>, 2> counter_labels, counter_amounts;
+    std::optional<ControlPane> counter_background;
+};
+
 struct Clothing {
     static constexpr size_t capacity = 11;
     std::optional<ControlPane> panel;
@@ -121,6 +132,7 @@ struct Sample {
     Wallet wallet;
     Control clothing_button;
     Clothing clothing;
+    Selection selection;
     bool conflict = false;
 };
 
@@ -331,12 +343,81 @@ inline void observe_clothing(U frame, U pane, U type, bool part, std::string_vie
     if (texture && pixels) clothing.icons[slot->index] = {pixels->rect, texture, opacity};
 }
 
+inline void observe_selection(U frame, U pane, U type, std::string_view name, uint8_t opacity) {
+    const bool picture = type == 0x4a87220 || type == 0x4a86968;
+    const bool text = type == 0x4a875b8 || type == 0x4a87a00;
+    if (picture && name == "P_OrangeStripe_00") {
+        constexpr std::array path{"N_Select_01"sv, "N_Check_00"sv, "N_IconOff_04"sv, "N_Valid_00"sv};
+        const auto valid = dialogue_root(pane, path);
+        const auto slot = valid ? identify_slot(read<U>(valid + 0x18)) : std::nullopt;
+        if (!slot) return;
+        std::lock_guard lock(mutex);
+        if (native_capture::frame() == frame)
+            sample_for(frame, slot->root).selection.checked |= uint64_t{1} << slot->index;
+        return;
+    }
+
+    const bool button_icon = text && (name == "T_Icon_00" || name == "T_Icon_01" || name == "T_IconInv_00");
+    const bool action = text && (name == "T_Btn_00" || name == "T_Icon_00");
+    const bool focused = text && (name == "T_Btn_01" || name == "T_Icon_01");
+    const bool disabled = text && (name == "T_BtnInv_00" || name == "T_IconInv_00");
+    const bool number = text && name == "T_Num_00";
+    const bool total = text && (name == "T_TotalText_00" || name == "T_TotalTextToday_00");
+    const bool background = picture && (name == "P_Base_00" || name == "P_Base_01");
+    if (!action && !focused && !disabled && !number && !total && !background) return;
+    const auto text_parent = read<U>(pane + 0x18);
+    const auto layout = text && pane_is(text_parent, "LazyFontPane") ? text_parent : pane;
+    U root{};
+    size_t counter{};
+    if (action || focused || disabled) {
+        constexpr std::array normal{"N_Center_00"sv, "N_InValid_00"sv, "N_Invalid_00"sv, "L_TextBtn_00"sv};
+        constexpr std::array active{"N_Center_01"sv, "N_Decide_02"sv, "N_Select_00"sv, "N_InValid_00"sv,
+                                    "N_Invalid_00"sv, "L_TextBtn_00"sv};
+        constexpr std::array inactive{"N_CenterInv_02"sv, "N_Scale_01"sv, "N_InValid_01"sv,
+                                      "N_Invalid_00"sv, "L_TextBtn_00"sv};
+        const U button = action ? dialogue_root(layout, normal) :
+                         focused ? dialogue_root(layout, active) : dialogue_root(layout, inactive);
+        constexpr std::array parent_path{"N_In_00"sv, "N_Bag_01"sv, "N_ModeItemSel_01"sv, "N_Main_00"sv, "RootPane"sv};
+        root = button ? dialogue_root(button, parent_path) : 0;
+    } else {
+        U container = layout;
+        if (number) {
+            const U holder = read<U>(layout + 0x18);
+            counter = pane_is(holder, "L_SellCounter_01") ? 1 : 0;
+            if (!counter && !pane_is(holder, "L_SellCounter_00")) return;
+            container = holder;
+        } else if (name == "T_TotalTextToday_00") counter = 1;
+        constexpr std::array parent_path{"N_Bag_05"sv, "N_Mode_00"sv, "N_Loop_01"sv, "N_In_02"sv, "N_Main_00"sv, "RootPane"sv};
+        root = dialogue_root(container, parent_path);
+    }
+    if (!root) return;
+    if (button_icon) {
+        constexpr char16_t plus_button = u'\ue0ef';
+        const auto icon = native_dialogue::read_page(pane);
+        if (!icon || icon->size != 1 || icon->text[0] != plus_button) return;
+        std::lock_guard lock(mutex);
+        if (native_capture::frame() == frame) sample_for(frame, root).selection.plus = true;
+        return;
+    }
+    const auto rect = pane_pixels(pane);
+    if (!rect) return;
+    const auto label = text ? native_dialogue::read_page(pane) : std::nullopt;
+    if (text && !label) return;
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() != frame) return;
+    auto& selection = sample_for(frame, root).selection;
+    if (background) selection.counter_background = ControlPane{*rect, opacity};
+    else if (number) selection.counter_amounts[counter] = SelectionLabel{*rect, *label, opacity};
+    else if (total) selection.counter_labels[counter] = SelectionLabel{*rect, *label, opacity};
+    else (action ? selection.action : focused ? selection.focused : selection.disabled) = SelectionLabel{*rect, *label, opacity};
+}
+
 inline void observe(U pane, U base) {
     const U frame = native_capture::frame();
     if (!pane || !native_dialogue::observing(frame)) return;
     const U type = nx::ld<U>(pane) - base;
     const bool part = type == 0x4a8f128 || type == 0x4a88bd8 || type == 0x4a75fc8;
-    if (!part && type != 0x4a875b8 && type != 0x4a85590 && type != 0x4a87220 &&
+    if (!part && type != 0x4a875b8 && type != 0x4a85590 && type != 0x4a87220 && type != 0x4a86968 &&
         type != 0x4a87a00 && type != 0x4a88798) return;
     const auto name = read<std::array<char, 25>>(pane + 0xb0);
     const std::string_view label(name.data(), name.size());
@@ -344,6 +425,7 @@ inline void observe(U pane, U base) {
     const bool authored = pocket_art_enabled();
     if (authored && opacity) {
         const auto name = label.substr(0, label.find('\0'));
+        observe_selection(frame, pane, type, name, opacity);
         observe_wallet(frame, pane, type, name, opacity);
         observe_clothing_button(frame, pane, type, name, opacity);
         observe_clothing(frame, pane, type, part, name, opacity);
@@ -578,6 +660,71 @@ inline std::optional<Result::EquippedClothing> append_clothing(native_dialogue::
     return result;
 }
 
+inline void selection_label(native_dialogue::NativeSceneLiveSpriteList& sprites, const SelectionLabel& label,
+                            bool button, bool focused = false, bool disabled = false, bool plus = false) {
+    const auto [left, top, right, bottom] = label.rect;
+    const float alpha = label.opacity / 255.f;
+    const float center = (left + right) * .5f;
+    const float middle = (top + bottom) * .5f;
+    const std::u16string_view text(label.text.text.data(), label.text.size);
+    float width = 0;
+    for (const auto code : text) width += native_dialogue::find_glyph(code).box[4];
+    if (width <= 0 || right - left <= 32.f) return;
+    const Rect ink{.30f, .23f, .13f, alpha};
+    constexpr float icon_width = 36.f;
+    const float icon_space = plus ? icon_width : 0.f;
+    const float scale = std::min(.84f, (right - left - 30.f) / (width + 1.f + icon_space));
+    const float span = (width + icon_space) * scale;
+    const float x = center - span * .5f;
+    if (button) {
+        const float half_width = std::max(52.f, span * .5f + 25.f);
+        const Rect fill = focused ? Rect{1, .94f, .65f, alpha} : Rect{1, 1, 1, alpha * (disabled ? .45f : .9f)};
+        native_dialogue::sprite(sprites, {std::max(0.f, center - half_width), std::max(0.f, middle - 26.f),
+                                          std::min(1280.f, center + half_width), std::min(720.f, middle + 26.f)},
+                                art::uv(art::action_panel), fill);
+    }
+    if (plus) native_dialogue::label_sprites(sprites, u"+", x, x + icon_space * scale, middle + 10.f, ink, scale);
+    native_dialogue::label_sprites(sprites, text, x + icon_space * scale, right, middle + 10.f, ink, scale);
+}
+
+inline void append_selection(native_dialogue::NativeSceneLiveSpriteList& sprites, const Sample& sample,
+                             const Result& result, bool focused) {
+    const auto& selection = sample.selection;
+    const auto& action = focused ? selection.focused : selection.action ? selection.action : selection.disabled;
+    if (selection.counter_background && (selection.counter_amounts[0] || selection.counter_amounts[1])) {
+        const auto& background = *selection.counter_background;
+        native_dialogue::sprite(sprites, background.rect, art::uv(art::action_panel),
+                                {1, .92f, .70f, background.opacity / 255.f});
+    }
+    for (const auto& label : selection.counter_labels)
+        if (label) selection_label(sprites, *label, false);
+    for (const auto& value : selection.counter_amounts)
+        if (value) selection_label(sprites, *value, false);
+    if (!action) return;
+    selection_label(sprites, *action, true, focused, !selection.action && !selection.focused, selection.plus);
+    if (focused && sample.cursor_rect)
+        native_dialogue::sprite(sprites, *sample.cursor_rect, art::uv(art::cursor), {1, 1, 1, action->opacity / 255.f});
+
+    const auto marked = selection.checked & result.occupied;
+    const auto title = native_dialogue::page_key(action->text);
+    const auto item = result.item ? native_dialogue::page_key(*result.item) : 0;
+    static U previous_frame{};
+    static uint64_t previous_marked{}, previous_title{}, previous_item{};
+    static bool previous_focus{};
+    if (sample.frame != previous_frame && (sample.frame - previous_frame > 60 || marked != previous_marked ||
+        title != previous_title || item != previous_item || focused != previous_focus)) {
+        std::fprintf(stderr, "native scene pockets selection: frame %llu checked %010llx item %016llx action %016llx focus %u qty %u plus %u\n",
+                     static_cast<unsigned long long>(sample.frame), static_cast<unsigned long long>(marked),
+                     static_cast<unsigned long long>(item), static_cast<unsigned long long>(title),
+                     focused ? 1u : 0u, result.quantity, selection.plus ? 1u : 0u);
+        previous_frame = sample.frame;
+        previous_marked = marked;
+        previous_title = title;
+        previous_item = item;
+        previous_focus = focused;
+    }
+}
+
 inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpriteList& sprites) {
     if (!native_dialogue::observing(frame)) return {};
     Sample sample;
@@ -595,7 +742,9 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     result.wallet_amount = sample.wallet.amount;
     result.wallet_focused = sample.wallet.focused();
     result.clothing_focused = sample.clothing_button.focused();
-    if (result.wallet_focused || result.clothing_focused || sample.clothing.panel) result.focused = -1;
+    const auto& selection = sample.selection;
+    const bool selection_focused = selection.focused && (!selection.action || selection.focused->opacity >= selection.action->opacity);
+    if (result.wallet_focused || result.clothing_focused || sample.clothing.panel || selection_focused) result.focused = -1;
     if (result.focused >= 0) {
         const auto index = size_t(result.focused);
         result.quantity = sample.quantities[index];
@@ -628,7 +777,8 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
     const Rect white{1, 1, 1, alpha};
     chrome(panel_rect, art::panels[panel_index], white);
     text(u"Pockets", text_left, text_right, panel_rect[1] + 34, authored ? art_ink : ink);
-    text(u"Space  Actions     Shift  Back", panel_rect[2] - 352, text_right, panel_rect[1] + 34,
+    text(selection.action || selection.focused || selection.disabled ? u"Space  Select     Shift  Back" : u"Space  Actions     Shift  Back",
+         panel_rect[2] - 352, text_right, panel_rect[1] + 34,
          authored ? art_ink : muted, authored ? .75f : 1.f);
     std::optional<Rect> cursor;
     for (size_t index = 0; index < capacity; ++index) {
@@ -639,7 +789,8 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         const bool focused = static_cast<int>(index) == result.focused;
         const bool filled = (result.occupied & bit) != 0;
         const Rect color = focused ? accent : (filled ? ink : Rect{.55f, .65f, .72f, alpha});
-        const Rect art_slot{1, 1, 1, alpha * (filled ? .95f : .45f)};
+        const Rect art_slot = (selection.checked & bit) ? Rect{1.f, .63f, .15f, alpha} :
+                             Rect{1, 1, 1, alpha * (filled ? .95f : .45f)};
         chrome(rect, art::slot, authored ? art_slot : color);
         if (authored) {
             const float cx = (rect[0] + rect[2]) * .5f, cy = (rect[1] + rect[3]) * .5f;
@@ -701,6 +852,7 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         append_wallet(sprites, sample.wallet, sample.cursor_rect);
         append_clothing_button(sprites, sample.clothing_button, sample.clothing.panel ? std::nullopt : sample.cursor_rect);
         result.clothing = append_clothing(sprites, sample.clothing, sample.cursor_rect);
+        append_selection(sprites, sample, result, selection_focused);
     }
     return result;
 }

@@ -484,15 +484,62 @@ struct SurfaceBasis {
 static_assert(sizeof(Mesh::ShorelineFoamVertex) == sizeof(SurfaceBasis));
 static_assert(offsetof(Mesh::ShorelineFoamVertex, origin_uv_and_indirect_scale) == offsetof(SurfaceBasis, tangent));
 
-void upload_texcoords(std::byte* destination, const Mesh& mesh) {
+void upload_texcoords(std::byte* destination, const Mesh& mesh, size_t first, size_t count) {
     auto* uv = reinterpret_cast<TexturedVertex*>(destination);
-    for (size_t i = 0; i < mesh.positions.size(); ++i) {
+    for (size_t i = first; i < first + count; ++i, ++uv) {
         const auto coord = mesh.texcoords.empty() ? std::array<float, 2>{} : mesh.texcoords[i];
-        uv[i] = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
+        *uv = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
         if (!mesh.vertex_colors.empty())
-            std::memcpy(&uv[i][2], mesh.vertex_colors[i].data(), sizeof(float));
+            std::memcpy(&(*uv)[2], mesh.vertex_colors[i].data(), sizeof(float));
         if (!mesh.indoor_light_uv.empty())
-            std::memcpy(&uv[i][2], mesh.indoor_light_uv[i].data(), sizeof(float));
+            std::memcpy(&(*uv)[2], mesh.indoor_light_uv[i].data(), sizeof(float));
+    }
+}
+
+void upload_texcoords(std::byte* destination, const Mesh& mesh) {
+    upload_texcoords(destination, mesh, 0, mesh.positions.size());
+}
+
+bool needs_streamed_texcoords(const Mesh& mesh) {
+    return mesh.texture || mesh.foliage || mesh.animated_texture_unbound || mesh.water == WaterSurface::ocean_translucent;
+}
+
+bool needs_streamed_basis(const Mesh& mesh, bool park_surface) {
+    return mesh.park_grass || park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water ||
+           mesh.museum_water || mesh.wisp || mesh.waterfall || (mesh.surface_emission && mesh.surface_emission->edge) ||
+           (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
+                                mesh.soft_depth->furnishing_impact == FurnishingImpact::splash));
+}
+
+struct StreamedGeometryLayout {
+    VkDeviceSize uv_offset{}, skin_offset{}, surface_offset{}, index_offset{}, size{};
+};
+
+StreamedGeometryLayout streamed_geometry_layout(VkDeviceSize vertices, VkDeviceSize indices, bool skin, bool basis) {
+    const auto uv = vertices * sizeof(std::array<float, 3>);
+    const auto joints = uv + vertices * sizeof(TexturedVertex);
+    const auto surface = joints + (skin ? vertices * sizeof(SkinInfluence) : 0);
+    const auto index = surface + (basis ? vertices * sizeof(SurfaceBasis) : 0);
+    return {uv, joints, surface, index, index + indices * sizeof(uint32_t)};
+}
+
+void upload_streamed_vertices(std::byte* data, const StreamedGeometryLayout& layout, const Mesh& mesh,
+                              size_t base, size_t first, size_t count, bool basis) {
+    const auto vertex = base + first;
+    std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data() + first,
+                count * sizeof(mesh.positions.front()));
+    if (needs_streamed_texcoords(mesh))
+        upload_texcoords(data + layout.uv_offset + vertex * sizeof(TexturedVertex), mesh, first, count);
+    if (mesh.joint_count)
+        std::memcpy(data + layout.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data() + first,
+                    count * sizeof(SkinInfluence));
+    if (mesh.shoreline_foam) {
+        std::memcpy(data + layout.surface_offset + vertex * sizeof(SurfaceBasis), mesh.shoreline_foam_vertices.data() + first,
+                    count * sizeof(Mesh::ShorelineFoamVertex));
+    } else if (basis) {
+        auto* out = reinterpret_cast<SurfaceBasis*>(data + layout.surface_offset) + vertex;
+        for (size_t i = first; i < first + count; ++i)
+            *out++ = {mesh.surface_normals[i], mesh.surface_tangents[i]};
     }
 }
 
@@ -851,7 +898,10 @@ public:
     void initialize(std::span<const Mesh> meshes, std::span<const Texture> textures);
     std::optional<uint32_t> register_asset(const Scene& asset, bool resident_materials,
                                            std::span<const StreamedTextureDigest> digests = {},
-                                           AssetRegistrationMode mode = AssetRegistrationMode::immediate);
+                                           AssetRegistrationMode mode = AssetRegistrationMode::immediate,
+                                           uint64_t geometry_ticket = 0);
+    StreamedGeometryStage stage_asset_geometry(std::span<const Mesh> meshes, uint64_t ticket, size_t byte_budget);
+    void discard_staged_asset_geometry(uint64_t ticket);
     StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
                                               std::span<const StreamedTextureDigest> digests, size_t byte_budget);
     void discard_texture_uploads();
@@ -1427,7 +1477,27 @@ private:
         Buffer buffer;
         VkDeviceSize uv_offset, skin_offset, surface_offset, index_offset;
     };
+    struct GeometrySource {
+        const void* positions;
+        const void* indices;
+        size_t vertex_count, index_count;
+        bool operator==(const GeometrySource&) const = default;
+    };
+    static GeometrySource geometry_source(const Mesh& mesh) {
+        return {mesh.positions.data(), mesh.indices.data(), mesh.positions.size(), mesh.indices.size()};
+    }
+    struct PendingGeometry {
+        StreamedGeometryLayout layout;
+        Buffer buffer{};
+        std::byte* mapping{};
+        std::vector<GeometrySource> sources;
+        size_t mesh{}, vertex{}, index{}, first_vertex{}, first_index{};
+        bool ready() const { return mesh == sources.size(); }
+    };
     std::vector<GeometryBatch> geometry_batches_;
+    std::map<uint64_t, PendingGeometry> staged_geometry_;
+    VkDeviceSize staged_geometry_bytes_{};
+    uint64_t next_geometry_ticket_{};
     std::vector<VkDescriptorPool> asset_descriptor_pools_;
     VkDeviceSize live_asset_bytes_{};
     uint64_t asset_material_generation_{};
@@ -1772,6 +1842,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(grass_buffer_);
         destroy_buffer(shadow_uniform_);
         destroy_buffer(shadow_instances_);
+        while (!staged_geometry_.empty()) discard_staged_asset_geometry(staged_geometry_.begin()->first);
         for (const auto& batch : geometry_batches_) destroy_buffer(batch.buffer);
         destroy_buffer(geometry_);
         if (!borrowed_)
@@ -2389,12 +2460,105 @@ StreamedTextureStage OffscreenRenderer::Impl::stage_asset_textures(std::span<con
         if (!pending_texture_upload_) {
             validate_streamed_asset_texture(texture);
             const auto total = staged_texture_bytes() + texture_storage_bytes(texture);
-            if (total > max_streamed_asset_bytes || live_asset_bytes_ + total > max_streamed_cache_bytes)
+            if (total > max_streamed_asset_bytes || live_asset_bytes_ + total + staged_geometry_bytes_ > max_streamed_cache_bytes)
                 throw std::length_error("staged textures exceed the graphics cache budget");
         }
         return {.submitted_bytes = upload_texture_slice(texture, key, byte_budget)};
     }
     return {.ready = true};
+}
+
+StreamedGeometryStage OffscreenRenderer::Impl::stage_asset_geometry(std::span<const Mesh> meshes, uint64_t ticket,
+                                                                   size_t byte_budget) {
+    if (!ticket) {
+        if (!byte_budget || meshes.empty()) return {.ready = meshes.empty()};
+        PendingGeometry stage;
+        VkDeviceSize vertices{}, indices{};
+        bool skin = false, basis = false;
+        stage.sources.reserve(meshes.size());
+        for (const auto& mesh : meshes) {
+            const auto count = mesh.positions.size();
+            const auto optional_stream = [&](const auto& values) { return values.empty() || values.size() == count; };
+            const auto copies_basis = needs_streamed_basis(mesh, mesh.park_surface.has_value());
+            if (!count || count > INT32_MAX - vertices || mesh.indices.empty() || mesh.indices.size() > UINT32_MAX - indices ||
+                !optional_stream(mesh.texcoords) || !optional_stream(mesh.vertex_colors) || !optional_stream(mesh.indoor_light_uv) ||
+                !optional_stream(mesh.vertex_coverage) || (mesh.joint_count && mesh.skin.size() != count) ||
+                (mesh.shoreline_foam && mesh.shoreline_foam_vertices.size() != count) ||
+                (copies_basis && !mesh.shoreline_foam &&
+                 (mesh.surface_normals.size() != count || mesh.surface_tangents.size() != count)))
+                throw std::invalid_argument("invalid staged mesh streams");
+            vertices += count;
+            indices += mesh.indices.size();
+            skin |= mesh.joint_count != 0;
+            basis |= copies_basis || mesh.shoreline_foam || (mesh.soft_depth &&
+                (mesh.soft_depth->particle_surface || mesh.soft_depth->wisp_flame));
+            stage.sources.push_back(geometry_source(mesh));
+        }
+        stage.layout = streamed_geometry_layout(vertices, indices, skin, basis);
+        const auto bytes = stage.layout.size;
+        if (bytes > max_streamed_asset_bytes || live_asset_bytes_ + staged_geometry_bytes_ + staged_texture_bytes() + bytes >
+            max_streamed_cache_bytes)
+            throw std::length_error("staged geometry exceeds the graphics cache budget");
+        ticket = ++next_geometry_ticket_;
+        auto& pending = staged_geometry_.emplace(ticket, std::move(stage)).first->second;
+        staged_geometry_bytes_ += bytes;
+        try {
+            create_buffer(pending.buffer, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+            void* memory = nullptr;
+            check(vkMapMemory(device_, pending.buffer.memory, 0, bytes, 0, &memory), "vkMapMemory (staged scene geometry)");
+            pending.mapping = static_cast<std::byte*>(memory);
+        } catch (...) {
+            discard_staged_asset_geometry(ticket);
+            throw;
+        }
+    }
+    auto& stage = staged_geometry_.at(ticket);
+    if (!std::ranges::equal(meshes, stage.sources, {}, geometry_source))
+        throw std::invalid_argument("staged geometry ticket refers to a different asset");
+
+    size_t copied = 0;
+    while (!stage.ready()) {
+        const auto& mesh = meshes[stage.mesh];
+        const bool basis = needs_streamed_basis(mesh, mesh.park_surface.has_value());
+        if (stage.vertex < mesh.positions.size()) {
+            const auto stride = sizeof(std::array<float, 3>) + (needs_streamed_texcoords(mesh) ? sizeof(TexturedVertex) : 0) +
+                (mesh.joint_count ? sizeof(SkinInfluence) : 0) + (mesh.shoreline_foam || basis ? sizeof(SurfaceBasis) : 0);
+            const auto count = std::min(mesh.positions.size() - stage.vertex, (byte_budget - copied) / stride);
+            if (!count) break;
+            upload_streamed_vertices(stage.mapping, stage.layout, mesh, stage.first_vertex, stage.vertex, count, basis);
+            stage.vertex += count;
+            copied += count * stride;
+        } else {
+            const auto count = std::min(mesh.indices.size() - stage.index, (byte_budget - copied) / sizeof(uint32_t));
+            if (!count) break;
+            const auto offset = (stage.first_index + stage.index) * sizeof(uint32_t);
+            std::memcpy(stage.mapping + stage.layout.index_offset + offset, mesh.indices.data() + stage.index,
+                        count * sizeof(uint32_t));
+            stage.index += count;
+            copied += count * sizeof(uint32_t);
+            if (stage.index == mesh.indices.size()) {
+                stage.first_vertex += mesh.positions.size();
+                stage.first_index += mesh.indices.size();
+                stage.vertex = stage.index = 0;
+                ++stage.mesh;
+            }
+        }
+    }
+    if (stage.ready() && stage.mapping) {
+        vkUnmapMemory(device_, stage.buffer.memory);
+        stage.mapping = nullptr;
+    }
+    return {.ticket = ticket, .copied_bytes = copied, .ready = stage.ready()};
+}
+
+void OffscreenRenderer::Impl::discard_staged_asset_geometry(uint64_t ticket) {
+    const auto pending = staged_geometry_.find(ticket);
+    if (pending == staged_geometry_.end()) return;
+    const auto& stage = pending->second;
+    if (stage.mapping) vkUnmapMemory(device_, stage.buffer.memory);
+    destroy_buffer(stage.buffer);
+    staged_geometry_bytes_ -= stage.layout.size;
+    staged_geometry_.erase(pending);
 }
 
 void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture> textures) {
@@ -4631,7 +4795,7 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
 }
 
 std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& asset, bool resident_materials,
-    std::span<const StreamedTextureDigest> digests, AssetRegistrationMode mode) {
+    std::span<const StreamedTextureDigest> digests, AssetRegistrationMode mode, uint64_t geometry_ticket) {
     if ((!texture_layout_ && (!asset.textures.empty() || !std::ranges::all_of(asset.meshes, &Mesh::water_mask))) ||
         asset.meshes.empty() || asset.meshes.size() > UINT32_MAX - offsets_.size() ||
         asset.textures.size() > UINT32_MAX - texture_images_.size() ||
@@ -5160,18 +5324,27 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         immediate_texture_bytes = texture_offset(immediate_texture_bytes, texture) + bytes;
         texture_bytes = texture_offset(texture_bytes, texture) + bytes;
     }
-    const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
-    const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
-    const auto skin_bytes = skinned ? VkDeviceSize(vertices) * sizeof(SkinInfluence) : 0;
     const bool surface_basis = surface_map_count || museum_water_count || waterfall_count || park_grass_count || std::ranges::any_of(asset.meshes, [](const auto& mesh) {
         return mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
                                    mesh.soft_depth->furnishing_impact == FurnishingImpact::splash);
     });
-    const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
-    const auto vertex_bytes = position_bytes + uv_bytes + skin_bytes + surface_bytes;
-    const auto geometry_bytes = vertex_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
+    auto geometry_layout = streamed_geometry_layout(vertices, indices, skinned, surface_basis);
+    const auto staged_geometry = staged_geometry_.find(geometry_ticket);
+    VkDeviceSize adopted_geometry_bytes = 0;
+    if (geometry_ticket) {
+        if (staged_geometry == staged_geometry_.end() || !staged_geometry->second.ready() ||
+            !std::ranges::equal(asset.meshes, staged_geometry->second.sources, {}, geometry_source))
+            throw std::invalid_argument("streamed geometry ticket is incomplete or refers to a different asset");
+        const auto& prepared = staged_geometry->second.layout;
+        if (prepared.surface_offset != geometry_layout.surface_offset || prepared.index_offset < geometry_layout.index_offset)
+            throw std::invalid_argument("staged geometry layout does not match the streamed asset");
+        geometry_layout = prepared;
+        adopted_geometry_bytes = prepared.size;
+    }
+    const auto geometry_bytes = geometry_layout.size;
     if (texture_bytes + geometry_bytes > max_streamed_asset_bytes ||
-        live_asset_bytes_ + texture_bytes + geometry_bytes + staged_texture_bytes() - adopted_texture_bytes >
+        live_asset_bytes_ + texture_bytes + geometry_bytes + staged_texture_bytes() + staged_geometry_bytes_ -
+            adopted_texture_bytes - adopted_geometry_bytes >
             max_streamed_cache_bytes)
         throw std::length_error("streamed asset exceeds the graphics cache budget");
 
@@ -5195,39 +5368,27 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     if (mode == AssetRegistrationMode::prepare_pipelines) return std::nullopt;
 
     auto& geometry = geometry_batches_.emplace_back(
-        GeometryBatch{{}, position_bytes, position_bytes + uv_bytes, position_bytes + uv_bytes + skin_bytes, vertex_bytes});
-    create_buffer(geometry.buffer, geometry_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    void* mapped = nullptr;
-    check(vkMapMemory(device_, geometry.buffer.memory, 0, geometry_bytes, 0, &mapped), "vkMapMemory (streamed asset)");
-    auto* data = static_cast<std::byte*>(mapped);
-    for (size_t i = 0; i < asset.meshes.size(); ++i) {
-        const auto& mesh = asset.meshes[i];
-        const auto& offset = offsets[i];
-        const auto vertex = VkDeviceSize(offset.first_vertex);
-        std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
-                    mesh.positions.size() * sizeof(mesh.positions.front()));
-        if (mesh.texture || mesh.foliage || mesh.animated_texture_unbound ||
-            mesh.water == WaterSurface::ocean_translucent)
-            upload_texcoords(data + geometry.uv_offset + vertex * sizeof(TexturedVertex), mesh);
-        if (mesh.joint_count)
-            std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
-                        mesh.skin.size() * sizeof(SkinInfluence));
-        if (mesh.shoreline_foam) {
-            std::memcpy(data + geometry.surface_offset + vertex * sizeof(SurfaceBasis),
-                        mesh.shoreline_foam_vertices.data(),
-                        mesh.shoreline_foam_vertices.size() * sizeof(Mesh::ShorelineFoamVertex));
-        } else if (mesh.park_grass || offset.park_surface || mesh.resident_face || mesh.furnishing_gradient || mesh.furnishing_water || mesh.museum_water || mesh.wisp || mesh.waterfall ||
-            (mesh.surface_emission && mesh.surface_emission->edge) ||
-            (mesh.soft_depth && (mesh.soft_depth->view_glass || mesh.soft_depth->furnishing_flow ||
-                                 mesh.soft_depth->furnishing_impact == FurnishingImpact::splash))) {
-            auto* basis = reinterpret_cast<SurfaceBasis*>(data + geometry.surface_offset) + vertex;
-            for (size_t j = 0; j < mesh.positions.size(); ++j)
-                basis[j] = {mesh.surface_normals[j], mesh.surface_tangents[j]};
+        GeometryBatch{{}, geometry_layout.uv_offset, geometry_layout.skin_offset,
+                      geometry_layout.surface_offset, geometry_layout.index_offset});
+    if (geometry_ticket) {
+        geometry.buffer = staged_geometry->second.buffer;
+        staged_geometry_bytes_ -= adopted_geometry_bytes;
+        staged_geometry_.erase(staged_geometry);
+    } else {
+        create_buffer(geometry.buffer, geometry_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        void* mapped = nullptr;
+        check(vkMapMemory(device_, geometry.buffer.memory, 0, geometry_bytes, 0, &mapped), "vkMapMemory (streamed asset)");
+        auto* data = static_cast<std::byte*>(mapped);
+        for (size_t i = 0; i < asset.meshes.size(); ++i) {
+            const auto& mesh = asset.meshes[i];
+            const auto& offset = offsets[i];
+            upload_streamed_vertices(data, geometry_layout, mesh, offset.first_vertex, 0, mesh.positions.size(),
+                                     needs_streamed_basis(mesh, offset.park_surface.has_value()));
+            std::memcpy(data + geometry.index_offset + VkDeviceSize(offset.first_index) * sizeof(uint32_t),
+                        mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
         }
-        std::memcpy(data + geometry.index_offset + VkDeviceSize(offset.first_index) * sizeof(uint32_t),
-                    mesh.indices.data(), mesh.indices.size() * sizeof(uint32_t));
+        vkUnmapMemory(device_, geometry.buffer.memory);
     }
-    vkUnmapMemory(device_, geometry.buffer.memory);
 
     if (!asset.textures.empty()) {
         if (immediate_texture_bytes)
@@ -6229,8 +6390,18 @@ OffscreenRenderer::OffscreenRenderer(const VulkanDeviceContext& context, std::ui
 
 OffscreenRenderer::~OffscreenRenderer() = default;
 
-std::uint32_t OffscreenRenderer::register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests) {
-    return impl_->register_asset(asset, false, digests).value();
+std::uint32_t OffscreenRenderer::register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests,
+                                               uint64_t geometry_ticket) {
+    return impl_->register_asset(asset, false, digests, AssetRegistrationMode::immediate, geometry_ticket).value();
+}
+
+StreamedGeometryStage OffscreenRenderer::stage_asset_geometry(std::span<const Mesh> meshes, uint64_t ticket,
+                                                              size_t byte_budget) {
+    return impl_->stage_asset_geometry(meshes, ticket, byte_budget);
+}
+
+void OffscreenRenderer::discard_staged_asset_geometry(uint64_t ticket) {
+    impl_->discard_staged_asset_geometry(ticket);
 }
 
 StreamedTextureStage OffscreenRenderer::stage_asset_textures(std::span<const Texture> textures,

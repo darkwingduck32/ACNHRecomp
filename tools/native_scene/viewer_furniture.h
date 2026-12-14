@@ -1195,6 +1195,8 @@ private:
     struct StagedResult {
         Result result;
         bool textures_ready{}, textures_filtered{};
+        uint64_t geometry_ticket{};
+        bool geometry_ready{};
     };
 
     static size_t geometry_upload_bytes(const Scene& scene) {
@@ -1204,8 +1206,7 @@ private:
     }
 
     static bool can_stage(const Result& result) {
-        return !result.staging_failed && result.scene && !result.scene->textures.empty() &&
-            geometry_upload_bytes(*result.scene) <= LiveBackgroundUploads::max_bytes;
+        return !result.staging_failed && result.scene && !result.scene->meshes.empty();
     }
 
     std::optional<Result> select_upload(bool visible_only, std::optional<size_t> budget) {
@@ -1242,14 +1243,19 @@ private:
     bool commit_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
                        LiveTextureStaging& staging) {
         auto result = std::move(staged_->result);
+        const auto geometry = staged_->geometry_ticket;
+        const auto ready_geometry = staged_->geometry_ready ? geometry : 0;
+        if (!ready_geometry) renderer.discard_staged_asset_geometry(geometry);
         staged_.reset();
         std::cout << "live object staged commit attempt id=" << result.index
                   << " model=" << asset_channel::Asset::name(result.asset.model) << std::endl;
         try {
-            const bool consumed = commit_result(renderer, meshes, std::move(result), budget);
+            const bool consumed = commit_result(renderer, meshes, std::move(result), budget, false, ready_geometry);
+            renderer.discard_staged_asset_geometry(ready_geometry);
             staging.release(LiveTextureLane::objects);
             return consumed;
         } catch (...) {
+            renderer.discard_staged_asset_geometry(ready_geometry);
             staging.release(LiveTextureLane::objects);
             throw;
         }
@@ -1257,16 +1263,16 @@ private:
 
     bool poll_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
                      LiveTextureStaging& staging) {
-        auto& [result, textures_ready, textures_filtered] = *staged_;
+        auto& [result, textures_ready, textures_filtered, geometry_ticket, geometry_ready] = *staged_;
         auto& scene = *result.scene;
         if (!textures_filtered) {
             remove_unsupported_block_textures(renderer, scene, result.texture_digests);
             textures_filtered = true;
         }
         if (scene.meshes.empty()) return commit_staged(renderer, meshes, budget, staging);
-        if (!textures_ready) {
-            if (!staging.available(LiveTextureLane::objects)) return false;
-            try {
+        try {
+            if (!textures_ready && !scene.textures.empty()) {
+                if (!staging.available(LiveTextureLane::objects)) return false;
                 const auto slice = staging.advance(LiveTextureLane::objects, scene.textures, result.texture_digests, budget);
                 textures_ready = slice.ready;
                 if (slice.submitted_bytes) {
@@ -1274,27 +1280,40 @@ private:
                               << " budget=" << budget << " ready=" << slice.ready << std::endl;
                     return true;
                 }
-            } catch (const std::length_error& error) {
-                fail_staged(staging, error);
-                return false;
-            } catch (const std::invalid_argument& error) {
-                fail_staged(staging, error);
-                return false;
-            } catch (...) {
-                staging.release(LiveTextureLane::objects);
-                staged_.reset();
-                throw;
             }
+            if (!scene.textures.empty() && !textures_ready) return false;
+            if (!geometry_ready && (geometry_ticket || geometry_upload_bytes(scene) > budget)) {
+                const auto slice = renderer.stage_asset_geometry(scene.meshes, geometry_ticket, budget);
+                geometry_ticket = slice.ticket;
+                geometry_ready = slice.ready;
+                if (slice.copied_bytes) {
+                    std::cout << "live object geometry staging id=" << result.index << " bytes=" << slice.copied_bytes
+                              << " budget=" << budget << " ready=" << slice.ready << std::endl;
+                    return true;
+                }
+                if (!geometry_ready) return false;
+            }
+        } catch (const std::length_error& error) {
+            fail_staged(renderer, staging, error);
+            return false;
+        } catch (const std::invalid_argument& error) {
+            fail_staged(renderer, staging, error);
+            return false;
+        } catch (...) {
+            renderer.discard_staged_asset_geometry(geometry_ticket);
+            staging.release(LiveTextureLane::objects);
+            staged_.reset();
+            throw;
         }
-        if (!textures_ready || geometry_upload_bytes(scene) > budget) return false;
         return commit_staged(renderer, meshes, budget, staging);
     }
 
-    void fail_staged(LiveTextureStaging& staging, const std::exception& error) {
+    void fail_staged(OffscreenRenderer& renderer, LiveTextureStaging& staging, const std::exception& error) {
         auto& result = staged_->result;
         result.staging_failed = true;
         std::cerr << "live object staging unavailable " << asset_channel::Asset::name(result.asset.model)
                   << " " << error.what() << std::endl;
+        renderer.discard_staged_asset_geometry(staged_->geometry_ticket);
         staging.release(LiveTextureLane::objects);
         {
             std::lock_guard lock(mutex_);
@@ -1304,7 +1323,7 @@ private:
     }
 
     bool commit_result(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, Result result,
-                       size_t max_background_bytes, bool visible_only = false) {
+                       size_t max_background_bytes, bool visible_only = false, uint64_t geometry_ticket = 0) {
         const auto kind = result.asset.kind;
         if (kind == asset_channel::Kind::animated_texture) {
             entries_[result.index].range.finished = true;
@@ -1326,7 +1345,7 @@ private:
         try {
             remove_unsupported_block_textures(renderer, *result.scene, result.texture_digests);
             if (result.scene->meshes.empty()) return true;
-            first = renderer.register_asset(*result.scene, result.texture_digests);
+            first = renderer.register_asset(*result.scene, result.texture_digests, geometry_ticket);
         } catch (const std::length_error& error) {
             std::cerr << "live asset unavailable " << asset_channel::Asset::name(result.asset.model)
                       << " " << error.what() << std::endl;

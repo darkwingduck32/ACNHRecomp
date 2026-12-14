@@ -143,6 +143,12 @@ struct StreamedTextureStage {
     bool ready{};
 };
 
+struct StreamedGeometryStage {
+    uint64_t ticket{};
+    size_t copied_bytes{};
+    bool ready{};
+};
+
 struct ParkProbeTerrainInputs;
 
 struct OutdoorPrewarmResult {
@@ -173,7 +179,12 @@ public:
     // Append decoded meshes and textures without changing prior mesh or texture IDs.
     // Optional digests cover each texture's base and mip payloads in order.
     // Call on the render thread after the bootstrap's texture layout exists.
-    std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {},
+                                 uint64_t geometry_ticket = 0);
+    // Use the returned ticket with the same immutable vertex and index storage on each call.
+    // A completed buffer stays private until its ticket is consumed by registration.
+    StreamedGeometryStage stage_asset_geometry(std::span<const Mesh> meshes, uint64_t ticket, size_t byte_budget);
+    void discard_staged_asset_geometry(uint64_t ticket);
     // Stage one candidate on the render thread. Each call submits at most the byte allowance.
     // Images become visible to draws only when register_asset consumes them.
     // Discard outstanding staging before switching to a different candidate.

@@ -74,6 +74,7 @@ public:
                 includes_staged = true;
             }
             while (!ready_.empty()) {
+                if (includes_staged && (staged_world_->geometry_ticket || staged_world_->shadow_ticket)) break;
                 const auto fits_budget = [&](const auto& candidate) {
                     const bool compatible = world_ || ready.meshes.empty() ||
                         candidate.mesh.waterfall.has_value() == ready.meshes.front().waterfall.has_value();
@@ -265,6 +266,8 @@ private:
     struct StagedWorld {
         Decoded section;
         bool textures_ready{};
+        uint64_t geometry_ticket{}, shadow_ticket{};
+        bool geometry_ready{}, shadow_ready{};
     };
 
     static void filter_unsupported_park(OffscreenRenderer& renderer, Decoded& section) {
@@ -322,12 +325,13 @@ private:
     }
 
     void register_batch(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, Batch& batch,
-                        Scene& world, std::span<const StreamedTextureDigest> digests) {
+                        Scene& world, std::span<const StreamedTextureDigest> digests,
+                        uint64_t geometry_ticket = 0, uint64_t shadow_ticket = 0) {
         try {
             uint32_t first;
             if (world_ || !world.textures.empty()) {
                 world.meshes = std::move(batch.meshes);
-                first = renderer.register_asset(world, digests);
+                first = renderer.register_asset(world, digests, geometry_ticket);
             } else {
                 first = renderer.register_terrain(batch.meshes, batch.ids);
             }
@@ -343,7 +347,7 @@ private:
             for (const auto slot : batch.ids)
                 register_shadow_alias(renderer, meshes, resident_[slot]);
             for (const auto& [anchor, companions] : batch.shadow_companions)
-                register_shadow_companions(renderer, meshes, anchor, companions);
+                register_shadow_companions(renderer, meshes, anchor, companions, shadow_ticket);
             std::cout << "live " << label() << " registered sections=" << batch.ids.size() << std::endl;
             const auto packed_albedos = std::ranges::count_if(world.meshes, [&](const auto& mesh) {
                 if (!mesh.texture || mesh.park_surface) return false;
@@ -359,12 +363,20 @@ private:
 
     void register_staged_batch(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveTextureStaging& staging,
                                Batch& batch, Scene& world, std::span<const StreamedTextureDigest> digests) {
+        const auto geometry = staged_world_->geometry_ready ? staged_world_->geometry_ticket : 0;
+        const auto shadows = staged_world_->shadow_ready ? staged_world_->shadow_ticket : 0;
+        if (!geometry) renderer.discard_staged_asset_geometry(staged_world_->geometry_ticket);
+        if (!shadows) renderer.discard_staged_asset_geometry(staged_world_->shadow_ticket);
         try {
-            register_batch(renderer, meshes, batch, world, digests);
+            register_batch(renderer, meshes, batch, world, digests, geometry, shadows);
         } catch (...) {
+            renderer.discard_staged_asset_geometry(geometry);
+            renderer.discard_staged_asset_geometry(shadows);
             staging.release(LiveTextureLane::world);
             throw;
         }
+        renderer.discard_staged_asset_geometry(geometry);
+        renderer.discard_staged_asset_geometry(shadows);
         staging.release(LiveTextureLane::world);
         staged_world_.reset();
     }
@@ -373,8 +385,7 @@ private:
         std::lock_guard lock(mutex_);
         const auto cap = LiveBackgroundUploads::max_bytes;
         const auto eligible = [&](auto& section) {
-            if (work_.required(section.id) != visible || section.staging_failed || section.upload_bytes <= cap ||
-                section.geometry_bytes > cap || section.textures.empty()) return false;
+            if (work_.required(section.id) != visible || section.staging_failed || section.upload_bytes <= cap) return false;
             filter_unsupported_park(renderer, section);
             return section.upload_bytes > cap;
         };
@@ -387,7 +398,9 @@ private:
         ready_.erase(candidate);
     }
 
-    void defer_failed_stage(LiveTextureStaging& staging, const std::exception& error) {
+    void defer_failed_stage(OffscreenRenderer& renderer, LiveTextureStaging& staging, const std::exception& error) {
+        renderer.discard_staged_asset_geometry(staged_world_->geometry_ticket);
+        renderer.discard_staged_asset_geometry(staged_world_->shadow_ticket);
         staging.release(LiveTextureLane::world);
         std::lock_guard lock(mutex_);
         auto& section = staged_world_->section;
@@ -404,11 +417,11 @@ private:
         if (!budget) return false;
         if (!staged_world_ && staging.available(lane)) select_staged_world(renderer, visible);
         if (!staged_world_ || work_.required(staged_world_->section.id) != visible) return false;
-        auto& [section, textures_ready] = *staged_world_;
+        auto& [section, textures_ready, geometry_ticket, shadow_ticket, geometry_ready, shadow_ready] = *staged_world_;
         if (!staging.owns(lane)) textures_ready = false;
-        if (!textures_ready) {
-            if (!staging.available(lane)) return false;
-            try {
+        try {
+            if (!textures_ready && !section.textures.empty()) {
+                if (!staging.available(lane)) return false;
                 const auto slice = staging.advance(lane, section.textures, section.digests, budget);
                 textures_ready = slice.ready;
                 if (slice.submitted_bytes) {
@@ -416,18 +429,36 @@ private:
                               << " budget=" << budget << std::endl;
                     return true;
                 }
-            } catch (const std::length_error& error) {
-                defer_failed_stage(staging, error);
-                return false;
-            } catch (const std::invalid_argument& error) {
-                defer_failed_stage(staging, error);
-                return false;
-            } catch (...) {
-                staging.release(lane);
-                throw;
             }
+            if (!section.textures.empty() && !textures_ready) return false;
+            if (section.geometry_bytes > budget || geometry_ticket || shadow_ticket) {
+                const auto advance = [&](std::span<const Mesh> source, uint64_t& ticket, bool& ready) {
+                    if (ready) return false;
+                    const auto slice = renderer.stage_asset_geometry(source, ticket, budget);
+                    ticket = slice.ticket;
+                    ready = slice.ready;
+                    if (slice.copied_bytes)
+                        std::cout << "live world geometry staging section=" << section.id << " bytes=" << slice.copied_bytes
+                                  << " budget=" << budget << " ready=" << slice.ready << std::endl;
+                    return slice.copied_bytes != 0;
+                };
+                if (advance(std::span<const Mesh>(&section.mesh, 1), geometry_ticket, geometry_ready)) return true;
+                if (!geometry_ready) return false;
+                if (advance(section.shadow_companions.meshes, shadow_ticket, shadow_ready)) return true;
+                if (!shadow_ready) return false;
+            }
+        } catch (const std::length_error& error) {
+            defer_failed_stage(renderer, staging, error);
+            return false;
+        } catch (const std::invalid_argument& error) {
+            defer_failed_stage(renderer, staging, error);
+            return false;
+        } catch (...) {
+            renderer.discard_staged_asset_geometry(geometry_ticket);
+            renderer.discard_staged_asset_geometry(shadow_ticket);
+            staging.release(lane);
+            throw;
         }
-        if (!textures_ready || section.geometry_bytes > budget) return false;
         Batch batch;
         Scene world;
         std::vector<StreamedTextureDigest> digests;
@@ -491,7 +522,7 @@ private:
     }
 
     void register_shadow_companions(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes,
-                                    uint32_t anchor, const Scene& companions) {
+                                    uint32_t anchor, const Scene& companions, uint64_t geometry_ticket = 0) {
         if (!std::ranges::all_of(companions.meshes, [](const Mesh& mesh) {
                 return mesh.directional_shadow_only && mesh.casts_directional_shadow && !mesh.joint_count &&
                        !mesh.foliage && !mesh.alpha_blend;
@@ -500,7 +531,7 @@ private:
         auto& root = resident_[anchor];
         try {
             const auto uses = mesh_uses(companions.meshes);
-            root.shadow_first = renderer.register_asset(companions);
+            root.shadow_first = renderer.register_asset(companions, {}, geometry_ticket);
             if (root.shadow_first != meshes.size()) throw std::logic_error("shadow companion mesh IDs are misaligned");
             meshes.insert(meshes.end(), uses.begin(), uses.end());
             root.shadow_count = static_cast<uint32_t>(uses.size());

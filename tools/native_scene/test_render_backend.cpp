@@ -177,6 +177,61 @@ void test_sliced_asset_texture() {
     require(cache_hit.ready && !cache_hit.submitted_bytes, "the same installed image was streamed again");
 }
 
+void test_sliced_asset_geometry() {
+    const Mesh panel{
+        .positions = {{-.35f, -.5f, 0}, {.35f, -.5f, 0}, {0, .5f, 0}},
+        .indices = {0, 1, 2},
+        .texcoords = {{0, 0}, {1, 0}, {.5f, 1}},
+        .texture = 0,
+    };
+    const Texture colors{1, 1, {255, 0, 0, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&panel, 1), std::span(&colors, 1));
+    auto large = panel;
+    constexpr uint32_t vertex_offset = 200000;
+    large.positions.insert(large.positions.begin(), vertex_offset, {-4.f, -4.f, 0.f});
+    large.texcoords.insert(large.texcoords.begin(), vertex_offset, {0, 0});
+    large.indices = {vertex_offset, vertex_offset + 1, vertex_offset + 2};
+    auto second = panel;
+    second.texture = 1;
+    const native_scene::Scene asset{.meshes = {std::move(large), second}, .textures = {colors, Texture{1, 1, {0, 255, 0, 255}}}};
+    const Rgba white{255, 255, 255, 255};
+    const auto render_pair = [&](uint32_t first) {
+        return renderer.render(identity, std::array{place(first, white, -.5f, .2f), place(first + 1, white, .5f, .2f)});
+    };
+    const auto direct_slot = renderer.register_asset(asset);
+    const auto direct = render_pair(direct_slot);
+    require(pixel(direct, 32, 48) == red && pixel(direct, 96, 48) == green,
+            "large geometry fixture did not exercise the high-index vertex and next mesh");
+
+    constexpr size_t allowance = 4 * 1024 * 1024;
+    const auto published = renderer.streamed_asset_usage().bytes;
+    const auto canceled = renderer.stage_asset_geometry(asset.meshes, 0, 4096);
+    require(canceled.ticket && canceled.copied_bytes && !canceled.ready, "geometry did not start in a private buffer");
+    renderer.discard_staged_asset_geometry(canceled.ticket);
+    auto stage = renderer.stage_asset_geometry(asset.meshes, 0, allowance);
+    require(stage.ticket != canceled.ticket && stage.copied_bytes <= allowance && !stage.ready,
+            "oversized geometry did not respect the first frame allowance");
+    const auto rejected = [&](const native_scene::Scene& candidate, uint64_t ticket) {
+        try {
+            renderer.register_asset(candidate, {}, ticket);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(rejected(asset, stage.ticket) && render_pair(direct_slot).rgba == direct.rgba,
+            "incomplete geometry was published or disturbed resident draws");
+    stage = renderer.stage_asset_geometry(asset.meshes, stage.ticket, allowance);
+    require(stage.ready && stage.copied_bytes <= allowance && renderer.streamed_asset_usage().bytes == published,
+            "completed private geometry was charged to the public asset before registration");
+    const native_scene::Scene copy = asset;
+    require(rejected(copy, stage.ticket), "an unrelated mesh took ownership of staged geometry");
+    const auto staged_slot = renderer.register_asset(asset, {}, stage.ticket);
+    require(staged_slot == direct_slot + asset.meshes.size() && render_pair(staged_slot).rgba == direct.rgba &&
+            renderer.streamed_asset_usage().bytes == 2 * published,
+            "staged geometry changed the index offsets, appearance or accounting at publication");
+}
+
 void test_shared_texture_staging() {
     using native_scene::LiveTextureLane;
     using native_scene::StreamedTextureDigest;
@@ -2158,6 +2213,7 @@ int main() {
         test_textures();
         test_streamed_texture_sharing();
         test_sliced_asset_texture();
+        test_sliced_asset_geometry();
         test_shared_texture_staging();
         test_park_sky_atmosphere();
         test_frustum_culling();

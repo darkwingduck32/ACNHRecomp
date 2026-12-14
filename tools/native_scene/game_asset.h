@@ -183,6 +183,8 @@ PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs);
 Texture read_indoor_projection_texture(const std::filesystem::path& romfs);
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
 Texture read_reaction_list_atlas(const std::filesystem::path& romfs);
+Texture read_diy_recipe_atlas(const std::filesystem::path& romfs);
+Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive);
 
 enum class GameLayoutArt {
     picture, frame, bridge_cap, bell, sea_pattern, minimap_marker, clock_mask, dialogue_mask,

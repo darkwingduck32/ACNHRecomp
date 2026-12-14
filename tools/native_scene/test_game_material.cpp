@@ -3,6 +3,7 @@
 #include "game_material.h"
 #include "game_minimap.h"
 #include "game_world.h"
+#include "hud_capture/diy_recipe_atlas.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
@@ -18,6 +19,44 @@
 #include <stdexcept>
 
 namespace {
+
+void check_diy_recipe_art(const std::filesystem::path& romfs) {
+    namespace diy = native_scene::diy_recipe_atlas;
+    const auto atlas = native_scene::read_diy_recipe_atlas(romfs);
+    if (atlas.width != diy::width || atlas.height != diy::height || atlas.srgb || !atlas.clamp)
+        throw std::runtime_error("DIY Recipes atlas has the wrong dimensions or sampling mode");
+    const auto alpha = [&](diy::Cell cell) {
+        auto range = std::array<uint8_t, 2>{255, 0};
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                const auto value = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3];
+                range[0] = std::min(range[0], value);
+                range[1] = std::max(range[1], value);
+            }
+        }
+        return range;
+    };
+    for (unsigned i = 0; i < diy::category_textures.size(); ++i) {
+        const auto range = alpha(diy::category(i));
+        if (range[0] == range[1]) throw std::runtime_error("DIY Recipes lost an authored category icon");
+    }
+    for (auto cell : {diy::cursor, diy::side_cursor, diy::can_make, diy::can_cook}) {
+        const auto range = alpha(cell);
+        if (range[0] == range[1]) throw std::runtime_error("DIY Recipes lost authored control artwork");
+    }
+    if (alpha(diy::background) != std::array<uint8_t, 2>{255, 255})
+        throw std::runtime_error("DIY Recipes background must cover the scene");
+    for (const char* archive : {"Layout_DIYRecipeIcon_ToolAxe", "Layout_CookingIcon_FtrBeaglesandCarrot"}) {
+        const auto preview = native_scene::read_diy_recipe_thumbnail(romfs, archive);
+        bool clear = false, opaque = false;
+        for (size_t i = 3; i < preview.rgba.size(); i += 4) {
+            clear |= preview.rgba[i] == 0;
+            opaque |= preview.rgba[i] >= 244;
+        }
+        if (preview.width != 256 || preview.height != 256 || !clear || !opaque)
+            throw std::runtime_error("DIY preview lost the authored cutout");
+    }
+}
 
 void check_full_map_art(const std::filesystem::path& romfs) {
     using namespace native_scene;
@@ -4002,6 +4041,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--diy-recipes") {
+        try {
+            check_diy_recipe_art(argv[2]);
+            std::cout << "DIY Recipes artwork decoded from the original archives\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--full-map") {
         try {
             check_full_map_art(argv[2]);
@@ -4067,6 +4116,7 @@ int main(int argc, char** argv) {
     if (argc == 2) {
         try {
             check_full_map_art(argv[1]);
+            check_diy_recipe_art(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_field_albedo_mips(argv[1]);

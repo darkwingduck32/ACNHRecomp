@@ -13,6 +13,7 @@
 #include "scene_status.h"
 #include "sky_capture/park_probe_terrain_state.h"
 #include "viewer_clock.h"
+#include "viewer_diy_thumbnails.h"
 #include "viewer_input.h"
 #include "viewer_playback.h"
 #include "viewer_texture_staging.h"
@@ -791,7 +792,8 @@ int wmain(int argc, wchar_t** argv) {
         } else {
             scene = load_snapshot(catalog_path);
         }
-        std::array<std::optional<LiveHudAtlas>, 6> hud_atlases;
+        constexpr size_t diy_atlas_index = 6;
+        std::array<std::optional<LiveHudAtlas>, diy_atlas_index + 1> hud_atlases;
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
             const auto manifest = catalog_path.parent_path() / filename;
             if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
@@ -908,7 +910,9 @@ int wmain(int argc, wchar_t** argv) {
         LiveFirstViewGate first_view;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
-        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline"};
+        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "DIY thumbnails"};
+        std::optional<LiveDiyThumbnails> diy_thumbnails;
+        if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
         const auto begin_asset_transition = [&] {
             if (loading_objects) return;
             loading_objects = true;
@@ -1026,6 +1030,8 @@ int wmain(int argc, wchar_t** argv) {
                                                            island_layout->poll_minimap(renderer, bytes); break;
                                         case 4: uploaded = scope == LiveUploadScope::background && island_layout &&
                                                            island_layout->poll_shoreline_upload(texture_staging, bytes); break;
+                                        case 5: uploaded = scope == LiveUploadScope::visible && diy_thumbnails &&
+                                                           diy_thumbnails->poll(renderer, bytes); break;
                                         }
                                         if (uploaded && deadline_path)
                                             std::cout << "live background upload source=" << live_input.id
@@ -1182,11 +1188,22 @@ int wmain(int argc, wchar_t** argv) {
                     if (world_models) world_models->resolve(live_frame);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame, live_meshes);
+                    if (!hud_atlases[diy_atlas_index] && game_assets &&
+                        std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
+                            return sprite.texture == diy_recipe_atlas::texture;
+                        })) {
+                        hud_atlases[diy_atlas_index].emplace(*game_assets, std::filesystem::path{},
+                            diy_recipe_atlas::texture, LiveHudAtlas::Kind::diy_recipes);
+                    }
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
                     for (const auto& atlas : hud_atlases) {
                         if (!atlas) continue;
                         atlas->resolve(live_frame);
                         texture_limit = std::max(texture_limit, atlas->texture_limit());
+                    }
+                    if (diy_thumbnails) {
+                        diy_thumbnails->resolve(live_frame);
+                        texture_limit = std::max(texture_limit, diy_thumbnails->texture_limit());
                     }
                     copy_viewer_frame(live_input, live_frame, live_meshes, texture_limit);
                     if (live_title) {

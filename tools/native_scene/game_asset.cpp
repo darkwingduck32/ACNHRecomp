@@ -13,6 +13,7 @@
 #include "room_environment.h"
 #include "television_program.h"
 #include "texture_srt.h"
+#include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/reaction_atlas_layout.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 
@@ -8067,6 +8068,138 @@ Texture read_reaction_list_atlas(const std::filesystem::path& romfs) {
     badge(unread, read("LCmnNewBadge", "DeviceBadge^t", unread.width, unread.height, true),
           {234, 227, 199}, {255, 24, 18});
     return atlas;
+}
+
+Texture read_diy_recipe_atlas(const std::filesystem::path& romfs) {
+    namespace diy = diy_recipe_atlas;
+    using Pixel = std::array<uint8_t, 4>;
+    using Rgb = std::array<uint8_t, 3>;
+    Texture atlas{diy::width, diy::height, std::vector<uint8_t>(size_t(diy::width) * diy::height * 4), false, true};
+    const auto read = [&](std::string_view archive, const auto& visit) {
+        const auto bytes = load_archive(romfs, archive, "Layout");
+        const auto content = layout_member(bytes, std::string(archive) + ".arc");
+        std::vector<TextureRecord> textures;
+        scan_textures(layout_member(content, "timg/__Combined.bntx"), textures);
+        visit([&](std::string_view name) {
+            const auto found = std::ranges::find(textures, name, &TextureRecord::name);
+            if (found == textures.end() || found->file.u32(found->info + 0x1c) != 0x1d01 ||
+                found->file.u16(found->info + 0x18) != 1)
+                throw std::invalid_argument("invalid authored DIY texture " + std::string(name));
+            return decode_color(*found, false);
+        });
+    };
+    const auto sample = [](const Texture& src, float u, float v) {
+        const auto x = std::min(unsigned(u * src.width), src.width - 1);
+        const auto y = std::min(unsigned(v * src.height), src.height - 1);
+        return src.rgba[(size_t(y) * src.width + x) * 4];
+    };
+    const auto display = [](Rgb linear, uint8_t alpha) {
+        Pixel rgba{0, 0, 0, alpha};
+        for (unsigned c = 0; c < linear.size(); ++c) {
+            const auto f = linear[c] / 255.f;
+            rgba[c] = uint8_t(std::lround(255.f * (f <= .0031308f ? 12.92f * f : 1.055f * std::pow(f, 1.f / 2.4f) - .055f)));
+        }
+        return rgba;
+    };
+    const auto paint = [&](diy::Cell cell, const auto& pixel) {
+        const int width = cell.width, height = cell.height;
+        for (int y = -1; y <= height; ++y) {
+            for (int x = -1; x <= width; ++x) {
+                const auto value = pixel((std::clamp(x, 0, width - 1) + .5f) / width,
+                                         (std::clamp(y, 0, height - 1) + .5f) / height);
+                std::ranges::copy(value, atlas.rgba.begin() + ((size_t(cell.y) + y) * diy::width + cell.x + x) * 4);
+            }
+        }
+    };
+    const auto paint_mask = [&](diy::Cell cell, const Texture& mask, Rgb color) {
+        const auto tint = display(color, 255);
+        paint(cell, [&](float u, float v) {
+            auto pixel = tint;
+            pixel[3] = sample(mask, u, v);
+            return pixel;
+        });
+    };
+    read("MenuRecipe", [&](const auto& texture) {
+        const auto noise = texture("TexPaper^r");
+        paint(diy::background, [&](float u, float v) {
+            const auto grain = sample(noise, u, v) / 64;
+            return display({uint8_t(213 + grain), uint8_t(196 + grain), uint8_t(143 + grain)}, 255);
+        });
+        paint_mask(diy::paper, noise, {255, 255, 255});
+        paint_mask(diy::divider, texture("WorkBenchDotLineBold^s"), {62, 28, 5});
+        const auto corner = texture("CmnCategoryBase_L^s");
+        const auto center = texture("CmnCategoryBase_C^s");
+        const auto tab_color = display({181, 127, 48}, 255);
+        paint(diy::tab_bar, [&](float u, float v) {
+            const auto mirrored = std::min(u, 1.f - u);
+            auto pixel = tab_color;
+            pixel[3] = mirrored < .22f ? sample(corner, mirrored / .22f, v) : sample(center, .5f, v);
+            return pixel;
+        });
+    });
+    read("LRecipeCategory", [&](const auto& texture) {
+        for (unsigned i = 0; i < diy::category_textures.size(); ++i)
+            paint_mask(diy::category(i), texture(diy::category_textures[i]), {255, 255, 255});
+        const auto corner = texture("CmnGuideCorner^s");
+        const auto color = display({255, 241, 195}, 255);
+        paint(diy::tab_label, [&](float u, float v) {
+            auto pixel = color;
+            pixel[3] = sample(corner, 2 * std::min(u, 1.f - u), v);
+            return pixel;
+        });
+    });
+    read("LRecipeBtn", [&](const auto& texture) {
+        const auto corner = texture("WorkBenchCardCornerR12^s");
+        const auto normal = texture("WorkBenchCardPatternA^r");
+        const auto cooking = texture("KitchenCardPatternRecipe^r");
+        const auto tapestry = texture("WorkBenchCardPatternTapa^r");
+        const auto card = [&](diy::Card kind, const Texture& pattern, Rgb color) {
+            paint(diy::card(kind), [&](float u, float v) {
+                const auto light = sample(pattern, u, v) / 18;
+                auto tint = color;
+                for (auto& channel : tint) channel = uint8_t(std::min(255, int(channel) + light));
+                const auto x = std::min(u, 1.f - u), y = std::min(v, 1.f - v);
+                const auto alpha = x < .064f && y < .044f ? sample(corner, x / .064f, y / .044f) : uint8_t{255};
+                return display(tint, alpha);
+            });
+        };
+        card(diy::Card::diy, normal, {216, 164, 97});
+        card(diy::Card::cooking, cooking, {219, 206, 193});
+        card(diy::Card::tapestry, tapestry, {182, 177, 170});
+        card(diy::Card::nook, normal, {168, 207, 115});
+        paint_mask(diy::can_make, texture("IconCatCanMake_64^s"), {40, 31, 11});
+        paint_mask(diy::can_cook, texture("IconCatCanMakeKitchen_64^s"), {40, 31, 11});
+    });
+    const GameLayout cursor_layout(romfs, "LCursor");
+    for (const auto& [pane, cell] : std::array{std::pair{"P_Cursor_00", diy::cursor}, std::pair{"P_Side_00", diy::side_cursor}}) {
+        const auto cursor = cursor_layout.art(pane, GameLayoutArt::full_map_picture);
+        paint(cell, [&](float u, float v) {
+            const auto offset = (size_t(v * cursor.height) * cursor.width + unsigned(u * cursor.width)) * 4;
+            return Pixel{cursor.rgba[offset], cursor.rgba[offset + 1], cursor.rgba[offset + 2], cursor.rgba[offset + 3]};
+        });
+    }
+    paint(diy::solid, [](float, float) { return Pixel{255, 255, 255, 255}; });
+    return atlas;
+}
+
+Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::string_view archive) {
+    const auto data = load_archive(romfs, archive);
+    std::vector<TextureRecord> textures;
+    scan_textures(model_member(archive_members(data)), textures);
+    if (textures.size() != 1) throw std::invalid_argument("invalid DIY thumbnail texture count");
+    const auto& record = textures.front();
+    if (record.file.u32(record.info + 0x1c) != 0x2d06 ||
+        record.file.u16(record.info + 0x18) != 1)
+        throw std::invalid_argument("unsupported authored DIY thumbnail format");
+    const auto width = record.file.u32(record.info + 0x24);
+    const auto height = record.file.u32(record.info + 0x28);
+    if (!width || !height || width > 256 || height > 256)
+        throw std::invalid_argument("unsupported authored DIY thumbnail extent");
+    auto [w, h, blocks] = untile_base_level(record, 4, 16);
+    Texture result{w, h, std::vector<uint8_t>(size_t(w) * h * 4), false, true};
+    if (nx::nvn::astc_decode_image(blocks.data(), w, h, 1, 4, 4, true, result.rgba.data()))
+        throw std::invalid_argument("invalid authored DIY thumbnail");
+    return result;
 }
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)

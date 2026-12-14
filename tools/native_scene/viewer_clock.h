@@ -2,6 +2,7 @@
 
 #include "hud_capture/clock_runtime_atlas.h"
 #include "hud_capture/dialogue_runtime_atlas.h"
+#include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/phone_runtime_atlas.h"
 #include "hud_capture/road_picker_runtime_atlas.h"
 #include "frame_stream.h"
@@ -17,7 +18,7 @@ namespace native_scene {
 
 class LiveHudAtlas {
 public:
-    enum class Kind { clock, dialogue, road_picker, nook_phone, reaction_wheel, reaction_list };
+    enum class Kind { clock, dialogue, road_picker, nook_phone, reaction_wheel, reaction_list, diy_recipes };
 
     static std::optional<uint32_t> slot(const std::filesystem::path& manifest,
                                         std::span<const Texture> textures, Kind kind) {
@@ -51,13 +52,15 @@ public:
             if (kind == Kind::nook_phone) return load_nook_phone_atlas(romfs);
             if (kind == Kind::reaction_wheel) return read_reaction_wheel_atlas(romfs);
             if (kind == Kind::reaction_list) return read_reaction_list_atlas(romfs);
+            if (kind == Kind::diy_recipes) return read_diy_recipe_atlas(romfs);
             return kind == Kind::clock ? load_clock_atlas(romfs) : load_dialogue_atlas(romfs, manifest, slot);
         })) {}
 
     void poll(OffscreenRenderer& renderer) {
         if (prepared_.valid() && prepared_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             texture_ = renderer.register_texture(prepared_.get());
-            constexpr std::array names{"clock", "dialogue", "road picker", "NookPhone", "reaction wheel", "reaction list"};
+            constexpr std::array names{"clock", "dialogue", "road picker", "NookPhone", "reaction wheel", "reaction list",
+                                       "DIY Recipes"};
             const auto name = names[static_cast<size_t>(kind_)];
             std::cout << "live " << name << " atlas registered slot="
                       << slot_ << " texture=" << *texture_ << std::endl;

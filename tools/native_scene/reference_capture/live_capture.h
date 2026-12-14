@@ -108,6 +108,9 @@
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
 #include "native_dialogue_choices.h"
 #include "native_pockets.h"
+#if __has_include("native_diy_recipes.h")
+#include "native_diy_recipes.h"
+#endif
 #if __has_include("native_bell.h") && __has_include("live_bell_catalog.h")
 #include "native_bell.h"
 #endif
@@ -1187,6 +1190,9 @@ struct FramePublication {
             if (auto overlay = native_hud_live::compose(frame_id)) sprites = std::move(*overlay);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, sprites);
+#endif
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
         std::vector<float> foliage;
@@ -1509,6 +1515,9 @@ struct FramePublication {
         const auto road_picker = native_road_picker::append(frame_id, sprites, grass ? grass->season : 0.f);
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_DIALOGUE
+#if __has_include("native_diy_recipes.h")
+        native_diy_recipes::append(frame_id, sprites);
+#endif
         const auto ui = append_text_overlays(frame_id, sprites);
 #endif
 #if defined(NX_COMPILED_NATIVE_STREAM_LAYOUT) && defined(NX_COMPILED_NATIVE_LIVE_MINIMAP)

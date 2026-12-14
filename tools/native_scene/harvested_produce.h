@@ -18,6 +18,11 @@ inline constexpr std::array harvested_produce{
     HarvestedProduce{3034, "UnitIconPltVgtSugarcane"},
     HarvestedProduce{3039, "UnitIconPltVgtPotato"},
     HarvestedProduce{3044, "UnitIconPltVgtCarrot"},
+    HarvestedProduce{3276, "UnitIconPltMushSplendid"},
+    HarvestedProduce{3277, "UnitIconPltMushRound"},
+    HarvestedProduce{3278, "UnitIconPltMushSlender"},
+    HarvestedProduce{3279, "UnitIconPltMushFlat"},
+    HarvestedProduce{3280, "UnitIconPltMushRare"},
 };
 
 inline constexpr const HarvestedProduce* harvested_produce_item(uint16_t item) {

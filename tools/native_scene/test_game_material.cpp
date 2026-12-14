@@ -3,6 +3,7 @@
 #include "game_material.h"
 #include "game_minimap.h"
 #include "game_world.h"
+#include "harvested_produce.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
@@ -65,6 +66,17 @@ void check_tree_fruit(const std::filesystem::path& romfs) {
         const auto& mesh = model->scene.meshes.front();
         if (!mesh.texture || mesh.alpha_blend || mesh.alpha_cutoff || !mesh.skin.empty())
             throw std::runtime_error("unexpected fruit material or skeleton: " + std::string(fruit.model));
+    }
+}
+
+void check_harvested_produce(const std::filesystem::path& romfs) {
+    for (const auto& produce : native_scene::harvested_produce) {
+        const auto model = native_scene::GameAssetArchive(romfs, produce.model)
+            .field_model(produce.model, 1, {}, {}, 0, true);
+        if (!model || model->scene.meshes.empty() || !std::ranges::all_of(model->scene.meshes, [](const auto& mesh) {
+                return mesh.texture && mesh.skin.empty() && !mesh.indices.empty();
+            }))
+            throw std::runtime_error("missing original harvested produce mesh: " + std::string(produce.model));
     }
 }
 
@@ -5141,6 +5153,7 @@ int main(int argc, char** argv) {
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
             check_tree_fruit(argv[1]);
+            check_harvested_produce(argv[1]);
             check_rooted_crops(argv[1]);
             check_interactive_trees(argv[1]);
             check_park_clouds(argv[1]);

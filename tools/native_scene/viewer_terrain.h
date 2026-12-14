@@ -79,7 +79,8 @@ public:
                 auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
                     return work_.required(candidate.id) && (required || fits_budget(candidate));
                 });
-                if (!required && item == ready_.end()) item = std::ranges::find_if(ready_, fits_budget);
+                if (scope == LiveUploadScope::background && item == ready_.end())
+                    item = std::ranges::find_if(ready_, fits_budget);
                 if (item == ready_.end()) break;
                 auto& next = *item;
                 filter_unsupported_park(renderer, next);
@@ -99,7 +100,8 @@ public:
             register_batch(renderer, meshes, ready, world, texture_digests);
             return true;
         }
-        return world_ && !required && poll_staged_world(renderer, meshes, staging, max_background_bytes, false);
+        return world_ && scope == LiveUploadScope::background &&
+            poll_staged_world(renderer, meshes, staging, max_background_bytes, false);
     }
 
     size_t prepare_view(const TypedSceneFrame& frame) {

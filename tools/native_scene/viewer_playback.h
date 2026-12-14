@@ -82,7 +82,7 @@ struct LiveFirstViewDecision {
     bool hold{}, started_wait{}, finished_wait{}, superseded{};
 };
 
-enum class LiveUploadScope : uint8_t { required, background };
+enum class LiveUploadScope : uint8_t { required, visible, background };
 
 inline size_t live_mesh_upload_bytes(const Mesh& mesh) {
     // Leave room for packed normals, tangents, skinning and transfer padding.
@@ -120,6 +120,21 @@ public:
         estimated_ns_ = std::max(estimated_ns_, end - start);
     }
 
+    template<class Clock, class Upload>
+    void poll(size_t lane_count, uint64_t start, Clock now, Upload upload) {
+        for (const auto scope : {LiveUploadScope::visible, LiveUploadScope::background}) {
+            for (size_t offset = 0; offset < lane_count; ++offset) {
+                const auto bytes = allowance(now());
+                if (!bytes) return;
+                const auto lane = (next_lane_ + offset) % lane_count;
+                if (!upload(lane, scope, bytes)) continue;
+                uploaded(start, now());
+                next_lane_ = (lane + 1) % lane_count;
+                return;
+            }
+        }
+    }
+
 private:
     // A local estimate for a 30 Hz feed. Reserve time for source-to-viewer
     // delivery and the next frame. An archive upload is synchronous once begun.
@@ -127,6 +142,7 @@ private:
     static constexpr uint64_t minimum_ns = 2'000'000;
     static constexpr uint64_t bytes_per_ms = 256 * 1024;
     uint64_t received_{}, estimated_ns_{minimum_ns};
+    size_t next_lane_{};
     bool used_{true};
 };
 

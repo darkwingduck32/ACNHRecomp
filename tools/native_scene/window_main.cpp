@@ -886,7 +886,6 @@ int wmain(int argc, wchar_t** argv) {
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
         constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline"};
-        size_t next_background = 0;
         const auto begin_asset_transition = [&] {
             if (loading_objects) return;
             loading_objects = true;
@@ -993,31 +992,26 @@ int wmain(int argc, wchar_t** argv) {
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
                             const bool budget_available = background_uploads.allowance(received) != 0;
                             if (budget_available && presenter.transfer_ready()) {
-                                for (size_t i = 0; i < background_queues.size(); ++i) {
-                                    // A declined candidate can still spend time on CPU validation.
-                                    const auto start = performance_counter_ns();
-                                    const auto bytes = background_uploads.allowance(start);
-                                    if (!bytes) break;
-                                    const auto lane = (next_background + i) % background_queues.size();
-                                    const auto after = LiveUploadScope::background;
-                                    bool uploaded = false;
-                                    switch (lane) {
-                                    case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, after, bytes, texture_staging); break;
-                                    case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, after, texture_staging, bytes); break;
-                                    case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, after, texture_staging, bytes); break;
-                                    case 3: uploaded = island_layout && island_layout->poll_minimap(renderer, bytes); break;
-                                    case 4: uploaded = island_layout && island_layout->poll_shoreline_upload(texture_staging, bytes); break;
-                                    }
-                                    if (!uploaded) continue;
-                                    const auto complete = performance_counter_ns();
-                                    background_uploads.uploaded(received, complete);
-                                    if (deadline_path)
-                                        std::cout << "live background upload source=" << live_input.id
-                                                  << " queue=" << background_queues[lane]
-                                                  << " allowance=" << bytes << " elapsed_ns=" << complete - received << '\n';
-                                    next_background = (lane + 1) % background_queues.size();
-                                    break;
-                                }
+                                background_uploads.poll(background_queues.size(), received, performance_counter_ns,
+                                    [&](size_t lane, LiveUploadScope scope, size_t bytes) {
+                                        bool uploaded = false;
+                                        switch (lane) {
+                                        case 0: uploaded = furniture && furniture->poll(renderer, live_meshes, scope, bytes, texture_staging); break;
+                                        case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, scope, texture_staging, bytes); break;
+                                        case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, scope, texture_staging, bytes); break;
+                                        case 3: uploaded = scope == LiveUploadScope::background && island_layout &&
+                                                           island_layout->poll_minimap(renderer, bytes); break;
+                                        case 4: uploaded = scope == LiveUploadScope::background && island_layout &&
+                                                           island_layout->poll_shoreline_upload(texture_staging, bytes); break;
+                                        }
+                                        if (uploaded && deadline_path)
+                                            std::cout << "live background upload source=" << live_input.id
+                                                      << " queue=" << background_queues[lane]
+                                                      << " allowance=" << bytes
+                                                      << " elapsed_ns=" << performance_counter_ns() - received
+                                                      << " visible=" << (scope == LiveUploadScope::visible) << '\n';
+                                        return uploaded;
+                                    });
                             } else waiting_for_transfer = budget_available;
                         }
                         wait_for_channel(*follow, waiting_for_transfer);

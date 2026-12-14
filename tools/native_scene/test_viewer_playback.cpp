@@ -303,6 +303,43 @@ void check_background_upload_budget() {
     require(!uploads.allowance(next_frame + 6 * ms), "background allowance survived a new transition");
 }
 
+void check_background_lane_priority() {
+    LiveBackgroundUploads uploads;
+    constexpr uint64_t ms = 1'000'000;
+    using Scope = LiveUploadScope;
+    using Pick = std::pair<size_t, Scope>;
+    std::vector<Pick> accepted;
+    uint64_t now = 100 * ms;
+    const auto clock = [&] { return now; };
+    const auto run_frame = [&](std::optional<size_t> visible) {
+        uploads.presented(now);
+        uploads.poll(3, now, clock, [&](size_t lane, Scope scope, size_t budget) {
+            require(budget > 0, "speculation ran without an upload permit");
+            if (scope == Scope::visible && visible != lane) return false;
+            accepted.emplace_back(lane, scope);
+            return true;
+        });
+        now += 34 * ms;
+    };
+    run_frame(2);
+    run_frame(1);
+    run_frame(std::nullopt);
+    run_frame(std::nullopt);
+    const std::vector<Pick> expected{{2, Scope::visible}, {1, Scope::visible},
+                                     {2, Scope::background}, {0, Scope::background}};
+    require(accepted == expected, "visible assets lost to speculative uploads or background rotation stopped");
+    uploads.presented(now);
+    const uint64_t start = now;
+    size_t attempted = 0;
+    uploads.poll(3, start, clock, [&](size_t, Scope scope, size_t) {
+        ++attempted;
+        require(scope == Scope::visible, "speculation ran after visible checks used the budget");
+        now += 25 * ms;
+        return false;
+    });
+    require(attempted == 1, "queue polling failed to recheck time after a declined candidate");
+}
+
 void check_actor_expression_demand() {
     struct Request { uint32_t index; };
     std::deque<Request> scene{{270}};
@@ -505,6 +542,7 @@ int main() {
         check_first_view_room_transitions();
         check_manifest_approach_queue();
         check_background_upload_budget();
+        check_background_lane_priority();
         check_texture_upload_rows();
         check_texture_upload_batch();
         check_actor_expression_demand();

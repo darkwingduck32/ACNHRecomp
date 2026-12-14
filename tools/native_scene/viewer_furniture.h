@@ -55,13 +55,14 @@ public:
     bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
               size_t max_background_bytes, LiveTextureStaging& staging) {
         collect_requests();
-        const bool background = scope == LiveUploadScope::background;
+        const bool background = scope != LiveUploadScope::required;
         if (background ? loading_ || !max_background_bytes : !loading_) return false;
         if (staged_ && !staging.owns(LiveTextureLane::objects)) staged_->textures_ready = false;
         const auto budget = background ? std::optional{max_background_bytes} : std::nullopt;
         const auto poll_ready = [&](bool visible_only) {
             auto result = select_upload(visible_only, budget);
-            return result && commit_result(renderer, meshes, std::move(*result), max_background_bytes);
+            return result && commit_result(renderer, meshes, std::move(*result), max_background_bytes,
+                                           scope == LiveUploadScope::visible);
         };
         if (!background) {
             if (staged_ && transition_ready(staged_->result))
@@ -76,8 +77,14 @@ public:
             stage_polled = staged_.has_value();
             return consumed;
         };
-        if (staged_ && required_result(staged_->result) && advance_stage()) return true;
-        if (poll_ready(true) || advance_stage()) return true;
+        if (scope == LiveUploadScope::visible) {
+            const auto visible_stage = [&] {
+                return staged_ && required_result(staged_->result) && advance_stage();
+            };
+            return visible_stage() || poll_ready(true) || visible_stage() ||
+                   upload_animated_view(renderer, meshes, max_background_bytes, true);
+        }
+        if (advance_stage()) return true;
         if (upload_animated_view(renderer, meshes, max_background_bytes)) return true;
         return poll_ready(false) || advance_stage();
     }
@@ -118,9 +125,9 @@ public:
             const auto& entry = entries_[id];
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
-                if (!base.range.finished)
-                    demand.add(entry.animated_base, required_upload_placement(frame, instance, base.rigid_bounds));
-                if (!entry.range.finished) demand.add(id, false);
+                const bool visible = required_upload_placement(frame, instance, base.rigid_bounds);
+                if (!base.range.finished) demand.add(entry.animated_base, visible);
+                if (!entry.range.finished || entry.animated_view == missing_asset) demand.add(id, !loading && visible);
                 continue;
             }
             if (entry.range.count) continue;
@@ -639,9 +646,11 @@ private:
         std::array<float, 12> transform;
     };
 
-    bool upload_animated_view(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget) {
+    bool upload_animated_view(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
+                              bool visible_only = false) {
         const auto ready = std::ranges::find_if(animated_uploads_, [&](const auto& result) {
-            return entries_[entries_[result.index].animated_base].range.finished && upload_bytes(result) <= budget;
+            return (!visible_only || required_result(result)) &&
+                   entries_[entries_[result.index].animated_base].range.finished && upload_bytes(result) <= budget;
         });
         if (ready == animated_uploads_.end()) return false;
         Result result = std::move(*ready);
@@ -1244,13 +1253,13 @@ private:
     }
 
     bool commit_result(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, Result result,
-                       size_t max_background_bytes) {
+                       size_t max_background_bytes, bool visible_only = false) {
         const auto kind = result.asset.kind;
         if (kind == asset_channel::Kind::animated_texture) {
             entries_[result.index].range.finished = true;
             if (result.animated_texture) {
                 animated_uploads_.push_back(std::move(result));
-                upload_animated_view(renderer, meshes, max_background_bytes);
+                upload_animated_view(renderer, meshes, max_background_bytes, visible_only);
             }
             return true;
         }

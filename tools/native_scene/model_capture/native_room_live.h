@@ -566,7 +566,7 @@ inline std::optional<float> feather_palette_row(U wrapper) {
     return row;
 }
 
-enum class EmissionAlpha { none, color0, color4 };
+enum class EmissionAlpha { none, color0, color4, alpha_mask };
 
 inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_motion(
     U material, uint32_t shape, std::string_view name, EmissionAlpha alpha) {
@@ -585,7 +585,7 @@ inline std::optional<native_scene::SurfaceEmissionMotion> read_surface_emission_
         std::array<float, 4> color{};
         if (!read_material_parameter(color, parameters->records + 32 * (edge ? 55 : 52), parameters->values,
                                      edge ? "const_color4" : "const_color0", 15, edge ? 260 : 212) ||
-            (!edge && !(color[3] >= 0 && color[3] <= 1)))
+            (alpha == EmissionAlpha::color0 && !(color[3] >= 0 && color[3] <= 1)))
             return {};
         intensity *= color[3];
     }
@@ -629,18 +629,28 @@ inline void attach_event_emission_motion(AssetPose& pose, const native_models::E
     }
 }
 
-inline bool emission_color_option(U material, std::string_view expected) {
+inline std::optional<EmissionAlpha> furniture_emission_alpha(U material, bool body) {
     U assignment{}, label{}, keys{}, values{};
     uint32_t count{};
     if (!read(assignment, material + 32) || !assignment || !read(label, assignment) ||
         !material_name(label, "Park_UBER") || !read(values, assignment + 48) || !values ||
-        !read(keys, assignment + 56) || !keys || !read(count, keys + 4) || count > 512) return false;
+        !read(keys, assignment + 56) || !keys || !read(count, keys + 4) || count > 512) return {};
+    U color{}, edge{};
     for (uint32_t i = 0; i < count; ++i) {
-        if (!read(label, keys + 32 + i * 16)) return false;
-        if (material_name(label, "material_emission_color"))
-            return read(label, values + i * sizeof(U)) && material_name(label, expected);
+        if (!read(label, keys + 32 + i * 16)) return {};
+        if (material_name(label, "material_emission_color")) {
+            if (!read(color, values + i * sizeof(U))) return {};
+            if (material_name(color, "3")) return EmissionAlpha::color0;
+            if (!body || !material_name(color, "200")) return {};
+        } else if (body && material_name(label, "enable_emission_edge")) {
+            if (!read(edge, values + i * sizeof(U))) return {};
+        }
+        if (color && edge) break;
     }
-    return false;
+    if (!color) return {};
+    if (material_name(edge, "1")) return EmissionAlpha::color4;
+    if (material_name(edge, "0")) return EmissionAlpha::alpha_mask;
+    return {};
 }
 
 inline std::optional<native_scene::AnimatedTextureBinding> find_animated_texture_binding(
@@ -672,13 +682,13 @@ inline std::vector<FurnitureEmissionSection> furniture_emission_sections(U resou
         constexpr std::array<std::string_view, 3> rgb_materials{"mLight", "mBody", "mReBody"};
         const auto name = std::ranges::find_if(rgb_materials, [&](auto candidate) { return material_name(label, candidate); });
         if (name == rgb_materials.end()) continue;
-        const bool edge = *name == "mReBody" && emission_color_option(material, "200");
-        if (!edge && !emission_color_option(material, "3")) continue;
+        const auto alpha = furniture_emission_alpha(material, *name == "mReBody");
+        if (!alpha) continue;
         for (uint16_t shape = 0; shape < shape_count; ++shape) {
             const U record = shapes + 96 * shape;
             uint16_t binding{};
             if (!read(magic, record) || magic != 0x50485346 || !read(binding, record + 82) || binding != slot) continue;
-            result.push_back({shape, slot, edge ? EmissionAlpha::color4 : EmissionAlpha::color0, *name});
+            result.push_back({shape, slot, *alpha, *name});
         }
     }
     std::ranges::sort(result, {}, &FurnitureEmissionSection::shape);

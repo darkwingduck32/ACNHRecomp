@@ -39,8 +39,8 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     capture = '    native_road_picker::observe(x19);'
     headers = '#include "native_road_picker.h"\n'
     if hud_text:
-        headers += '#if __has_include("native_menu_art.h")\n#include "native_tool_ring.h"\n#endif\n'
-        capture += '\n#if __has_include("native_menu_art.h")\n    native_tool_ring::observe(x19);\n#endif'
+        headers += '#if __has_include("native_menu_art.h")\n#include "native_tool_ring.h"\n#include "native_home_storage.h"\n#endif\n'
+        capture += '\n#if __has_include("native_menu_art.h")\n    native_tool_ring::observe(x19);\n    native_home_storage::observe(x19);\n#endif'
     if nook_phone:
         capture += '\n    native_nook_phone::observe(x19, NXB);'
         headers += '#include "native_nook_phone.h"\n'
@@ -67,7 +67,7 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if hud_text:
         shutil.copyfile(Path(__file__).with_name('native_dialogue.h'), output / 'native_dialogue.h')
         shutil.copyfile(catalog / 'live_dialogue_catalog.h', output / 'live_dialogue_catalog.h')
-        for header in ('native_tool_ring.h', 'tool_ring_atlas.h', 'layout_atlas.h'):
+        for header in ('native_tool_ring.h', 'tool_ring_atlas.h', 'native_home_storage.h', 'home_storage_atlas.h', 'layout_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
     if nook_phone:
         for header in ('native_nook_phone.h', 'phone_atlas_layout.h', 'native_camera_guide.h',

@@ -10,10 +10,11 @@ struct EmissionParameters {
     float intensity;
     float edge_sharpness;
     float edge_intensity;
+    vec4 alpha_mask_color;
 };
 layout(set = 3, binding = 0, std430) readonly buffer EmissionMaterials {
     vec4 eye;
-    layout(offset = 32)
+    layout(offset = 48)
     EmissionParameters materials[];
 };
 
@@ -50,7 +51,9 @@ void main() {
 #endif
     vec3 albedo_color = texture(albedo, surface_uv).rgb * instance_color.rgb;
     vec3 surface = display_to_linear(light_surface(albedo_color, light_position));
-    vec3 glow = texture(emission_map, emission_uv).rgb * emission.intensity;
+    vec4 emission_sample = texture(emission_map, emission_uv);
+    vec3 glow = (emission.alpha_mask_color.w != 0.0 ? emission_sample.a * emission.alpha_mask_color.rgb :
+                                                      emission_sample.rgb) * emission.intensity;
 #ifdef NATIVE_SCENE_SURFACE_EDGE
     glow *= edge_emission(emission, surface_uv);
 #endif

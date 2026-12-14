@@ -1,4 +1,5 @@
 #include "game_asset.h"
+#include "held_item_family.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
 #include "field_excavation.h"
@@ -36,6 +37,7 @@
 #include "hud_capture/map_facility_atlas.h"
 #include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/tool_ring_atlas.h"
+#include "hud_capture/home_storage_atlas.h"
 #include "hud_capture/camera_filter_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
@@ -4233,7 +4235,9 @@ public:
         const auto emission_color = option("material_emission_color");
         const auto emission_edge = option("enable_emission_edge");
         const bool edge = furniture && emission_color == "200" && emission_edge == "1";
-        if (!edge && (emission_color != "3" || emission_edge != "0")) return std::nullopt;
+        const bool alpha_mask = furniture && part.material == "mReBody" && emission_color == "200" &&
+            emission_edge == "0" && park_shader_fingerprint(assignment) == 0xa619d73e243bc4bbull;
+        if (!edge && !alpha_mask && (emission_color != "3" || emission_edge != "0")) return std::nullopt;
         constexpr std::pair<std::string_view, std::string_view> options[]{
             {"enable_emission", "1"}, {"enable_emission_albed", "0"}, {"emission_texcoord", "0"}, {"tex_coord0_uv", "0"},
             {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"},
@@ -4268,6 +4272,18 @@ public:
         if (file_.name(file_.u64(assignment + 8)) != "park_uber" || fog_ignore != "0" ||
             render_string(*material, "gsys_render_state_display_face") != "front" ||
             sampler_texture(*material, assignment, "_a0") != part.color) return std::nullopt;
+        if (alpha_mask) {
+            // Park ecf4cdb7c78bd251 uses the linear _e0 alpha, multiplied by
+            // const_color0.rgb, const_color0.a and material_emission_intensity.
+            const auto color = material_parameter(*material, "const_color0", 15, 16);
+            const std::array rgba{file_.f32(color), file_.f32(color + 4),
+                                  file_.f32(color + 8), file_.f32(color + 12)};
+            if (!std::ranges::all_of(rgba, [](float value) { return std::isfinite(value) && value >= 0.f; }))
+                return std::nullopt;
+            source.material.alpha_mask_color = {rgba[0], rgba[1], rgba[2]};
+            source.material.intensity *= rgba[3];
+            return source;
+        }
         if (!edge) {
             // This TEV program multiplies the authored RGB map by const_color0.a.
             constexpr std::pair<std::string_view, std::string_view> rgb_options[]{
@@ -9215,6 +9231,11 @@ Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
     return atlas;
 }
 
+Texture read_home_storage_atlas(const std::filesystem::path& romfs) {
+    namespace storage = home_storage_atlas;
+    return read_menu_layout_atlas(romfs, storage::width, storage::height, storage::artwork);
+}
+
 Texture read_tool_ring_atlas(const std::filesystem::path& romfs) {
     namespace ring = tool_ring_atlas;
     return read_menu_layout_atlas(romfs, ring::width, ring::height, ring::artwork);
@@ -11600,7 +11621,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
 std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,
                                                            uint16_t shape_mask, uint64_t body, uint64_t fabric,
                                                            bool park_surfaces, const ArchiveLookup& lookup) const {
-    if (!archive_->name.starts_with("Tool") || !bones || bones > 46 || (!shape_mask && (body || fabric)))
+    const bool umbrella = authored_umbrella(archive_->name) && model == archive_->name;
+    if ((!archive_->name.starts_with("Tool") && !umbrella) || !bones || bones > 46 || (!shape_mask && (body || fabric)))
         return std::nullopt;
     return assemble_model(model, bones, {.use = ModelUse::tool, .mask = shape_mask, .body = {{}, body},
                                          .fabric = {{}, fabric}, .park_surfaces = park_surfaces}, lookup);
@@ -11698,6 +11720,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                                                                 const Assembly& assembly, const ArchiveLookup& lookup) const {
     const auto mask = assembly.mask;
     const bool is_tool = assembly.use == ModelUse::tool, legacy_tool = is_tool && !mask;
+    const bool umbrella = is_tool && authored_umbrella(archive_->name);
     const bool is_wearable = assembly.use == ModelUse::wearable;
     const bool headwear = is_wearable && model.starts_with("Cap");
     const bool door_ornament = assembly.use == ModelUse::furniture && model.starts_with("FtrDoorOrnament");
@@ -11746,19 +11769,27 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     };
     std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool>,
              uint32_t> materials;
-    std::map<std::tuple<std::string_view, std::string_view, std::string_view>, std::pair<uint32_t, uint32_t>> surface_maps;
+    std::map<std::tuple<std::string_view, std::string_view, std::string_view, bool>,
+             std::pair<uint32_t, uint32_t>> surface_maps;
     DecodedGameModel result{};
     const auto attach_emission = [&](Mesh& mesh, const ModelSection& section, bool animated) {
         try {
             auto source = file.surface_emission(record, section, true);
             if (!source) return;
             const auto& resource = animated ? *this : texture_archive(section.color);
-            const auto key = std::tuple{std::string_view(resource.archive_->name), source->name, source->normal};
+            const bool alpha_mask = source->material.alpha_mask_color.has_value();
+            const auto key = std::tuple{std::string_view(resource.archive_->name), source->name, source->normal, alpha_mask};
             auto maps = surface_maps.find(key);
             if (maps == surface_maps.end()) {
                 const auto* emission_source = resource.archive_->texture(source->name);
                 if (!emission_source) return;
-                auto emission = decode_surface_emission(*emission_source);
+                std::optional<Texture> emission;
+                if (alpha_mask) {
+                    if (!complete_park_room_texture(emission_source, 0x2001, 0x05040302)) return;
+                    emission = decode_park_color_blocks(*emission_source, true);
+                } else {
+                    emission = decode_surface_emission(*emission_source);
+                }
                 if (!emission) return;
                 std::optional<Texture> normal;
                 if (source->material.edge) {
@@ -11926,7 +11957,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
                     color = tint_enclosure_albedo(std::move(*color), *opacity, *pigment);
                 else
                     color = tint ? tint_opacity(*opacity, *tint) : apply_opacity(std::move(*color), *opacity);
-                if (door_ornament && section->alpha_cutoff && !section->alpha_blend && !tint) {
+                if ((door_ornament || umbrella) && section->alpha_cutoff && !section->alpha_blend && !tint) {
                     if (const auto* source = texture_archive(section->opacity).archive_->texture(section->opacity))
                         attach_authored_mips(*color, texture_archive(section->color).archive_->texture(section->color), source);
                     color->anisotropic_4x = section->anisotropic_cutout && !color->lower_mips.empty();

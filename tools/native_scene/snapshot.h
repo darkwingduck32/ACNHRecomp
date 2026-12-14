@@ -195,6 +195,7 @@ struct SurfaceEmission {
     bool fog_ignore;
     uint32_t shape = UINT32_MAX;
     std::optional<SurfaceEmissionEdge> edge;
+    std::optional<std::array<float, 3>> alpha_mask_color;
 };
 
 struct ParkGrazingDiffuse {

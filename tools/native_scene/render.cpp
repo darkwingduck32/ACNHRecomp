@@ -803,8 +803,9 @@ struct alignas(16) SurfaceEmissionConstants {
     float intensity;
     float edge_sharpness{};
     float edge_intensity{};
+    alignas(16) std::array<float, 4> alpha_mask_color{};
 };
-static_assert(sizeof(SurfaceEmissionConstants) == 32);
+static_assert(sizeof(SurfaceEmissionConstants) == 48);
 struct alignas(16) ResidentFaceConstants {
     std::array<float, 4> skin_and_eye, rim, iris;
 };
@@ -5307,8 +5308,11 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         }
         std::optional<SurfaceEmissionBinding> surface_emission;
         if (const auto& emission = mesh.surface_emission) {
+            const bool alpha_mask = emission->alpha_mask_color.has_value();
             if (resident_materials || !texture || mesh.grass || mesh.foliage || mesh.alpha_blend || mesh.alpha_cutoff ||
-                emission->texture >= asset.textures.size() || !asset.textures[emission->texture].srgb ||
+                emission->texture >= asset.textures.size() || asset.textures[emission->texture].srgb == alpha_mask ||
+                (alpha_mask && (emission->edge || !asset.textures[emission->texture].bc7 ||
+                               !finite(*emission->alpha_mask_color))) ||
                 !finite(emission->uv_transform) || !std::isfinite(emission->intensity) || emission->intensity < 0.f)
                 throw std::invalid_argument("invalid opaque streamed surface emission");
             const auto material = surface_emission_materials_.size() + surface_emission_materials.size();
@@ -5317,6 +5321,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             surface_emission = SurfaceEmissionBinding{first_texture + emission->texture,
                                                        static_cast<uint32_t>(material), emission->shape};
             SurfaceEmissionConstants parameters{emission->uv_transform, emission->intensity};
+            if (const auto& color = emission->alpha_mask_color)
+                parameters.alpha_mask_color = {(*color)[0], (*color)[1], (*color)[2], 1.f};
             if (const auto& edge = emission->edge) {
                 if (edge->normal >= asset.textures.size() || !asset.textures[edge->normal].bc5_signed ||
                     !std::isfinite(edge->sharpness) || edge->sharpness < 0.f ||

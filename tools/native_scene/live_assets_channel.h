@@ -10,6 +10,7 @@
 #include "watering_particles.h"
 #include "rain_weather.h"
 #include "fountain_effects.h"
+#include "held_item_family.h"
 
 #include "animated_texture_binding.h"
 
@@ -228,7 +229,7 @@ inline ArchiveLoadPriority loading_archive_priority(std::string_view name) {
     if (name == "PlayerBody" || outfit_texture_archive(name) || face_texture_archive(name, true) ||
         face_texture_archive(name, false) || name.starts_with("PlayerHair") || name.starts_with("PlayerTops") ||
         name.starts_with("PlayerBottoms") || name.starts_with("Cap") || name.starts_with("Shoes") ||
-        name.starts_with("Bag") || name.starts_with("Accessory") || tool_model)
+        name.starts_with("Bag") || name.starts_with("Accessory") || tool_model || authored_umbrella(name))
         return ArchiveLoadPriority::resident;
     if (name.starts_with("Ftr") && !name.ends_with("_pbc")) return ArchiveLoadPriority::furnishing;
     return ArchiveLoadPriority::none;

@@ -6,6 +6,7 @@
 #include "native_face_binding_probe.h"
 #include "native_face_normal_probe.h"
 #include "../museum_rooms.h"
+#include "../held_item_family.h"
 
 #include <cmath>
 #include <cstdio>
@@ -399,7 +400,8 @@ inline bool streamed(const EquippedSlot& slot) {
 }
 
 inline bool matches(std::string_view name, const EquippedSlot& slot) {
-    return name.starts_with(slot.model_prefix) || (slot.kind == AssetKind::held_tool && name == "Main");
+    return name.starts_with(slot.model_prefix) ||
+           (slot.kind == AssetKind::held_tool && (name == "Main" || native_scene::authored_umbrella(name)));
 }
 
 struct EquipmentPose {

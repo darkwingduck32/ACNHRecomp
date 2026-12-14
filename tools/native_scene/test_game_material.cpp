@@ -465,6 +465,8 @@ void check_fishing_particles(const std::filesystem::path& romfs) {
         Layer{"Fish_FishPreHit", 0, 128}, Layer{"Fish_FishPreHit", 1, 128},
         Layer{"Fish_FishHit", 0, 128}, Layer{"Fish_FishHit", 1, 128},
         Layer{"Fish_FloatFight", 0, 128}, Layer{"Fish_FloatFight", 1, 128}, Layer{"Fish_FloatFight", 2, 64},
+        Layer{"Fish_FishSSmall", 0, 64}, Layer{"Fish_FishSmall", 0, 128}, Layer{"Fish_FishSmall", 1, 64},
+        Layer{"Fish_FishNormally", 0, 128}, Layer{"Fish_FishNormally", 1, 64}, Layer{"Fish_FishLarge", 0, 64},
     };
     for (const auto& [name, material, side] : layers) {
         const auto scene = effects.decode(name, material, 0);
@@ -1443,6 +1445,26 @@ void check_skinned_park_furniture(const std::filesystem::path& romfs) {
     }
 }
 
+void check_held_umbrellas(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr std::pair<std::string_view, uint32_t> fixtures[] = {
+        {"UmbrellaApple0", 11}, {"UmbrellaVinyl0", 11}, {"UmbrellaLeaf0", 9},
+    };
+    for (const auto& [name, bones] : fixtures) {
+        const GameAssetArchive archive(romfs, name);
+        const auto model = archive.held_tool(name, bones, 1, 0, 0, true);
+        if (!model || model->scene.meshes.size() != 1 || model->bindings.empty())
+            throw std::runtime_error(std::string(name) + " did not decode as a skinned held umbrella");
+        const auto& mesh = model->scene.meshes.front();
+        if (mesh.skin.empty() || !mesh.alpha_cutoff || mesh.alpha_blend || !mesh.texture ||
+            model->scene.textures.at(*mesh.texture).lower_mips.size() != 7)
+            throw std::runtime_error(std::string(name) + " lost its original opacity or mip chain");
+    }
+    constexpr std::string_view custom = "UmbrellaStandardmydesign";
+    if (GameAssetArchive(romfs, custom).held_tool(custom, 11, 1, 0, 0, true))
+        throw std::runtime_error("A custom umbrella drew its placeholder artwork");
+}
+
 void check_park_equipment_admission(const std::filesystem::path& romfs) {
     using namespace native_scene;
     struct Fixture {
@@ -1802,6 +1824,33 @@ void check_furniture_emission(const std::filesystem::path& romfs) {
                 return part.soft_depth && part.soft_depth->view_glass;
             }) != 1))
             throw std::runtime_error("Streetlamp lost its separate glass pass for " + selected);
+    }
+
+    struct MaskFixture {
+        std::string_view model, body, fabric;
+        uint32_t bones, width;
+        float intensity;
+        std::array<float, 3> color;
+    };
+    constexpr MaskFixture masks[]{
+        {"FtrCopy", "FtrCopyReBody0", "FtrCopyReFabric0", 7, 512, 5.f, {.06f, .7f, 1.f}},
+        {"FtrCopy", "FtrCopyReBody1", "FtrCopyReFabric1", 7, 512, 5.f, {.06f, .7f, 1.f}},
+        {"FtrMicrowave", "FtrMicrowaveReBody0", {}, 1, 256, 9.f, {1.f, .15f, 0.f}},
+    };
+    for (const auto& fixture : masks) {
+        const native_scene::GameAssetArchive archive(romfs, fixture.model);
+        const auto model = archive.furniture(fixture.model, fixture.bones, {fixture.body}, {fixture.fabric});
+        if (!model || model->scene.meshes.size() != 2)
+            throw std::runtime_error("Missing original masked furniture: " + std::string(fixture.model));
+        const auto& scene = model->scene;
+        const auto& emission = scene.meshes[0].surface_emission;
+        if (!emission || emission->edge || scene.meshes[1].surface_emission || emission->shape != 0 ||
+            emission->alpha_mask_color != fixture.color || emission->intensity != fixture.intensity)
+            throw std::runtime_error("Incorrect authored furniture emission mask: " + std::string(fixture.model));
+        const auto& mask = scene.textures.at(emission->texture);
+        if (mask.srgb || !mask.bc7 || mask.width != fixture.width || mask.height != 256 ||
+            mask.lower_mips.size() + 1 != std::bit_width(fixture.width) || !valid_texture_mips(mask))
+            throw std::runtime_error("Furniture emission mask lost its linear BC7 mip chain");
     }
 }
 
@@ -4767,6 +4816,7 @@ int main(int argc, char** argv) {
             check_common_park_furniture(argv[1]);
             check_skinned_park_furniture(argv[1]);
             check_park_equipment_admission(argv[1]);
+            check_held_umbrellas(argv[1]);
             check_park_masked_garments(argv[1]);
             check_park_plaza_admission(argv[1]);
             check_original_mesh_bounds(argv[1]);

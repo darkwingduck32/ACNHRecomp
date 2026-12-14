@@ -103,6 +103,9 @@
 #if __has_include("native_tool_ring.h") && __has_include("native_menu_art.h")
 #include "native_tool_ring.h"
 #endif
+#if __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
+#include "native_home_storage.h"
+#endif
 #if __has_include("native_nook_phone.h")
 #include "native_nook_phone.h"
 #endif
@@ -241,6 +244,9 @@ inline ApplicationOverlays append_application_overlays([[maybe_unused]] U frame,
     ApplicationOverlays result;
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_tool_ring.h") && __has_include("native_menu_art.h")
     native_tool_ring::append(frame, sprites);
+#endif
+#if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_home_storage.h") && __has_include("native_menu_art.h")
+    native_home_storage::append(frame, sprites);
 #endif
 #if defined(NX_COMPILED_NATIVE_LIVE_ROAD_PICKER) && __has_include("native_nook_phone.h")
     result.phone = native_nook_phone::append(frame, sprites);

@@ -174,6 +174,11 @@ void check_room_archive_registry(const std::wstring& name) {
     require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::menu &&
             !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 3) && reader.at(3) == cue,
             "an opened menu icon did not reach the existing loading archive channel");
+    Asset::assign(cue.archive, "UmbrellaVinyl0");
+    cue.model = cue.archive;
+    require(loading_archive_priority(Asset::name(cue.archive)) == ArchiveLoadPriority::resident &&
+            !assets.enroll(cue) && opened.enroll(cue) == (dynamic_bit | 4) && reader.at(4) == cue,
+            "an opened umbrella did not join the resident archive queue");
 }
 
 void check_paged_asset_registry(const std::wstring& name) {

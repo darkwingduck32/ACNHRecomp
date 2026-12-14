@@ -21,12 +21,13 @@ inline constexpr uint32_t festivale_paper_model_index = 8;
 inline constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.f;
 inline constexpr float max_uv_sway_degrees = 10.f;
 
-inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_bite_ordinal = 0xa9, fishing_nibble_ordinal = 0xac;
+inline constexpr uint32_t fishing_drip_ordinal = 0xa7, fishing_bite_ordinal = 0xa9, fishing_large_catch_ordinal = 0xaa;
+inline constexpr uint32_t fishing_normal_catch_ordinal = 0xab, fishing_nibble_ordinal = 0xac;
+inline constexpr uint32_t fishing_small_catch_ordinal = 0xad, fishing_tiny_catch_ordinal = 0xae;
 inline constexpr uint32_t fishing_fight_ordinal = 0xaf, fishing_cast_ordinal = 0xb0, fishing_wait_ordinal = 0xb1;
 
 inline constexpr bool fishing_ordinal(uint32_t ordinal) {
-    return ordinal == fishing_drip_ordinal || ordinal == fishing_bite_ordinal || ordinal == fishing_nibble_ordinal ||
-           (ordinal >= fishing_fight_ordinal && ordinal <= fishing_wait_ordinal);
+    return ordinal == fishing_drip_ordinal || (ordinal >= fishing_bite_ordinal && ordinal <= fishing_wait_ordinal);
 }
 
 inline constexpr bool reaction_ordinal(uint32_t ordinal) {
@@ -158,12 +159,12 @@ inline constexpr Emitter fishing_ring(uint32_t material, uint32_t program, uint6
                 .sampling = 0, .opacity_mask = true, .fishing = FishingParticle::ring, .fishing_surface_offset = offset}};
 }
 
-inline constexpr Emitter fishing_splash(uint32_t material, uint32_t program) {
+inline constexpr Emitter fishing_splash(uint32_t material, uint32_t program, uint32_t sampling = 0x0101) {
     return {.material = material, .primitive = no_binding, .primary = 0x7eaa7482, .secondary = 0x1be03f71,
             .authored_billboard = AuthoredBillboard{
                 .program = program, .cells = 1, .columns = 1, .rows = 1, .width = 128, .height = 128,
                 .scale_keys = 6, .alpha_keys = 3, .pattern = BillboardPattern::fixed,
-                .sampling = 0x0101, .fishing = FishingParticle::splash}};
+                .sampling = sampling, .fishing = FishingParticle::splash}};
 }
 
 inline constexpr Emitter cheerful_note(uint32_t material, uint32_t program, uint64_t texture) {
@@ -532,6 +533,18 @@ inline constexpr std::array effects{
     }}},
     Effect{"Fish_FishHit", fishing_bite_ordinal, 2, 3, {{
         {}, fishing_splash(0, 0x59d), fishing_ring(1, 0xf0, fishing_ring_texture, 3, .3f),
+    }}},
+    Effect{"Fish_FishLarge", fishing_large_catch_ordinal, 1, 8, {{
+        {}, {}, {}, {}, {}, {}, {}, fishing_droplets(0, 0x32b, false),
+    }}},
+    Effect{"Fish_FishNormally", fishing_normal_catch_ordinal, 2, 7, {{
+        {}, {}, {}, {}, {}, fishing_splash(0, 0x503, 0x0201), fishing_droplets(1, 0x32b, false),
+    }}},
+    Effect{"Fish_FishSmall", fishing_small_catch_ordinal, 2, 5, {{
+        {}, {}, {}, fishing_splash(0, 0x503, 0x0201), fishing_droplets(1, 0x32b, false),
+    }}},
+    Effect{"Fish_FishSSmall", fishing_tiny_catch_ordinal, 1, 4, {{
+        {}, {}, {}, fishing_droplets(0, 0x32b, false),
     }}},
     Effect{"Fish_FloatFight", fishing_fight_ordinal, 3, 3, {{
         fishing_ring(0, 0x8, fishing_ring_texture, 3, .3f),

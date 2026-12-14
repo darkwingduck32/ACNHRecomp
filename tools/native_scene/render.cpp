@@ -439,6 +439,7 @@ struct MeshOffsets {
     VkDescriptorSet shoreline_foam_maps{};
     std::optional<WaterfallMaterial> waterfall;
     VkDescriptorSet waterfall_maps{};
+    std::optional<float> underwater_particle_ceiling;
 };
 
 bool casts_shadow(const MeshOffsets& mesh) {
@@ -1461,6 +1462,7 @@ private:
     bool shadow_image_initialized_{};
     std::vector<Instance> ordered_instances_;
     struct BlendedPlacement { const Instance* instance; double depth; };
+    struct UnderwaterParticleTint { uint32_t instance, color; };
     std::vector<BlendedPlacement> blended_placements_;
     bool has_alpha_blend_{};
     VkDescriptorSetLayout texture_layout_{};
@@ -1589,6 +1591,7 @@ private:
     Buffer particle_material_buffer_;
     void* particle_material_mapping_{};
     std::vector<uint32_t> particle_material_instances_;
+    std::vector<UnderwaterParticleTint> underwater_particle_tints_;
     VkDescriptorSetLayout grass_layout_{};
     VkDescriptorPool grass_pool_{};
     VkDescriptorSet grass_set_{};
@@ -3584,7 +3587,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
     const Pipeline* active = nullptr;
     std::optional<std::uint32_t> active_texture;
     std::optional<float> active_cutoff;
-    std::optional<bool> active_front_faces_only;
+    std::optional<uint32_t> active_cutout_flags;
     std::optional<GrassTextures> active_grass;
     std::optional<FoliageTextures> active_foliage;
     std::optional<SurfaceEmissionBinding> active_surface_emission;
@@ -3604,9 +3607,20 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         const MeshOffsets& offsets = offsets_[mesh_index];
         const auto* mapped = offsets.soft_depth && offsets.soft_depth->particle_surface
             ? &*offsets.soft_depth->particle_surface : nullptr;
+        const auto ceiling = offsets.underwater_particle_ceiling;
         std::uint32_t end = first + 1;
-        while (!mapped && end < stop && instances[end].mesh == mesh_index)
+        while (!mapped && !ceiling && end < stop && instances[end].mesh == mesh_index)
             ++end;
+        uint32_t underwater_tint = 0;
+        if (ceiling) {
+            const auto tint = std::ranges::lower_bound(underwater_particle_tints_, first_instance + first, {},
+                                                       &UnderwaterParticleTint::instance);
+            if (tint == underwater_particle_tints_.end() || tint->instance != first_instance + first) {
+                first = end;
+                continue;
+            }
+            underwater_tint = tint->color;
+        }
         uint32_t particle_slot = 0;
         if (mapped) {
             const auto slot = std::ranges::lower_bound(particle_material_instances_, first_instance + first);
@@ -3776,7 +3790,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             active = &program;
             active_texture.reset();
             active_cutoff.reset();
-            active_front_faces_only.reset();
+            active_cutout_flags.reset();
             active_grass.reset();
             active_foliage.reset();
             active_surface_emission.reset();
@@ -4003,11 +4017,16 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                sizeof(float), &*cutoff);
             active_cutoff = cutoff;
         }
-        if ((offsets.alpha_cutoff || offsets.foliage) && offsets.front_faces_only != active_front_faces_only) {
-            const uint32_t front_faces_only = offsets.front_faces_only;
+        const uint32_t cutout_flags = uint32_t(offsets.front_faces_only) | (ceiling ? 2u : 0u);
+        if ((offsets.alpha_cutoff || offsets.foliage) && cutout_flags != active_cutout_flags) {
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, front_faces_only_offset,
-                               sizeof(front_faces_only), &front_faces_only);
-            active_front_faces_only = offsets.front_faces_only;
+                               sizeof(cutout_flags), &cutout_flags);
+            active_cutout_flags = cutout_flags;
+        }
+        if (ceiling) {
+            const struct { uint32_t tint; float ceiling; } material{underwater_tint, *ceiling};
+            vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_kind_offset,
+                               sizeof(material), &material);
         }
         if (offsets.water != WaterSurface::none && offsets.water != active_water) {
             vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, water_kind_offset,
@@ -4023,6 +4042,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         report.ocean_base_wave_draws += ocean_waves_active_ && ocean_base_wave_ && ocean_surface(offsets.water);
         report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_;
         report.mapped_particle_draws += mapped != nullptr;
+        report.underwater_particle_draws += ceiling.has_value();
         report.triangles += std::uint64_t{offsets.index_count / 3} * (end - first);
         first = end;
     }
@@ -5145,6 +5165,13 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                            resident_face, (options_.soft_depth || (mesh.soft_depth && mesh.soft_depth->house_entrance))
                                               ? mesh.soft_depth : std::nullopt, house_window, surface_emission_shape(mesh),
                            mesh.room_environment, mesh.water_mask, furnishing_water});
+        if (mesh.underwater_particle_ceiling) {
+            if (!texture || !mesh.alpha_cutoff || *mesh.alpha_cutoff <= 0.f || mesh.alpha_blend ||
+                mesh.water != WaterSurface::none || mesh.soft_depth || mesh.casts_directional_shadow ||
+                !std::isfinite(*mesh.underwater_particle_ceiling))
+                throw std::invalid_argument("invalid streamed underwater particle material");
+            offsets.back().underwater_particle_ceiling = mesh.underwater_particle_ceiling;
+        }
         if (auto foam = mesh.shoreline_foam) {
             const auto slot_valid = [&](std::optional<uint32_t> slot) { return !slot || *slot < asset.textures.size(); };
             if (resident_materials || !texture || !mesh.alpha_blend || mesh.joint_count ||
@@ -6092,13 +6119,14 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     const auto draws_furnishing_ring = [](const MeshOffsets& mesh) {
         return mesh.soft_depth && water_impact_height(mesh.soft_depth->furnishing_impact);
     };
-    const bool separate_translucency = has_alpha_blend_ || furnishing_layout_;
+    const bool separate_translucency = has_alpha_blend_ || furnishing_layout_ || !particle_material_motion.empty();
     const auto receives_shadow = [&](const MeshOffsets& mesh) {
         // Only the first color pass can write the depth used by the shadow composite.
         return !mesh.water_mask && !mesh.alpha_blend &&
             (!separate_translucency || (!refracts(mesh) && !draws_furnishing_ring(mesh)));
     };
     particle_material_instances_.clear();
+    underwater_particle_tints_.clear();
     std::vector<ParticleMaterialMotion> visible_particle_motion;
     if (!particle_material_motion.empty() && options_.frustum_culling)
         visible_particle_motion.reserve(particle_material_motion.size());
@@ -6212,6 +6240,19 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
                 continue;
             }
             if (!mesh.alpha_blend) {
+                if (mesh.underwater_particle_ceiling && !particle_material_motion.empty()) {
+                    const auto visible_index = static_cast<uint32_t>(&instance - instances.data());
+                    const auto material = std::ranges::lower_bound(particle_material_motion, visible_index, {},
+                                                                   &ParticleMaterialMotion::instance);
+                    if (material != particle_material_motion.end() && material->instance == visible_index) {
+                        uint32_t tint = 0;
+                        for (uint32_t channel = 0; channel < 3; ++channel) {
+                            const auto component = std::clamp(material->shading.texture_mix[channel], 0.f, 4.f);
+                            tint |= uint32_t(std::lround(component * (255.f / 4.f))) << (8 * channel);
+                        }
+                        underwater_particle_tints_.push_back({static_cast<uint32_t>(ordered_instances_.size()), tint});
+                    }
+                }
                 ordered_instances_.push_back(instance);
                 continue;
             }

@@ -22,7 +22,8 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
     const bool droplet = layer.surface == swim::Surface::droplet;
     const bool splash = swim::is_splash(layer.surface);
     const bool detailed = layer.surface == swim::Surface::sheet;
-    const bool billboard = droplet || splash;
+    const bool bubble = layer.surface == swim::Surface::bubble;
+    const bool billboard = droplet || splash || bubble;
     const auto count = std::min(size_t(nx::ld<uint32_t>(emitter + 0x28)), emitter_limit);
     const auto slot = nx::ld<uint32_t>(emitter + 0x30);
     if (!count || slot >= 3) return 0;
@@ -41,7 +42,7 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
                   !read_attributes(emitter, 0x110, {y.data(), count}) ||
                   !read_attributes(emitter, 0x118, {z.data(), count}))) return 0;
 
-    BillboardCurve size{}, alpha{}, splash_alpha{};
+    BillboardCurve size{}, alpha{}, secondary_alpha_curve{}, bubble_primary{}, bubble_secondary{};
     const auto angular = read_billboard_angular_motion(resource, nx::ld<uint32_t>(resource + 0x50));
     // The stroke and catch models invert their authored Y scale while the wake evolves.
     const uint32_t signed_growth = model ? 1u << 1 : 0u;
@@ -64,10 +65,20 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
     Attribute opacity_scroll{}, opacity_rate{}, normal_scroll{}, normal_rate{};
     std::array<Attribute, emitter_limit> custom_uv;
     bool has_uv_offsets = false;
-    if (splash) {
+    if (splash || (bubble && layer.mode)) {
         const auto gravity = nx::ld<Attribute>(resource + 0xb0);
         splash_motion = {{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]},
                          nx::ld<float>(resource + 0xc0), stretch};
+        if (!finite(gravity) || !(splash_motion.drag > 0.f && splash_motion.drag <= 1.f)) return 0;
+    }
+    if (bubble) {
+        const auto primary_keys = layer.mode ? 0u : nx::ld<uint32_t>(resource + 0x60);
+        const auto secondary_keys = layer.mode ? 0u : nx::ld<uint32_t>(resource + 0x68);
+        if (!read_billboard_color(resource + (primary_keys ? 0x3c0 : 0x9f0), bubble_primary, primary_keys) ||
+            !read_billboard_color(resource + (secondary_keys ? 0x4c0 : 0xa00), bubble_secondary, secondary_keys) ||
+            !read_billboard_curve(resource + 0x540, secondary_alpha_curve, nx::ld<uint32_t>(resource + 0x6c))) return 0;
+    }
+    if (splash) {
         primary = nx::ld<Vector>(resource + 0x9f0);
         secondary = nx::ld<Vector>(resource + 0xa00);
         opacity_u_gain = nx::ld<float>(resource + (detailed ? 0x380 : 0x2e0));
@@ -76,11 +87,10 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
         opacity_rate = detailed ? nx::ld<Attribute>(resource + 0x370) : rate;
         normal_scroll = nx::ld<Attribute>(resource + 0x310);
         normal_rate = nx::ld<Attribute>(resource + 0x320);
-        if (!finite(gravity) || !(splash_motion.drag > 0.f && splash_motion.drag <= 1.f) ||
-            !finite(primary) || !finite(secondary) ||
+        if (!finite(primary) || !finite(secondary) ||
             !std::isfinite(opacity_u_gain) || !std::isfinite(normal_u_gain) ||
             !finite(opacity_scroll) || !finite(opacity_rate) || !finite(normal_scroll) || !finite(normal_rate) ||
-            !read_billboard_curve(resource + 0x540, splash_alpha, nx::ld<uint32_t>(resource + 0x6c))) return 0;
+            !read_billboard_curve(resource + 0x540, secondary_alpha_curve, nx::ld<uint32_t>(resource + 0x6c))) return 0;
         has_uv_offsets = read_particle_uv_offsets(emitter, {custom_uv.data(), count});
     }
 
@@ -114,8 +124,22 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
                              opacity * dynamic[3][0]};
             for (size_t axis = 0; axis < 3; ++axis)
                 particle.billboard_scale[axis] = .5f * scales[i][axis] * growth[axis] * dynamic[3][axis + 1];
+            if (bubble) {
+                const auto primary = bubble_primary.evaluate(age / life);
+                const auto secondary = bubble_secondary.evaluate(age / life);
+                auto& material = particle.material_motion.emplace();
+                particle.rgba[3] *= secondary_alpha_curve.evaluate(age / life)[0] * dynamic[1][3];
+                // The CPU emitter has stepped positions. GPU emitter positions are evaluated from birth.
+                const auto step = layer.mode ? splash_motion.displacement(births[i], age + dynamic[2][3]) : Vector{};
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    center[axis] = std::fma(step[axis], scales[i][3], center[axis]);
+                    particle.rgba[axis] *= primary[axis];
+                    material.texture_mix[axis] = secondary[axis] * dynamic[1][axis] * gain;
+                }
+                if (!finite(material.texture_mix)) continue;
+            }
             if (splash) {
-                const float secondary_alpha = splash_alpha.evaluate(age / life)[0] * dynamic[1][3];
+                const float secondary_alpha = secondary_alpha_curve.evaluate(age / life)[0] * dynamic[1][3];
                 const auto uv = has_uv_offsets ? custom_uv[i] : Attribute{};
                 if (!(secondary_alpha > 0.f) || !finite(uv)) continue;
                 particle.billboard_rotation = rotation;

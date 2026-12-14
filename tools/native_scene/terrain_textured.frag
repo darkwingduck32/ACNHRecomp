@@ -13,8 +13,18 @@ void main() {
     vec4 texel = texture(albedo, uv);
     vec3 lit = light_surface(texel.rgb * instance_color.rgb, light_position);
 #ifdef NATIVE_SCENE_MASK_ALPHA
-    if ((material.front_faces_only != 0u && !gl_FrontFacing) ||
-        (material.alpha_cutoff > 0.0 && texel.a * clamp(vertex_coverage, 0.0, 1.0) < material.alpha_cutoff))
+    float mask = texel.a * clamp(vertex_coverage, 0.0, 1.0);
+    if ((material.front_faces_only & 2u) != 0u) {
+        float coverage = clamp(mask * instance_color.a, 0.0, 1.0);
+        vec3 secondary = unpackUnorm4x8(material.water_kind).rgb * 4.0;
+        vec3 pigment = (texel.rgb * instance_color.rgb + secondary) * 0.318309886;
+        lit = light_surface(linear_to_display(pigment), light_position);
+        if (coverage < material.alpha_cutoff || light_position.y > material.water_phase) discard;
+        color = vec4(lit, coverage);
+        return;
+    }
+    if (((material.front_faces_only & 1u) != 0u && !gl_FrontFacing) ||
+        (material.alpha_cutoff > 0.0 && mask < material.alpha_cutoff))
         discard;
 #endif
     color = vec4(lit, texel.a * instance_color.a);

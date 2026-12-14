@@ -5940,6 +5940,18 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected swimming wake emitter set");
         const auto& emitter = emitters[layer.emitter];
         file.validate_swimming_wake(emitter, layer);
+        if (layer.surface == Surface::bubble) {
+            const auto& mask = file.texture(emitter.textures[0].name);
+            if (!particle_opacity_mask(mask))
+                throw std::invalid_argument("invalid underwater bubble opacity map");
+            auto mesh = particle_quad();
+            mesh.underwater_particle_ceiling = clips_at_water_surface(layer)
+                ? file.reaction_values<1>(emitter, 0x680).front() : std::numeric_limits<float>::max();
+            mesh.alpha_cutoff = .5f;
+            mesh.rigid_wave = true;
+            mesh.casts_directional_shadow = false;
+            return textured_surface(std::move(mesh), particle_mip_image(mask, false));
+        }
         if (is_splash(layer.surface)) {
             const bool mapped = layer.surface == Surface::sheet;
             const auto& intensity = file.texture(emitter.textures[mapped ? 2 : 0].name);

@@ -3850,6 +3850,17 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             const auto& mesh = wake.meshes.at(0);
             using native_scene::swimming_wake::Surface;
             const auto surface = effect.layers[layer].surface;
+            if (surface == Surface::bubble) {
+                const bool kick = native_scene::swimming_wake::clips_at_water_surface(effect.layers[layer]);
+                if (!mesh.underwater_particle_ceiling ||
+                    (kick ? *mesh.underwater_particle_ceiling != -4.7f : *mesh.underwater_particle_ceiling < 0.f) ||
+                    mesh.alpha_cutoff != .5f || mesh.alpha_blend || mesh.soft_depth || !mesh.rigid_wave ||
+                    mesh.casts_directional_shadow || mesh.positions.size() != 4 || wake.textures.size() != 1 ||
+                    wake.textures[0].width != 64 || wake.textures[0].height != 64 || wake.textures[0].clamp ||
+                    wake.textures[0].lower_mips.size() != 6 || !native_scene::valid_texture_mips(wake.textures[0]))
+                    throw std::runtime_error("Underwater bubble lost its depth cutout, authored ceiling, or original mask");
+                continue;
+            }
             if (native_scene::swimming_wake::is_splash(surface)) {
                 const bool sheet = surface == Surface::sheet;
                 const auto mode = sheet ? native_scene::ParticleSurfaceMode::swimming_sheet :

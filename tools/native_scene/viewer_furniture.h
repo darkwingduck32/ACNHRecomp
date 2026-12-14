@@ -247,7 +247,7 @@ public:
             const auto material_motion = emission_motion.take(index);
             const auto particles = particle_motion.take(index);
             const auto place_particle = [&](uint32_t mesh) {
-                if (!particles.empty() && mesh < meshes.size() && meshes[mesh].particle_surface)
+                if (!particles.empty() && mesh < meshes.size() && meshes[mesh].particle_material_motion)
                     particle_material_motion_.push_back({static_cast<uint32_t>(instances_.size()), particles.front().shading});
             };
             const auto palette = frame.palette_offsets.empty() ? UINT32_MAX : frame.palette_offsets[index];

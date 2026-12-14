@@ -63,7 +63,7 @@ public:
     };
 
     bool poll_shoreline_upload(LiveTextureStaging& staging, size_t budget) {
-        if (!budget || !staging.available(LiveTextureLane::shoreline)) return false;
+        if (!budget) return false;
         {
             std::lock_guard lock(mutex_);
             if (!needs_shoreline(requested_) || uploaded_shores_.contains(*requested_acres_)) return false;

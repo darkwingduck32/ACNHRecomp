@@ -235,36 +235,57 @@ void test_sliced_asset_geometry() {
 void test_shared_texture_staging() {
     using native_scene::LiveTextureLane;
     using native_scene::StreamedTextureDigest;
-    const std::array textures{Texture{2, 2, {255, 0, 0, 255, 255, 0, 0, 255,
-                                             0, 255, 0, 255, 0, 255, 0, 255}}};
-    const std::array<StreamedTextureDigest, 1> digests{{{9}}};
-    OffscreenRenderer renderer(32, 32, {}, textures);
+    const Mesh panel{.positions = {{-.35f, -.5f, 0}, {.35f, -.5f, 0}, {0, .5f, 0}}, .indices = {0, 1, 2},
+                     .texcoords = {{0, 0}, {1, 0}, {.5f, 1}}, .texture = 0};
+    const Texture lower{2, 2, {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255}};
+    const Texture upper{2, 2, {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255}};
+    const std::array<StreamedTextureDigest, 1> lower_key{{{9}}}, upper_key{{{10}}}, canceled_key{{{11}}}, shore_key{{{12}}};
+    OffscreenRenderer renderer(128, 96, std::span(&panel, 1), std::span(&lower, 1));
     native_scene::LiveTextureStaging staging(renderer);
-    auto result = staging.advance(LiveTextureLane::objects, textures, digests, 8);
-    require(result.submitted_bytes == 8 && !staging.available(LiveTextureLane::world),
-            "a second lane could take over an incomplete image");
-    for (size_t i = 0; i < 8 && !result.ready; ++i) {
-        renderer.render(identity, {});
-        result = staging.advance(LiveTextureLane::objects, textures, digests, 8);
-    }
-    require(result.ready && staging.owns(LiveTextureLane::objects) && staging.available(LiveTextureLane::world),
-            "completed textures kept the upload slot occupied");
-    require(staging.advance(LiveTextureLane::world, textures, digests, 8).ready,
-            "a second lane could not use a completed private texture");
+    const auto speculative = LiveTextureLane::speculative_objects;
+    const auto flush = [&] { renderer.render(identity, {}); };
+    require(staging.advance(speculative, std::span(&lower, 1), lower_key, 8).submitted_bytes == 8,
+            "speculative image did not begin a partial upload");
+    flush();
+    require(staging.advance(LiveTextureLane::objects, std::span(&upper, 1), upper_key, 16).submitted_bytes == 16,
+            "the visible image had to wait for the speculative image");
+    flush();
+    require(staging.advance(LiveTextureLane::objects, std::span(&upper, 1), upper_key, 8).ready,
+            "the visible image did not finish first");
+    const auto visible = renderer.register_asset({.meshes = {panel}, .textures = {upper}}, upper_key);
     staging.release(LiveTextureLane::objects);
-    require(staging.advance(LiveTextureLane::world, textures, digests, 8).ready,
-            "releasing one lane discarded another lane's texture");
+    require(staging.advance(speculative, std::span(&lower, 1), lower_key, 8).submitted_bytes == 8,
+            "the suspended image could not resume");
+    flush();
+    require(staging.advance(speculative, std::span(&lower, 1), lower_key, 0).ready &&
+            staging.advance(LiveTextureLane::world, std::span(&lower, 1), lower_key, 0).ready,
+            "resuming a suspended image recopied its first slice or prevented sharing");
+    staging.release(speculative);
+    require(staging.advance(LiveTextureLane::world, std::span(&lower, 1), lower_key, 0).ready,
+            "releasing one lane discarded another lane's private image");
+    const auto resumed = renderer.register_asset({.meshes = {panel}, .textures = {lower}}, lower_key);
+    const Rgba white{255, 255, 255, 255};
+    const auto frame = renderer.render(identity, std::array{place(visible, white, -.5f, .2f), place(resumed, white, .5f, .2f)});
+    require(pixel(frame, 32, 48) == green && pixel(frame, 96, 48) == red,
+            "interleaved slices changed texture contents at publication");
 
-    const std::array<StreamedTextureDigest, 1> other{{{10}}};
-    require(staging.advance(LiveTextureLane::objects, textures, other, 8).submitted_bytes == 8,
-            "a pending registration blocked preparation of a new texture");
+    require(staging.advance(speculative, std::span(&lower, 1), canceled_key, 8).submitted_bytes == 8,
+            "the cancellable image did not start");
+    flush();
+    require(staging.advance(LiveTextureLane::shoreline, std::span(&upper, 1), shore_key, 8).submitted_bytes == 8,
+            "the suspended candidate occupied the shoreline transfer");
     staging.pause_background();
-    require(!staging.owns(LiveTextureLane::objects) && staging.owns(LiveTextureLane::world),
-            "entering a transition discarded a completed texture or retained an incomplete upload");
-    renderer.render(identity, {});
+    require(!staging.owns(speculative) && staging.owns(LiveTextureLane::world) && staging.owns(LiveTextureLane::shoreline),
+            "entering a transition lost a retained lane or kept a suspended speculative image");
+    flush();
+    require(staging.advance(LiveTextureLane::shoreline, std::span(&upper, 1), shore_key, 8).submitted_bytes == 8,
+            "canceling speculative work interrupted the shoreline transfer");
+    flush();
+    require(staging.advance(speculative, std::span(&lower, 1), canceled_key, 16).submitted_bytes == 16,
+            "an abandoned image retained its partial upload");
+    staging.release(speculative);
     staging.release(LiveTextureLane::world);
-    require(staging.advance(LiveTextureLane::shoreline, textures, digests, 8).submitted_bytes == 8,
-            "releasing the last user retained an unpublished image");
+    staging.release(LiveTextureLane::shoreline);
 }
 
 void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,

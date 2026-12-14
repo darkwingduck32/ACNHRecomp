@@ -88,36 +88,36 @@ public:
         collect_requests();
         const bool background = scope != LiveUploadScope::required;
         if (background ? loading_ || !max_background_bytes : !loading_) return false;
-        if (staged_ && !staging.owns(LiveTextureLane::objects)) staged_->textures_ready = false;
         const auto budget = background ? std::optional{max_background_bytes} : std::nullopt;
         const auto poll_ready = [&](bool visible_only) {
-            auto result = select_upload(visible_only, budget);
+            auto result = select_upload(visible_only, budget, renderer, staging);
             return result && commit_result(renderer, meshes, std::move(*result), max_background_bytes,
                                            scope == LiveUploadScope::visible);
         };
         if (!background) {
-            if (staged_ && transition_ready(staged_->result))
-                return commit_staged(renderer, meshes, max_background_bytes, staging);
+            for (auto& slot : stages_)
+                if (slot.asset && transition_ready(slot.asset->result))
+                    return commit_staged(slot, renderer, meshes, max_background_bytes, staging);
             return poll_ready(true);
         }
 
-        bool stage_polled = false;
-        const auto advance_stage = [&] {
-            if (stage_polled || !staged_) return false;
-            const bool consumed = poll_staged(renderer, meshes, max_background_bytes, staging);
-            stage_polled = staged_.has_value();
-            return consumed;
+        const bool visible = scope == LiveUploadScope::visible;
+        std::array<bool, 2> polled{};
+        const auto advance_stages = [&] {
+            for (size_t i = 0; i < stages_.size(); ++i) {
+                auto& slot = stages_[i];
+                if (polled[i] || !slot.asset || required_result(slot.asset->result) != visible) continue;
+                if (poll_staged(slot, renderer, meshes, max_background_bytes, staging)) return true;
+                polled[i] = slot.asset.has_value();
+            }
+            return false;
         };
-        if (scope == LiveUploadScope::visible) {
-            const auto visible_stage = [&] {
-                return staged_ && required_result(staged_->result) && advance_stage();
-            };
-            return visible_stage() || poll_ready(true) || visible_stage() ||
+        if (visible)
+            return advance_stages() || poll_ready(true) || advance_stages() ||
                    upload_animated_view(renderer, meshes, max_background_bytes, true);
-        }
-        if (advance_stage()) return true;
+        if (advance_stages()) return true;
         if (upload_animated_view(renderer, meshes, max_background_bytes)) return true;
-        return poll_ready(false) || advance_stage();
+        return poll_ready(false) || advance_stages();
     }
 
     LiveSceneView scene_view(const TypedSceneFrame& frame) {
@@ -1198,6 +1198,10 @@ private:
         uint64_t geometry_ticket{};
         bool geometry_ready{};
     };
+    struct StageSlot {
+        LiveTextureLane lane;
+        std::optional<StagedResult> asset;
+    };
 
     static size_t geometry_upload_bytes(const Scene& scene) {
         size_t bytes = 0;
@@ -1209,7 +1213,8 @@ private:
         return !result.staging_failed && result.scene && !result.scene->meshes.empty();
     }
 
-    std::optional<Result> select_upload(bool visible_only, std::optional<size_t> budget) {
+    std::optional<Result> select_upload(bool visible_only, std::optional<size_t> budget,
+                                        OffscreenRenderer& renderer, LiveTextureStaging& staging) {
         std::lock_guard lock(mutex_);
         if (budget) {
             resume_prefetch(*budget);
@@ -1221,59 +1226,73 @@ private:
             });
             if (deferred) changed_.notify_one();
         }
+        const auto speculative = [&](const StageSlot& slot) {
+            return slot.asset && !required_result(slot.asset->result);
+        };
+        auto slot = std::ranges::find_if(stages_, [](const StageSlot& candidate) { return !candidate.asset; });
+        if (visible_only && slot == stages_.end()) slot = std::ranges::find_if(stages_, speculative);
+        if (!visible_only && std::ranges::any_of(stages_, speculative)) slot = stages_.end();
         auto next = ready_.end();
         for (auto item = ready_.begin(); item != ready_.end(); ++item) {
             if (visible_only && !(budget ? required_result(*item) : transition_ready(*item))) continue;
-            // Keep a decoded candidate while another asset owns the staging slot.
-            if (budget && staged_ && upload_bytes(*item) > *budget) continue;
+            if (budget && slot == stages_.end() && upload_bytes(*item) > *budget) continue;
             if (next == ready_.end() || upload_priority(*item) > upload_priority(*next)) next = item;
         }
         if (next == ready_.end()) return std::nullopt;
 
         std::optional<Result> result;
-        if (budget && upload_bytes(*next) > *budget)
-            staged_.emplace(StagedResult{std::move(*next)});
-        else
+        if (budget && upload_bytes(*next) > *budget) {
+            StagedResult selected{std::move(*next)};
+            if (slot->asset) {
+                renderer.discard_staged_asset_geometry(slot->asset->geometry_ticket);
+                staging.release(slot->lane);
+                *next = std::move(slot->asset->result);
+            } else {
+                ready_.erase(next);
+            }
+            slot->asset.emplace(std::move(selected));
+        } else {
             result.emplace(std::move(*next));
-        ready_.erase(next);
+            ready_.erase(next);
+        }
         changed_.notify_one();
         return result;
     }
 
-    bool commit_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
+    bool commit_staged(StageSlot& slot, OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
                        LiveTextureStaging& staging) {
-        auto result = std::move(staged_->result);
-        const auto geometry = staged_->geometry_ticket;
-        const auto ready_geometry = staged_->geometry_ready ? geometry : 0;
+        auto result = std::move(slot.asset->result);
+        const auto geometry = slot.asset->geometry_ticket;
+        const auto ready_geometry = slot.asset->geometry_ready ? geometry : 0;
         if (!ready_geometry) renderer.discard_staged_asset_geometry(geometry);
-        staged_.reset();
+        slot.asset.reset();
         std::cout << "live object staged commit attempt id=" << result.index
                   << " model=" << asset_channel::Asset::name(result.asset.model) << std::endl;
         try {
             const bool consumed = commit_result(renderer, meshes, std::move(result), budget, false, ready_geometry);
             renderer.discard_staged_asset_geometry(ready_geometry);
-            staging.release(LiveTextureLane::objects);
+            staging.release(slot.lane);
             return consumed;
         } catch (...) {
             renderer.discard_staged_asset_geometry(ready_geometry);
-            staging.release(LiveTextureLane::objects);
+            staging.release(slot.lane);
             throw;
         }
     }
 
-    bool poll_staged(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
+    bool poll_staged(StageSlot& slot, OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, size_t budget,
                      LiveTextureStaging& staging) {
-        auto& [result, textures_ready, textures_filtered, geometry_ticket, geometry_ready] = *staged_;
+        auto& [result, textures_ready, textures_filtered, geometry_ticket, geometry_ready] = *slot.asset;
+        if (!staging.owns(slot.lane)) textures_ready = false;
         auto& scene = *result.scene;
         if (!textures_filtered) {
             remove_unsupported_block_textures(renderer, scene, result.texture_digests);
             textures_filtered = true;
         }
-        if (scene.meshes.empty()) return commit_staged(renderer, meshes, budget, staging);
+        if (scene.meshes.empty()) return commit_staged(slot, renderer, meshes, budget, staging);
         try {
             if (!textures_ready && !scene.textures.empty()) {
-                if (!staging.available(LiveTextureLane::objects)) return false;
-                const auto slice = staging.advance(LiveTextureLane::objects, scene.textures, result.texture_digests, budget);
+                const auto slice = staging.advance(slot.lane, scene.textures, result.texture_digests, budget);
                 textures_ready = slice.ready;
                 if (slice.submitted_bytes) {
                     std::cout << "live object staging id=" << result.index << " bytes=" << slice.submitted_bytes
@@ -1294,32 +1313,32 @@ private:
                 if (!geometry_ready) return false;
             }
         } catch (const std::length_error& error) {
-            fail_staged(renderer, staging, error);
+            fail_staged(slot, renderer, staging, error);
             return false;
         } catch (const std::invalid_argument& error) {
-            fail_staged(renderer, staging, error);
+            fail_staged(slot, renderer, staging, error);
             return false;
         } catch (...) {
             renderer.discard_staged_asset_geometry(geometry_ticket);
-            staging.release(LiveTextureLane::objects);
-            staged_.reset();
+            staging.release(slot.lane);
+            slot.asset.reset();
             throw;
         }
-        return commit_staged(renderer, meshes, budget, staging);
+        return commit_staged(slot, renderer, meshes, budget, staging);
     }
 
-    void fail_staged(OffscreenRenderer& renderer, LiveTextureStaging& staging, const std::exception& error) {
-        auto& result = staged_->result;
+    void fail_staged(StageSlot& slot, OffscreenRenderer& renderer, LiveTextureStaging& staging, const std::exception& error) {
+        auto& result = slot.asset->result;
         result.staging_failed = true;
         std::cerr << "live object staging unavailable " << asset_channel::Asset::name(result.asset.model)
                   << " " << error.what() << std::endl;
-        renderer.discard_staged_asset_geometry(staged_->geometry_ticket);
-        staging.release(LiveTextureLane::objects);
+        renderer.discard_staged_asset_geometry(slot.asset->geometry_ticket);
+        staging.release(slot.lane);
         {
             std::lock_guard lock(mutex_);
             budget_deferred_.emplace_back(replay_request(result), upload_bytes(result));
         }
-        staged_.reset();
+        slot.asset.reset();
     }
 
     bool commit_result(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, Result result,
@@ -1541,7 +1560,7 @@ private:
     std::deque<Result> animated_uploads_;
     std::vector<std::pair<uint32_t, rigid_bounds::Bounds>> decoded_bounds_;
     std::deque<std::pair<Result, uint64_t>> budget_deferred_;
-    std::optional<StagedResult> staged_;
+    std::array<StageSlot, 2> stages_{{{LiveTextureLane::objects}, {LiveTextureLane::speculative_objects}}};
     std::set<std::tuple<std::string, uint32_t, bool>> expression_families_;
     size_t warm_scheduled_{};
     std::map<FaceKey, uint32_t> prepared_faces_;

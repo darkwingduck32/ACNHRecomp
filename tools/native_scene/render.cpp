@@ -904,8 +904,7 @@ public:
     void discard_staged_asset_geometry(uint64_t ticket);
     StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
                                               std::span<const StreamedTextureDigest> digests, size_t byte_budget);
-    void discard_texture_uploads();
-    void discard_texture_uploads(std::span<const StreamedTextureDigest> digests);
+    void discard_texture_uploads(std::optional<std::span<const StreamedTextureDigest>> digests = std::nullopt);
     bool asset_materials_ready(std::span<const MeshOffsets> meshes, const AssetMaterialLayouts& layouts, bool create);
     uint64_t asset_material_generation() const noexcept { return asset_material_generation_; }
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
@@ -1504,7 +1503,6 @@ private:
     uint64_t reused_live_textures_{};
     std::map<StreamedTextureKey, uint32_t> streamed_texture_images_;
     struct PendingTextureUpload {
-        StreamedTextureKey key;
         Image image{};
         size_t bytes{};
         uint32_t mip{}, row{};
@@ -1520,8 +1518,9 @@ private:
     Buffer texture_slice_staging_{};
     void* texture_slice_mapping_{};
     size_t texture_slice_capacity_{};
-    bool texture_slice_in_flight_{}, texture_slice_discard_{};
-    std::optional<PendingTextureUpload> pending_texture_upload_;
+    bool texture_slice_discard_{};
+    std::optional<StreamedTextureKey> submitted_texture_slice_;
+    std::map<StreamedTextureKey, PendingTextureUpload> pending_texture_uploads_;
     std::map<StreamedTextureKey, StagedTextureImage> staged_texture_images_;
     VkDeviceSize texcoords_offset_{};
     VkDeviceSize skin_offset_{};
@@ -2438,7 +2437,8 @@ void OffscreenRenderer::Impl::validate_streamed_asset_texture(const Texture& tex
 }
 
 VkDeviceSize OffscreenRenderer::Impl::staged_texture_bytes() const {
-    VkDeviceSize bytes = pending_texture_upload_ ? pending_texture_upload_->bytes : 0;
+    VkDeviceSize bytes = 0;
+    for (const auto& [key, pending] : pending_texture_uploads_) bytes += pending.bytes;
     for (const auto& [key, stage] : staged_texture_images_) bytes += stage.bytes;
     return bytes;
 }
@@ -2448,20 +2448,22 @@ StreamedTextureStage OffscreenRenderer::Impl::stage_asset_textures(std::span<con
     if (textures.size() != digests.size() || (!textures.empty() && !texture_layout_))
         throw std::invalid_argument("staged textures require a digest for each texture");
     if (!poll_texture_upload()) return {};
-    // An ordinary registration can cache the same texture while its private upload is in flight.
-    if (pending_texture_upload_ && streamed_texture_images_.contains(pending_texture_upload_->key)) {
-        destroy_image(pending_texture_upload_->image);
-        pending_texture_upload_.reset();
-    }
     for (size_t i = 0; i < textures.size(); ++i) {
         const auto& texture = textures[i];
         const auto key = streamed_texture_key(texture, digests[i]);
-        if (streamed_texture_images_.contains(key) || staged_texture_images_.contains(key)) continue;
+        if (streamed_texture_images_.contains(key)) {
+            // A regular registration may have finished while this image was suspended.
+            const auto pending = pending_texture_uploads_.extract(key);
+            if (!pending.empty()) destroy_image(pending.mapped().image);
+            continue;
+        }
+        if (staged_texture_images_.contains(key)) continue;
         if (!byte_budget) return {};
-        if (!pending_texture_upload_) {
+        if (!pending_texture_uploads_.contains(key)) {
             validate_streamed_asset_texture(texture);
-            const auto total = staged_texture_bytes() + texture_storage_bytes(texture);
-            if (total > max_streamed_asset_bytes || live_asset_bytes_ + total + staged_geometry_bytes_ > max_streamed_cache_bytes)
+            const auto bytes = texture_storage_bytes(texture);
+            if (bytes > max_streamed_asset_bytes || live_asset_bytes_ + staged_texture_bytes() + bytes +
+                staged_geometry_bytes_ > max_streamed_cache_bytes)
                 throw std::length_error("staged textures exceed the graphics cache budget");
         }
         return {.submitted_bytes = upload_texture_slice(texture, key, byte_budget)};

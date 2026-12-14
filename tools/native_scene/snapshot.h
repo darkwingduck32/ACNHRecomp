@@ -300,7 +300,7 @@ enum class ReactionWind { ribbon, wisp };
 
 enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke,
                                  swimming_sheet, swimming_foam, water_spray, field_burst, shovel_stamp, shovel_dust,
-                                 shovel_clump, shovel_palette_clump };
+                                 shovel_clump, shovel_palette_clump, shovel_refill_contact };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;
@@ -427,7 +427,9 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
     if (mesh.waterfall) return mesh.vertex_coverage.empty(); // The original vertex color carries opacity.
-    if (mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam ||
+    const bool shovel_stamp = mesh.soft_depth && mesh.soft_depth->particle_surface &&
+        mesh.soft_depth->particle_surface->mode == ParticleSurfaceMode::shovel_stamp;
+    if (shovel_stamp || mesh.water == WaterSurface::ocean_translucent || mesh.shoreline_foam ||
         (mesh.water == WaterSurface::ocean && !mesh.vertex_coverage.empty()))
         return mesh.vertex_coverage.size() == mesh.positions.size() &&
                std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });

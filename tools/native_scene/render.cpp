@@ -3976,6 +3976,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::shovel_dust: parameters.color_mode = 44u; break;
                 case ParticleSurfaceMode::shovel_clump: parameters.color_mode = 45u; break;
                 case ParticleSurfaceMode::shovel_palette_clump: parameters.color_mode = 46u; break;
+                case ParticleSurfaceMode::shovel_refill_contact: parameters.color_mode = 47u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -5073,6 +5074,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::field_burst &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_dust &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_clump &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_refill_contact &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_palette_clump))) ||
                                (mesh.soft_depth->unlit_pigment && mesh.soft_depth->optical_density) ||
                                (mesh.soft_depth->hdr_optical_density &&
@@ -5425,6 +5427,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                  surface.mode != ParticleSurfaceMode::field_burst &&
                  surface.mode != ParticleSurfaceMode::shovel_stamp &&
                  surface.mode != ParticleSurfaceMode::shovel_dust &&
+                 surface.mode != ParticleSurfaceMode::shovel_refill_contact &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted), ripple) ||
                 !((leaf || clump || swim_sheet) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||

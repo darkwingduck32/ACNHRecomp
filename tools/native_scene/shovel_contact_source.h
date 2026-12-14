@@ -2,6 +2,15 @@
 
 namespace native_reaction_particles {
 
+inline std::array<Vector, 3> shovel_mesh_axes(const Vector& rotation) {
+    const auto [x, y, z] = rotation;
+    const float sx = std::sin(x), cx = std::cos(x), sy = std::sin(y), cy = std::cos(y);
+    const float sz = std::sin(z), cz = std::cos(z);
+    return {{{cz * cy, sz * cy, -sy},
+             {sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy},
+             {cx * sy * cz + sx * sz, cx * sy * sz - sx * cz, cx * cy}}};
+}
+
 inline size_t sample_shovel_contact(Address emitter, const native_scene::shovel_contact::Effect& effect,
                                     uint32_t mesh, std::span<ParticlePlacement> output) {
     constexpr size_t max_births = 64;
@@ -12,13 +21,13 @@ inline size_t sample_shovel_contact(Address emitter, const native_scene::shovel_
         nx::ld<uint32_t>(resource + 0x954) != effect.program ||
         nx::ld<uint64_t>(resource + 0xa40) != effect.mask ||
         nx::ld<uint64_t>(resource + 0xa60) != effect.secondary ||
-        nx::ld<uint64_t>(resource + 0xa80) != no_binding) return 0;
+        nx::ld<uint64_t>(resource + 0xa80) != no_binding || nx::ld<uint64_t>(resource + 0x910) != effect.model.id) return 0;
     const bool stamp = effect.secondary != no_binding;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
     if (flags & ~0x7f000fu) return 0;
     const auto angular = read_billboard_angular_motion(resource, flags);
     const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
-    std::array<Attribute, 7> uniform{};
+    std::array<Attribute, 11> uniform{};
     std::array<Attribute, max_births> positions, velocities, scales, seeds, rotations, offsets;
     BillboardCurve growth, alpha, gain;
     if (!angular || !read(uniform.data(), buffer, sizeof(uniform)) ||
@@ -57,6 +66,9 @@ inline size_t sample_shovel_contact(Address emitter, const native_scene::shovel_
         !finite(shade) || !finite(turn) || !finite(detail_drift) || !finite(detail_jitter) || !finite(detail_scale) ||
         !valid_atlas(atlas) || detail_atlas != Attribute{1.f, 1.f, 1.f, 1.f}) return 0;
     const DampedMotion motion{{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]}, drag, 0.f};
+    const std::array emitter_axes{unit_axis({uniform[8][0], uniform[8][1], uniform[8][2]}),
+                                  unit_axis({uniform[9][0], uniform[9][1], uniform[9][2]}),
+                                  unit_axis({uniform[10][0], uniform[10][1], uniform[10][2]})};
 
     size_t written{};
     for (size_t i = 0; i < count && written < output.size(); ++i) {
@@ -69,13 +81,16 @@ inline size_t sample_shovel_contact(Address emitter, const native_scene::shovel_
         const auto displacement = motion.displacement(velocities[i], elapsed + uniform[2][3]);
         const auto curve = alpha.evaluate(phase)[0] * uniform[0][3];
         const auto opacity = stamp ? gain.evaluate(phase)[0] * uniform[1][3] : curve;
-        ParticlePlacement particle{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()), .billboard = true};
-        particle.billboard_rotation = angular->rotation(rotations[i], seeds[i], elapsed);
-        particle.billboard_scale = {.5f * scale[0] * scales[i][0] * uniform[3][1],
-                                    .5f * scale[1] * scales[i][1] * uniform[3][2], 1.f};
-        particle.origin_x = origin[0];
-        particle.origin_y = origin[1];
-        particle.view_offset = .5f * origin[2];
+        ParticlePlacement particle{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()),
+                                   .view_aligned_model = stamp};
+        const auto axes = shovel_mesh_axes(angular->rotation(rotations[i], seeds[i], elapsed));
+        const Vector size{scale[0] * scales[i][0] * uniform[3][1], scale[1] * scales[i][1] * uniform[3][2],
+                          scale[2] * scales[i][2] * uniform[3][3]};
+        if (stamp) {
+            particle.origin_x = .5f * origin[0];
+            particle.origin_y = .5f * origin[1];
+            particle.view_offset = .5f * origin[2];
+        }
         particle.rgba[3] = 1.f;
         auto& material = particle.material_motion.emplace();
         material.primary_uv = {atlas[0] / atlas[2], atlas[1] / atlas[3], offsets[i][0] * offset, 0.f};
@@ -102,11 +117,16 @@ inline size_t sample_shovel_contact(Address emitter, const native_scene::shovel_
             center = basis[3];
             for (size_t axis = 0; axis < 3; ++axis)
                 center += basis[axis] * std::fma(displacement[axis], scales[i][3], positions[i][axis]);
+            const Vector emitter_row{emitter_axes[0][row], emitter_axes[1][row], emitter_axes[2][row]};
+            for (size_t axis = 0; axis < 3; ++axis) {
+                auto& coefficient = particle.model[row * 4 + axis];
+                coefficient = (stamp ? axes[axis][row] : dot(emitter_row, axes[axis])) * size[axis];
+                if (!stamp) center += .5f * origin[axis] * coefficient;
+            }
         }
         if (opacity > 0.f && material.opacity[3] > 0.f && finite(material.opacity) &&
             finite(material.primary_uv) && finite(material.secondary_uv) && finite(material.mask_uv) &&
-            finite(material.texture_mix) && finite(particle.model) && finite(particle.rgba) &&
-            finite(particle.billboard_scale) && finite(*particle.billboard_rotation))
+            finite(material.texture_mix) && finite(particle.model) && finite(particle.rgba))
             output[written++] = particle;
     }
     return written;

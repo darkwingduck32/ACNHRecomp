@@ -53,6 +53,7 @@ struct ParticlePlacement {
     Vector billboard_scale;
     float roll;
     bool billboard;
+    bool view_aligned_model{};
     Vector billboard_direction{};
     Vector billboard_stretch{};
     float origin_y{}, uv_roll{}, origin_x{};
@@ -2046,7 +2047,18 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
         instance.mesh = particle.mesh;
         std::ranges::copy(particle.rgba, instance.rgba);
         std::ranges::copy(particle.model, instance.model);
-        if (particle.billboard_rotation) {
+        if (particle.view_aligned_model) {
+            for (size_t row = 0; row < 3; ++row) {
+                const Vector basis{right[row], up[row], facing[row]};
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    const Vector local{particle.model[axis], particle.model[4 + axis], particle.model[8 + axis]};
+                    instance.model[4 * row + axis] = dot(basis, local);
+                }
+                const Vector offset{particle.origin_x, particle.origin_y, particle.view_offset};
+                const Vector world_axes{instance.model[4 * row], instance.model[4 * row + 1], instance.model[4 * row + 2]};
+                instance.model[4 * row + 3] += dot(world_axes, offset);
+            }
+        } else if (particle.billboard_rotation) {
             const auto axes = rotated_billboard_axes(*particle.billboard_rotation);
             const auto normal = cross(axes[0], axes[1]);
             float perspective_scale = 1.f;

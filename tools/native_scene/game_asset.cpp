@@ -5906,6 +5906,7 @@ struct GameReactionArchive::Archive {
         const bool stamp = effect.secondary != reaction_particles::no_binding;
         const auto sampling = stamp ? 0x0202u : 0x0101u;
         if (file.emitter_program(emitter) != effect.program || emitter.primitive != reaction_particles::no_binding ||
+            file.emitter_model(emitter) != effect.model.id ||
             mask.identifier != effect.mask || mask.sampling != sampling || detail.identifier != effect.secondary ||
             unused.identifier != reaction_particles::no_binding || (stamp && detail.sampling != sampling))
             throw std::invalid_argument("unexpected original shovel dust bindings");
@@ -5914,8 +5915,11 @@ struct GameReactionArchive::Archive {
         if (!(stamp ? particle_opacity_mask(shape) : particle_gray_alpha(shape)) ||
             !(controls[2] >= 0.f && controls[2] < 1.f && controls[5] >= 0.f))
             throw std::invalid_argument("invalid shovel dust opacity or depth controls");
-        auto mesh = particle_quad();
-        const auto mode = stamp ? ParticleSurfaceMode::shovel_stamp : ParticleSurfaceMode::field_burst;
+        const auto& model = effect.model;
+        auto mesh = ModelFile(file.embedded_model(model.index, model.id)).mesh(model.name, model.shape, true, stamp);
+        if (mesh.indices.size() != model.indices)
+            throw std::invalid_argument("unexpected original shovel refill index count");
+        const auto mode = stamp ? ParticleSurfaceMode::shovel_stamp : ParticleSurfaceMode::shovel_refill_contact;
         mesh.soft_depth = SoftDepthMaterial{.fade_range = controls[5], .alpha_reference = controls[2],
             .particle_surface = ParticleSurfaceMaterial{mode, stamp ? 1u : 0u}};
         mesh.rigid_wave = true;

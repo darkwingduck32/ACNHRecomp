@@ -8242,13 +8242,19 @@ Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::strin
     scan_textures(model_member(archive_members(data)), textures);
     if (textures.size() != 1) throw std::invalid_argument("invalid DIY thumbnail texture count");
     const auto& record = textures.front();
-    if (record.file.u32(record.info + 0x1c) != 0x2d06 ||
-        record.file.u16(record.info + 0x18) != 1)
-        throw std::invalid_argument("unsupported authored DIY thumbnail format");
+    const auto format = record.file.u32(record.info + 0x1c);
+    if ((format != 0x2d06 && format != 0x1c06) || record.file.u16(record.info + 0x18) != 1 ||
+        record.file.u32(record.info + 0x58) != 0x05040302)
+        throw std::invalid_argument("unsupported authored menu image format");
     const auto width = record.file.u32(record.info + 0x24);
     const auto height = record.file.u32(record.info + 0x28);
     if (!width || !height || width > 256 || height > 256)
-        throw std::invalid_argument("unsupported authored DIY thumbnail extent");
+        throw std::invalid_argument("unsupported authored menu image extent");
+    if (format == 0x1c06) {
+        auto image = decode_color(record, false);
+        image.clamp = true;
+        return image;
+    }
     auto [w, h, blocks] = untile_base_level(record, 4, 16);
     Texture result{w, h, std::vector<uint8_t>(size_t(w) * h * 4), false, true};
     if (nx::nvn::astc_decode_image(blocks.data(), w, h, 1, 4, 4, true, result.rgba.data()))

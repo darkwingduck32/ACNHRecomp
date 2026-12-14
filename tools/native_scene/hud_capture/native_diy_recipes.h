@@ -2,11 +2,11 @@
 
 #include "native_dialogue.h"
 #include "diy_recipe_atlas.h"
+#include "native_menu_art.h"
 
 #include <cmath>
 #include <cstdio>
 #include <mutex>
-#include <unordered_map>
 
 namespace native_diy_recipes {
 using native_capture::U;
@@ -22,42 +22,6 @@ struct Name {
 
 inline bool observing(U frame) {
     return native_dialogue::observing(frame);
-}
-
-struct BoundThumbnail { U descriptor; uint32_t key; };
-inline std::mutex thumbnail_mutex;
-inline std::unordered_map<U, BoundThumbnail> thumbnails;
-
-inline void observe_thumbnail_assignment(U request, U texture_info, bool assigned) {
-    if (!texture_info || !observing(native_capture::frame())) return;
-    const auto name_pointer = request ? read<U>(request + 0x60) : 0;
-    Name<128> filename;
-    if (assigned && name_pointer)
-        native_capture::read_metadata(filename.value.data(), name_pointer, filename.value.size() - 1);
-    auto name = filename.view();
-    if (name.starts_with("Model/")) name.remove_prefix(6);
-    if (name.ends_with(".Nin_NX_NVN.zs")) name.remove_suffix(14);
-    using art::Thumbnail;
-    constexpr std::array kinds{
-        std::pair<std::string_view, Thumbnail>{"Layout_DIYRecipeIcon_", Thumbnail::recipe},
-        std::pair<std::string_view, Thumbnail>{"Layout_CookingIcon_", Thumbnail::cooking},
-        std::pair<std::string_view, Thumbnail>{"Layout_MenuIcon_", Thumbnail::material},
-        std::pair<std::string_view, Thumbnail>{"Layout_GardeningIcon_", Thumbnail::material},
-    };
-    const auto match = std::ranges::find_if(kinds, [&](const auto& kind) { return name.starts_with(kind.first); });
-    std::lock_guard lock(thumbnail_mutex);
-    if (match == kinds.end() || name.size() == match->first.size()) {
-        thumbnails.erase(texture_info);
-        return;
-    }
-    const auto descriptor = read<U>(texture_info + 8);
-    if (descriptor == UINT64_MAX) {
-        thumbnails.erase(texture_info);
-        return;
-    }
-    if (thumbnails.size() >= 1024 && !thumbnails.contains(texture_info)) thumbnails.erase(thumbnails.begin());
-    thumbnails.insert_or_assign(texture_info,
-        BoundThumbnail{descriptor, art::thumbnail_key(name.substr(match->first.size()), match->second)});
 }
 
 inline Name<> pane_name(U pane) {
@@ -118,18 +82,6 @@ inline std::optional<unsigned> category_art(U pane) {
     const auto match = std::ranges::find(art::category_textures, binding.view());
     return match == art::category_textures.end() ? std::nullopt :
         std::optional{unsigned(match - art::category_textures.begin())};
-}
-
-inline uint32_t thumbnail_art(U pane) {
-    const U material = read<U>(pane + 0xd8);
-    if (!material || (read<uint32_t>(material + 0x14) & 3) != 1) return 0;
-    const U maps = read<U>(material + 0x18);
-    const U info = read<U>(maps + 8);
-    if (!info) return 0;
-    const U descriptor = read<U>(info + 8);
-    std::lock_guard lock(thumbnail_mutex);
-    const auto found = thumbnails.find(info);
-    return found != thumbnails.end() && found->second.descriptor == descriptor ? found->second.key : 0;
 }
 
 struct Picture {
@@ -261,7 +213,8 @@ inline void observe(U pane) {
     if (!root || !draw) return;
     const auto label = name.starts_with("T_") ? text(pane, draw) : Text{};
     const auto icon = category && name.starts_with("P_Icon_") ? category_art(pane) : std::nullopt;
-    const auto thumbnail = (card || ingredient) && name == "P_Icon_00" ? thumbnail_art(pane) : 0;
+    const auto thumbnail = (card || ingredient) && name == "P_Icon_00"
+        ? native_menu_art::dynamic_icon(native_menu_art::picture_texture(pane)) : 0;
     std::lock_guard lock(mutex);
     if (native_capture::frame() != frame) return;
     auto& page = pages[frame % pages.size()];

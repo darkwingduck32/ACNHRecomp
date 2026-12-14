@@ -4,12 +4,15 @@ from pathlib import Path
 import shutil
 
 from ..reference_capture.overlay import in_function, insert, verify_inputs
-from ..tree_capture.overlay import check_words
 
 
 def install(exefs, analysis, generated, output, catalog):
     verify_inputs(exefs, analysis)
-    check_words(analysis, ((0x27D6E8, 0x39017268), (0x2FC0280, 0x940E8DF3), (0x2FC0284, 0x52802009)))
+    with analysis.open('rb') as stream:
+        for address, expected in ((0x27D6E8, 0x39017268), (0x3363A4C, 0xD10343FF), (0x3363B8C, 0x2A1503E0)):
+            stream.seek(address)
+            if int.from_bytes(stream.read(4), 'little') != expected:
+                raise ValueError(f'Unexpected menu instruction at {address:#x}')
     mapping_file = output / 'mapping.json'
     mapping = json.loads(mapping_file.read_text(encoding='utf-8'))
     unit = 'code_054.cpp'
@@ -24,21 +27,21 @@ def install(exefs, analysis, generated, output, catalog):
     dest.write_text('#include "native_dialogue_choices.h"\n#include "native_pockets.h"\n'
                     '#include "native_diy_recipes.h"\n' + text, encoding='utf-8')
     for header in ('native_dialogue.h', 'native_dialogue_choices.h', 'native_pockets.h', 'pocket_atlas_layout.h',
-                   'native_diy_recipes.h', 'diy_recipe_atlas.h'):
+                   'native_diy_recipes.h', 'diy_recipe_atlas.h', 'native_menu_art.h', 'menu_icon_key.h'):
         shutil.copyfile(Path(__file__).with_name(header), output / header)
     shutil.copyfile(catalog / 'live_dialogue_catalog.h', output / 'live_dialogue_catalog.h')
     mapping[unit] = str(dest)
-    unit = 'code_1043.cpp'
+    unit = 'code_1122.cpp'
     source = Path(mapping.get(unit, generated / unit)).read_text(encoding='utf-8-sig')
-    source = in_function(source, '02FC0248', recipe_texture_hook)
+    source = in_function(source, '03363A4C', menu_texture_hook)
     dest = output / unit
-    dest.write_text('#include "native_diy_recipes.h"\n' + source, encoding='utf-8')
+    dest.write_text('#include "native_menu_art.h"\n' + source, encoding='utf-8')
     mapping[unit] = str(dest)
     mapping_file.write_text(json.dumps(mapping, indent=2), encoding='utf-8')
 
 
-def recipe_texture_hook(body):
-    before = "    x20 = uint32_t(uint32_t(x3)); // mov w20, w3"
-    after = "    x9 = uint32_t(0x100ull); // mov w9, #0x100"
-    body = insert(body, before, "    const uint64_t diy_request = x0, diy_texture = x2;", after=True)
-    return insert(body, after, "    native_diy_recipes::observe_thumbnail_assignment(diy_request, diy_texture, (x0 & 1) != 0);")
+def menu_texture_hook(body):
+    entry = "    x31 = uint64_t(uint64_t(x31) - uint64_t(0xd0ull)); // sub sp, sp, #0xd0"
+    result = "    x0 = uint32_t(uint32_t(x21)); // mov w0, w21"
+    body = insert(body, entry, "    const uint64_t texture_request = x0, texture_info = x2;")
+    return insert(body, result, "    native_menu_art::observe_assignment(texture_request, texture_info, x0 != 0);", after=True)

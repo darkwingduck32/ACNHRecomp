@@ -2,7 +2,7 @@
 
 #include "frame_stream.h"
 #include "game_asset.h"
-#include "hud_capture/diy_recipe_atlas.h"
+#include "hud_capture/menu_icon_key.h"
 #include "render.h"
 
 #include <algorithm>
@@ -20,7 +20,7 @@ public:
     void resolve(TypedSceneFrame& frame) {
         std::vector<uint32_t> visible;
         for (auto& sprite : frame.sprites) {
-            if (!diy_recipe_atlas::is_thumbnail(sprite.texture)) continue;
+            if (!menu_icon::is_icon(sprite.texture)) continue;
             if (const auto found = slots_.find(sprite.texture); found != slots_.end()) {
                 if (found->second) sprite.texture = *found->second;
             } else if (std::ranges::find(visible, sprite.texture) == visible.end()) {
@@ -29,7 +29,7 @@ public:
         }
         // A changed category replaces unscheduled work from the prior view.
         requested_ = std::move(visible);
-        std::erase_if(frame.sprites, [](const auto& sprite) { return diy_recipe_atlas::is_thumbnail(sprite.texture); });
+        std::erase_if(frame.sprites, [](const auto& sprite) { return menu_icon::is_icon(sprite.texture); });
         schedule();
     }
 
@@ -73,31 +73,17 @@ private:
     };
 
     static Archives index(const std::filesystem::path& romfs) {
-        using diy_recipe_atlas::Thumbnail;
-        constexpr std::array families{
-            std::pair<std::string_view, Thumbnail>{"Layout_DIYRecipeIcon_", Thumbnail::recipe},
-            std::pair<std::string_view, Thumbnail>{"Layout_CookingIcon_", Thumbnail::cooking},
-            std::pair<std::string_view, Thumbnail>{"Layout_MenuIcon_", Thumbnail::material},
-            std::pair<std::string_view, Thumbnail>{"Layout_GardeningIcon_", Thumbnail::material},
-        };
         constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
         Archives result;
         for (const auto& file : std::filesystem::directory_iterator(romfs / "Model")) {
             auto archive = file.path().filename().string();
             if (!std::string_view(archive).ends_with(suffix)) continue;
             archive.resize(archive.size() - suffix.size());
-            const auto family = std::ranges::find_if(families, [&](const auto& pair) {
-                return std::string_view(archive).starts_with(pair.first);
-            });
-            if (family == families.end()) continue;
-            const auto name = std::string_view(archive).substr(family->first.size());
-            const auto id = diy_recipe_atlas::thumbnail_key(name, family->second);
+            const auto id = menu_icon::archive_key(archive);
+            if (!id) continue;
             const auto [prior, inserted] = result.try_emplace(id, archive);
-            if (inserted || prior->second.empty()) continue;
-            const auto old = std::string_view(prior->second);
-            const auto old_family = std::ranges::find_if(families, [&](const auto& pair) { return old.starts_with(pair.first); });
-            if (name != old.substr(old_family->first.size())) prior->second.clear();
-            else if (family < old_family) prior->second = std::move(archive);
+            // An ambiguous selector must never resolve to another item's artwork.
+            if (!inserted && prior->second != archive) prior->second.clear();
         }
         return result;
     }

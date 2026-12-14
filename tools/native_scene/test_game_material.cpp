@@ -4,6 +4,7 @@
 #include "game_minimap.h"
 #include "game_world.h"
 #include "hud_capture/diy_recipe_atlas.h"
+#include "hud_capture/menu_icon_key.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
@@ -56,6 +57,25 @@ void check_diy_recipe_art(const std::filesystem::path& romfs) {
         }
         if (preview.width != 256 || preview.height != 256 || !clear || !opaque)
             throw std::runtime_error("DIY preview lost the authored cutout");
+    }
+}
+
+void check_pocket_icon_art(const std::filesystem::path& romfs) {
+    namespace icon = native_scene::menu_icon;
+    static_assert(icon::archive_key("Layout_MenuIcon_Net") == icon::key("Net", icon::Family::pocket));
+    static_assert(icon::archive_key("Layout_GardeningIcon_Net") != icon::archive_key("Layout_MenuIcon_Net"));
+    for (const char* archive : {"Layout_MenuIcon_Net", "Layout_MenuIcon_Apple", "Layout_MenuIcon_WBagBlack",
+                                "Layout_GardeningIcon_GardenEditPltAzaleaPink"}) {
+        const auto image = native_scene::read_diy_recipe_thumbnail(romfs, archive);
+        if (image.width != 128 || image.height != 128 || image.srgb || !image.clamp ||
+            image.rgba.size() != 128u * 128u * 4u)
+            throw std::runtime_error("Pockets icon lost its original layout: " + std::string(archive));
+        bool clear = false, opaque = false;
+        for (size_t i = 3; i < image.rgba.size(); i += 4) {
+            clear |= image.rgba[i] == 0;
+            opaque |= image.rgba[i] >= 244;
+        }
+        if (!clear || !opaque) throw std::runtime_error("Pockets icon lost its original cutout");
     }
 }
 
@@ -4055,6 +4075,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--diy-recipes") {
         try {
             check_diy_recipe_art(argv[2]);
+            check_pocket_icon_art(argv[2]);
             std::cout << "DIY Recipes artwork decoded from the original archives\n";
             return 0;
         } catch (const std::exception& error) {

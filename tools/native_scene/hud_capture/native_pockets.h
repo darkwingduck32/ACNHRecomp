@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_dialogue.h"
+#include "native_menu_art.h"
 #include "pocket_atlas_layout.h"
 
 #include <bit>
@@ -81,6 +82,7 @@ inline std::optional<Slot> identify_slot(U pane) {
 }
 
 struct NamedItem { Point anchor; Page name; };
+struct ItemIcon { Rect rect{}; uint32_t texture{}; uint8_t opacity{}; };
 
 struct Sample {
     U frame = 0, root = 0;
@@ -88,6 +90,7 @@ struct Sample {
     uint8_t opacity = 0;
     std::array<Point, max_capacity> positions{};
     std::array<uint16_t, max_capacity> quantities{};
+    std::array<ItemIcon, max_capacity> item_icons{};
     std::array<std::optional<Rect>, art::panels.size()> panels;
     std::array<std::optional<Rect>, max_capacity> slot_rects, equipped_rects;
     std::optional<Rect> cursor_rect;
@@ -156,6 +159,20 @@ inline void observe_chrome(U frame, U pane, std::string_view label) {
     }
 }
 
+inline void observe_item_icon(U frame, U pane, uint8_t opacity) {
+    constexpr std::array path{"N_Btn_01"sv, "N_Icon_00"sv, "N_IconOff_04"sv, "N_Valid_00"sv};
+    const auto valid = dialogue_root(pane, path);
+    if (!valid) return;
+    const auto slot = identify_slot(read<U>(valid + 0x18));
+    if (!slot) return;
+    const auto texture = native_menu_art::pocket_icon(pane);
+    const auto pixels = pane_pixels(pane);
+    if (!texture || !pixels) return;
+    std::lock_guard lock(mutex);
+    if (native_capture::frame() == frame)
+        sample_for(frame, slot->root).item_icons[slot->index] = {*pixels, texture, opacity};
+}
+
 inline void observe(U pane, U base) {
     const U frame = native_capture::frame();
     if (!pane || !native_dialogue::observing(frame)) return;
@@ -166,7 +183,10 @@ inline void observe(U pane, U base) {
     const std::string_view label(name.data(), name.size());
     const auto opacity = nx::ld<uint8_t>(pane + 0x5a);
     const bool authored = pocket_art_enabled();
-    if (authored && type == 0x4a87220 && opacity) observe_chrome(frame, pane, label);
+    if (authored && type == 0x4a87220 && opacity) {
+        if (label.starts_with("P_Icon_00\0"sv)) observe_item_icon(frame, pane, opacity);
+        else observe_chrome(frame, pane, label);
+    }
     if (type == 0x4a875b8 && opacity && (label.starts_with("T_Name_00\0"sv) || label.starts_with("T_Name_01\0"sv))) {
         const U text_pane = pane;
         if (label.starts_with("T_Name_01\0"sv)) {
@@ -334,8 +354,23 @@ inline std::optional<Result> append(U frame, native_dialogue::NativeSceneLiveSpr
         chrome(rect, art::slot, authored ? art_slot : color);
         if (authored) {
             const float cx = (rect[0] + rect[2]) * .5f, cy = (rect[1] + rect[3]) * .5f;
-            // A visible item pane gives occupancy. Its evaluated texture identity is not carried yet.
-            if (filled) text(u"?", cx - 7, cx + 20, cy + 6, art_ink, .7f);
+            const auto& item = sample.item_icons[index];
+            const auto& slot_rect = sample.slot_rects[index];
+            if (filled && item.texture && slot_rect) {
+                const auto& source = *slot_rect;
+                const float sx = (rect[2] - rect[0]) / (source[2] - source[0]);
+                const float sy = (rect[3] - rect[1]) / (source[3] - source[1]);
+                const float scale = std::min(sx, sy);
+                const float source_x = (source[0] + source[2]) * .5f, source_y = (source[1] + source[3]) * .5f;
+                const Rect bounds{cx + (item.rect[0] - source_x) * scale,
+                                  cy + (item.rect[1] - source_y) * scale,
+                                  cx + (item.rect[2] - source_x) * scale,
+                                  cy + (item.rect[3] - source_y) * scale};
+                native_dialogue::sprite(sprites, bounds, {0, 0, 1, 1}, {1, 1, 1, float(item.opacity) / 255.f});
+                sprites.back().texture = item.texture;
+            } else if (filled) {
+                text(u"?", cx - 7, cx + 20, cy + 6, art_ink, .7f);
+            }
             if (result.equipped & bit) {
                 const Rect badge{rect[0] + 2, rect[1] + 2, rect[0] + 23, rect[1] + 23};
                 chrome(live_layout ? sample.equipped_rects[index].value_or(badge) : badge, art::equipped, white);

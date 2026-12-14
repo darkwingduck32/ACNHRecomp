@@ -8,18 +8,6 @@ namespace native_scene::diy_recipe_atlas {
 
 // The viewer resolves this texture selector before validating the frame sprites.
 inline constexpr uint32_t texture = 0x40000000;
-inline constexpr uint32_t thumbnail_tag = 0x50000000, thumbnail_tag_mask = 0xf0000000;
-enum class Thumbnail : uint8_t { recipe, cooking, material };
-
-constexpr uint32_t thumbnail_key(std::string_view name, Thumbnail type) {
-    uint32_t hash = (2166136261u ^ uint32_t(type)) * 16777619u;
-    for (const char code : name) hash = (hash ^ uint8_t(code)) * 16777619u;
-    return thumbnail_tag | (hash & ~thumbnail_tag_mask);
-}
-
-constexpr bool is_thumbnail(uint32_t texture) {
-    return (texture & thumbnail_tag_mask) == thumbnail_tag;
-}
 inline constexpr unsigned width = 1024, height = 768;
 struct Cell { unsigned x, y, width, height; };
 

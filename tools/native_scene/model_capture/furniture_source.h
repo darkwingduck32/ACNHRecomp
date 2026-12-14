@@ -127,7 +127,7 @@ inline std::optional<uint32_t> winter_plant_reference(std::string_view model) {
     return reference;
 }
 
-inline void opened_archive(std::string_view path) {
+inline void opened_archive(std::string_view path, uint32_t source = 0) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
     if (!enabled()) return;
@@ -151,6 +151,21 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (source && stream_rooms() && native_scene::asset_channel::room_archive_name(name)) {
+        Asset cue;
+        cue.kind = native_scene::asset_channel::Kind::room_archive;
+        cue.item_id = source;
+        Asset::assign(cue.archive, name);
+        cue.model = cue.archive;
+        std::lock_guard guard(lock);
+        try {
+            static Registry archives(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true,
+                native_scene::asset_channel::RegistryUse::room_archives);
+            archives.enroll(cue);
+        } catch (const std::exception&) {
+            // The placement registry still provides the normal demand-load path.
+        }
+    }
     if (name == "FtrFountain" || name == "Ftr8fairFountain") {
         const uint32_t ordinal = name == "FtrFountain" ? 446 : 448;
         for (const auto& effect : native_scene::fountain_effects::effects) {

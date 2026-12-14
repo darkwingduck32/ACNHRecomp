@@ -117,6 +117,28 @@ void check_face_archive_hint(const std::wstring& name) {
             "an empty normal digest failed to resolve the older expression");
 }
 
+void check_room_archive_registry(const std::wstring& name) {
+    using namespace asset_channel;
+    const auto key = name + L"-room-archives";
+    Registry assets(key, true);
+    Registry reader(key, false, RegistryUse::room_archives);
+    require(reader.size() == 0, "archive reader attached to the scene asset registry");
+    Registry opened(key, true, RegistryUse::room_archives);
+    Asset cue;
+    cue.kind = Kind::room_archive;
+    cue.item_id = 1510;
+    require(Asset::assign(cue.archive, "RoomMdlFloor6x6"), "valid room archive name rejected");
+    cue.model = cue.archive;
+    require(!assets.enroll(cue) && opened.enroll(cue) == dynamic_bit && reader.at(0) == cue,
+            "opening a room archive altered the scene asset registry");
+    require(opened.enroll(cue) == dynamic_bit && reader.size() == 1, "duplicate archive open in one frame was queued");
+    cue.item_id = 1720;
+    require(opened.enroll(cue) == (dynamic_bit | 1) && reader.at(1) == cue,
+            "reopening an archive on a later frame did not publish a fresh cue");
+    cue.item_id = 0;
+    require(!opened.enroll(cue) && assets.size() == 0, "untimed cue entered an asset registry");
+}
+
 void check_paged_asset_registry(const std::wstring& name) {
     using namespace asset_channel;
     const auto key = name + L"-asset-pages";
@@ -321,6 +343,7 @@ int main() try {
     check_island_layout(name);
     check_design(name);
     check_face_archive_hint(name);
+    check_room_archive_registry(name);
     check_paged_asset_registry(name);
     check_legacy_asset_registry(name);
     check_npc_face_mask(name);

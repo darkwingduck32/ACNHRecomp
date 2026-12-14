@@ -29,7 +29,8 @@ class LiveFurniture {
 public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false,
                   bool actor_block_albedo = false, bool field_block_albedo = false)
-        : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
+        : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
+          channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
@@ -37,17 +38,47 @@ public:
 
     void collect_view_requests() { collect_requests(); }
 
+    void preload_room_archives(uint64_t loading_source) {
+        const auto count = room_archives_.size();
+        if (count == next_room_archive_) return;
+        // Files can open just before the source reports a sustained scene gap.
+        const auto earliest = loading_source > 8 ? loading_source - 8 : 0;
+        constexpr uint32_t max_recent_cues = 48;
+        constexpr size_t max_preloads = 12;
+        const auto start = std::max(next_room_archive_, count - std::min(count, max_recent_cues));
+        std::lock_guard lock(mutex_);
+        for (auto index = start; index < count; ++index) {
+            const auto cue = room_archives_.at(index);
+            const auto name = asset_channel::Asset::name(cue.archive);
+            if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
+                continue;
+            const auto priority = asset_channel::room_archive_priority(name);
+            if (room_preloads_.size() == max_preloads) {
+                if (!priority || asset_channel::room_archive_priority(room_preloads_.back().name)) continue;
+                room_preloads_.pop_back();
+            }
+            const auto position = priority ? std::ranges::find_if(room_preloads_, [](const auto& pending) {
+                return !asset_channel::room_archive_priority(pending.name);
+            }) : room_preloads_.end();
+            room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id});
+        }
+        next_room_archive_ = count;
+        changed_.notify_one();
+    }
+
     // Loading progress may precede the first typed frame of the target scene.
     void wait_for_view_requests() {
         std::lock_guard lock(mutex_);
         loading_ = true;
         view_demand_ = {};
+        room_preloads_.clear();
     }
 
     void finish_view_loading() {
         {
             std::lock_guard lock(mutex_);
             loading_ = false;
+            room_preloads_.clear();
         }
         changed_.notify_one();
     }
@@ -163,6 +194,7 @@ public:
             std::lock_guard lock(mutex_);
             std::swap(view_demand_, demand);
             loading_ = loading;
+            room_preloads_.clear();
             resume_prefetch(0);
         }
         changed_.notify_one();
@@ -731,22 +763,32 @@ private:
         return std::move(decoded->scene);
     }
 
-    GameAssetArchive open_archive(std::string_view name) {
-        const auto cached = std::ranges::find_if(archives_, [&](const auto& entry) { return entry.first == name; });
+    struct RoomArchiveCue { std::string name; uint32_t source{}; };
+    struct CachedArchive { std::string name; GameAssetArchive archive; uint32_t preload_source{}; };
+
+    GameAssetArchive open_archive(std::string_view name, uint32_t preload_source = 0) {
+        const auto cached = std::ranges::find(archives_, name, &CachedArchive::name);
         if (cached != archives_.end()) {
             archives_.splice(archives_.begin(), archives_, cached);
-            return cached->second;
+            if (!preload_source && cached->preload_source) {
+                std::cout << "live room archive reused " << name << " opened_source=" << cached->preload_source << '\n' << std::flush;
+                cached->preload_source = 0;
+            }
+            return cached->archive;
         }
         GameAssetArchive archive(romfs_, name);
         constexpr size_t archive_budget = 64ull << 20;
         const auto bytes = archive.storage_bytes();
         if (bytes <= archive_budget) {
             while (archive_bytes_ > archive_budget - bytes) {
-                archive_bytes_ -= archives_.back().second.storage_bytes();
+                archive_bytes_ -= archives_.back().archive.storage_bytes();
                 archives_.pop_back();
             }
-            archives_.emplace_front(std::string(name), archive);
+            archives_.emplace_front(std::string(name), archive, preload_source);
             archive_bytes_ += bytes;
+            if (preload_source)
+                std::cout << "live room archive preloaded " << name << " opened_source=" << preload_source
+                          << " bytes=" << bytes << '\n' << std::flush;
         }
         return archive;
     }
@@ -1092,7 +1134,8 @@ private:
             const auto body = Asset::name(asset.body);
             const auto fabric = Asset::name(asset.fabric);
             const auto archive = open_archive(Asset::name(asset.archive));
-            auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body, park_surfaces_) :
+            auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body, park_surfaces_,
+                [this](std::string_view name) { return open_archive(name); }) :
                 archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest},
                                   park_surfaces_);
             if (!decoded) throw std::runtime_error("unsupported authored room or furniture sections");
@@ -1385,34 +1428,50 @@ private:
         }
         while (!stop.stop_requested()) {
             Result result;
+            std::optional<RoomArchiveCue> preload;
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] {
                         const bool has_required = required_pending(scene_queue_) != scene_queue_.end() ||
                             required_pending(queue_) != queue_.end();
+                        if (loading_ && !has_required && !room_preloads_.empty()) return true;
                         if (ready_.size() >= 2) return has_required && speculative_ready() != ready_.end();
                         return has_required || (!loading_ && (!scene_queue_.empty() || !queue_.empty() ||
                             !face_warm_queue_.empty() || !actor_warm_queue_.empty()));
                     })) return;
-                // Make a ready slot available for the required decode.
-                if (ready_.size() >= 2) defer_ready(speculative_ready());
-                if (loading_) {
-                    auto* pending = &scene_queue_;
-                    auto required = required_pending(*pending);
-                    if (required == pending->end()) {
-                        pending = &queue_;
-                        required = required_pending(*pending);
-                    }
-                    result = std::move(*required);
-                    pending->erase(required);
-                } else if (auto requested = view_demand_.take(scene_queue_, queue_)) {
-                    result = std::move(*requested);
+                if (loading_ && required_pending(scene_queue_) == scene_queue_.end() &&
+                    required_pending(queue_) == queue_.end()) {
+                    preload = std::move(room_preloads_.front());
+                    room_preloads_.pop_front();
                 } else {
-                    auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ :
-                        !actor_warm_queue_.empty() ? actor_warm_queue_ : queue_;
-                    result = std::move(pending.front());
-                    pending.pop_front();
+                    // Make a ready slot available for the required decode.
+                    if (ready_.size() >= 2) defer_ready(speculative_ready());
+                    if (loading_) {
+                        auto* pending = &scene_queue_;
+                        auto required = required_pending(*pending);
+                        if (required == pending->end()) {
+                            pending = &queue_;
+                            required = required_pending(*pending);
+                        }
+                        result = std::move(*required);
+                        pending->erase(required);
+                    } else if (auto requested = view_demand_.take(scene_queue_, queue_)) {
+                        result = std::move(*requested);
+                    } else {
+                        auto& pending = !scene_queue_.empty() ? scene_queue_ : !face_warm_queue_.empty() ? face_warm_queue_ :
+                            !actor_warm_queue_.empty() ? actor_warm_queue_ : queue_;
+                        result = std::move(pending.front());
+                        pending.pop_front();
+                    }
                 }
+            }
+            if (preload) {
+                try {
+                    open_archive(preload->name, preload->source);
+                } catch (const std::exception& error) {
+                    std::cerr << "live room archive preload unavailable " << preload->name << ' ' << error.what() << '\n';
+                }
+                continue;
             }
             try {
                 if (result.asset.kind == asset_channel::Kind::animated_texture) {
@@ -1438,6 +1497,8 @@ private:
     }
 
     asset_channel::Registry registry_;
+    asset_channel::Registry room_archives_;
+    uint32_t next_room_archive_{};
     std::wstring channel_;
     std::filesystem::path romfs_;
     const bool park_surfaces_;
@@ -1449,12 +1510,13 @@ private:
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;
-    std::list<std::pair<std::string, GameAssetArchive>> archives_;
+    std::list<CachedArchive> archives_;
     std::map<uint64_t, std::string> television_programs_;
     size_t archive_bytes_{};
     std::optional<GameReactionArchive> reactions_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
+    std::deque<RoomArchiveCue> room_preloads_;
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_, actor_warm_queue_;
     std::deque<Result> animated_uploads_;

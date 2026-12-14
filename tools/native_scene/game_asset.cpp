@@ -9327,7 +9327,8 @@ std::optional<DecodedActorSection> GameAssetArchive::actor_section(const ActorAs
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view model, uint32_t bones, uint32_t shape,
-                                                             std::string_view finish, bool park_surfaces) const {
+                                                             std::string_view finish, bool park_surfaces,
+                                                             const std::function<GameAssetArchive(std::string_view)>& open) const {
     if (!model.starts_with("RoomMdl") || (!finish.empty() && !finish.starts_with("RoomTex")))
         return std::nullopt;
     const ModelFile file(model_member(archive_->members));
@@ -9336,10 +9337,13 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
     if (!skeleton) return std::nullopt;
     const auto section = file.room_section(record, shape, bones > 1);
     if (!section || section->name.empty()) return std::nullopt;
+    const auto room_archive = [&](std::string_view name) {
+        return open ? open(name) : GameAssetArchive(archive_->romfs, name);
+    };
     std::optional<GameAssetArchive> shared;
     const auto room_texture = [&](std::string_view name, bool mask) {
         if (auto found = texture(name, mask)) return found;
-        if (!shared) shared.emplace(archive_->romfs, "RoomTexShareTexture");
+        if (!shared) shared.emplace(room_archive("RoomTexShareTexture"));
         return shared->texture(name, mask);
     };
     auto color = section->color.empty() ? std::nullopt : texture(section->color);
@@ -9355,7 +9359,7 @@ std::optional<DecodedGameModel> GameAssetArchive::room_surface(std::string_view 
         if (!std::ranges::any_of(finishes, [&](const auto& entry) {
             return entry.first == section->color && finish.starts_with(entry.second);
         })) return std::nullopt;
-        finish_archive.emplace(archive_->romfs, finish);
+        finish_archive.emplace(room_archive(finish));
         if (const auto* albedo = finish_archive->archive_->texture(std::string(finish) + "_Alb")) {
             color = decode_color(*albedo, false);
             if (const auto address_v = file.room_finish_address_v(record, *section)) {

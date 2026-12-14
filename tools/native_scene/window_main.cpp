@@ -1017,6 +1017,7 @@ int wmain(int argc, wchar_t** argv) {
                         if (channel_closed) break;
                         const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
+                        if (loading && furniture) furniture->preload_room_archives(progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
                             const bool budget_available = background_uploads.allowance(received) != 0;

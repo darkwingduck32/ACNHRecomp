@@ -71,6 +71,7 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROO
     target = source / 'hle_fs.cpp'
     base = Path(mapping.get('hle_fs.cpp', filesystem))
     text = rebase_includes(base.read_text(encoding='utf-8'), base.parent)
+    archive_hook = 'native_furniture_source::opened_archive(guest, uint32_t(nx::g_frame.load(std::memory_order_relaxed)));'
     if 'native_furniture_source::opened_archive' not in text:
         start = text.index('void OpenFile(CPU& c)')
         end = text.index('std::shared_ptr<File> open_file', start)
@@ -84,8 +85,10 @@ def install(source, *, filesystem=ROOT / 'runtime/src/hle_fs.cpp', generated=ROO
             parts.append(line)
             if marker in line:
                 indent = line[:len(line) - len(line.lstrip())]
-                parts.append(indent + 'if (!(mode & 2)) native_furniture_source::opened_archive(guest);\n')
+                parts.append(indent + 'if (!(mode & 2)) ' + archive_hook + '\n')
         text = f'#include "{header}"\n' + text[:start] + ''.join(parts) + text[end:]
+    else:
+        text = text.replace('native_furniture_source::opened_archive(guest);', archive_hook)
     target.write_text(text, encoding='utf-8')
     mapping['hle_fs.cpp'] = str(target)
     rebuild.add('hle_fs.cpp')

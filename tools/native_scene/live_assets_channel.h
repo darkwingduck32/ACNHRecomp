@@ -45,8 +45,10 @@ enum class Kind : uint32_t {
     island_flag = 16, design_easel = 17, ground_design = 18, localized_sign = 19, clothing_display = 20,
     resident_detail = 21, face_paint = 22, reaction_particle = 23, countdown = 24, room_environment = 25,
     television = 26, fireplace = 27, fence_snow = 28, winter_plant = 29,
-    museum_exhibit = 30, animated_texture = 31,
+    museum_exhibit = 30, animated_texture = 31, room_archive = 32,
 };
+
+enum class RegistryUse { scene_assets, room_archives };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
     if (!archive.starts_with("Fence") || archive.size() < 6) return false;
@@ -125,6 +127,14 @@ inline bool room_shell_model(std::string_view name) {
            (!name.ends_with("_pbc") && !name.ends_with("Cover") &&
             (name.starts_with("RoomMdlWindow") || name.starts_with("RoomMdlCurtain") ||
              name.starts_with("RoomMdlStairs") || name.starts_with("RoomMdlEntrance")));
+}
+
+inline bool room_archive_priority(std::string_view name) {
+    return room_shell_model(name) || name == "RoomMdlEnv" || name.starts_with("RoomTex");
+}
+
+inline bool room_archive_name(std::string_view name) {
+    return room_archive_priority(name) || (name.starts_with("Ftr") && !name.ends_with("_pbc"));
 }
 
 inline bool npc_species(std::string_view name) {
@@ -272,6 +282,9 @@ struct Asset {
     }
 
     bool valid() const {
+        if (kind == Kind::room_archive)
+            return archive == model && valid_name(name(archive)) && room_archive_name(name(archive)) &&
+                   item_id && !bone_count && !body.front() && !fabric.front() && !body_digest && !fabric_digest;
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
         const auto museum = kind == Kind::field ? museum_rooms::archive(name(model)) : std::string_view{};
@@ -446,8 +459,8 @@ struct Shared {
 
 class Registry {
 public:
-    Registry(std::wstring_view channel, bool publisher)
-        : prefix_(win32_channel::prefix(channel)), publisher_(publisher) {
+    Registry(std::wstring_view channel, bool publisher, RegistryUse use = RegistryUse::scene_assets)
+        : prefix_(win32_channel::prefix(channel)), publisher_(publisher), use_(use) {
         if (publisher_) first_ = map<Shared>(key(), true);
     }
     Registry(const Registry&) = delete;
@@ -456,7 +469,7 @@ public:
     // Single publisher, serialized by its scene source. Entries are immutable
     // once committed. Retaining them makes late viewer attachment safe.
     std::optional<uint32_t> enroll(const Asset& asset) {
-        if (!publisher_ || !asset.valid()) return {};
+        if (!publisher_ || !valid_entry(asset)) return {};
         const auto hash = registration_hash(asset);
         const auto [first, last] = registrations_.equal_range(hash);
         for (auto it = first; it != last; ++it)
@@ -473,7 +486,7 @@ public:
     uint32_t size() {
         if (!first_) {
             first_ = map<Shared>(key(), false);
-            if (!first_) {
+            if (!first_ && use_ == RegistryUse::scene_assets) {
                 first_ = map<Shared>(prefix_ + L".assets-v2", false);
                 legacy_ = bool(first_);
             }
@@ -488,7 +501,7 @@ public:
     Asset at(uint32_t index) {
         if (index >= size()) throw std::out_of_range("missing live asset registration");
         const auto asset = entry(index);
-        if (!asset.valid()) throw std::invalid_argument("invalid live asset registration");
+        if (!valid_entry(asset)) throw std::invalid_argument("invalid live asset registration");
         return asset;
     }
 
@@ -516,7 +529,13 @@ private:
         return mapping;
     }
 
-    std::wstring key() const { return prefix_ + L".assets-v3"; }
+    bool valid_entry(const Asset& asset) const {
+        return (use_ == RegistryUse::room_archives) == (asset.kind == Kind::room_archive) && asset.valid();
+    }
+
+    std::wstring key() const {
+        return prefix_ + (use_ == RegistryUse::room_archives ? L".room-archives-v1" : L".assets-v3");
+    }
 
     Asset& entry(uint32_t index) {
         if (index < page_capacity) return first_->view->assets[index];
@@ -554,6 +573,7 @@ private:
 
     std::wstring prefix_;
     bool publisher_;
+    RegistryUse use_;
     bool legacy_{};
     std::unique_ptr<Mapping<Shared>> first_;
     std::unordered_map<uint32_t, std::unique_ptr<Mapping<AssetPage>>> pages_;

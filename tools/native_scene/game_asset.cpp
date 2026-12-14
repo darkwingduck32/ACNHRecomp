@@ -8,6 +8,7 @@
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
 #include "fire_ignition.h"
+#include "furnishing_texture_motion.h"
 #include "field_bursts.h"
 #include "shovel_contact.h"
 #include "shovel_opening.h"
@@ -2364,6 +2365,18 @@ public:
             result.directional_shadow_fallback = use == DirectionalShadowUse::display_fallback;
         }
         return result;
+    }
+
+    bool animated_furnishing_uv(uint64_t model, const ModelSection& section) const {
+        const auto material = material_record(model, section.shape);
+        if (!material) return false;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber" ||
+            !repeat_anisotropic_sampler(*material, assignment, "_a0", section.color)) return false;
+        constexpr std::array options{"albed_texcoord", "tex_coord0_uv", "tex_coord0_mtx", "tex_coord0_calc",
+                                     "enable_tex_coord0_mtx_cancel", "enable_tex_coord0_parallax"};
+        return std::ranges::all_of(options, [&](auto option) { return shader_option(assignment, option) == "0"; });
     }
 
     std::string_view furniture_uv(uint64_t model, const ModelSection& section) const {
@@ -9108,7 +9121,7 @@ void paint_menu_layout_artwork(const std::filesystem::path& romfs, Texture& atla
             throw std::invalid_argument("missing authored menu image " + std::string(artwork.name));
         const auto format = record->file.u32(record->info + 0x1c);
         const auto swizzle = record->file.u32(record->info + 0x58);
-        const auto image = format == 0x1c06 || format == 0x1d01 || format == 0x1e01 || format == 0x0201 ?
+        const auto image = format == 0x1a06 || format == 0x1c06 || format == 0x1d01 || format == 0x1e01 || format == 0x0201 ?
             decode_color(*record, false) : decode_menu_astc(*record);
         const auto [x, y, cell_width, cell_height] = artwork.cell;
         if (!x || !y || x + cell_width >= width || y + cell_height >= height)
@@ -9210,6 +9223,7 @@ Texture read_camera_filter_atlas(const std::filesystem::path& romfs) {
     const auto archive = load_yaz0_asset(romfs / "Env/GameEnv.szs");
     const auto environment = layout_member(archive, "GameEnv.genvb");
     auto atlas = read_menu_layout_atlas(romfs, filter::width, filter::height, filter::artwork);
+    GameLayout(romfs, "CameraGuide").paint_camera_filter_plates(atlas);
     constexpr auto extent = filter::lut_extent;
     for (unsigned preset = 0; preset < filter::recipes.size(); ++preset) {
         const auto member = std::string(filter::recipes[preset]) + ".baglccr";
@@ -9333,6 +9347,39 @@ Texture read_diy_recipe_thumbnail(const std::filesystem::path& romfs, std::strin
 
 GameLayout::GameLayout(const std::filesystem::path& romfs, std::string_view name)
     : archive_(std::make_shared<const Archive>(romfs, name)) {}
+
+void GameLayout::paint_camera_filter_plates(Texture& atlas) const {
+    namespace filter = camera_filter_atlas;
+    if (atlas.width != filter::width || atlas.height != filter::height)
+        throw std::invalid_argument("invalid Camera filter atlas extent");
+    const auto materials = archive_->block("mat1");
+    const auto count = materials.u16(8);
+    for (unsigned index = 0; index < filter::plates.size(); ++index) {
+        const auto pane = archive_->block("pic1", filter::plates[index]);
+        const auto slot = pane.u16(100);
+        if (slot >= count || pane.size() != 136 || pane.f32(76) != 1920.f || pane.f32(80) != 1080.f)
+            throw std::invalid_argument("unsupported Camera filter plate layout");
+        const auto offset = materials.u32(12 + 4 * slot);
+        const auto limit = slot + 1 < count ? materials.u32(16 + 4 * slot) : materials.size();
+        if (offset < 12u + 4u * count || limit < offset + 88ull)
+            throw std::invalid_argument("invalid Camera filter plate material");
+        const BinaryView material(materials.bytes(offset, limit - offset));
+        const bool secondary_texture = material.size() == 164;
+        const auto combine = material.u32(secondary_texture ? 128 : 84);
+        if (combine != (index < 2 ? 0x00010401u : 0x00080001u))
+            throw std::invalid_argument("unsupported Camera filter plate blend");
+        auto* row = atlas.rgba.data() + size_t(filter::plate_first_row + index) * atlas.width * 4;
+        std::ranges::copy(material.bytes(36, 8), row);
+        std::ranges::copy(pane.bytes(84, 16), row + 8);
+        row[24] = pane.u8(10);
+        for (unsigned axis = 0; axis < 2; ++axis) {
+            const auto scale = material.f32((secondary_texture ? 64 : 60) + 4 * axis);
+            if (!std::isfinite(scale) || scale < 1 || scale > 3)
+                throw std::invalid_argument("invalid Camera filter plate scale");
+            row[25 + axis] = static_cast<uint8_t>(std::lround(scale * 64));
+        }
+    }
+}
 
 GameLayoutPane GameLayout::pane(std::string_view name) const {
     const auto pane = archive_->block("", name);
@@ -11823,6 +11870,11 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             !section->alpha_blend && !section->alpha_cutoff && file.animated_texture_names(*animated).has_value();
         const bool animated_albedo = animated_section && !animated->emission();
         const bool animated_emission = animated_section && animated->emission();
+        const auto* texture_motion = furnishing_texture_motion_profile(model);
+        const bool animated_uv = use == SectionUse::furniture && texture_motion && model == archive_->name &&
+            bones == 1 && section->ordinal == texture_motion->shape && section->name == texture_motion->section &&
+            section->material == texture_motion->material && !section->alpha_blend && !section->alpha_cutoff &&
+            !section->color.empty() && section->opacity.empty() && file.animated_furnishing_uv(record, *section);
         if (animated_albedo && !archive_->texture(section->color)) {
             // Retain the authored geometry and UVs even when the FMAT has no default image.
             auto mesh = file.geometry(record, section->shape, true);
@@ -11837,10 +11889,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
             static_cast<uint32_t>(result.scene.textures.size()));
         if (added) {
             auto color = section->color.empty() || glass ? std::nullopt : resolve(section->color, false);
-            if (animated_albedo && color) {
-                if (const auto* source = archive_->texture(section->color)) {
+            if ((animated_albedo || animated_uv) && color) {
+                if (const auto* source = texture_owner(section->color).archive_->texture(section->color)) {
                     attach_authored_mips(*color, source);
-                    color->clamp = true;
+                    color->clamp = animated_albedo;
                     color->anisotropic_4x = true;
                 }
             }
@@ -11889,6 +11941,7 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
         mesh.alpha_cutoff = pigment ? (section->front_faces_only ? std::optional{0.f} : std::nullopt) : section->alpha_cutoff;
         mesh.front_faces_only = section->front_faces_only;
         mesh.alpha_blend = section->alpha_blend;
+        mesh.animated_furnishing_uv = animated_uv;
         mesh.rigid_wave = door_ornament && file.drum_without_wave(record, section->shape);
         if (glass) mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                                       .unlit_pigment = true, .fresnel_alpha_bias = glass->fresnel_alpha_bias};

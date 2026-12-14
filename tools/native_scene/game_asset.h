@@ -217,6 +217,7 @@ public:
     GameLayout(const std::filesystem::path& romfs, std::string_view name);
     GameLayoutPane pane(std::string_view name) const;
     Texture art(std::string_view pane, GameLayoutArt kind = GameLayoutArt::picture, uint32_t type = 0) const;
+    void paint_camera_filter_plates(Texture& atlas) const;
 
 private:
     struct Archive;

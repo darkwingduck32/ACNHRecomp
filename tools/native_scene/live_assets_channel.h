@@ -6,6 +6,7 @@
 #include "field_bursts.h"
 #include "shovel_contact.h"
 #include "shovel_opening.h"
+#include "shore_contact_reference.h"
 #include "watering_particles.h"
 #include "rain_weather.h"
 #include "fountain_effects.h"
@@ -515,7 +516,7 @@ public:
         for (auto it = first; it != last; ++it)
             if (entry(it->second).same_registration(asset)) return dynamic_bit | it->second;
         const auto count = size();
-        if (count == dynamic_bit - 1) return {};
+        if (count >= shore_contact::asset_id_limit) return {};
         auto& slot = entry(count);
         registrations_.emplace(hash, count);
         slot = asset;

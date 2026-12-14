@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shore_contact_reference.h"
+
 namespace native_reaction_particles {
 
 enum class SplashContact { rain, watering, river_sprite, river_ring };
@@ -138,7 +140,7 @@ inline void observe_surface_splash(Address set, uint64_t frame, const SurfaceSpl
 
 template <class Instance, class Receiver>
 inline void append_surface_splashes(uint64_t frame, std::span<const float, 16> camera, std::vector<Instance>& instances,
-                                    size_t limit, Receiver&& receiver) {
+                                    size_t limit, Receiver&& receiver, bool live_shoreline) {
     std::lock_guard guard(capture_lock);
     if (frame != surface_splash_frame || !surface_splash_count || instances.size() >= limit) return;
     const auto right = unit_axis({camera[0], camera[1], camera[2]});
@@ -146,18 +148,20 @@ inline void append_surface_splashes(uint64_t frame, std::span<const float, 16> c
     const auto facing = cross(right, up);
     for (const auto& splash : std::span(surface_splashes).first(surface_splash_count)) {
         const auto height = receiver(splash.x, splash.z, splash.contact);
-        if (!height) continue;
+        if (!height && !live_shoreline) continue;
         const bool ring = splash.contact == SplashContact::river_ring;
+        const bool water_only = ring || splash.contact == SplashContact::river_sprite;
         auto& instance = instances.emplace_back();
         instance.mesh = splash.mesh;
         std::ranges::copy(splash.pigment, instance.rgba);
-        const Vector anchor{splash.x, *height, splash.z};
+        const Vector anchor{splash.x, height.value_or(0.f), splash.z};
         for (size_t axis = 0; axis < 3; ++axis) {
             const Vector view{right[axis], up[axis], facing[axis]};
             instance.model[4 * axis] = (ring ? splash.axes[0][axis] : dot(splash.axes[0], view)) * splash.half_size[0];
             instance.model[4 * axis + 1] = (ring ? splash.axes[1][axis] : dot(splash.axes[1], view)) * splash.half_size[1];
             instance.model[4 * axis + 3] = anchor[axis] + instance.model[4 * axis + 1] * splash.origin_y;
         }
+        if (!height) native_scene::shore_contact::defer(instance, splash.x, splash.z, water_only);
         if (instances.size() == limit) break;
     }
 }

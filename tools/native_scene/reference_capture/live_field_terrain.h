@@ -329,13 +329,14 @@ struct Result {
 };
 
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-inline void append_splash_receivers(U frame, const std::array<float, 16>& camera, const Cache& cache,
+inline void append_splash_receivers(U frame, const std::array<float, 16>& camera, const Cache* cache,
                                     const Land& transitioning, std::optional<float> water_offset,
-                                    std::vector<NativeSceneLiveInstance>& instances) {
+                                    std::vector<NativeSceneLiveInstance>& instances, bool live_shoreline) {
     using native_reaction_particles::SplashContact;
     std::array<size_t, 2> ground_count{}, water_count{};
     size_t river_sprites{}, river_rings{};
     const auto receiver = [&](float x, float z, SplashContact contact) -> std::optional<float> {
+        if (!cache) return {};
         // The published transform describes a flat receiver only for these authored full tiles.
         constexpr float first = origin - spacing / 2;
         if (!(x >= first && z >= first && x < first + width * spacing && z < first + height * spacing))
@@ -343,8 +344,8 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
         const auto column = size_t((x - first) / spacing);
         const auto row = size_t((z - first) / spacing);
         const auto index = column * height + row;
-        const auto& cell = cache.cells[index];
-        if (!cell.model || !cache.decoded_land[index] || transitioning[index]) return {};
+        const auto& cell = cache->cells[index];
+        if (!cell.model || !cache->decoded_land[index] || transitioning[index]) return {};
         if (contact == SplashContact::river_sprite || contact == SplashContact::river_ring) {
             if (!water_offset || !cell.model->river) return {};
             const bool ring = contact == SplashContact::river_ring;
@@ -357,7 +358,7 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
         const auto& terrain = *cell.model->terrain;
         if (terrain.archive == "FldUnit" && terrain.model == "Base_0") {
             ++ground_count[watering];
-            return cell.transform[7] + (cache.decoded[index].road_model ? path_lift : 0.f);
+            return cell.transform[7] + (cache->decoded[index].road_model ? path_lift : 0.f);
         }
         if (water_offset && terrain.archive == "FldUnitRiver" && terrain.model == "River8A_0") {
             ++water_count[watering];
@@ -365,7 +366,8 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
         }
         return {};
     };
-    native_reaction_particles::append_surface_splashes(frame, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES, receiver);
+    native_reaction_particles::append_surface_splashes(frame, camera, instances, NATIVE_SCENE_LIVE_MAX_INSTANCES,
+                                                       receiver, live_shoreline);
     static const bool trace = std::getenv("NX_REACTION_WITNESS") != nullptr;
     if (trace && (ground_count[0] || water_count[0]))
         std::fprintf(stderr, "live rain contact receivers frame=%llu ground=%zu water=%zu\n",
@@ -381,7 +383,15 @@ inline void append_splash_receivers(U frame, const std::array<float, 16>& camera
 
 inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, std::optional<uint32_t> river_mesh,
                      [[maybe_unused]] std::vector<float>* foliage = nullptr,
-                     [[maybe_unused]] const std::array<float, 16>* splash_camera = nullptr) {
+                     [[maybe_unused]] const std::array<float, 16>* splash_camera = nullptr,
+                     [[maybe_unused]] bool live_shoreline = false) {
+    const auto shore_only = [&] {
+#ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
+        if (splash_camera && live_shoreline)
+            append_splash_receivers(frame, *splash_camera, nullptr, {}, {}, instances, true);
+#endif
+        return Result{};
+    };
     static const auto tile_meshes = [] {
         std::bitset<terrain_mesh_count> meshes;
         for (const auto& entry : field_models)
@@ -391,7 +401,7 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
     }();
     thread_local const auto cached = std::make_unique<Cache>();
     auto& cache = *cached;
-    if (!cache.update(frame)) return {};
+    if (!cache.update(frame)) return shore_only();
     std::bitset<cell_count> covered, water, transitioning;
     std::optional<float> river_offset;
     bool uniform_water = true;
@@ -417,9 +427,9 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
             };
             if (!matches(cache.cells[*i])) {
                 // On the edit frame, evaluated geometry can still represent the previous tile.
-                if (cache.changed_frame != frame) return {};
+                if (cache.changed_frame != frame) return shore_only();
                 const auto old = std::ranges::lower_bound(cache.changed, *i, {}, &ChangedCell::index);
-                if (old == cache.changed.end() || old->index != *i || !matches(old->previous)) return {};
+                if (old == cache.changed.end() || old->index != *i || !matches(old->previous)) return shore_only();
                 transitioning.set(*i);
             }
             covered.set(*i);
@@ -427,7 +437,7 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
     }
     if ((covered & ~transitioning).none() ||
         instances.size() + cache.patches.size() + cache.rivers.size() + cache.roads.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES)
-        return {};
+        return shore_only();
     const auto start = instances.size();
     for (const Patch& patch : cache.patches)
         if (!covered[patch.cell]) instances.push_back(patch.instance);
@@ -458,8 +468,8 @@ inline Result append(U frame, std::vector<NativeSceneLiveInstance>& instances, s
     if (foliage && fences_enabled()) result.fences = append_fences(frame, cache, instances, *foliage);
 #endif
 #ifdef NX_COMPILED_NATIVE_REACTION_PARTICLES
-    if (splash_camera) append_splash_receivers(frame, *splash_camera, cache, transitioning,
-                                               uniform_water ? river_offset : std::nullopt, instances);
+    if (splash_camera) append_splash_receivers(frame, *splash_camera, &cache, transitioning,
+                                               uniform_water ? river_offset : std::nullopt, instances, live_shoreline);
 #endif
     return result;
 }

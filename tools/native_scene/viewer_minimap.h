@@ -3,6 +3,8 @@
 #include "game_minimap.h"
 #include "island_layout_channel.h"
 #include "render.h"
+#include "shore_contact_receivers.h"
+#include "shore_contact_reference.h"
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
 #include "viewer_texture_staging.h"
@@ -262,12 +264,17 @@ private:
         ShorelineAcres acres;
         Scene scene;
         std::vector<StreamedTextureDigest> texture_digests;
+        ShoreContactReceivers contacts;
     };
     struct ShoreStage {
         ShoreResult source;
         bool textures_ready{};
     };
-    using UploadedShores = std::map<ShorelineAcres, std::vector<NativeSceneLiveInstance>>;
+    struct UploadedShore {
+        std::vector<NativeSceneLiveInstance> instances;
+        ShoreContactReceivers contacts;
+    };
+    using UploadedShores = std::map<ShorelineAcres, UploadedShore>;
 
     static std::optional<uint32_t> register_minimap_texture(OffscreenRenderer& renderer, const Texture& texture) {
         try {
@@ -327,7 +334,7 @@ private:
         std::cerr << "live shoreline unavailable revision=" << revision << ' ' << error.what() << std::endl;
     }
 
-    void upload_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, const ShoreResult& ready,
+    void upload_shoreline(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, ShoreResult& ready,
                           uint32_t revision) {
         if (ready.scene.instances.size() > NATIVE_SCENE_LIVE_MAX_INSTANCES)
             throw std::length_error("shoreline exceeds the scene instance limit");
@@ -350,14 +357,15 @@ private:
                       << " new_bytes=" << after.bytes - before.bytes
                       << " reused_textures=" << after.reused_textures - before.reused_textures << '\n';
         }
-        activate_shoreline(uploaded_shores_.emplace(ready.acres, std::move(instances)).first, revision, false);
+        auto shoreline = UploadedShore{std::move(instances), std::move(ready.contacts)};
+        activate_shoreline(uploaded_shores_.emplace(ready.acres, std::move(shoreline)).first, revision, false);
     }
 
     void activate_shoreline(UploadedShores::const_iterator shore, uint32_t revision, bool reused) {
         shore_ = &shore->second;
         shore_revision_ = revision;
         std::cout << "live shoreline " << (reused ? "reused" : "registered") << " revision=" << shore_revision_
-                  << " instances=" << shore_->size() << std::endl;
+                  << " instances=" << shore_->instances.size() << std::endl;
     }
 
     void resolve_shoreline(TypedSceneFrame& frame) {
@@ -371,16 +379,30 @@ private:
         if (!frame.palette_offsets.empty()) frame.palette_offsets.erase(frame.palette_offsets.begin() + index);
         if (!frame.foliage_v.empty()) frame.foliage_v.erase(frame.foliage_v.begin() + index);
         const size_t replacements = shore_ && revision == shore_revision_ &&
-                                    shore_->size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - frame.instances.size()
-                                        ? shore_->size() : 0;
+                                    shore_->instances.size() <= NATIVE_SCENE_LIVE_MAX_INSTANCES - frame.instances.size()
+                                        ? shore_->instances.size() : 0;
         replace_instance_motion(frame.surface_emission_motion, index, replacements);
         replace_instance_motion(frame.particle_material_motion, index, replacements);
         if (!replacements) return;
-        frame.instances.insert(frame.instances.begin() + index, shore_->begin(), shore_->end());
+        const auto& shore_instances = shore_->instances;
+        frame.instances.insert(frame.instances.begin() + index, shore_instances.begin(), shore_instances.end());
         if (!frame.palette_offsets.empty())
-            frame.palette_offsets.insert(frame.palette_offsets.begin() + index, shore_->size(), UINT32_MAX);
+            frame.palette_offsets.insert(frame.palette_offsets.begin() + index, replacements, UINT32_MAX);
         if (!frame.foliage_v.empty())
-            frame.foliage_v.insert(frame.foliage_v.begin() + index, shore_->size(), no_foliage);
+            frame.foliage_v.insert(frame.foliage_v.begin() + index, replacements, no_foliage);
+        size_t land_contacts{}, ocean_contacts{};
+        for (auto& instance : frame.instances) {
+            if (!shore_contact::pending(instance.mesh)) continue;
+            const bool water_only = instance.mesh & shore_contact::water_bit;
+            const auto surface = shore_->contacts.at(instance.model[2], instance.model[10], water_only);
+            if (!surface) continue;
+            // A small lift keeps the contact plane separate from the ocean's depth surface.
+            shore_contact::apply(instance, surface->height + (surface->water ? .01f : 0.f));
+            ++(surface->water ? ocean_contacts : land_contacts);
+        }
+        if (ocean_contacts || land_contacts)
+            std::cout << "live shoreline contacts source=" << frame.id << " land=" << land_contacts
+                      << " ocean=" << ocean_contacts << '\n';
         if (traced_shore_ != shore_revision_) {
             std::cout << "live shoreline placed revision=" << shore_revision_ << " frame=" << frame.id << std::endl;
             traced_shore_ = shore_revision_;
@@ -469,7 +491,9 @@ private:
                       << " instances=" << scene.instances.size() << '\n';
                 std::cout << trace.str() << std::flush;
                 auto digests = digest_streamed_textures(scene.textures);
-                result.emplace(ShoreResult{next, std::move(scene), std::move(digests)});
+                auto contacts = ShoreContactReceivers(scene, stop);
+                if (stop.stop_requested()) return;
+                result.emplace(ShoreResult{next, std::move(scene), std::move(digests), std::move(contacts)});
             } catch (const std::exception& error) {
                 if (!stop.stop_requested()) std::cerr << "live shoreline unavailable " << error.what() << std::endl;
             }
@@ -501,7 +525,7 @@ private:
     std::vector<std::array<float, 4>> icons_;
     UploadedShores uploaded_shores_;
     std::optional<ShorelineAcres> requested_acres_;
-    const std::vector<NativeSceneLiveInstance>* shore_{};
+    const UploadedShore* shore_{};
     uint32_t requested_{}, texture_{}, map_revision_{}, traced_map_{}, traced_icons_{}, shore_revision_{}, traced_shore_{};
     uint32_t failed_shore_revision_{};
     size_t texture_limit_{};

@@ -395,6 +395,7 @@ struct Mesh {
     std::optional<ParkSurfaceMaterial> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;
     bool animated_texture_unbound{};
+    bool animated_furnishing_uv{};
     std::optional<FurnishingGradientMaterial> furnishing_gradient;
     bool casts_directional_shadow{true};
     bool directional_shadow_only{};

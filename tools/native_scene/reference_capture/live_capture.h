@@ -1466,6 +1466,11 @@ struct FramePublication {
             }
         }
 #endif
+#ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
+        const bool live_shore = stream_shoreline();
+#else
+        constexpr bool live_shore = false;
+#endif
 #ifdef NX_COMPILED_NATIVE_LIVE_FIELD_MAP
         field_terrain::Result field;
         if (native_field_grid::enabled() && live_mode() == LiveMode::terrain) {
@@ -1473,7 +1478,7 @@ struct FramePublication {
 #ifdef NX_COMPILED_NATIVE_LIVE_RIVER
             if (native_water_live::enabled()) river = native_scene_extras::river_mesh;
 #endif
-            field = field_terrain::append(frame_id, instances, river, &foliage_v, deformation ? &camera : nullptr);
+            field = field_terrain::append(frame_id, instances, river, &foliage_v, deformation ? &camera : nullptr, live_shore);
             if (!palette_offsets.empty()) palette_offsets.resize(instances.size(), UINT32_MAX);
             if (field.fences) {
                 static bool reported_fences = false;
@@ -1505,7 +1510,6 @@ struct FramePublication {
 #endif
 #ifdef NX_COMPILED_NATIVE_STREAM_LAYOUT
         uint32_t layout_revision = 0;
-        const bool live_shore = stream_shoreline();
         if (live_shore && live_mode() == LiveMode::terrain && instances.size() < NATIVE_SCENE_LIVE_MAX_INSTANCES) {
             layout_revision = publish_island_layout(frame_id);
             if (layout_revision) {
@@ -1514,8 +1518,6 @@ struct FramePublication {
                 if (!palette_offsets.empty()) palette_offsets.push_back(UINT32_MAX);
             }
         }
-#else
-        constexpr bool live_shore = false;
 #endif
 #ifdef NX_COMPILED_NATIVE_LIVE_SHORE
         if (const auto* setting = std::getenv("NX_NATIVE_SCENE_LIVE_SHORE");

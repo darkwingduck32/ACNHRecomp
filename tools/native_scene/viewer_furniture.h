@@ -2,9 +2,11 @@
 
 #include "design_channel.h"
 #include "game_asset.h"
+#include "furnishing_texture_motion.h"
 #include "game_world.h"
 #include "live_assets_channel.h"
 #include "render.h"
+#include "shore_contact_reference.h"
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
 #include "viewer_texture_staging.h"
@@ -240,6 +242,7 @@ public:
         ResidentParts requested = empty_resident;
         const auto references = std::ranges::count_if(frame.instances, [&](const auto& item) {
             if (!(item.mesh & asset_channel::dynamic_bit)) return false;
+            if (shore_contact::pending(item.mesh)) return true;
             const auto id = item.mesh & ~asset_channel::dynamic_bit;
             if (id >= entries_.size()) collect_requests();
             if (id < entries_.size() && entries_[id].slot != no_resident_slot)
@@ -362,6 +365,8 @@ public:
                 auto section = item;
                 section.mesh = range.first + offset;
                 const auto& base = meshes[section.mesh];
+                if (entry.furnishing_texture_motion && !base.animated_furnishing_uv)
+                    std::ranges::fill(section.rgba, 1.f);
                 if (animated_view != missing_asset && base.animated_texture_shape == animated_shape)
                     section.mesh = animated_view;
                 else if (base.animated_texture_unbound)
@@ -661,6 +666,8 @@ private:
             entry.net_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolNet");
             entry.shovel_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolScoop");
             entry.rooted_crop = asset.kind == asset_channel::Kind::rooted_crop;
+            entry.furnishing_texture_motion = asset.kind == asset_channel::Kind::furniture &&
+                furnishing_texture_motion_profile(model);
             entry.outdoor_fire = asset.kind == asset_channel::Kind::furniture &&
                 std::ranges::any_of(furnishing_flame::effects, [&](const auto& effect) {
                     return effect.style != furnishing_flame::Style::fireplace && model == effect.model;
@@ -759,7 +766,7 @@ private:
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
-        bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{}, rooted_crop{};
+        bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{}, rooted_crop{}, furnishing_texture_motion{};
     };
 
     struct PlacedAnimatedView {

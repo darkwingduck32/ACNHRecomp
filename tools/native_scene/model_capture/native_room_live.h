@@ -9,6 +9,7 @@
 #include "live_window.h"
 #include "surface_emission_motion.h"
 #include "animated_texture_source.h"
+#include "../furnishing_texture_motion.h"
 #include "texture_srt.h"
 #if __has_include("park_clouds.h")
 #include "park_clouds.h"
@@ -930,6 +931,27 @@ inline std::vector<AssetPose> find_museum_water(const native_models::EvaluatedMo
     return result;
 }
 
+inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
+    const native_scene::FurnishingTextureMotionProfile& profile, const native_models::EvaluatedModel& model, U wrapper) {
+    U shapes{}, materials{}, label{};
+    uint16_t shape_count{}, material_count{}, slot{};
+    uint32_t magic{};
+    if (model.bone_count != 1 || !read(shape_count, model.resource + 106) || shape_count != profile.shapes ||
+        !read(shapes, model.resource + 40) || !shapes || !read(material_count, model.resource + 108) ||
+        !read(materials, wrapper + 0x120) || !materials) return {};
+    const auto shape = shapes + 96 * profile.shape;
+    if (!read(magic, shape) || magic != 0x50485346 || !read(label, shape + 8) ||
+        !material_name(label, profile.section) || !read(slot, shape + 82) || slot >= material_count) return {};
+    const auto parameters = material_parameters(materials + 0x80 * slot);
+    if (!parameters || !read(label, parameters->resource + 8) || !material_name(label, profile.material)) return {};
+    native_scene::TextureSrt transform{};
+    for (uint16_t i = 0; i < parameters->count; ++i) {
+        if (read_material_parameter(transform, parameters->records + 32 * i, parameters->values, "tex_srt0", 30))
+            return native_scene::axis_aligned_texture_transform(transform);
+    }
+    return {};
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
@@ -962,6 +984,9 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     if (shape_mask && native_scene::event_field_model(evaluated.name())) {
         attach_event_emission_motion(pose, evaluated, wrapper, shape_mask);
     } else if (!field && evaluated.name().starts_with("Ftr")) {
+        if (const auto* profile = native_scene::furnishing_texture_motion_profile(evaluated.name()))
+            pose.instance_parameters = find_furnishing_texture_motion(*profile, evaluated, wrapper)
+                .value_or(native_scene::identity_furnishing_uv);
         pose.surface_emission = find_furniture_emission_motion(evaluated, wrapper);
         pose.television = television_power(evaluated, wrapper, remakes);
     }

@@ -24,6 +24,7 @@
 #include "river_ripples.h"
 #include "swimming_wake.h"
 #include "fire_smoke.h"
+#include "shore_contact_receivers.h"
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
@@ -4372,6 +4373,31 @@ void check_television_program(const std::filesystem::path& romfs) {
     if (!differs) throw std::runtime_error("The television atlas lost the authored frame animation");
 }
 
+void check_shore_contact_receivers() {
+    using namespace native_scene;
+    Scene shore;
+    Mesh ocean;
+    ocean.positions = {{0, -5, 0}, {40, -5, 0}, {0, -5, 40}};
+    ocean.indices = {0, 1, 2};
+    ocean.water = WaterSurface::ocean;
+    Mesh land;
+    land.positions = {{0, 0, 0}, {20, 20, 0}, {0, 0, 20}};
+    land.indices = {0, 1, 2};
+    Mesh seabed = land;
+    seabed.seabed = true;
+    shore.meshes = {ocean, land, seabed};
+    shore.instances = {{0, {}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0}},
+                       {1, {}, {0, 0, -1, 20, 0, 1, 0, 2, 1, 0, 0, 0}},
+                       {2, {}, {1, 0, 0, 0, 0, 1, 0, 20, 0, 0, 1, 0}}};
+    const ShoreContactReceivers receivers(shore);
+    const auto wet = receivers.at(2, 6, true);
+    const auto dry = receivers.at(16, 8, false);
+    const auto edge = receivers.at(30, 10, true);
+    if (!wet || !wet->water || wet->height != -5.f || !dry || dry->water || dry->height != 10.f ||
+        receivers.at(16, 8, true) || !edge || edge->height != -5.f || receivers.at(-1, 0, false))
+        throw std::runtime_error("Shore contact receiver lost the upper surface or a transformed slope");
+}
+
 void check_shoreline_seabed(const std::filesystem::path& romfs) {
     native_scene::ShorelineAcres acres{};
     acres[0] = 289;  // FldOutMidSea00
@@ -4743,6 +4769,7 @@ int main(int argc, char** argv) {
             check_snowballs(argv[1]);
             check_feather_palette(argv[1]);
             check_diving_creatures(argv[1]);
+            check_shore_contact_receivers();
             check_shoreline_seabed(argv[1]);
             check_shoreline_foam(argv[1]);
             check_inland_river_normals(argv[1]);

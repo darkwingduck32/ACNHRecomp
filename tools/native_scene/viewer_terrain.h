@@ -62,6 +62,7 @@ public:
             return true;
 
         bool includes_staged = false;
+        size_t approaching_sections = 0;
         {
             std::lock_guard lock(mutex_);
             size_t texture_bytes = 0;
@@ -81,8 +82,12 @@ public:
                 auto item = std::ranges::find_if(ready_, [&](const auto& candidate) {
                     return work_.required(candidate.id) && fits_budget(candidate);
                 });
-                if (scope == LiveUploadScope::background && item == ready_.end())
-                    item = std::ranges::find_if(ready_, fits_budget);
+                if (scope == LiveUploadScope::background && item == ready_.end()) {
+                    item = std::ranges::find_if(ready_, [&](const auto& candidate) {
+                        return work_.approaching(candidate.id) && fits_budget(candidate);
+                    });
+                    if (item == ready_.end()) item = std::ranges::find_if(ready_, fits_budget);
+                }
                 if (item == ready_.end()) break;
                 auto& next = *item;
                 filter_unsupported_park(renderer, next);
@@ -90,6 +95,7 @@ public:
                 if (!fits_budget(next)) break;
                 const auto bytes = next.upload_bytes - next.geometry_bytes;
                 if (!ready.ids.empty() && texture_bytes + bytes > (16ull << 20)) break;
+                approaching_sections += !work_.required(next.id) && work_.approaching(next.id);
                 append_section(ready, world, texture_digests, next);
                 texture_bytes += bytes;
                 if (!required) background_bytes += next.upload_bytes;
@@ -102,6 +108,8 @@ public:
         }
         if (!ready.ids.empty()) {
             register_batch(renderer, meshes, ready, world, texture_digests);
+            if (approaching_sections)
+                std::cout << "live " << label() << " approach upload sections=" << approaching_sections << '\n';
             return true;
         }
         return world_ && scope == LiveUploadScope::background &&
@@ -110,6 +118,7 @@ public:
 
     size_t prepare_view(const TypedSceneFrame& frame) {
         collect_upload_bounds();
+        const LiveUploadView current(frame);
         std::set<uint32_t> waiting, inspect;
         std::vector<uint32_t> new_ids;
         for (const auto& instance : frame.instances) {
@@ -120,18 +129,20 @@ public:
                 inspect.insert(id);
                 continue;
             }
-            if (!view_requires_upload(frame, instance)) continue;
+            if (!current.contains(instance, resident_[id].upload_bounds)) continue;
             waiting.insert(id);
             request(id, new_ids);
         }
         const auto required = waiting.size() + inspect.size();
-        enqueue(new_ids, std::move(waiting), inspect);
+        enqueue(new_ids, std::move(waiting), {}, inspect);
         return required;
     }
 
-    void resolve(TypedSceneFrame& frame) {
+    void resolve(TypedSceneFrame& frame, const LiveUploadView* approaching = nullptr) {
+        collect_upload_bounds();
+        const LiveUploadView current(frame);
         std::vector<uint32_t> new_ids;
-        std::set<uint32_t> visible_ids;
+        std::set<uint32_t> visible_ids, soon;
         auto shadow_placements = shadow_companions_for(frame.instances);
         size_t write = 0, loaded = 0, foliage = 0;
         size_t emission_write = 0, particle_write = 0;
@@ -146,8 +157,10 @@ public:
                 if (instance.mesh == UINT32_MAX) {
                     if (!section.finished) {
                         request(original, new_ids);
-                        if (!visible_ids.contains(original) && view_requires_upload(frame, frame.instances[read]))
-                            visible_ids.insert(original);
+                        const auto& placement = frame.instances[read];
+                        if (visible_ids.contains(original)) continue;
+                        if (current.contains(placement, section.upload_bounds)) visible_ids.insert(original);
+                        else if (approaching && approaching->contains(placement, section.upload_bounds)) soon.insert(original);
                     }
                     continue;
                 }
@@ -190,7 +203,7 @@ public:
                           << std::endl;
             }
         }
-        enqueue(new_ids, std::move(visible_ids));
+        enqueue(new_ids, std::move(visible_ids), std::move(soon));
         if (loaded && !reported_) {
             reported_ = true;
             std::cout << "live " << label() << " placed frame=" << frame.id << " instances=" << loaded << std::endl;
@@ -211,26 +224,23 @@ private:
         upload_bounds_updates_.clear();
     }
 
-    bool view_requires_upload(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance) const {
-        return required_upload_placement(frame, instance, resident_[instance.mesh].upload_bounds);
-    }
-
     void request(uint32_t id, std::vector<uint32_t>& new_ids) {
         if (requested_[id]) return;
         requested_[id] = true;
         new_ids.push_back(id);
     }
 
-    void enqueue(const std::vector<uint32_t>& ids, std::set<uint32_t> visible_ids,
+    void enqueue(const std::vector<uint32_t>& ids, std::set<uint32_t> visible_ids, std::set<uint32_t> approaching_ids,
                  const std::set<uint32_t>& inspect = {}) {
-        if (ids.empty() && visible_ids.empty() && inspect.empty() && !has_view_demand_) return;
-        has_view_demand_ = !visible_ids.empty() || !inspect.empty();
+        const bool demand = !visible_ids.empty() || !approaching_ids.empty() || !inspect.empty();
+        if (ids.empty() && !demand && !has_view_demand_) return;
+        has_view_demand_ = demand;
         std::lock_guard lock(mutex_);
         // The latest target view replaces queued inspections. Active archive reads can finish.
         pending_bounds_.clear();
         for (const auto id : inspect)
             if (!bounds_started_[id]) pending_bounds_.push_back(id);
-        work_.update(ids, std::move(visible_ids));
+        work_.update(ids, std::move(visible_ids), std::move(approaching_ids));
         changed_.notify_one();
     }
 
@@ -362,15 +372,19 @@ private:
     void select_staged_world(OffscreenRenderer& renderer, bool visible) {
         std::lock_guard lock(mutex_);
         const auto cap = LiveBackgroundUploads::max_bytes;
-        for (auto candidate = ready_.begin(); candidate != ready_.end(); ++candidate) {
-            if (work_.required(candidate->id) != visible || candidate->staging_failed || candidate->upload_bytes <= cap ||
-                candidate->geometry_bytes > cap || candidate->textures.empty()) continue;
-            filter_unsupported_park(renderer, *candidate);
-            if (candidate->upload_bytes <= cap) continue;
-            staged_world_.emplace(StagedWorld{std::move(*candidate)});
-            ready_.erase(candidate);
-            return;
-        }
+        const auto eligible = [&](auto& section) {
+            if (work_.required(section.id) != visible || section.staging_failed || section.upload_bytes <= cap ||
+                section.geometry_bytes > cap || section.textures.empty()) return false;
+            filter_unsupported_park(renderer, section);
+            return section.upload_bytes > cap;
+        };
+        auto candidate = std::ranges::find_if(ready_, [&](auto& section) {
+            return work_.approaching(section.id) && eligible(section);
+        });
+        if (candidate == ready_.end()) candidate = std::ranges::find_if(ready_, eligible);
+        if (candidate == ready_.end()) return;
+        staged_world_.emplace(StagedWorld{std::move(*candidate)});
+        ready_.erase(candidate);
     }
 
     void defer_failed_stage(LiveTextureStaging& staging, const std::exception& error) {

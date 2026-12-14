@@ -161,12 +161,12 @@ void check_first_view_geometry() {
     frame.camera = {1,0,0,0, 0,1,0,0, 0,0,.5f,-1.5f, 0,0,1,-3};
     NativeSceneLiveInstance instance{};
     instance.model[11] = 1.f;
-    require(!near_view(frame, instance), "undistorted point behind the camera was admitted");
+    require(!LiveUploadView(frame).contains(instance, std::nullopt), "undistorted point behind the camera was admitted");
     frame.deformation = NativeSceneLiveDrum{{}, {14400.f,0.f,1.f,288000.f}};
-    require(near_view(frame, instance), "outdoor Drum bend was omitted from first-view admission");
+    require(LiveUploadView(frame).contains(instance, std::nullopt), "outdoor Drum bend was omitted from first-view admission");
     frame.deformation.reset();
     instance.model[11] = 5.f;
-    require(near_view(frame, instance), "an indoor origin in front of the camera was skipped");
+    require(LiveUploadView(frame).contains(instance, std::nullopt), "an indoor origin in front of the camera was skipped");
 }
 
 void check_streamed_rigid_bounds() {
@@ -180,20 +180,20 @@ void check_streamed_rigid_bounds() {
     const auto bounds = rigid_upload_bounds(parts);
     require(bounds && bounds->lo == parts[0].positions.front() && bounds->hi == parts[0].positions.back(),
             "shadow-only geometry inflated the upload bounds");
-    require(!required_upload_placement(frame, instance, std::nullopt) &&
-            required_upload_placement(frame, instance, bounds),
+    require(!LiveUploadView(frame).contains(instance, std::nullopt) &&
+            LiveUploadView(frame).contains(instance, bounds),
             "visible off-center geometry was missed once its original bounds were known");
     instance.model[3] = 0;
-    require(required_upload_placement(frame, instance, std::nullopt) &&
-            !required_upload_placement(frame, instance, bounds),
+    require(LiveUploadView(frame).contains(instance, std::nullopt) &&
+            !LiveUploadView(frame).contains(instance, bounds),
             "an onscreen origin hid the fact that the mesh was offscreen");
 
     frame.deformation = NativeSceneLiveDrum{{0, -6, 0, 0}, {}};
-    require(required_upload_placement(frame, instance, bounds),
+    require(LiveUploadView(frame).contains(instance, bounds),
             "Wave displacement was omitted from gameplay upload bounds");
     frame.deformation = NativeSceneLiveDrum{{}, {0, 0, 1, 10}};
     instance.model[3] = -20;
-    require(!required_upload_placement(frame, instance, bounds),
+    require(!LiveUploadView(frame).contains(instance, bounds),
             "unbounded deformation bypassed the origin predictor");
     parts[0].joint_count = 1;
     require(!rigid_upload_bounds(parts), "posed geometry was classified from rest positions");
@@ -257,6 +257,49 @@ void check_first_view_room_transitions() {
             !island_gate.needs_readiness(outdoor), "the prepared shore did not release the outdoor view");
 }
 
+void check_upload_lookahead() {
+    LiveUploadLookahead lookahead;
+    const LiveUploadLookahead::Camera identity{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    auto moving = identity;
+    moving[3] = -.1f;
+    require(!lookahead.observe(100, identity, true), "the first outdoor frame forecast a direction");
+    const auto ahead = lookahead.observe(101, moving, true);
+    require(ahead && std::abs((*ahead)[3] + 1.1f) < .0001f &&
+            lookahead.observe(101, moving, true) == ahead, "a moving or retried view lost its forecast");
+    TypedSceneFrame frame{};
+    frame.camera = moving;
+    NativeSceneLiveInstance leading{}, trailing{};
+    leading.model[3] = 2.f;
+    leading.model[11] = .5f;
+    trailing.model[3] = -2.f;
+    trailing.model[11] = .5f;
+    const LiveUploadView current(frame);
+    const LiveUploadView shifted(frame, *ahead);
+    require(!current.contains(leading, std::nullopt) && shifted.contains(leading, std::nullopt) &&
+            !shifted.contains(trailing, std::nullopt) && frame.camera == moving,
+            "lookahead did not favor the direction of travel or changed the drawn camera");
+
+    require(!lookahead.observe(102, moving, true), "a stationary camera retained its old forecast");
+    require(!lookahead.observe(103, moving, false) && !lookahead.observe(104, identity, true),
+            "lookahead leaked across an indoor or loading interval");
+    auto cut = identity;
+    cut[3] = -75;
+    require(!lookahead.observe(105, cut, true), "a camera cut produced a speculative frustum");
+    require(!lookahead.observe(110, moving, true), "lookahead crossed a gap in source frames");
+    auto turning = moving;
+    turning[2] = .15f;
+    require(!lookahead.observe(111, turning, true), "camera rotation was treated as travel");
+
+    LiveAssetViewDemand demand;
+    demand.add(0, false);
+    demand.add(1, true);
+    demand.add(2, false);
+    demand.prefer(2);
+    require(demand.required_count() == 1 && demand.priority(1) > demand.priority(2) &&
+            demand.priority(2) > demand.priority(0),
+            "approaching furniture became a readiness requirement or lost its priority");
+}
+
 void check_manifest_approach_queue() {
     // Several placements become known before reveal, in archive listing order.
     const std::array<std::string_view, 8> archives{"A", "B", "C", "D", "E", "B", "F", "G"};
@@ -281,6 +324,17 @@ void check_manifest_approach_queue() {
     require(queue.take(archive) == std::vector<uint32_t>{4}, "active exterior work did not replace old demand");
     require(queue.take(archive) == std::vector<uint32_t>{6} && queue.empty(),
             "view changes orphaned or duplicated background archive requests");
+
+    queue.update(requested, {2}, {5, 7});
+    require(queue.take(archive, false) == std::vector<uint32_t>{2} &&
+            queue.take(archive, false).empty(), "approaching work was dispatched as a loading requirement");
+    require(queue.take(archive) == std::vector<uint32_t>({1, 5, 7}),
+            "the next outdoor view lost priority or split an original archive");
+    queue.update({}, {}, {6});
+    require(queue.take(archive) == std::vector<uint32_t>{6}, "reversing direction did not replace the forecast");
+    queue.update({}, {}, {});
+    require(!queue.approaching(6) && queue.take(archive) == std::vector<uint32_t>({0, 3, 4}),
+            "ordinary background work did not resume once the forecast cleared");
 }
 
 void check_background_upload_budget() {
@@ -360,7 +414,7 @@ void check_actor_expression_demand() {
             "a ready neutral head must remain drawable while the blink loads");
     LiveAssetViewDemand fallback_failed;
     fallback_failed.require_variant(408, true, 309, LiveAssetReadiness::unavailable);
-    require(fallback_failed.required_count() == 1 && fallback_failed.priority(408) == 2,
+    require(fallback_failed.required_count() == 1 && fallback_failed.required(408),
             "a failed neutral must leave the exact variant required");
     LiveAssetViewDemand failed;
     failed.require_variant(408, false, 309, LiveAssetReadiness::unavailable);
@@ -540,6 +594,7 @@ int main() {
         check_first_view_geometry();
         check_streamed_rigid_bounds();
         check_first_view_room_transitions();
+        check_upload_lookahead();
         check_manifest_approach_queue();
         check_background_upload_budget();
         check_background_lane_priority();

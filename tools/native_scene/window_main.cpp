@@ -908,12 +908,14 @@ int wmain(int argc, wchar_t** argv) {
         bool channel_closed = false;
         std::optional<scene_status::Phase> visible_status;
         LiveFirstViewGate first_view;
+        LiveUploadLookahead lookahead;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
         constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline", "DIY thumbnails"};
         std::optional<LiveDiyThumbnails> diy_thumbnails;
         if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
         const auto begin_asset_transition = [&] {
+            lookahead.reset();
             if (loading_objects) return;
             loading_objects = true;
             background_uploads.pause();
@@ -1087,6 +1089,7 @@ int wmain(int argc, wchar_t** argv) {
                         home_probe_assets->request(!live_title && live_frame.home_room_probe ? &*live_frame.home_room_probe : nullptr);
                         home_probe_assets->poll(renderer);
                     }
+                    std::optional<LiveUploadView> approaching;
                     if (furniture && !live_title) {
                         const auto scene_view = furniture->scene_view(live_frame);
                         const bool superseded = first_view.source_is_superseded(live_frame.id);
@@ -1095,15 +1098,21 @@ int wmain(int argc, wchar_t** argv) {
                         if (shoreline_needed) first_view.require_preparation();
                         bool preparing = first_view.needs_readiness(scene_view);
                         if (preparing) begin_asset_transition();
+                        if (const auto camera = lookahead.observe(live_frame.id, live_frame.camera,
+                                !preparing && !loading_objects && !superseded && !scene_view.indoors))
+                            approaching.emplace(live_frame, *camera);
                         size_t waiting = 0;
                         size_t manifest_waiting = 0;
                         bool shoreline_waiting = false;
                         if (!superseded) {
                             const auto prioritize = [&] {
-                                waiting = furniture->prioritize_view(live_frame, loading_objects);
+                                const auto* ahead = approaching && !preparing ? &*approaching : nullptr;
+                                waiting = furniture->prioritize_view(live_frame, loading_objects, ahead);
                                 manifest_waiting = 0;
-                                if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
-                                if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                                if (preparing) {
+                                    if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
+                                    if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                                }
                             };
                             // Give the other decode workers the upcoming view before submitting coast slices.
                             prioritize();
@@ -1121,6 +1130,7 @@ int wmain(int argc, wchar_t** argv) {
                                     first_view.require_preparation();
                                     begin_asset_transition();
                                     preparing = true;
+                                    approaching.reset();
                                     prioritize();
                                 }
                             }
@@ -1184,8 +1194,8 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     live_frame_held = false;
                     scene_received = received;
-                    if (terrain) terrain->resolve(live_frame);
-                    if (world_models) world_models->resolve(live_frame);
+                    if (terrain) terrain->resolve(live_frame, approaching ? &*approaching : nullptr);
+                    if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame, live_meshes);
                     if (!hud_atlases[diy_atlas_index] && game_assets &&

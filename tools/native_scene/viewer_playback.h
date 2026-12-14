@@ -11,22 +11,95 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace native_scene {
 
-inline bool near_view(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance) {
-    // The deformed origin stands in for bounds until the mesh has been decoded.
-    std::array<double, 3> origin{instance.model[3], instance.model[7], instance.model[11]};
-    if (frame.deformation)
-        origin = deform_world_point(origin, frame.deformation->wave, frame.deformation->drum);
-    const auto project = [&](size_t row) {
-        const auto* plane = frame.camera.data() + 4 * row;
-        return plane[0] * origin[0] + plane[1] * origin[1] + plane[2] * origin[2] + plane[3];
+// Estimate the next outdoor view from the translation in the game camera.
+// A cut, a projection change, or a gap in source samples starts a new estimate.
+class LiveUploadLookahead {
+public:
+    using Camera = std::array<float, 16>;
+
+    std::optional<Camera> observe(uint64_t source, const Camera& camera, bool outdoor) {
+        if (!outdoor) {
+            reset();
+            return {};
+        }
+        if (previous_ && previous_->source == source && previous_->camera == camera) return predicted_;
+        const auto before = std::exchange(previous_, Sample{source, camera});
+        predicted_.reset();
+        if (!before || source <= before->source || source - before->source > 4) return {};
+        const double elapsed = double(source - before->source);
+        Camera predicted = camera;
+        bool translated = false;
+        for (size_t row = 0; row < 4; ++row) {
+            const size_t at = row * 4;
+            const double norm = std::hypot(camera[at], camera[at + 1], camera[at + 2]);
+            if (!std::isfinite(norm)) return {};
+            for (size_t col = 0; col < 3; ++col) {
+                if (std::abs(double(camera[at + col]) - before->camera[at + col]) > norm * .002)
+                    return {};
+            }
+            const double velocity = (double(camera[at + 3]) - before->camera[at + 3]) / elapsed;
+            // The bound is in world units per game tick. It rejects loading cuts.
+            if (!std::isfinite(velocity) || std::abs(velocity) > norm * 12.0) return {};
+            translated |= std::abs(velocity) > norm * .05;
+            predicted[at + 3] = float(camera[at + 3] + velocity * 10.0);
+            if (!std::isfinite(predicted[at + 3])) return {};
+        }
+        if (translated) predicted_ = predicted;
+        return predicted_;
+    }
+
+    void reset() {
+        previous_.reset();
+        predicted_.reset();
+    }
+
+private:
+    struct Sample {
+        uint64_t source;
+        Camera camera;
     };
-    const double w = project(3);
-    return w > 0 && std::abs(project(0)) <= 1.25 * w && std::abs(project(1)) <= 1.25 * w &&
-           project(2) >= -.25 * w && project(2) <= 1.25 * w;
-}
+    std::optional<Sample> previous_;
+    std::optional<Camera> predicted_;
+};
+
+class LiveUploadView {
+public:
+    explicit LiveUploadView(const TypedSceneFrame& frame) : LiveUploadView(frame, frame.camera) {}
+
+    LiveUploadView(const TypedSceneFrame& frame, const LiveUploadLookahead::Camera& camera)
+        : camera_(camera), planes_(rigid_bounds::clip_planes(camera)), drum_(frame.deformation) {
+        if (drum_ && rigid_bounds::deformation_affects_bounds(drum_->wave, drum_->drum))
+            deformation_ = rigid_bounds::prepare_deformation_bounds(drum_->wave, drum_->drum);
+    }
+
+    bool contains(const NativeSceneLiveInstance& instance, const std::optional<rigid_bounds::Bounds>& bounds) const {
+        if (bounds) {
+            const auto hit = rigid_bounds::intersects_rigid_bounds(*bounds, instance.model, planes_,
+                deformation_ ? &*deformation_ : nullptr);
+            if (hit) return *hit;
+        }
+        // The deformed origin stands in for bounds until the mesh has been decoded.
+        std::array<double, 3> origin{instance.model[3], instance.model[7], instance.model[11]};
+        if (drum_) origin = deform_world_point(origin, drum_->wave, drum_->drum);
+        const auto project = [&](size_t row) {
+            const auto* plane = camera_.data() + 4 * row;
+            return plane[0] * origin[0] + plane[1] * origin[1] + plane[2] * origin[2] + plane[3];
+        };
+        const double w = project(3);
+        return w > 0 && std::abs(project(0)) <= 1.25 * w && std::abs(project(1)) <= 1.25 * w &&
+               project(2) >= -.25 * w && project(2) <= 1.25 * w;
+    }
+
+private:
+    LiveUploadLookahead::Camera camera_;
+    std::array<rigid_bounds::ClipPlane, 6> planes_;
+    std::optional<NativeSceneLiveDrum> drum_;
+    std::optional<rigid_bounds::DeformationBounds> deformation_;
+};
 
 inline std::optional<rigid_bounds::Bounds> rigid_upload_bounds(std::span<const Mesh> meshes) {
     std::optional<rigid_bounds::Bounds> result;
@@ -47,25 +120,6 @@ inline std::optional<rigid_bounds::Bounds> rigid_upload_bounds(std::span<const M
         }
     }
     return result;
-}
-
-inline bool upload_bounds_in_view(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance,
-                                  const rigid_bounds::Bounds& bounds) {
-    const auto planes = rigid_bounds::clip_planes(frame.camera);
-    std::optional<rigid_bounds::DeformationBounds> deformation;
-    if (frame.deformation) {
-        const auto& [wave, drum] = *frame.deformation;
-        if (rigid_bounds::deformation_affects_bounds(wave, drum))
-            deformation = rigid_bounds::prepare_deformation_bounds(wave, drum);
-    }
-    const auto intersects =
-        rigid_bounds::intersects_rigid_bounds(bounds, instance.model, planes, deformation ? &*deformation : nullptr);
-    return intersects ? *intersects : near_view(frame, instance);
-}
-
-inline bool required_upload_placement(const TypedSceneFrame& frame, const NativeSceneLiveInstance& instance,
-                                      const std::optional<rigid_bounds::Bounds>& bounds) {
-    return bounds ? upload_bounds_in_view(frame, instance, *bounds) : near_view(frame, instance);
 }
 
 struct LiveRoomIdentity {
@@ -201,10 +255,14 @@ public:
         if (exact_pending) add(exact, substitute_state == LiveAssetReadiness::unavailable);
     }
 
+    void prefer(uint32_t id) { preferred_.insert(id); }
+
+    bool required(uint32_t id) const { return required_.contains(id); }
     size_t required_count() const { return required_.size(); }
 
     int priority(uint32_t id) const {
-        if (required_.contains(id)) return 2;
+        if (required(id)) return 3;
+        if (preferred_.contains(id)) return 2;
         return referenced_.contains(id) ? 1 : 0;
     }
 
@@ -217,7 +275,7 @@ public:
 
     template<class Queue>
     std::optional<typename Queue::value_type> take(Queue& scene, Queue& other) const {
-        for (const auto* wanted : {&required_, &referenced_}) {
+        for (const auto* wanted : {&required_, &preferred_, &referenced_}) {
             if (wanted->empty()) continue;
             for (auto* queue : {&scene, &other}) {
                 const auto request = std::ranges::find_if(*queue, [&](const auto& item) { return wanted->contains(item.index); });
@@ -231,7 +289,7 @@ public:
     }
 
 private:
-    std::set<uint32_t> required_, referenced_;
+    std::set<uint32_t> required_, preferred_, referenced_;
 };
 
 // Consume records in the same forward order as instance compaction or expansion.

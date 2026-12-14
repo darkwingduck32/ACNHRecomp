@@ -105,7 +105,8 @@ public:
         return result;
     }
 
-    size_t prioritize_view(const TypedSceneFrame& frame, bool loading) {
+    size_t prioritize_view(const TypedSceneFrame& frame, bool loading, const LiveUploadView* approaching = nullptr) {
+        const LiveUploadView current(frame);
         {
             std::lock_guard lock(mutex_);
             for (const auto& [id, bounds] : decoded_bounds_) entries_[id].rigid_bounds = bounds;
@@ -125,7 +126,11 @@ public:
             const auto& entry = entries_[id];
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
-                const bool visible = required_upload_placement(frame, instance, base.rigid_bounds);
+                const bool visible = current.contains(instance, base.rigid_bounds);
+                if (!visible && approaching && approaching->contains(instance, base.rigid_bounds)) {
+                    if (!base.range.finished) demand.prefer(entry.animated_base);
+                    if (!entry.range.finished || entry.animated_view == missing_asset) demand.prefer(id);
+                }
                 if (!base.range.finished) demand.add(entry.animated_base, visible);
                 if (!entry.range.finished || entry.animated_view == missing_asset) demand.add(id, !loading && visible);
                 continue;
@@ -133,7 +138,9 @@ public:
             if (entry.range.count) continue;
             const auto role = entry.role;
             const bool required = role == ViewRole::room_shell || role == ViewRole::resident ||
-                                  required_upload_placement(frame, instance, entry.rigid_bounds);
+                                  current.contains(instance, entry.rigid_bounds);
+            if (!required && !entry.range.finished && approaching && approaching->contains(instance, entry.rigid_bounds))
+                demand.prefer(id);
             const auto substitute = entry.compatible_view_variant();
             const bool loaded_variant = substitute != missing_asset && entries_[substitute].range.count;
             const bool face_slot = entry.slot == eyes_slot || entry.slot == mouth_slot;
@@ -1316,7 +1323,7 @@ private:
     }
 
     bool required_result(const Result& result) const {
-        return !result.warm && view_demand_.priority(result.index) == 2;
+        return !result.warm && view_demand_.required(result.index);
     }
 
     bool transition_ready(const Result& result) const {

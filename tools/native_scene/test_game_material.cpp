@@ -5,6 +5,7 @@
 #include "game_world.h"
 #include "hud_capture/diy_recipe_atlas.h"
 #include "hud_capture/menu_icon_key.h"
+#include "hud_capture/phone_runtime_atlas.h"
 #include "house_capture/chimney_smoke.h"
 #include "hud_capture/reaction_list_atlas_layout.h"
 #include "reaction_particle_profiles.h"
@@ -71,6 +72,26 @@ void check_diy_recipe_art(const std::filesystem::path& romfs) {
         }
         if (preview.width != 256 || preview.height != 256 || !clear || !opaque)
             throw std::runtime_error("DIY preview lost the authored cutout");
+    }
+}
+
+void check_nook_phone_art(const std::filesystem::path& romfs) {
+    namespace phone = native_scene::phone_atlas;
+    static_assert(phone::runtime_texture != native_scene::diy_recipe_atlas::texture);
+    const auto atlas = native_scene::load_nook_phone_atlas(romfs);
+    if (atlas.width != phone::width || atlas.height != phone::height || atlas.srgb || !atlas.clamp)
+        throw std::runtime_error("NookPhone atlas has the wrong dimensions or sampling mode");
+    for (const unsigned app : {7u, 12u, 13u}) {
+        const auto cell = phone::icon(app);
+        bool clear = false, opaque = false;
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                const auto alpha = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3];
+                clear |= alpha == 0;
+                opaque |= alpha >= 244;
+            }
+        }
+        if (!clear || !opaque) throw std::runtime_error("NookPhone app artwork lost its authored cutout");
     }
 }
 
@@ -4175,6 +4196,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--diy-recipes") {
         try {
             check_diy_recipe_art(argv[2]);
+            check_nook_phone_art(argv[2]);
             check_pocket_icon_art(argv[2]);
             std::cout << "DIY Recipes artwork decoded from the original archives\n";
             return 0;
@@ -4249,6 +4271,7 @@ int main(int argc, char** argv) {
         try {
             check_full_map_art(argv[1]);
             check_diy_recipe_art(argv[1]);
+            check_nook_phone_art(argv[1]);
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
             check_field_albedo_mips(argv[1]);

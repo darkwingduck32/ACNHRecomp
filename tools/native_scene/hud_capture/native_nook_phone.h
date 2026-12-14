@@ -6,7 +6,11 @@
 namespace native_nook_phone {
 using namespace native_road_picker;
 namespace atlas = native_scene::phone_atlas;
+#if __has_include("live_nook_phone_catalog.h")
 #include "live_nook_phone_catalog.h"
+#else
+inline constexpr uint32_t atlas_texture = atlas::runtime_texture;
+#endif
 
 struct Picture {
     Bounds bounds{};
@@ -142,14 +146,28 @@ inline void observe(U pane) {
     }
 }
 
-inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
-    if (!observing(frame)) return;
+struct Result {
+    uint32_t available = 0;
+    int focused_app = -1;
+    uint8_t opacity = 0;
+};
+
+inline void report(U frame, const std::optional<Result>& phone) {
+    if (phone)
+        std::fprintf(stderr, "native scene live NookPhone: frame %llu available %05x focus %d opacity %u\n",
+                     static_cast<unsigned long long>(frame), phone->available, phone->focused_app,
+                     unsigned(phone->opacity));
+}
+
+inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+    if (!observing(frame)) return {};
     Phone phone;
     {
         std::lock_guard lock(phone_mutex);
         phone = phones[frame % phones.size()];
     }
-    if (phone.frame != frame || !phone.shell || !phone.scissor) return;
+    if (phone.frame != frame || !phone.shell || !phone.scissor) return {};
+    Result result{0, -1, phone.shell.alpha};
     const Bounds screen{0, 0, 1, 1};
     const auto sprite = [&](uint32_t slot, Bounds rect, Bounds source, const Bounds& rgba, const Bounds& clip) {
         const Bounds clipped{std::max({rect[0], clip[0], 0.f}), std::max({rect[1], clip[1], 0.f}),
@@ -235,6 +253,8 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
         auto icon = app.icon;
         if (app.focused) background.alpha = icon.alpha = phone.shell.alpha;
         const auto index = static_cast<unsigned>(app.artwork + (app.artwork == 12 && app.recipe_plus ? 1 : 0));
+        result.available |= 1u << index;
+        if (app.focused) result.focused_app = static_cast<int>(index);
         paint(background, atlas::tile, color(*app.color), *phone.scissor);
         paint(icon, atlas::icon(index), white, *phone.scissor);
         paint(app.notification, app.notification_read ? atlas::notice : atlas::unread, white, *phone.scissor);
@@ -252,6 +272,7 @@ inline void append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
     append_labels(frame, 0, -1, sprites, [&](const Bounds& rect, const Bounds& uv, const Bounds& rgba) {
         sprite(native_road_picker::atlas_texture, rect, uv, rgba, screen);
     });
+    return result;
 }
 
 }

@@ -795,7 +795,8 @@ int wmain(int argc, wchar_t** argv) {
             scene = load_snapshot(catalog_path);
         }
         constexpr size_t diy_atlas_index = 6;
-        std::array<std::optional<LiveHudAtlas>, diy_atlas_index + 1> hud_atlases;
+        constexpr size_t runtime_phone_atlas_index = diy_atlas_index + 1;
+        std::array<std::optional<LiveHudAtlas>, runtime_phone_atlas_index + 1> hud_atlases;
         const auto start_hud_atlas = [&](size_t index, std::string_view filename, LiveHudAtlas::Kind kind) {
             const auto manifest = catalog_path.parent_path() / filename;
             if (const auto slot = LiveHudAtlas::slot(manifest, scene.textures, kind)) {
@@ -810,6 +811,11 @@ int wmain(int argc, wchar_t** argv) {
         start_hud_atlas(3, "live-nook-phone-atlas-slot.txt", LiveHudAtlas::Kind::nook_phone);
         start_hud_atlas(4, "live-reaction-wheel-atlas-slot.txt", LiveHudAtlas::Kind::reaction_wheel);
         start_hud_atlas(5, "live-reaction-list-atlas-slot.txt", LiveHudAtlas::Kind::reaction_list);
+        if (follow && game_assets && hud_atlases[1] && hud_atlases[2] && !hud_atlases[3]) {
+            // Prepare the shared launcher alongside the other original HUD artwork during startup.
+            hud_atlases[runtime_phone_atlas_index].emplace(*game_assets, std::filesystem::path{},
+                phone_atlas::runtime_texture, LiveHudAtlas::Kind::nook_phone);
+        }
         if (follow && game_assets) {
             const auto manifest = catalog_path.parent_path() / "live-bell-atlas-slot.txt";
             if (std::filesystem::is_regular_file(manifest)) {
@@ -1214,13 +1220,17 @@ int wmain(int argc, wchar_t** argv) {
                     if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
                     if (island_layout) island_layout->resolve(live_frame);
                     if (furniture) furniture->resolve(live_frame, live_meshes);
-                    if (!hud_atlases[diy_atlas_index] && game_assets &&
-                        std::ranges::any_of(live_frame.sprites, [](const auto& sprite) {
-                            return sprite.texture == diy_recipe_atlas::texture;
-                        })) {
-                        hud_atlases[diy_atlas_index].emplace(*game_assets, std::filesystem::path{},
-                            diy_recipe_atlas::texture, LiveHudAtlas::Kind::diy_recipes);
-                    }
+                    const auto start_streamed_atlas = [&](size_t index, uint32_t slot, LiveHudAtlas::Kind kind) {
+                        if (!hud_atlases[index] && game_assets &&
+                            std::ranges::any_of(live_frame.sprites, [slot](const auto& sprite) {
+                                return sprite.texture == slot;
+                            })) {
+                            hud_atlases[index].emplace(*game_assets, std::filesystem::path{}, slot, kind);
+                        }
+                    };
+                    start_streamed_atlas(diy_atlas_index, diy_recipe_atlas::texture, LiveHudAtlas::Kind::diy_recipes);
+                    start_streamed_atlas(runtime_phone_atlas_index, phone_atlas::runtime_texture,
+                                         LiveHudAtlas::Kind::nook_phone);
                     auto texture_limit = std::max(catalog_textures, island_layout ? island_layout->texture_limit() : 0);
                     for (const auto& atlas : hud_atlases) {
                         if (!atlas) continue;

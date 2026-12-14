@@ -53,7 +53,10 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
     if nook_phone:
         for header in ('native_nook_phone.h', 'phone_atlas_layout.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
-        shutil.copyfile(catalog / 'live_nook_phone_catalog.h', output / 'live_nook_phone_catalog.h')
+        if (catalog / 'live-nook-phone-atlas-slot.txt').is_file():
+            shutil.copyfile(catalog / 'live_nook_phone_catalog.h', output / 'live_nook_phone_catalog.h')
+        else:
+            (output / 'live_nook_phone_catalog.h').unlink(missing_ok=True)
     mapping[unit] = str(dest)
     if reaction_wheel:
         for header in ('native_reaction_wheel.h', 'reaction_atlas_layout.h'):

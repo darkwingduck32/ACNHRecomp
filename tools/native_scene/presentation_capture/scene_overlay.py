@@ -63,7 +63,8 @@ def generate(game, generated, catalog, output, *, live_field=False, live_field_f
         shutil.copyfile(catalog / 'live_minimap_catalog.h', output / 'live_minimap_catalog.h')
     if 'road_picker' in meta:
         road_picker_overlay.install(main, analysis, generated, output, catalog,
-                                  hud_text='hud_text' in meta, nook_phone='nook_phone' in meta,
+                                  hud_text='hud_text' in meta,
+                                  nook_phone=any(key in meta for key in ('nook_phone', 'hud_text', 'dialogue')),
                                   reaction_wheel='reaction_wheel' in meta, reaction_list='reaction_list' in meta)
     if 'dialogue' in meta:
         dialogue_overlay.install(main, analysis, generated, output, catalog)

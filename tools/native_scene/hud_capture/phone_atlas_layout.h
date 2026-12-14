@@ -1,10 +1,12 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <string_view>
 
 namespace native_scene::phone_atlas {
 struct Cell { unsigned x, y, width, height; };
+inline constexpr uint32_t runtime_texture = 0x60000000;
 inline constexpr unsigned width = 2048, height = 1024;
 inline constexpr Cell shell{0, 0, 580, 840}, tile{0, 844, 150, 150}, cursor{156, 844, 96, 96},
                       signal{280, 844, 88, 32}, battery{374, 844, 42, 42}, dot{422, 844, 64, 64},

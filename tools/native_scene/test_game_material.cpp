@@ -14,6 +14,7 @@
 #include "shoreline_foam_clip.h"
 #include "television_program.h"
 #include "tree_leaf_particles.h"
+#include "tree_fruits.h"
 #include "../../runtime/src/nvn/nvn_bc_decode.h"
 
 #include <algorithm>
@@ -23,6 +24,16 @@
 #include <stdexcept>
 
 namespace {
+
+void check_tree_fruit(const std::filesystem::path& romfs) {
+    for (const auto& fruit : native_scene::tree_fruits) {
+        const auto model = native_scene::GameAssetArchive(romfs, fruit.model).field_model(fruit.model, 1, {}, {}, 0, true);
+        if (!model || model->scene.meshes.size() != 1) throw std::runtime_error("missing original fruit mesh: " + std::string(fruit.model));
+        const auto& mesh = model->scene.meshes.front();
+        if (!mesh.texture || mesh.alpha_blend || mesh.alpha_cutoff || !mesh.skin.empty())
+            throw std::runtime_error("unexpected fruit material or skeleton: " + std::string(fruit.model));
+    }
+}
 
 void check_diy_recipe_art(const std::filesystem::path& romfs) {
     namespace diy = native_scene::diy_recipe_atlas;
@@ -4295,6 +4306,7 @@ int main(int argc, char** argv) {
             check_house_curtain(argv[1]);
             check_house_window(argv[1]);
             check_fence_snow(argv[1]);
+            check_tree_fruit(argv[1]);
             check_park_clouds(argv[1]);
             check_vr_moon(argv[1]);
             check_door_ornaments(argv[1]);

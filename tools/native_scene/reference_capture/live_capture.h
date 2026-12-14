@@ -1446,7 +1446,7 @@ struct FramePublication {
             const auto before = instances.size();
 #ifdef NX_LIVE_EQUIPMENT_ASSETS
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v,
-                native_furniture_source::winter_plant_reference);
+                native_furniture_source::winter_plant_reference, native_furniture_source::tree_fruit_reference);
 #else
             const auto objects = native_foreground_live::append(frame_id, instances, foliage_v);
 #endif

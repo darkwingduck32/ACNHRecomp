@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../live_assets_channel.h"
+#include "../tree_fruits.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -127,6 +128,21 @@ inline std::optional<uint32_t> winter_plant_reference(std::string_view model) {
     return reference;
 }
 
+inline std::optional<uint32_t> tree_fruit_reference(std::string_view model) {
+    if (!enabled() || !native_scene::tree_fruit_model(model)) return {};
+    static std::map<std::string, uint32_t, std::less<>> registered;
+    std::lock_guard guard(lock);
+    if (const auto found = registered.find(model); found != registered.end()) return found->second;
+    Asset request;
+    request.kind = native_scene::asset_channel::Kind::field;
+    request.bone_count = 1;
+    Asset::assign(request.archive, model);
+    request.model = request.archive;
+    const auto mesh = enroll(request);
+    if (mesh) registered.emplace(model, *mesh);
+    return mesh;
+}
+
 inline void opened_archive(std::string_view path, uint32_t source = 0) {
     constexpr std::string_view prefix = "content:/Model/";
     constexpr std::string_view suffix = ".Nin_NX_NVN.zs";
@@ -151,6 +167,10 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (native_scene::tree_fruit_model(name)) {
+        tree_fruit_reference(name);
+        return;
+    }
     if (source && stream_rooms() && native_scene::asset_channel::room_archive_name(name)) {
         Asset cue;
         cue.kind = native_scene::asset_channel::Kind::room_archive;

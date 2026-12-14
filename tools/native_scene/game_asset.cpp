@@ -1,6 +1,7 @@
 #include "game_asset.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
+#include "tree_fruits.h"
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
@@ -1879,7 +1880,7 @@ bool localized_albedo(std::string_view name) {
 
 bool field_resource(std::string_view name) {
     constexpr std::string_view families[]{"Strc", "Bridge", "Slope", "Plaza", "Idr"};
-    return field_model_visibility(name) ||
+    return field_model_visibility(name) || tree_fruit_model(name) ||
            std::ranges::any_of(families, [&](auto prefix) { return name.starts_with(prefix); });
 }
 
@@ -10108,6 +10109,8 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model)) || (!museum.empty() && archive_->name != museum))
         return std::nullopt;
+    if (tree_fruit_model(model) && (archive_->name != model || bones != 1 || !body.archive.empty() ||
+        body.fingerprint || !fabric.archive.empty() || fabric.fingerprint)) return {};
     if (model == field_wisp_model) {
         if (archive_->name != model || bones != 2 || shape_mask > 3 || !body.archive.empty() || body.fingerprint ||
             !fabric.archive.empty() || fabric.fingerprint) return std::nullopt;

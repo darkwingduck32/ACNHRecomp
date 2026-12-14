@@ -9,6 +9,7 @@
 #include "viewer_texture_staging.h"
 
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <syncstream>
 #include <thread>
 #include <tuple>
 
@@ -32,7 +34,8 @@ public:
         : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
           channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
-          worker_([this](std::stop_token stop) { decode(stop); }) {}
+          worker_([this](std::stop_token stop) { decode(stop, DecodeLane::main); }),
+          room_worker_([this](std::stop_token stop) { decode(stop, DecodeLane::room); }) {}
 
     bool uses_greenhouse_preview() const { return greenhouse_grass_preview_; }
 
@@ -63,7 +66,7 @@ public:
             room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id});
         }
         next_room_archive_ = count;
-        changed_.notify_one();
+        changed_.notify_all();
     }
 
     // Loading progress may precede the first typed frame of the target scene.
@@ -80,7 +83,7 @@ public:
             loading_ = false;
             room_preloads_.clear();
         }
-        changed_.notify_one();
+        changed_.notify_all();
     }
 
     bool poll(OffscreenRenderer& renderer, std::vector<MeshUse>& meshes, LiveUploadScope scope,
@@ -194,10 +197,11 @@ public:
             std::lock_guard lock(mutex_);
             std::swap(view_demand_, demand);
             loading_ = loading;
+            view_source_ = frame.id;
             room_preloads_.clear();
             resume_prefetch(0);
         }
-        changed_.notify_one();
+        changed_.notify_all();
         return waiting;
     }
 
@@ -626,7 +630,7 @@ private:
                 queue_.push_back({index, asset, {}});
             }
         }
-        changed_.notify_one();
+        changed_.notify_all();
     }
 
     ResidentParts resident_appearance(const ResidentParts& requested) {
@@ -767,6 +771,8 @@ private:
     struct CachedArchive { std::string name; GameAssetArchive archive; uint32_t preload_source{}; };
 
     GameAssetArchive open_archive(std::string_view name, uint32_t preload_source = 0) {
+        // Keep one copy of each decompressed archive. Mesh and texture decoding follows this lookup.
+        std::lock_guard lock(archive_mutex_);
         const auto cached = std::ranges::find(archives_, name, &CachedArchive::name);
         if (cached != archives_.end()) {
             archives_.splice(archives_.begin(), archives_, cached);
@@ -840,7 +846,9 @@ private:
         constexpr size_t warm_limit = 48;
         if (actor_warm_scheduled_ >= warm_limit || !actor_expression_families_.insert(actor_section_key(neutral)).second)
             return;
-        for (const auto& [color, opacity] : archive.actor_expression_bindings(neutral.bone_count, neutral.item_id)) {
+        const auto bindings = archive.actor_expression_bindings(neutral.bone_count, neutral.item_id);
+        std::lock_guard lock(mutex_);
+        for (const auto& [color, opacity] : bindings) {
             auto variant = neutral;
             variant.body_digest = color;
             variant.fabric_digest = opacity;
@@ -858,7 +866,9 @@ private:
         using asset_channel::Asset;
         const auto textures = open_archive(archive);
         const bool eye = Asset::name(active.model).starts_with("mEye_");
-        for (const auto& binding : textures.resident_expression_bindings(eye, signed_normals)) {
+        const auto bindings = textures.resident_expression_bindings(eye, signed_normals);
+        std::lock_guard lock(mutex_);
+        for (const auto& binding : bindings) {
             auto asset = active;
             Asset::assign(asset.model, binding.expression);
             Asset::assign(asset.body, archive);
@@ -1224,7 +1234,7 @@ private:
                 budget_deferred_.emplace_back(replay_request(result), bytes);
                 return true;
             });
-            if (deferred) changed_.notify_one();
+            if (deferred) changed_.notify_all();
         }
         const auto speculative = [&](const StageSlot& slot) {
             return slot.asset && !required_result(slot.asset->result);
@@ -1255,7 +1265,7 @@ private:
             result.emplace(std::move(*next));
             ready_.erase(next);
         }
-        changed_.notify_one();
+        changed_.notify_all();
         return result;
     }
 
@@ -1421,8 +1431,19 @@ private:
         return result.scene ? live_scene_upload_bytes(*result.scene) : 0;
     }
 
-    auto required_pending(std::deque<Result>& queue) {
-        return std::ranges::find_if(queue, [&](const auto& result) { return required_result(result); });
+    // These decoders use immutable archive reads and write only to their own result.
+    static bool room_decode(const Result& result) {
+        using asset_channel::Kind;
+        return result.asset.kind == Kind::room_surface || result.asset.kind == Kind::room_environment ||
+               result.asset.kind == Kind::furniture;
+    }
+
+    enum class DecodeLane { main, room };
+
+    auto required_pending(std::deque<Result>& queue, DecodeLane lane) {
+        return std::ranges::find_if(queue, [&](const auto& result) {
+            return required_result(result) && (lane == DecodeLane::main || room_decode(result));
+        });
     }
 
     auto speculative_ready() {
@@ -1452,47 +1473,58 @@ private:
             retry(std::move(item.first));
             return true;
         }) != 0;
-        if (resumed) changed_.notify_one();
+        if (resumed) changed_.notify_all();
     }
 
-    void decode(std::stop_token stop) {
+    void decode(std::stop_token stop, DecodeLane lane) {
+        const bool main = lane == DecodeLane::main;
         std::error_code error;
-        if (!stop.stop_requested() && std::filesystem::is_regular_file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs", error)) {
+        if (main && !stop.stop_requested() &&
+            std::filesystem::is_regular_file(romfs_ / "Effect/Park_Static.Nin_NX_NVN.szs", error)) {
             try {
                 reactions_.emplace(romfs_);
             } catch (const std::exception& problem) {
                 std::cerr << "live reaction archive " << problem.what() << std::endl;
             }
         }
+        constexpr size_t decode_slots = 2;
+        const auto required_work = [&] {
+            return required_pending(scene_queue_, lane) != scene_queue_.end() ||
+                   required_pending(queue_, lane) != queue_.end();
+        };
         while (!stop.stop_requested()) {
             Result result;
             std::optional<RoomArchiveCue> preload;
+            uint64_t room_source = 0;
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, stop, [&] {
-                        const bool has_required = required_pending(scene_queue_) != scene_queue_.end() ||
-                            required_pending(queue_) != queue_.end();
-                        if (loading_ && !has_required && !room_preloads_.empty()) return true;
-                        if (ready_.size() >= 2) return has_required && speculative_ready() != ready_.end();
-                        return has_required || (!loading_ && (!scene_queue_.empty() || !queue_.empty() ||
+                        if (!main && !loading_) return false;
+                        const bool has_required = required_work();
+                        if (main && loading_ && !has_required && !room_preloads_.empty()) return true;
+                        if (ready_.size() + decoding_ >= decode_slots)
+                            return has_required && speculative_ready() != ready_.end();
+                        return has_required || (main && !loading_ && (!scene_queue_.empty() || !queue_.empty() ||
                             !face_warm_queue_.empty() || !actor_warm_queue_.empty()));
                     })) return;
-                if (loading_ && required_pending(scene_queue_) == scene_queue_.end() &&
-                    required_pending(queue_) == queue_.end()) {
+                if (loading_ && !required_work()) {
                     preload = std::move(room_preloads_.front());
                     room_preloads_.pop_front();
                 } else {
-                    // Make a ready slot available for the required decode.
-                    if (ready_.size() >= 2) defer_ready(speculative_ready());
+                    // Reserve capacity until the worker publishes its result. A newly required
+                    // request can replace completed speculative work while both workers run.
+                    if (ready_.size() + decoding_ >= decode_slots) defer_ready(speculative_ready());
+                    ++decoding_;
                     if (loading_) {
                         auto* pending = &scene_queue_;
-                        auto required = required_pending(*pending);
+                        auto required = required_pending(*pending, lane);
                         if (required == pending->end()) {
                             pending = &queue_;
-                            required = required_pending(*pending);
+                            required = required_pending(*pending, lane);
                         }
                         result = std::move(*required);
                         pending->erase(required);
+                        if (room_decode_trace_ && room_decode(result)) room_source = view_source_;
                     } else if (auto requested = view_demand_.take(scene_queue_, queue_)) {
                         result = std::move(*requested);
                     } else {
@@ -1511,6 +1543,8 @@ private:
                 }
                 continue;
             }
+            using Clock = std::chrono::steady_clock;
+            const auto started = room_source ? Clock::now() : Clock::time_point{};
             try {
                 if (result.asset.kind == asset_channel::Kind::animated_texture) {
                     const auto name = asset_channel::Asset::name(result.asset.model);
@@ -1527,10 +1561,22 @@ private:
             // Attachment poses can replace the source placement transform during resolve.
             const auto bounds = !result.warm && !result.pose && result.scene
                 ? rigid_upload_bounds(result.scene->meshes) : std::nullopt;
-            std::lock_guard lock(mutex_);
-            if (bounds) decoded_bounds_.emplace_back(result.index, *bounds);
-            result.has_upload_bounds = bounds.has_value();
-            ready_.push_back(std::move(result));
+            if (room_source) {
+                using namespace std::chrono;
+                std::osyncstream(std::cout) << "live room decode job source=" << room_source
+                    << " id=" << result.index << " model=" << asset_channel::Asset::name(result.asset.model)
+                    << " worker=" << (main ? "main" : "room")
+                    << " start_ns=" << duration_cast<nanoseconds>(started.time_since_epoch()).count()
+                    << " elapsed_ns=" << duration_cast<nanoseconds>(Clock::now() - started).count() << '\n';
+            }
+            {
+                std::lock_guard lock(mutex_);
+                if (bounds) decoded_bounds_.emplace_back(result.index, *bounds);
+                result.has_upload_bounds = bounds.has_value();
+                ready_.push_back(std::move(result));
+                --decoding_;
+            }
+            changed_.notify_all();
         }
     }
 
@@ -1548,12 +1594,14 @@ private:
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;
+    std::mutex archive_mutex_;
     std::list<CachedArchive> archives_;
     std::map<uint64_t, std::string> television_programs_;
     size_t archive_bytes_{};
     std::optional<GameReactionArchive> reactions_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
+    size_t decoding_{};
     std::deque<RoomArchiveCue> room_preloads_;
     std::deque<Result> scene_queue_, queue_, ready_;
     std::deque<Result> face_warm_queue_, actor_warm_queue_;
@@ -1569,7 +1617,9 @@ private:
     std::map<ActorExpressionKey, Range> prepared_actor_expressions_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
     const bool animated_trace_ = std::getenv("NX_NATIVE_SCENE_ANIMATED_TEXTURE_TRACE") != nullptr;
+    const bool room_decode_trace_ = std::getenv("NX_NATIVE_SCENE_ROOM_DECODE_TRACE") != nullptr;
     LiveAssetViewDemand view_demand_;
+    uint64_t view_source_{};
     bool loading_{true};
     std::vector<std::string> outfit_archives_;
     std::vector<Entry> entries_;
@@ -1584,6 +1634,7 @@ private:
     std::vector<SurfaceEmissionMotion> surface_emission_motion_;
     std::vector<ParticleMaterialMotion> particle_material_motion_;
     std::jthread worker_;
+    std::jthread room_worker_;
 };
 
 }  // namespace native_scene

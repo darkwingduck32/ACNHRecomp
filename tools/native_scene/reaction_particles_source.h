@@ -54,6 +54,7 @@ struct ParticlePlacement {
     float roll;
     bool billboard;
     bool view_aligned_model{};
+    bool direction_aligned_model{};
     Vector billboard_direction{};
     Vector billboard_stretch{};
     float origin_y{}, uv_roll{}, origin_x{};
@@ -1841,6 +1842,7 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 #include "fountain_effects_source.h"
 #include "river_ripples_source.h"
 #include "swimming_wake_source.h"
+#include "fire_ignition_source.h"
 #include "fire_smoke_source.h"
 #include "field_burst_source.h"
 #include "shovel_contact_source.h"
@@ -1923,7 +1925,8 @@ inline void observe(Address set) {
     const auto flame_effect = std::ranges::find(native_scene::furnishing_flame::effects, ordinal,
                                                 &native_scene::furnishing_flame::Effect::ordinal);
     if (std::ranges::find(native_scene::fire_smoke::sets, ordinal) != native_scene::fire_smoke::sets.end()) {
-        observe_outdoor_fire(set, flame_effect != native_scene::furnishing_flame::effects.end() ? &*flame_effect : nullptr);
+        observe_outdoor_fire(set, flame_effect != native_scene::furnishing_flame::effects.end() ? &*flame_effect : nullptr,
+                             native_scene::fire_ignition::program(ordinal));
         return;
     }
     if (flame_effect != native_scene::furnishing_flame::effects.end()) {
@@ -2118,6 +2121,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
             const auto perpendicular = unit_axis(cross(direction, facing));
             const auto& billboard_up = perpendicular != Vector{} ? direction : up;
             const auto& billboard_right = perpendicular != Vector{} ? perpendicular : right;
+            const auto mesh_forward = particle.direction_aligned_model ? cross(billboard_right, billboard_up) : facing;
             const float cosine = particle.roll ? std::cos(particle.roll) : 1.f;
             const float sine = particle.roll ? std::sin(particle.roll) : 0.f;
             const float uv_cosine = particle.uv_roll ? std::cos(particle.uv_roll) : 1.f;
@@ -2129,7 +2133,7 @@ inline void append(uint64_t frame, std::span<const float, 16> camera, std::vecto
                                 particle.billboard_scale[1] * perspective_scale;
                 instance.model[4 * row] = x * uv_cosine + y * uv_sine;
                 instance.model[4 * row + 1] = y * uv_cosine - x * uv_sine;
-                instance.model[4 * row + 2] = facing[row] * particle.billboard_scale[2];
+                instance.model[4 * row + 2] = mesh_forward[row] * particle.billboard_scale[2];
                 instance.model[4 * row + 3] += x * particle.origin_x + y * particle.origin_y +
                                                 facing[row] * particle.view_offset;
             }

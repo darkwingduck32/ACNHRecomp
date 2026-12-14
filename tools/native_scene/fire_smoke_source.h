@@ -106,7 +106,7 @@ inline size_t sample_fire_smoke(Address emitter, Address resource, uint32_t prog
     return written;
 }
 
-inline void observe_outdoor_fire(Address set, const native_scene::furnishing_flame::Effect* steady_flame) {
+inline void observe_outdoor_fire(Address set, const native_scene::furnishing_flame::Effect* steady_flame, uint32_t ignition_program) {
     std::array<ParticlePlacement, max_particles> particles;
     size_t count{};
     auto emitter = nx::ld<Address>(set + 0x160);
@@ -119,6 +119,9 @@ inline void observe_outdoor_fire(Address set, const native_scene::furnishing_fla
         if (matches_fire_smoke(resource, program)) {
             if (const auto mesh = native_furniture_source::reaction_reference(native_scene::fire_smoke::asset, 0))
                 count += sample_fire_smoke(emitter, resource, program, *mesh, set, std::span(particles).subspan(count));
+        } else if (ignition_program && program == ignition_program) {
+            if (const auto mesh = native_furniture_source::reaction_reference(native_scene::fire_ignition::asset, 0))
+                count += sample_fire_ignition(set, emitter, resource, *mesh, std::span(particles).subspan(count));
         } else if (steady_flame) {
             if (auto flame = sample_flame(emitter, *steady_flame)) {
                 flame->emitter_source = set;

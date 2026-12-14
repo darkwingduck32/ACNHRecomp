@@ -6,6 +6,7 @@
 #include "museum_exhibits.h"
 #include "furnishing_flow.h"
 #include "fire_smoke.h"
+#include "fire_ignition.h"
 #include "field_bursts.h"
 #include "shovel_contact.h"
 #include "shovel_opening.h"
@@ -5850,6 +5851,41 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene fire_ignition_particle() {
+        const auto emitters = file.emitters(fire_ignition::asset_ordinal);
+        if (file.name(fire_ignition::asset_ordinal) != fire_ignition::asset || emitters.empty())
+            throw std::invalid_argument("missing original ignition flame");
+        const auto& emitter = emitters.front();
+        if (file.emitter_program(emitter) != fire_ignition::program(fire_ignition::asset_ordinal) ||
+            file.emitter_model(emitter) != fire_ignition::model_id)
+            throw std::invalid_argument("unexpected original ignition flame geometry binding");
+        for (size_t slot = 0; slot < emitter.textures.size(); ++slot) {
+            const auto& binding = emitter.textures[slot];
+            if (binding.name != fire_ignition::textures[slot] || binding.identifier != fire_ignition::texture_ids[slot] ||
+                binding.sampling != fire_ignition::sampling[slot])
+                throw std::invalid_argument("unexpected original ignition flame texture binding");
+        }
+        auto mesh = ModelFile(file.embedded_model(fire_ignition::model_index, fire_ignition::model_id))
+            .mesh("littlecurve02", "pasted__pCylinder1__lambert2", true);
+        if (mesh.positions.size() != 28 || mesh.indices.size() != 108)
+            throw std::invalid_argument("unexpected original ignition flame topology");
+        auto shape = particle_mip_image(file.texture(fire_ignition::textures[0]), true);
+        auto noise = decode_surface_normal(file.texture(fire_ignition::textures[1]), true);
+        auto palette = particle_mip_image(file.texture(fire_ignition::textures[2]), true);
+        const auto fade = file.reaction_values<1>(emitter, 0x688).front();
+        const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+        if (!shape.srgb || !noise || !palette.srgb || !(fade > 0.f && std::isfinite(fade)) ||
+            !(cutoff >= 0.f && cutoff < 1.f))
+            throw std::invalid_argument("invalid original ignition flame material");
+        mesh.soft_depth = SoftDepthMaterial{.fade_range = fade, .alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::fire_ignition, 1, 2}};
+        mesh.casts_directional_shadow = false;
+        auto scene = particle_surface(std::move(mesh), std::move(shape));
+        scene.textures.push_back(std::move(*noise));
+        scene.textures.push_back(std::move(palette));
+        return scene;
+    }
+
     Scene watering_spray() {
         const auto emitters = file.emitters(watering_particles::ordinal);
         if (file.name(watering_particles::ordinal) != watering_particles::name || emitters.size() != 1)
@@ -7009,6 +7045,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->swimming_wake_asset(*wake, item);
     if (model == fire_smoke::asset && !item && !texture)
         return archive_->fire_smoke_particle();
+    if (model == fire_ignition::asset && !item && !texture)
+        return archive_->fire_ignition_particle();
     if (model == watering_particles::name && !item && !texture)
         return archive_->watering_spray();
     if (const auto* profile = field_bursts::named(model); profile && !item && !texture)

@@ -2,6 +2,7 @@
 
 #include "furnishing_flame.h"
 #include "fire_smoke.h"
+#include "fire_ignition.h"
 #include "field_bursts.h"
 #include "shovel_contact.h"
 #include "shovel_opening.h"
@@ -349,6 +350,7 @@ struct Asset {
                                      ((!body_digest && (item_id < reaction_particles::materials(name(model)) ||
                                                        (!item_id && tree_leaf_particles::named(name(model))) ||
                                                        (!item_id && name(model) == fire_smoke::asset) ||
+                                                       (!item_id && name(model) == fire_ignition::asset) ||
                                                        (!item_id && field_bursts::named(name(model))) ||
                                                        (!item_id && shovel_contact::find(name(model))) ||
                                                        shovel_opening::material(name(model), item_id) ||

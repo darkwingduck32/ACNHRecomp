@@ -43,6 +43,25 @@ bool swimming_splash_mode() { return material.color_mode == 39u || material.colo
 bool lit_field_sprite() { return material.color_mode >= 41u && material.color_mode <= 44u; }
 bool shovel_clump_mode() { return material.color_mode == 45u || material.color_mode == 46u; }
 bool shovel_refill_contact_mode() { return material.color_mode == 47u; }
+bool fire_ignition_mode() { return material.color_mode == 48u; }
+
+vec4 ignition_silhouette(vec2 coords) {
+    float lod = floor(textureQueryLod(albedo, coords).x * 256.0) / 256.0;
+    return textureLod(albedo, coords, clamp(lod, 0.0, 2.0));
+}
+
+vec4 fire_ignition_surface(ParticleMaterialParameters p) {
+    vec2 primary = particle_uv(p.primary_uv);
+    vec2 distortion = texture(secondary_map, particle_uv(p.secondary_uv)).rg * p.texture_mix.y;
+    vec2 displaced = primary + distortion * ignition_silhouette(primary).b;
+    vec4 shape = ignition_silhouette(displaced);
+    float mask = ignition_silhouette((primary + distortion + vec2(0.0, p.mask_uv.z)) * p.mask_uv.xy).g;
+    float erosion = ignition_silhouette(displaced + vec2(0.0, p.mask_uv.w)).g;
+    vec2 palette_uv = vec2(shape.r - erosion * p.texture_mix.w, p.texture_mix.x);
+    vec3 radiance = texture(mask_map, palette_uv).rgb * instance_color.r;
+    float opacity = shape.a * clamp(mask + p.opacity.y, 0.0, 1.0) * p.opacity.z;
+    return vec4(radiance, opacity);
+}
 
 vec3 particle_tangent_normal(vec2 coordinates, vec2 tangent_normal) {
     vec2 uv_dx = dFdx(coordinates), uv_dy = dFdy(coordinates);
@@ -118,6 +137,7 @@ vec4 mapped_particle_surface() {
     if (leaf_particle_mode()) return leaf_particle_surface(p);
     if (swimming_splash_mode()) return swimming_splash_surface(p);
     if (shovel_clump_mode()) return shovel_clump_surface(p);
+    if (fire_ignition_mode()) return fire_ignition_surface(p);
     if (lit_field_sprite() || shovel_refill_contact_mode()) {
         bool burst = material.color_mode == 42u;
         float angle = burst ? p.secondary_uv.x : 0.0;
@@ -361,7 +381,11 @@ float sleep_bubble_opacity() {
 float intersection_fade() {
     float background = subpassLoad(scene_depth).r;
     bool near_surface = material.color_mode == 7u || material.color_mode == 8u || material.color_mode == 11u;
-    if (background >= 1.0 || depth_view.valid == 0u || material.fade_range == 0.0)
+    float fade_range = material.fade_range;
+#ifdef NATIVE_SCENE_MAPPED_PARTICLE
+    if (fire_ignition_mode()) fade_range = particles.materials[uint(material.effect_control)].texture_mix.z;
+#endif
+    if (background >= 1.0 || depth_view.valid == 0u || fade_range == 0.0)
         return near_surface ? 0.0 : 1.0;
     float distance_behind;
     if (depth_view.orthographic_scale > 0.0) {
@@ -377,9 +401,9 @@ float intersection_fade() {
         distance_behind = 1.0 / back_w - 1.0 / particle_w;
     }
     if (material.color_mode == 7u && material.effect_control > 0.0)
-        return distance_behind < material.effect_control ? clamp(distance_behind / material.fade_range, 0.0, 1.0) : 0.0;
+        return distance_behind < material.effect_control ? clamp(distance_behind / fade_range, 0.0, 1.0) : 0.0;
     if (near_surface)
-        return abs(distance_behind) < material.fade_range ? 1.0 : 0.0;
+        return abs(distance_behind) < fade_range ? 1.0 : 0.0;
 #ifdef NATIVE_SCENE_MAPPED_PARTICLE
     if (material.color_mode == 42u) {
         float range = particles.materials[uint(material.effect_control)].texture_mix.w;
@@ -387,7 +411,7 @@ float intersection_fade() {
     }
 #endif
     float fade_start = (material.color_mode == 2u || material.color_mode == 5u) ? material.effect_control : 0.0;
-    return clamp((distance_behind - fade_start) / material.fade_range, 0.0, 1.0);
+    return clamp((distance_behind - fade_start) / fade_range, 0.0, 1.0);
 }
 
 void main() {
@@ -419,9 +443,10 @@ void main() {
 #ifdef NATIVE_SCENE_MAPPED_PARTICLE
     vec4 particle = mapped_particle_surface();
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
+    if (fire_ignition_mode()) particle_alpha *= instance_color.a;
     if (particle_alpha <= material.alpha_reference) discard;
     if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u ||
-        lit_field_sprite() || shovel_clump_mode() || shovel_refill_contact_mode()) {
+        lit_field_sprite() || shovel_clump_mode() || shovel_refill_contact_mode() || fire_ignition_mode()) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

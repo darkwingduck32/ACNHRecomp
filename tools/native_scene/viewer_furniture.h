@@ -174,6 +174,8 @@ public:
             if (entry.shovel_tool)
                 for (const auto dust : shovel_dust_)
                     if (dust != missing_asset && !entries_[dust].range.finished) demand.prefer(dust);
+            if (entry.outdoor_fire && ignition_flame_ != missing_asset && !entries_[ignition_flame_].range.finished &&
+                current.contains(instance, entry.rigid_bounds)) demand.prefer(ignition_flame_);
             if (entry.animated_base != missing_asset) {
                 const auto& base = entries_[entry.animated_base];
                 const bool visible = current.contains(instance, base.rigid_bounds);
@@ -625,9 +627,14 @@ private:
             entry.watering_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolWatering");
             entry.net_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolNet");
             entry.shovel_tool = asset.kind == asset_channel::Kind::held_tool && model.starts_with("ToolScoop");
+            entry.outdoor_fire = asset.kind == asset_channel::Kind::furniture &&
+                std::ranges::any_of(furnishing_flame::effects, [&](const auto& effect) {
+                    return effect.style != furnishing_flame::Style::fireplace && model == effect.model;
+                });
             if (asset.kind == asset_channel::Kind::reaction_particle && model == watering_particles::name)
                 watering_spray_ = index;
             if (asset.kind == asset_channel::Kind::reaction_particle) {
+                if (model == fire_ignition::asset) ignition_flame_ = index;
                 if (const auto* profile = field_bursts::named(model)) {
                     if (model == "Net_StopSmoke") net_dust_ = index;
                     else movement_dust_[profile - field_bursts::profiles.data()] = index;
@@ -713,7 +720,7 @@ private:
         uint64_t last_placement{};
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
-        bool watering_tool{}, net_tool{}, shovel_tool{};
+        bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{};
     };
 
     struct PlacedAnimatedView {
@@ -1620,7 +1627,7 @@ private:
     std::optional<GameRoadResources> roads_;
     std::map<uint64_t, std::string> television_programs_;
     std::optional<GameReactionArchive> reactions_;
-    uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset};
+    uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset}, ignition_flame_{missing_asset};
     std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> shovel_dust_ = [] {
         std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> ids;
         ids.fill(missing_asset);

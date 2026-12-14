@@ -235,14 +235,18 @@ void check_first_view_room_transitions() {
     require(!gate.evaluate(109, home, 0).hold && !gate.evaluate(110, home, 1).hold &&
             gate.needs_readiness(different_floor_size),
             "a floor model change must arm the gate while in-place asset changes stay live");
-    gate.note_loading(112);
+    require(gate.note_loading(112), "a new loading source did not retire the prior demand");
     require(gate.source_is_superseded(111) && !gate.source_is_superseded(112),
             "an older scene could start speculative doorway work");
     const auto stale = gate.evaluate(111, home, 0);
     require(gate.needs_readiness(home) && stale.hold && stale.superseded,
             "an older room packet cleared a newer loading transition");
-    require(!gate.evaluate(113, home, 0).hold, "a repeated room key failed to reveal after loading");
-    gate.note_loading(112);
+    require(gate.evaluate(112, home, 1).hold && !gate.note_loading(112),
+            "a repeated loading status retired current demand");
+    require(gate.note_loading(114) && !gate.note_loading(113) && gate.evaluate(112, home, 0).superseded,
+            "a newer loading transition did not retire an already held room");
+    require(!gate.evaluate(115, home, 0).hold, "a repeated room key failed to reveal after loading");
+    require(!gate.note_loading(114) && !gate.note_loading(115), "an old loading status was accepted after reveal");
     require(!gate.needs_readiness(home), "an already seen loading status re-armed the gate");
 
     LiveFirstViewGate island_gate;
@@ -311,7 +315,10 @@ void check_manifest_approach_queue() {
             "doorway geometry was batched behind far sections");
     require(!queue.has_work(false) && queue.take(archive, false).empty() && queue.has_work(true),
             "offscreen sections ran during transition or disappeared from the queue");
+    queue.update({}, {4}, {6});
     queue.update({}, {});
+    require(!queue.has_work(false) && !queue.approaching(6) && queue.has_work(true),
+            "retiring a view did not clear its demand or preserve queued archives");
     require(queue.take(archive) == std::vector<uint32_t>({0, 1, 2, 5}),
             "transition prefetch failed to bound archive work or split a selected archive");
     // Foliage from the next part of a pan is already queued. Promote it without a duplicate request.

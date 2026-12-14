@@ -38,9 +38,10 @@ public:
 
     void set_loading(bool loading) {
         std::lock_guard lock(mutex_);
-        if (loading_ == loading) return;
+        if (!loading && !loading_) return;
         loading_ = loading;
         if (loading) {
+            // A newer loading source may retire demand before the previous view has revealed.
             work_.update({}, {});
             pending_bounds_.clear();
             has_view_demand_ = false;
@@ -54,8 +55,10 @@ public:
         Scene world;
         std::vector<StreamedTextureDigest> texture_digests;
         const bool required = scope == LiveUploadScope::required;
+        bool settled_failure = false;
         {
             std::lock_guard lock(mutex_);
+            settled_failure = !failed_.empty();
             for (const auto id : failed_) resident_[id].finished = true;
             failed_.clear();
             if (required != loading_) return false;
@@ -115,6 +118,7 @@ public:
                 std::cout << "live " << label() << " approach upload sections=" << approaching_sections << '\n';
             return true;
         }
+        if (required) return settled_failure;
         return world_ && scope == LiveUploadScope::background &&
             poll_staged_world(renderer, meshes, staging, max_background_bytes, false);
     }

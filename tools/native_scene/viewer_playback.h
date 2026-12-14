@@ -220,10 +220,11 @@ private:
 
 class LiveFirstViewGate {
 public:
-    void note_loading(uint64_t source) {
-        if (source <= latest_loading_ || source <= last_revealed_source_) return;
+    bool note_loading(uint64_t source) {
+        if (source <= latest_loading_ || source <= last_revealed_source_) return false;
         latest_loading_ = source;
         preparing_ = true;
+        return true;
     }
 
     void require_preparation() { preparing_ = true; }

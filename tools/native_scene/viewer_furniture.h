@@ -46,7 +46,7 @@ public:
         const auto count = room_archives_.size();
         if (count == next_room_archive_) return;
         // Files can open just before the source reports a sustained scene gap.
-        const auto earliest = loading_source > 8 ? loading_source - 8 : 0;
+        const auto earliest = first_room_archive_cue(loading_source);
         constexpr uint32_t max_recent_cues = 48;
         constexpr size_t max_preloads = 12;
         const auto start = std::max(next_room_archive_, count - std::min(count, max_recent_cues));
@@ -71,11 +71,16 @@ public:
     }
 
     // Loading progress may precede the first typed frame of the target scene.
-    void wait_for_view_requests() {
-        std::lock_guard lock(mutex_);
-        loading_ = true;
-        view_demand_ = {};
-        room_preloads_.clear();
+    void wait_for_view_requests(uint64_t loading_source = 0) {
+        {
+            std::lock_guard lock(mutex_);
+            loading_ = true;
+            view_demand_ = {};
+            view_source_ = 0;
+            const auto earliest = first_room_archive_cue(loading_source);
+            std::erase_if(room_preloads_, [&](const auto& cue) { return cue.source < earliest; });
+        }
+        changed_.notify_all();
     }
 
     void finish_view_loading() {
@@ -772,6 +777,11 @@ private:
         request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
         std::cout << trace.str() << std::flush;
         return std::move(decoded->scene);
+    }
+
+    static uint64_t first_room_archive_cue(uint64_t loading_source) {
+        constexpr uint64_t cue_lead = 8;
+        return loading_source > cue_lead ? loading_source - cue_lead : 0;
     }
 
     struct RoomArchiveCue { std::string name; uint32_t source{}; };

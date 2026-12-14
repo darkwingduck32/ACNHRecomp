@@ -941,13 +941,14 @@ int wmain(int argc, wchar_t** argv) {
                                                 "reflection"};
         std::optional<LiveDiyThumbnails> diy_thumbnails;
         if (follow && game_assets) diy_thumbnails.emplace(*game_assets);
-        const auto begin_asset_transition = [&] {
+        const auto begin_asset_transition = [&](uint64_t loading_source = 0) {
             lookahead.reset();
-            if (loading_objects) return;
-            loading_objects = true;
-            background_uploads.pause();
-            texture_staging.pause_background();
-            if (furniture) furniture->wait_for_view_requests();
+            if (!loading_objects) {
+                loading_objects = true;
+                background_uploads.pause();
+                texture_staging.pause_background();
+            } else if (!loading_source) return;
+            if (furniture) furniture->wait_for_view_requests(loading_source);
             if (terrain) terrain->set_loading(true);
             if (world_models) world_models->set_loading(true);
         };
@@ -1037,10 +1038,8 @@ int wmain(int argc, wchar_t** argv) {
                         if (atlas) atlas->poll(renderer);
                     if (furniture) furniture->collect_view_requests();
                     const auto progress = status->sample();
-                    if (progress.phase == scene_status::Phase::loading) {
-                        first_view.note_loading(progress.frame);
-                        begin_asset_transition();
-                    }
+                    if (progress.phase == scene_status::Phase::loading && first_view.note_loading(progress.frame))
+                        begin_asset_transition(progress.frame);
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
                     const auto received = performance_counter_ns();
                     if (island_layout) island_layout->collect_layout(texture_staging);
@@ -1048,11 +1047,13 @@ int wmain(int argc, wchar_t** argv) {
                     recovered_scene_frames += next.recovered;
                     const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
                     if (!next.frame && interactive && progress.frame > live_frame.id) live_frame_held = false;
+                    const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
+                    if (!channel_closed && loading && furniture &&
+                        ((!next.frame && !live_frame_held) || first_view.source_is_superseded(live_frame.id)))
+                        furniture->preload_room_archives(progress.frame);
                     if (!next.frame && !live_frame_held) {
                         if (channel_closed) break;
-                        const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
-                        if (loading && furniture) furniture->preload_room_archives(progress.frame);
                         bool waiting_for_transfer = false;
                         if (!loading_objects && progress.phase == scene_status::Phase::gameplay) {
                             const bool budget_available = background_uploads.allowance(received) ||
@@ -1158,7 +1159,7 @@ int wmain(int argc, wchar_t** argv) {
                         size_t waiting = 0;
                         size_t manifest_waiting = 0;
                         bool shoreline_waiting = false;
-                        bool required_upload_progress = false;
+                        bool required_readiness_progress = false;
                         if (!superseded) {
                             const auto prioritize = [&] {
                                 const auto* ahead = approaching && !preparing ? &*approaching : nullptr;
@@ -1193,10 +1194,10 @@ int wmain(int argc, wchar_t** argv) {
                                 const auto required = LiveUploadScope::required;
                                 const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required, SIZE_MAX,
                                                                                 texture_staging);
-                                const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
-                                const bool world_uploaded = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
-                                required_upload_progress = furniture_uploaded || terrain_uploaded || world_uploaded;
-                                if (required_upload_progress) prioritize();
+                                const bool terrain_progress = terrain && terrain->poll(renderer, live_meshes, required, texture_staging);
+                                const bool world_progress = world_models && world_models->poll(renderer, live_meshes, required, texture_staging);
+                                required_readiness_progress = furniture_uploaded || terrain_progress || world_progress;
+                                if (required_readiness_progress) prioritize();
                             }
                         }
                         if (preparing && !superseded && !scene_view.indoors &&
@@ -1243,7 +1244,7 @@ int wmain(int argc, wchar_t** argv) {
                             show_status(scene_status::Phase::loading, live_frame.id);
                             // Recheck the latest view while draining required uploads. A worker can
                             // wake this wait before the producer publishes another camera frame.
-                            if (!next.frame && !required_upload_progress)
+                            if (!next.frame && !required_readiness_progress)
                                 wait_for_channel(*follow, false, first_view_changed.get());
                             continue;
                         }

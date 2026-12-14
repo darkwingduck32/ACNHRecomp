@@ -330,23 +330,25 @@ public:
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
                                                   GameMaterialVariant locale) const;
     std::optional<DecodedGameModel> held_tool(std::string_view model, uint32_t bones, uint16_t shape_mask,
-                                             uint64_t body, uint64_t fabric, bool park_surfaces = false) const;
+                                             uint64_t body, uint64_t fabric, bool park_surfaces = false,
+                                             const ArchiveLookup& lookup = {}) const;
     std::optional<DecodedGameModel> wearable(std::string_view model, uint32_t bones,
                                              std::string_view hair_color, bool park_surfaces = false) const;
     DecodedGameModel resident_hair(uint32_t bones, uint32_t coverage, std::string_view hair_color,
                                    std::string_view scalp_colors) const;
     std::optional<DecodedGameModel> garment(std::string_view model, uint32_t bones, std::string_view material,
                                             std::string_view texture_archive, std::span<const uint8_t> design = {},
-                                            bool park_surfaces = false) const;
+                                            bool park_surfaces = false, const ArchiveLookup& lookup = {}) const;
     std::optional<ResidentExpression> resident_expression(std::string_view expression, uint32_t selectors,
                                                           std::string_view observed_archive, uint64_t albedo_binding,
-                                                          uint64_t mix_binding, uint64_t normal_binding = 0) const;
+                                                          uint64_t mix_binding, uint64_t normal_binding = 0,
+                                                          const ArchiveLookup& lookup = {}) const;
     std::vector<ResidentExpressionBinding> resident_expression_bindings(bool eye, bool signed_normals = false) const;
     std::optional<Scene> resident_expression_from(const GameAssetArchive& textures, std::string_view expression,
                                                    uint32_t selectors, uint64_t albedo, uint64_t mix,
                                                    uint64_t normal = 0) const;
     Scene resident_skin(uint32_t selector) const;
-    Scene resident_socks(uint32_t skin, std::string_view texture_archive) const;
+    Scene resident_socks(uint32_t skin, std::string_view texture_archive, const ArchiveLookup& lookup = {}) const;
     Scene resident_face_paint(std::span<const uint8_t> pixels) const;
     Scene resident_detail(std::string_view shape, uint32_t selector, std::string_view skin_color,
                           std::string_view cheek_color) const;

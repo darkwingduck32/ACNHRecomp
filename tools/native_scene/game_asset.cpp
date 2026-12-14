@@ -9293,15 +9293,16 @@ std::optional<ResidentExpression> GameAssetArchive::resident_expression(std::str
                                                                         std::string_view observed_archive,
                                                                         uint64_t albedo_binding,
                                                                         uint64_t mix_binding,
-                                                                        uint64_t normal_binding) const {
+                                                                        uint64_t normal_binding,
+                                                                        const ArchiveLookup& lookup) const {
     constexpr std::string_view eye_prefix = "mEye_", mouth_prefix = "mMouth_";
     const bool eye = expression.starts_with(eye_prefix);
     if (archive_->name != "PlayerBody" || selectors > 0xffff || !albedo_binding || !mix_binding ||
         (!eye && !expression.starts_with(mouth_prefix)) ||
         !face_variant(expression.substr((eye ? eye_prefix : mouth_prefix).size()))) return std::nullopt;
     const auto decode = [&](std::string_view name) -> std::optional<ResidentExpression> {
-        auto scene = resident_expression_from(GameAssetArchive(archive_->romfs, name), expression,
-                                               selectors, albedo_binding, mix_binding, normal_binding);
+        const auto textures = lookup ? lookup(name) : GameAssetArchive(archive_->romfs, name);
+        auto scene = resident_expression_from(textures, expression, selectors, albedo_binding, mix_binding, normal_binding);
         if (!scene) return std::nullopt;
         return ResidentExpression{std::move(*scene), std::string(name)};
     };
@@ -9409,7 +9410,7 @@ Scene GameAssetArchive::resident_skin(uint32_t selector) const {
     return scene;
 }
 
-Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_archive) const {
+Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_archive, const ArchiveLookup& lookup) const {
     if (archive_->name != "PlayerBody" || skin > 0xff ||
         (!texture_archive.empty() && !texture_archive.starts_with("SocksTex")))
         throw std::invalid_argument("invalid resident socks request");
@@ -9417,7 +9418,8 @@ Scene GameAssetArchive::resident_socks(uint32_t skin, std::string_view texture_a
     if (!source) throw std::invalid_argument("resident body lacks authored leg albedo");
     auto bare = tint_resident_skin(std::move(*source), resident_skin_rgb(archive_->romfs, skin));
     if (!texture_archive.empty()) {
-        auto garment = GameAssetArchive(archive_->romfs, texture_archive).texture("mSocks_Alb");
+        const auto textures = lookup ? lookup(texture_archive) : GameAssetArchive(archive_->romfs, texture_archive);
+        auto garment = textures.texture("mSocks_Alb");
         if (!garment) throw std::invalid_argument("resident socks lack authored albedo");
         bare = compose_resident_socks(std::move(bare), std::move(*garment));
     }
@@ -11024,11 +11026,11 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
 
 std::optional<DecodedGameModel> GameAssetArchive::held_tool(std::string_view model, uint32_t bones,
                                                            uint16_t shape_mask, uint64_t body, uint64_t fabric,
-                                                           bool park_surfaces) const {
+                                                           bool park_surfaces, const ArchiveLookup& lookup) const {
     if (!archive_->name.starts_with("Tool") || !bones || bones > 46 || (!shape_mask && (body || fabric)))
         return std::nullopt;
     return assemble_model(model, bones, {.use = ModelUse::tool, .mask = shape_mask, .body = {{}, body},
-                                         .fabric = {{}, fabric}, .park_surfaces = park_surfaces});
+                                         .fabric = {{}, fabric}, .park_surfaces = park_surfaces}, lookup);
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::wearable(std::string_view model, uint32_t bones,
@@ -11041,7 +11043,8 @@ std::optional<DecodedGameModel> GameAssetArchive::wearable(std::string_view mode
 
 std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model, uint32_t bones,
                                                          std::string_view material, std::string_view texture_archive,
-                                                         std::span<const uint8_t> design, bool park_surfaces) const {
+                                                         std::span<const uint8_t> design, bool park_surfaces,
+                                                         const ArchiveLookup& lookup) const {
     constexpr uint32_t design_side = 32;
     const bool custom = !design.empty();
     if (model != archive_->name || (material != "mTops" && material != "mBottoms") || !bones || bones > 46 ||
@@ -11055,7 +11058,7 @@ std::optional<DecodedGameModel> GameAssetArchive::garment(std::string_view model
     const auto section = file.garment_section(record, material, custom);
     if (!section) return std::nullopt;
 
-    const GameAssetArchive maps(archive_->romfs, texture_archive);
+    const auto maps = lookup ? lookup(texture_archive) : GameAssetArchive(archive_->romfs, texture_archive);
     const auto* mask = maps.archive_->texture(section->opacity);
     if (!mask || mask->file.u32(mask->info + 0x1c) != 0x1d01) return std::nullopt;
     auto color = custom ? std::optional{Texture{design_side, design_side, {design.begin(), design.end()}}}

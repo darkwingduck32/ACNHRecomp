@@ -32,6 +32,7 @@ public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, GameArchiveCache& archives, bool park_surfaces = false,
                   bool actor_block_albedo = false, bool field_block_albedo = false, HANDLE view_ready = nullptr)
         : registry_(channel, false), room_archives_(channel, false, asset_channel::RegistryUse::room_archives),
+          resident_archives_(channel, false, asset_channel::RegistryUse::resident_archives),
           channel_(channel), romfs_(std::move(romfs)), archives_(archives), park_surfaces_(park_surfaces),
           actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
           view_ready_(view_ready),
@@ -42,31 +43,36 @@ public:
 
     void collect_view_requests() { collect_requests(); }
 
-    void preload_room_archives(uint64_t loading_source) {
-        const auto count = room_archives_.size();
-        if (count == next_room_archive_) return;
+    void preload_loading_archives(uint64_t loading_source) {
+        const auto rooms = room_archives_.size();
+        const auto residents = resident_archives_.size();
+        if (rooms == next_room_archive_ && residents == next_resident_archive_) return;
         // Files can open just before the source reports a sustained scene gap.
         const auto earliest = first_room_archive_cue(loading_source);
         constexpr uint32_t max_recent_cues = 48;
         constexpr size_t max_preloads = 12;
-        const auto start = std::max(next_room_archive_, count - std::min(count, max_recent_cues));
         std::lock_guard lock(mutex_);
-        for (auto index = start; index < count; ++index) {
-            const auto cue = room_archives_.at(index);
-            const auto name = asset_channel::Asset::name(cue.archive);
-            if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
-                continue;
-            const auto priority = asset_channel::room_archive_priority(name);
-            if (room_preloads_.size() == max_preloads) {
-                if (!priority || asset_channel::room_archive_priority(room_preloads_.back().name)) continue;
-                room_preloads_.pop_back();
+        const auto collect = [&](asset_channel::Registry& archives, uint32_t& next, uint32_t count) {
+            const auto start = std::max(next, count - std::min(count, max_recent_cues));
+            for (auto index = start; index < count; ++index) {
+                const auto cue = archives.at(index);
+                const auto name = asset_channel::Asset::name(cue.archive);
+                if (cue.item_id < earliest || std::ranges::find(room_preloads_, name, &RoomArchiveCue::name) != room_preloads_.end())
+                    continue;
+                const auto priority = asset_channel::loading_archive_priority(name);
+                if (room_preloads_.size() == max_preloads) {
+                    if (priority <= room_preloads_.back().priority) continue;
+                    room_preloads_.pop_back();
+                }
+                const auto position = std::ranges::find_if(room_preloads_, [priority](const auto& pending) {
+                    return pending.priority < priority;
+                });
+                room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id, priority});
             }
-            const auto position = priority ? std::ranges::find_if(room_preloads_, [](const auto& pending) {
-                return !asset_channel::room_archive_priority(pending.name);
-            }) : room_preloads_.end();
-            room_preloads_.insert(position, RoomArchiveCue{std::string(name), cue.item_id});
-        }
-        next_room_archive_ = count;
+            next = count;
+        };
+        collect(room_archives_, next_room_archive_, rooms);
+        collect(resident_archives_, next_resident_archive_, residents);
         changed_.notify_all();
     }
 
@@ -757,7 +763,7 @@ private:
         return true;
     }
 
-    Scene fetch_wardrobe(Result& request) {
+    Scene fetch_wardrobe(Result& request, const GameAssetArchive::ArchiveLookup& lookup) {
         using asset_channel::Asset;
         constexpr std::pair<std::string_view, std::string_view> wearables[]{
             {"cap", "Cap"}, {"accessory", "Accessory"}, {"shoes", "Shoes"}, {"bag", "Bag"},
@@ -779,7 +785,7 @@ private:
         if (category == "tops" || category == "bottoms") {
             const auto material = category == "tops" ? "mTops" : "mBottoms";
             decoded = open_archive(model).garment(model, asset.bone_count, material, resource,
-                design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{}, park_surfaces_);
+                design ? std::span<const uint8_t>(*design) : std::span<const uint8_t>{}, park_surfaces_, lookup);
         } else {
             const auto category_entry = std::ranges::find_if(wearables, [&](const auto& entry) {
                 return entry.first == category;
@@ -802,7 +808,11 @@ private:
         return loading_source > cue_lead ? loading_source - cue_lead : 0;
     }
 
-    struct RoomArchiveCue { std::string name; uint32_t source{}; };
+    struct RoomArchiveCue {
+        std::string name;
+        uint32_t source{};
+        asset_channel::ArchiveLoadPriority priority{};
+    };
 
     GameAssetArchive open_archive(std::string_view name) {
         uint32_t preloaded_from = 0;
@@ -898,6 +908,7 @@ private:
         using asset_channel::Asset;
         using asset_channel::Kind;
         const auto& asset = request.asset;
+        const GameAssetArchive::ArchiveLookup lookup = [this](std::string_view name) { return open_archive(name); };
         if (asset.kind == Kind::house) {
             const auto model = Asset::name(asset.model);
             if (asset.item_id == asset_channel::house_snow_attachment) {
@@ -1076,7 +1087,7 @@ private:
         if (asset.kind == Kind::villager || asset.kind == Kind::villager_outfit || asset.kind == Kind::npc_attachment)
             return fetch_actor(request);
         if (asset.kind == Kind::clothing || asset.kind == Kind::custom_shirt)
-            return fetch_wardrobe(request);
+            return fetch_wardrobe(request, lookup);
         if (asset.kind == Kind::held_tool) {
             const auto model = Asset::name(asset.model);
             const auto active_shapes = Asset::name(asset.body);
@@ -1090,7 +1101,7 @@ private:
             if (!item_resources_) item_resources_.emplace(romfs_);
             const auto resource = item_resources_->name(asset.item_id);
             auto decoded = open_archive(resource).held_tool(model, asset.bone_count, mask, asset.body_digest,
-                                                            asset.fabric_digest, park_surfaces_);
+                                                            asset.fabric_digest, park_surfaces_, lookup);
             if (!decoded) throw std::runtime_error("unsupported authored held-tool sections");
             const auto& [body, fabric] = decoded->variants;
             std::ostringstream trace;
@@ -1116,7 +1127,7 @@ private:
                     if (!item_resources_) item_resources_.emplace(romfs_);
                     resource = item_resources_->name(item);
                 }
-                auto scene = player_body.resident_socks(asset.item_id >> 16, resource);
+                auto scene = player_body.resident_socks(asset.item_id >> 16, resource, lookup);
                 std::ostringstream trace;
                 trace << "live socks decoded item=" << item << " archive="
                       << (resource.empty() ? "PlayerBody" : resource) << " in C++\n";
@@ -1138,7 +1149,7 @@ private:
                 return std::move(*scene);
             }
             auto decoded = player_body.resident_expression(expression, asset.item_id, Asset::name(asset.body),
-                                                            asset.body_digest, asset.fabric_digest, normal_binding);
+                                                            asset.body_digest, asset.fabric_digest, normal_binding, lookup);
             if (!decoded) throw std::runtime_error("unsupported authored resident expression");
             std::ostringstream trace;
             trace << "live face decoded " << expression << " archive=" << decoded->texture_archive
@@ -1157,7 +1168,6 @@ private:
             const auto body = Asset::name(asset.body);
             const auto fabric = Asset::name(asset.fabric);
             const auto archive = open_archive(Asset::name(asset.archive));
-            const GameAssetArchive::ArchiveLookup lookup = [this](std::string_view name) { return open_archive(name); };
             auto decoded = room ? archive.room_surface(model, asset.bone_count, asset.item_id, body, park_surfaces_, lookup) :
                 archive.furniture(model, asset.bone_count, {body, asset.body_digest}, {fabric, asset.fabric_digest},
                                   park_surfaces_, lookup);
@@ -1598,7 +1608,9 @@ private:
 
     asset_channel::Registry registry_;
     asset_channel::Registry room_archives_;
+    asset_channel::Registry resident_archives_;
     uint32_t next_room_archive_{};
+    uint32_t next_resident_archive_{};
     std::wstring channel_;
     std::filesystem::path romfs_;
     GameArchiveCache& archives_;

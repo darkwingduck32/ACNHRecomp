@@ -53,7 +53,7 @@ enum class Kind : uint32_t {
     museum_exhibit = 30, animated_texture = 31, room_archive = 32,
 };
 
-enum class RegistryUse { scene_assets, room_archives };
+enum class RegistryUse { scene_assets, room_archives, resident_archives };
 
 inline bool fence_snow_model(std::string_view archive, std::string_view model) {
     if (!archive.starts_with("Fence") || archive.size() < 6) return false;
@@ -138,10 +138,6 @@ inline bool room_archive_priority(std::string_view name) {
     return room_shell_model(name) || name == "RoomMdlEnv" || name.starts_with("RoomTex");
 }
 
-inline bool room_archive_name(std::string_view name) {
-    return room_archive_priority(name) || (name.starts_with("Ftr") && !name.ends_with("_pbc"));
-}
-
 inline bool npc_species(std::string_view name) {
     return name.size() >= 3 && name[0] >= 'A' && name[0] <= 'Z' &&
            name[1] >= 'a' && name[1] <= 'z' && name[2] >= 'a' && name[2] <= 'z';
@@ -216,6 +212,20 @@ inline bool outfit_texture_archive(std::string_view name) {
     return name.starts_with("TopsTex") || name.starts_with("BottomsTex") || name.starts_with("SocksTex");
 }
 
+enum class ArchiveLoadPriority { none, furnishing, resident, room };
+
+inline ArchiveLoadPriority loading_archive_priority(std::string_view name) {
+    if (room_archive_priority(name)) return ArchiveLoadPriority::room;
+    const bool tool_model = name.starts_with("Tool") && !name.starts_with("ToolAnimation");
+    if (name == "PlayerBody" || outfit_texture_archive(name) || face_texture_archive(name, true) ||
+        face_texture_archive(name, false) || name.starts_with("PlayerHair") || name.starts_with("PlayerTops") ||
+        name.starts_with("PlayerBottoms") || name.starts_with("Cap") || name.starts_with("Shoes") ||
+        name.starts_with("Bag") || name.starts_with("Accessory") || tool_model)
+        return ArchiveLoadPriority::resident;
+    if (name.starts_with("Ftr") && !name.ends_with("_pbc")) return ArchiveLoadPriority::furnishing;
+    return ArchiveLoadPriority::none;
+}
+
 inline constexpr std::array display_materials{
     OutfitMaterial{"FurnitureTops", "mTops", "mTops_Alb", "mTops_OP"},
     OutfitMaterial{"FurnitureBottoms", "mBottoms", "mBottoms_Alb", "mBottoms_OP"},
@@ -288,7 +298,8 @@ struct Asset {
 
     bool valid() const {
         if (kind == Kind::room_archive)
-            return archive == model && valid_name(name(archive)) && room_archive_name(name(archive)) &&
+            return archive == model && valid_name(name(archive)) &&
+                   loading_archive_priority(name(archive)) != ArchiveLoadPriority::none &&
                    item_id && !bone_count && !body.front() && !fabric.front() && !body_digest && !fabric_digest;
         const bool headwear_color = kind == Kind::clothing && name(archive) == "cap" && name(body).size() == 24;
         const auto* display = kind == Kind::clothing_display ? clothing_display_model(name(model)) : nullptr;
@@ -540,11 +551,19 @@ private:
     }
 
     bool valid_entry(const Asset& asset) const {
-        return (use_ == RegistryUse::room_archives) == (asset.kind == Kind::room_archive) && asset.valid();
+        if (!asset.valid()) return false;
+        if (use_ == RegistryUse::scene_assets) return asset.kind != Kind::room_archive;
+        if (asset.kind != Kind::room_archive) return false;
+        const auto priority = loading_archive_priority(Asset::name(asset.archive));
+        return (use_ == RegistryUse::resident_archives) == (priority == ArchiveLoadPriority::resident);
     }
 
     std::wstring key() const {
-        return prefix_ + (use_ == RegistryUse::room_archives ? L".room-archives-v1" : L".assets-v3");
+        switch (use_) {
+        case RegistryUse::room_archives: return prefix_ + L".room-archives-v1";
+        case RegistryUse::resident_archives: return prefix_ + L".resident-archives-v1";
+        default: return prefix_ + L".assets-v3";
+        }
     }
 
     Asset& entry(uint32_t index) {

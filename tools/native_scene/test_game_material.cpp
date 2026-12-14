@@ -354,16 +354,26 @@ void check_resident_preload(const std::filesystem::path& romfs) {
         {"PlayerEye16", "mEye_5", 16, 0xbcaec22d1e4da649ull, 0xf62b3630190dc422ull, true},
         {"PlayerMouth03", "mMouth_1", 9, 0x3aea1880862642a3ull, 0xe68c31149b71aaebull, false},
     };
+    native_scene::GameArchiveCache archives(romfs);
     for (const auto& fixture : fixtures) {
-        const native_scene::GameAssetArchive textures(romfs, fixture.archive);
+        constexpr uint32_t loading_frame = 42;
+        if (!archives.preload(fixture.archive, loading_frame))
+            throw std::runtime_error("The observed resident expression archive did not preload");
+        uint32_t reused_from = 0;
+        const native_scene::GameAssetArchive::ArchiveLookup lookup = [&](std::string_view name) {
+            return archives.open(name, &reused_from);
+        };
+        const auto active = player.resident_expression(fixture.expression, 1, fixture.archive, fixture.albedo,
+                                                       fixture.mix, 0, lookup);
+        const auto textures = archives.open(fixture.archive);
         const auto family = textures.resident_expression_bindings(fixture.eye);
         const auto binding = std::ranges::find(family, fixture.expression, &native_scene::ResidentExpressionBinding::expression);
         if (family.size() != fixture.variants || binding == family.end() ||
             binding->albedo != fixture.albedo || binding->mix != fixture.mix)
             throw std::runtime_error("Resident preload did not fingerprint the original expression family");
-        const auto active = player.resident_expression(fixture.expression, 1, fixture.archive, fixture.albedo, fixture.mix);
         const auto prepared = player.resident_expression_from(textures, fixture.expression, 1, binding->albedo, binding->mix);
-        if (!active || !prepared || prepared->textures != active->scene.textures || prepared->meshes.size() != 1 ||
+        if (reused_from != loading_frame || !active || !prepared || prepared->textures != active->scene.textures ||
+            prepared->meshes.size() != 1 ||
             prepared->meshes.front().positions != active->scene.meshes.front().positions ||
             player.resident_expression_from(textures, fixture.expression, 1, fixture.albedo, fixture.mix ^ 1))
             throw std::runtime_error("Resident preload differed from exact live expression decoding");
@@ -1342,11 +1352,18 @@ void check_park_masked_garments(const std::filesystem::path& romfs) {
         {"PlayerBottomsPantsNormal", 15, "mBottoms", "BottomsTexPantsNormalDenim1"},
     };
     std::vector<uint8_t> first_top_albedo;
+    GameArchiveCache archives(romfs);
     for (const auto& fixture : fixtures) {
         const GameAssetArchive archive(romfs, fixture.model);
         const auto original = archive.garment(fixture.model, fixture.bones, fixture.material, fixture.maps);
-        const auto mapped = archive.garment(fixture.model, fixture.bones, fixture.material, fixture.maps, {}, true);
-        if (!original || !mapped || original->scene.meshes.size() != 1 || mapped->scene.meshes.size() != 1 ||
+        constexpr uint32_t loading_frame = 42;
+        if (!archives.preload(fixture.maps, loading_frame))
+            throw std::runtime_error("The observed resident garment archive did not preload");
+        uint32_t reused_from = 0;
+        const GameAssetArchive::ArchiveLookup lookup = [&](std::string_view name) { return archives.open(name, &reused_from); };
+        const auto mapped = archive.garment(fixture.model, fixture.bones, fixture.material, fixture.maps, {}, true, lookup);
+        if (reused_from != loading_frame || !original || !mapped || original->scene.meshes.size() != 1 ||
+            mapped->scene.meshes.size() != 1 ||
             mapped->attachment != original->attachment || !std::ranges::equal(original->bindings, mapped->bindings,
                 [](const auto& a, const auto& b) { return a.bone == b.bone && a.inverse == b.inverse; }))
             throw std::runtime_error(std::string("Park garment changed the assembly for ") + fixture.model);

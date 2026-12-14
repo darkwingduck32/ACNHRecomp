@@ -30,6 +30,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <syncstream>
 #include <utility>
 #include <vector>
 
@@ -1060,7 +1061,7 @@ int wmain(int argc, wchar_t** argv) {
                     const bool loading = progress.phase == scene_status::Phase::loading && progress.frame > live_input.id;
                     if (!channel_closed && loading && furniture &&
                         ((!next.frame && !live_frame_held) || first_view.source_is_superseded(live_frame.id)))
-                        furniture->preload_room_archives(progress.frame);
+                        furniture->preload_loading_archives(progress.frame);
                     if (!next.frame && !live_frame_held) {
                         if (channel_closed) break;
                         if (!frames || loading || interactive) show_status(progress.phase, progress.frame);
@@ -1240,12 +1241,12 @@ int wmain(int argc, wchar_t** argv) {
                         const auto decision = first_view.evaluate(live_frame.id, scene_view, required_assets);
                         if (streamed_archives && (decision.started_wait || decision.finished_wait)) {
                             const auto info = streamed_archives->stats();
-                            std::cout << "live first view archives phase=" << (decision.started_wait ? "wait" : "ready")
+                            std::osyncstream(std::cout) << "live first view archives phase=" << (decision.started_wait ? "wait" : "ready")
                                       << " frame=" << live_frame.id << " opened=" << info.opens << " reused=" << info.hits
                                       << " retained_bytes=" << info.retained_bytes << '\n';
                         }
                         if (decision.started_wait)
-                            std::cout << "live first view waiting frame=" << live_frame.id
+                            std::osyncstream(std::cout) << "live first view waiting frame=" << live_frame.id
                                       << " assets=" << required_assets << " indoors=" << scene_view.indoors
                                       << " manifest=" << manifest_waiting << " shoreline=" << shoreline_waiting << std::endl;
                         if (decision.hold) {
@@ -1259,7 +1260,7 @@ int wmain(int argc, wchar_t** argv) {
                             continue;
                         }
                         if (decision.finished_wait)
-                            std::cout << "live first view ready frame=" << live_frame.id
+                            std::osyncstream(std::cout) << "live first view ready frame=" << live_frame.id
                                       << " indoors=" << scene_view.indoors << std::endl;
                     }
                     live_frame_held = false;
@@ -1348,7 +1349,7 @@ int wmain(int argc, wchar_t** argv) {
                                     throw std::runtime_error("cannot write the viewer presentation stage trace");
                             }
                         }
-                        std::cout << "live_frame=" << live_input.id << '\n';
+                        std::osyncstream(std::cout) << "live_frame=" << live_input.id << '\n';
                         if (live_title && !title_over_scene) {
                             if (visible_status != scene_status::Phase::title)
                                 std::cout << "live_status=title source=" << title_source_frame << '\n';

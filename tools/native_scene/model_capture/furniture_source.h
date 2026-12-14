@@ -219,7 +219,10 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         excavation_reference(native_scene::field_excavation::hole_closed);
         return;
     }
-    if (source && stream_rooms() && native_scene::asset_channel::room_archive_name(name)) {
+    using native_scene::asset_channel::ArchiveLoadPriority;
+    const auto load_priority = native_scene::asset_channel::loading_archive_priority(name);
+    if (source && (load_priority == ArchiveLoadPriority::resident ||
+                   (load_priority != ArchiveLoadPriority::none && stream_rooms()))) {
         Asset cue;
         cue.kind = native_scene::asset_channel::Kind::room_archive;
         cue.item_id = source;
@@ -227,9 +230,15 @@ inline void opened_archive(std::string_view path, uint32_t source = 0) {
         cue.model = cue.archive;
         std::lock_guard guard(lock);
         try {
-            static Registry archives(_wgetenv(L"NX_NATIVE_SCENE_CHANNEL"), true,
-                native_scene::asset_channel::RegistryUse::room_archives);
-            archives.enroll(cue);
+            using native_scene::asset_channel::RegistryUse;
+            const auto* channel = _wgetenv(L"NX_NATIVE_SCENE_CHANNEL");
+            if (load_priority == ArchiveLoadPriority::resident) {
+                static Registry archives(channel, true, RegistryUse::resident_archives);
+                archives.enroll(cue);
+            } else {
+                static Registry archives(channel, true, RegistryUse::room_archives);
+                archives.enroll(cue);
+            }
         } catch (const std::exception&) {
             // The placement registry still provides the normal demand-load path.
         }

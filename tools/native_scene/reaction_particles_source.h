@@ -1429,12 +1429,18 @@ inline std::optional<ParticlePlacement> sample_flame(Address emitter, const nati
 }  // namespace native_reaction_particles
 
 #include "furnishing_flow_source.h"
+#include "fountain_effects_source.h"
 
 namespace native_reaction_particles {
 
 inline void observe(Address set) {
     if (!native_furniture_source::enabled()) return;
     const auto ordinal = nx::ld<uint32_t>(set + 0x30);
+    for (const auto& effect : native_scene::fountain_effects::effects) {
+        if (ordinal != effect.ordinal) continue;
+        observe_fountain(set, effect);
+        return;
+    }
     if (ordinal == native_scene::wisp_flame::ordinal) {
         observe_wisp_flame(set, nx::g_frame.load(std::memory_order_relaxed));
         return;

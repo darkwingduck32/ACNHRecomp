@@ -174,7 +174,7 @@ add_custom_command(OUTPUT "${furnishing_flow_frag}"
             -o "${furnishing_flow_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_flow.frag" "${CMAKE_CURRENT_SOURCE_DIR}/outdoor_lighting.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/house_capture/soft_depth_view.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/furnishing_particle_lighting.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/fountain_jet.glsl"
     VERBATIM)
 list(APPEND shader_headers "${furnishing_flow_frag}")
 
@@ -192,6 +192,9 @@ function(compile_native_scene_shader source name)
     set(shader_headers ${shader_headers} "${header}" PARENT_SCOPE)
 endfunction()
 
+compile_native_scene_shader(surface_emission_edge.vert fountain_jet_vert
+    DEFINES NATIVE_SCENE_FOUNTAIN_JET=1 NATIVE_SCENE_STANDALONE_DRUM=1
+    INCLUDES vertex_skinning.glsl scene_vertex.glsl drum.glsl fountain_jet.glsl)
 compile_native_scene_shader(furnishing_impact.frag furnishing_ring_frag
     DEFINES NATIVE_SCENE_FURNISHING_RING=1 INCLUDES outdoor_lighting.glsl display_color.glsl furnishing_water_view.glsl)
 compile_native_scene_shader(furnishing_impact.frag furnishing_splash_frag

@@ -116,6 +116,7 @@
 #include "museum_water_frag_spv.h"
 #include "furnishing_water_frag_spv.h"
 #include "furnishing_flow_frag_spv.h"
+#include "fountain_jet_vert_spv.h"
 #include "furnishing_ring_frag_spv.h"
 #include "furnishing_splash_frag_spv.h"
 #include "water_fish_depth_vert_spv.h"
@@ -453,7 +454,7 @@ enum class MaterialPass {
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
-    furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
+    furnishing_flow, fountain_jet, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface,
     mapped_particle, depth_biased_particle, museum_water, park_grass
 };
@@ -1065,7 +1066,7 @@ private:
     Pipeline museum_water_;
     VkDescriptorSetLayout museum_water_layout_{};
     std::vector<Buffer> museum_water_buffers_;
-    Pipeline furnishing_flow_;
+    Pipeline furnishing_flow_, fountain_jet_;
     Pipeline furnishing_ring_, furnishing_splash_;
     VkRenderPass furnishing_prepare_pass_{}, furnishing_resume_pass_{};
     VkRenderPass furnishing_ring_pass_{};
@@ -1574,6 +1575,7 @@ OffscreenRenderer::Impl::~Impl() {
         for (const auto& buffer : park_grass_material_buffers_) destroy_buffer(buffer);
         destroy_pipeline(museum_water_);
         destroy_pipeline(furnishing_flow_);
+        destroy_pipeline(fountain_jet_);
         destroy_pipeline(furnishing_ring_);
         destroy_pipeline(furnishing_splash_);
         vkDestroyDescriptorPool(device_, furnishing_pool_, nullptr);
@@ -2255,7 +2257,8 @@ void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> te
         barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-    vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+    vkCmdPipelineBarrier(commands_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, nullptr, 0, nullptr, count, barriers.data());
     submit_commands();
     destroy_buffer(texture_upload_);
@@ -2355,7 +2358,7 @@ void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture
     }
 
     const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                               1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+                                               1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo layout{};
     layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     layout.bindingCount = 1;
@@ -2842,7 +2845,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool furnishing_water = material == MaterialPass::furnishing_water;
     const bool park_grass = material == MaterialPass::park_grass;
     const bool museum_water = material == MaterialPass::museum_water;
-    const bool furnishing_flow = material == MaterialPass::furnishing_flow;
+    const bool fountain_jet = material == MaterialPass::fountain_jet;
+    const bool furnishing_flow = material == MaterialPass::furnishing_flow || fountain_jet;
     const bool furnishing_ring = material == MaterialPass::furnishing_ring;
     const bool furnishing_splash = material == MaterialPass::furnishing_splash;
     const bool wisp_inner = material == MaterialPass::wisp_inner;
@@ -2885,6 +2889,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
                              ground ? Bytecode(terrain_grass_vert_spv) :
+                             fountain_jet ? Bytecode(fountain_jet_vert_spv) :
                              surface_basis ? (skinned ? Bytecode(surface_emission_edge_skinned_vert_spv) :
                                                         Bytecode(surface_emission_edge_vert_spv)) :
                              house_entrance ? Bytecode(house_entrance_vert_spv) :
@@ -3368,7 +3373,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 mapped ? &mapped_particle_ :
                 offsets.soft_depth->oops_star_depth_bias ? &depth_biased_particle_ :
                 offsets.soft_depth->multiply_tint ? &soft_depth_multiply_ :
-                offsets.soft_depth->furnishing_flow ? &furnishing_flow_ :
+                offsets.soft_depth->furnishing_flow ? (offsets.soft_depth->fountain ? &fountain_jet_ : &furnishing_flow_) :
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::ring ? &furnishing_ring_ :
                 offsets.soft_depth->furnishing_impact == FurnishingImpact::splash ? &furnishing_splash_ :
                 (offsets.joint_count ? &skinned_soft_depth_ : &soft_depth_);
@@ -3564,6 +3569,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             } else if (active_soft_depth->near_surface) {
                 parameters.color_mode = active_soft_depth->optical_density ? 7u : 8u;
                 parameters.effect_control = active_soft_depth->surface_cutoff;
+            } else if (active_soft_depth->fountain) {
+                parameters.color_mode = 27u + static_cast<uint32_t>(*active_soft_depth->fountain);
             } else if (active_soft_depth->flame) {
                 switch (*active_soft_depth->flame) {
                 case furnishing_flame::Style::fireplace: parameters.color_mode = 6u; break;
@@ -4384,8 +4391,11 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
                 require_pipeline(mapped_particle_, MaterialPass::mapped_particle);
             else if (mesh.soft_depth->oops_star_depth_bias)
                 require_pipeline(depth_biased_particle_, MaterialPass::depth_biased_particle);
-            else if (mesh.soft_depth->furnishing_flow)
-                require_pipeline(furnishing_flow_, MaterialPass::furnishing_flow);
+            else if (mesh.soft_depth->furnishing_flow) {
+                const bool fountain = mesh.soft_depth->fountain.has_value();
+                require_pipeline(fountain ? fountain_jet_ : furnishing_flow_,
+                                 fountain ? MaterialPass::fountain_jet : MaterialPass::furnishing_flow);
+            }
             else if (mesh.soft_depth->furnishing_impact == FurnishingImpact::ring) {
                 require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
                 require_pipeline(furnishing_ring_, MaterialPass::furnishing_ring);

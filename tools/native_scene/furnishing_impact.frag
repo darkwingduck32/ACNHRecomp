@@ -10,11 +10,32 @@ layout(location = 0) out vec4 color;
 
 #ifdef NATIVE_SCENE_FURNISHING_RING
 #include "furnishing_water_view.glsl"
+layout(location = 3) in vec3 light_position;
 
 void main() {
     if (gl_FragCoord.z > texture(opaque_depth, gl_FragCoord.xy * view.impact.xy).r) discard;
     vec2 extent = vec2(textureSize(impact_mask, 0));
     vec2 quadrant = 1.0 - abs(2.0 * uv - 1.0);
+    if (material.color_mode == 29u || material.color_mode == 30u || material.color_mode == 33u) {
+        bool noisy = material.color_mode != 29u;
+        float ring = texture(impact_mask, quadrant).a;
+        float detail = 1.0;
+        if (noisy) {
+            bool spray = material.color_mode == 33u;
+            float angle = particle.x * 6.2831855;
+            mat2 rotation = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
+            vec2 scroll = spray ? vec2(0.0, particle.z * 0.08) : vec2(0.0);
+            vec2 noise_uv = fract((rotation * (uv - 0.5) + scroll) * (spray ? 3.0 : 1.0) + particle.xy);
+            ring = texture(impact_mask, (vec2(1.0) + quadrant * 128.0) / extent).r;
+            detail = texture(impact_mask, (vec2(1.0) + noise_uv * 128.0) / extent).g;
+        }
+        vec3 sight = normalize(view.eye.xyz - view.eye.w * light_position);
+        float fade = 1.0 - smoothstep(0.3, 0.92, abs(sight.y));
+        float alpha = clamp(ring * detail * particle.w, 0.0, 1.0) * fade;
+        if (alpha <= material.alpha_reference) discard;
+        color = vec4(ring, 0.0, 0.0, alpha);
+        return;
+    }
     uint seed = uint(particle.z);
     vec2 offset = vec2(uvec2(seed, seed >> 12) & 4095u) * (2.0 / 4095.0) - 1.0;
     vec2 moving_uv = fract((uv - 0.5) * particle.xy + offset);

@@ -671,6 +671,22 @@ public:
         return file_.u32(emitter.section.data + 0x954);
     }
 
+    void validate_fountain(const ParticleEmitter& emitter, const fountain_effects::Material& material) const {
+        const auto data = emitter.section.data;
+        if (emitter.primitive != material.emission_mesh || emitter_program(emitter) != material.program ||
+            (material.index_count && file_.u64(data + 0x910) != material.model_id))
+            throw std::invalid_argument("unexpected fountain particle geometry");
+        const bool jet = material.index_count != 0;
+        const std::array<uint32_t, 3> addressing = material.layer == fountain_effects::Layer::column ?
+            std::array{0x01000101u, 0x0101u, 0x0101u} : std::array{jet ? 0x0101u : 0u, 0x0101u, 0x01000101u};
+        for (size_t i = 0; i < material.textures.size(); ++i) {
+            const auto& binding = emitter.textures[i];
+            if (binding.identifier != material.texture_ids[i] || binding.name != material.textures[i] ||
+                (binding.identifier != fountain_effects::unbound && binding.sampling != addressing[i]))
+                throw std::invalid_argument("unexpected fountain particle texture binding");
+        }
+    }
+
     std::array<float, 2> origin(const ParticleEmitter& emitter) const {
         return particle_values<2>(file_, emitter.section.data + 0xd0);
     }
@@ -1490,6 +1506,72 @@ Texture flame_atlas(const TextureRecord& silhouette, const TextureRecord& noise,
     return atlas;
 }
 
+Texture fountain_jet_atlas(const Texture& pattern, const Texture& detail, const Texture& sphere) {
+    if (pattern.width != 128 || pattern.height != 128 || detail.width != detail.height ||
+        (detail.width != 128 && detail.width != 256) || sphere.width != 128 || sphere.height != 128 ||
+        pattern.srgb || detail.srgb || sphere.srgb)
+        throw std::invalid_argument("unexpected fountain texture dimensions or color space");
+
+    const auto width = pattern.width + detail.width + sphere.width + 6;
+    const auto height = detail.height + 2;
+    Texture atlas{.width = width, .height = height, .rgba = std::vector<uint8_t>(size_t{width} * height * 4), .clamp = true};
+    size_t left = 0;
+    for (const auto* source : {&pattern, &detail, &sphere}) {
+        for (uint32_t y = 0; y < source->height + 2; ++y) {
+            for (uint32_t x = 0; x < source->width + 2; ++x) {
+                const size_t src = (size_t{(y + source->height - 1) % source->height} * source->width +
+                                    (x + source->width - 1) % source->width) * 4;
+                const size_t dst = (size_t{y} * width + left + x) * 4;
+                std::copy_n(source->rgba.begin() + src, 4, atlas.rgba.begin() + dst);
+            }
+        }
+        left += source->width + 2;
+    }
+    return atlas;
+}
+
+Texture furnishing_stream_atlas(const Texture& sphere, const TextureRecord& normal, const Texture* ramp = nullptr,
+                               const Texture* displacement = nullptr) {
+    if (normal.file.u32(normal.info + 0x1c) != 0x1e02 || normal.file.u32(normal.info + 0x58) != 0x01000302)
+        throw std::invalid_argument("unexpected stream normal encoding");
+    const auto [width, height, blocks] = untile_base_level(normal, 4, 16);
+    if (sphere.width != 128 || sphere.height != 128 || width != 256 || height != 256)
+        throw std::invalid_argument("unexpected furnishing flow texture extents");
+    std::vector<uint8_t> signed_normal(size_t{width} * height * 2);
+    nx::nvn::bc_decode(0x4c, blocks.data(), width, height, 1, signed_normal.data());
+    const uint32_t atlas_height = displacement ? 260 : 258;
+    Texture atlas{.width = 388, .height = atlas_height, .rgba = std::vector<uint8_t>(388 * atlas_height * 4), .clamp = true};
+    for (unsigned y = 0; y < 130; ++y) for (unsigned x = 0; x < 130; ++x) {
+        const auto source = 4u * (128 * ((y + 127) % 128) + (x + 127) % 128);
+        const auto dest = 4u * (atlas.width * y + x);
+        std::copy_n(sphere.rgba.begin() + source, 4, atlas.rgba.begin() + dest);
+    }
+    for (unsigned y = 0; y < 258; ++y) for (unsigned x = 0; x < 258; ++x) {
+        const auto source = 2u * (256 * ((y + 255) % 256) + (x + 255) % 256);
+        const auto dest = 4u * (atlas.width * y + x + 130);
+        for (unsigned channel = 0; channel < 2; ++channel)
+            atlas.rgba[dest + channel] = static_cast<uint8_t>(128 + std::bit_cast<int8_t>(signed_normal[source + channel]));
+    }
+    if (ramp) {
+        if (ramp->width != 64 || ramp->height != 64)
+            throw std::invalid_argument("unexpected furnishing shutoff mask extent");
+        for (uint32_t y = 0; y < 66; ++y) for (uint32_t x = 0; x < 66; ++x) {
+            const auto source = 64u * (std::clamp(y, 1u, 64u) - 1) + std::clamp(x, 1u, 64u) - 1;
+            const auto pixel = (130 + y) * atlas.width + x;
+            atlas.rgba[4 * pixel] = ramp->rgba[4 * source + 3];
+        }
+    } else if (displacement) {
+        if (displacement->width != 128 || displacement->height != 128)
+            throw std::invalid_argument("unexpected fountain displacement mask extent");
+        for (unsigned y = 0; y < 130; ++y) for (unsigned x = 0; x < 130; ++x) {
+            const auto source = 4u * (128 * ((y + 127) % 128) + (x + 127) % 128);
+            const auto dest = 4u * (atlas.width * (130 + y) + x);
+            atlas.rgba[dest] = displacement->rgba[source + 3];
+        }
+    }
+    return atlas;
+}
+
 // BFRES stores GPU attributes directly and uses big-endian attribute format
 // identifiers even on Switch little-endian resources.
 enum class VertexFormat : uint16_t {
@@ -1995,7 +2077,8 @@ public:
         return clamp_v;
     }
 
-    Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices) const {
+    Mesh particle_model_mesh(uint32_t ordinal, std::string_view name, std::string_view shape_name, uint32_t indices,
+                             bool cylindrical_tangents = false) const {
         const auto model = file_.u64(0x28) + 120ull * ordinal;
         if (model != model_record(name) || file_.u16(model + 106) != 1)
             throw std::invalid_argument("unexpected particle model layout");
@@ -2004,12 +2087,20 @@ public:
         const auto vertex = file_.u64(shape + 16);
         const auto color = vertex_stream(vertex, "_c0");
         const auto normal = vertex_stream(vertex, "_n0");
-        const auto tangent = vertex_stream(vertex, "_t0");
-        if (mesh.indices.size() != indices || color.format != VertexFormat::unorm8x4 ||
-            normal.format != VertexFormat::snorm10x3 || tangent.format != VertexFormat::snorm8x4)
+        if (mesh.indices.size() != indices || color.format != VertexFormat::unorm8x4 || normal.format != VertexFormat::snorm10x3)
             throw std::invalid_argument("unsupported particle model vertex streams");
         mesh.surface_normals = attributes<3>(normal);
-        mesh.surface_tangents = attributes<4>(tangent);
+        if (cylindrical_tangents) {
+            for (const auto& n : mesh.surface_normals) {
+                const auto length = std::hypot(n[0], n[2]);
+                mesh.surface_tangents.push_back(length > 1e-5f ?
+                    std::array{n[2] / length, 0.f, -n[0] / length, 1.f} : std::array{1.f, 0.f, 0.f, 1.f});
+            }
+        } else {
+            const auto tangent = vertex_stream(vertex, "_t0");
+            if (tangent.format != VertexFormat::snorm8x4) throw std::invalid_argument("unsupported particle tangent stream");
+            mesh.surface_tangents = attributes<4>(tangent);
+        }
         const auto colors = attributes<4>(color);
         mesh.vertex_coverage.reserve(colors.size());
         for (const auto& rgba : colors) mesh.vertex_coverage.push_back(rgba[3]);
@@ -6004,6 +6095,49 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         scene.textures.push_back(std::move(mask));
         return scene;
     }
+    if (const auto* effect = fountain_effects::named(model); effect && effect->supports(item) && !texture) {
+        const auto& file = archive_->file;
+        if (file.name(effect->ordinal) != model) throw std::invalid_argument("missing authored fountain effect");
+        const auto& material = *effect->layers[item];
+        const auto emitters = file.emitters(effect->ordinal);
+        const auto& emitter = emitters.at(material.emitter);
+        file.validate_fountain(emitter, material);
+        if (material.index_count) {
+            const bool column = material.layer == fountain_effects::Layer::column;
+            auto mesh = ModelFile(file.embedded_model(material.model_index, material.model_id))
+                .particle_model_mesh(material.model_index, material.model, material.shape, material.index_count, column);
+            const auto origin = file.origin(emitter);
+            for (auto& position : mesh.positions) {
+                position[0] += .5f * origin[0];
+                position[1] += .5f * origin[1];
+            }
+            mesh.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .furnishing_flow = true, .fountain = material.layer};
+            mesh.rigid_wave = true;
+            mesh.casts_directional_shadow = false;
+            if (column) {
+                if (!particle_gray_alpha(file.texture(material.textures[0])))
+                    throw std::invalid_argument("unexpected fountain column sphere map format");
+                const auto& displacement = archive_->atlas(material.textures[2], true);
+                return particle_surface(std::move(mesh), furnishing_stream_atlas(archive_->atlas(material.textures[0]),
+                                                                                 file.texture(material.textures[1]),
+                                                                                 nullptr, &displacement));
+            }
+            const auto& sphere = file.texture(material.textures[2]);
+            if (!particle_gray_alpha(sphere)) throw std::invalid_argument("unexpected fountain sphere map format");
+            auto atlas = fountain_jet_atlas(archive_->atlas(material.textures[0], true),
+                                            archive_->atlas(material.textures[1], true),
+                                            archive_->atlas(material.textures[2]));
+            return particle_surface(std::move(mesh), std::move(atlas));
+        }
+        auto mesh = particle_quad();
+        mesh.soft_depth = SoftDepthMaterial{.unlit_pigment = true, .fountain = material.layer,
+                                            .furnishing_impact = FurnishingImpact::ring};
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        const auto& mask = archive_->atlas(material.textures[0], true);
+        if (material.layer == fountain_effects::Layer::ring) return particle_surface(std::move(mesh), mask);
+        return particle_surface(std::move(mesh), particle_padded_masks(mask, archive_->atlas(material.textures[1], true)));
+    }
     if (const auto* effect = furnishing_flow::find(model); effect && effect->supports(item) && !texture) {
         using namespace furnishing_flow;
         const auto& file = archive_->file;
@@ -6051,41 +6185,14 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
             .particle_model_mesh(effect->model_index, effect->model, effect->shape, effect->index_count);
         const auto& sphere = archive_->atlas(furnishing_flow::textures[0]);
         const auto& normal = file.texture(furnishing_flow::textures[1]);
-        if (!particle_gray_alpha(file.texture(furnishing_flow::textures[0])) ||
-            normal.file.u32(normal.info + 0x1c) != 0x1e02 || normal.file.u32(normal.info + 0x58) != 0x01000302)
+        if (!particle_gray_alpha(file.texture(furnishing_flow::textures[0])))
             throw std::invalid_argument("unexpected furnishing flow texture encodings");
-        const auto [width, height, blocks] = untile_base_level(normal, 4, 16);
-        if (sphere.width != 128 || sphere.height != 128 || width != 256 || height != 256)
-            throw std::invalid_argument("unexpected furnishing flow texture extents");
-        std::vector<uint8_t> signed_normal(size_t{width} * height * 2);
-        nx::nvn::bc_decode(0x4c, blocks.data(), width, height, 1, signed_normal.data());
-        Texture atlas{.width = 388, .height = 258, .rgba = std::vector<uint8_t>(388 * 258 * 4), .clamp = true};
-        for (unsigned y = 0; y < 130; ++y) for (unsigned x = 0; x < 130; ++x) {
-            const auto source = 4u * (128 * ((y + 127) % 128) + (x + 127) % 128);
-            const auto dest = 4u * (atlas.width * y + x);
-            std::copy_n(sphere.rgba.begin() + source, 4, atlas.rgba.begin() + dest);
-        }
-        for (unsigned y = 0; y < 258; ++y) for (unsigned x = 0; x < 258; ++x) {
-            const auto source = 2u * (256 * ((y + 255) % 256) + (x + 255) % 256);
-            const auto dest = 4u * (atlas.width * y + x + 130);
-            for (unsigned channel = 0; channel < 2; ++channel)
-                atlas.rgba[dest + channel] = static_cast<uint8_t>(128 + std::bit_cast<int8_t>(signed_normal[source + channel]));
-        }
-        if (shutting_off) {
-            const auto& ramp = archive_->atlas(emitter.textures[2].name, true);
-            if (ramp.width != 64 || ramp.height != 64)
-                throw std::invalid_argument("unexpected furnishing shutoff mask extent");
-            for (uint32_t y = 0; y < 66; ++y) for (uint32_t x = 0; x < 66; ++x) {
-                const auto source = 64u * (std::clamp(y, 1u, 64u) - 1) + std::clamp(x, 1u, 64u) - 1;
-                const auto pixel = (130 + y) * atlas.width + x;
-                atlas.rgba[4 * pixel] = ramp.rgba[4 * source + 3];
-            }
-        }
+        const auto* ramp = shutting_off ? &archive_->atlas(emitter.textures[2].name, true) : nullptr;
         mesh.soft_depth = SoftDepthMaterial{.fade_range = 0.f, .alpha_reference = 0.f,
                                             .unlit_pigment = true, .furnishing_flow = true,
                                             .furnishing_shutoff = shutting_off};
         mesh.rigid_wave = true;
-        return particle_surface(std::move(mesh), std::move(atlas));
+        return particle_surface(std::move(mesh), furnishing_stream_atlas(sphere, normal, ramp));
     }
     if (model == chimney_smoke::name && !item && !texture) {
         using namespace chimney_smoke;

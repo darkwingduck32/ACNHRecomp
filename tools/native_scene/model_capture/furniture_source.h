@@ -146,6 +146,14 @@ inline void opened_archive(std::string_view path) {
     if (!path.starts_with(prefix) || !path.ends_with(suffix)) return;
     const auto name = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
     if (!native_scene::asset_channel::valid_name(name)) return;
+    if (name == "FtrFountain" || name == "Ftr8fairFountain") {
+        const uint32_t ordinal = name == "FtrFountain" ? 446 : 448;
+        for (const auto& effect : native_scene::fountain_effects::effects) {
+            if (effect.ordinal != ordinal && effect.ordinal != ordinal + 1) continue;
+            for (uint32_t layer = 0; layer < effect.layers.size(); ++layer)
+                if (effect.supports(layer)) reaction_reference(effect.name, layer);
+        }
+    }
     if ((name == "NpcSpGstA" || name == "NpcSpGstB") && stream_field()) {
         // The main Wisp loads before its collectible spirits scatter around the island.
         reaction_reference(native_scene::wisp_flame::model, 0);

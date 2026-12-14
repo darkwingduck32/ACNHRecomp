@@ -3213,6 +3213,28 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
     }
     if (campfire.textures.at(0).rgba == bonfire.textures.at(0).rgba)
         throw std::runtime_error("Outdoor flame variants lost their distinct silhouettes");
+    using namespace native_scene::fountain_effects;
+    for (const auto& effect : native_scene::fountain_effects::effects) {
+        for (uint32_t layer = 0; layer < effect.layers.size(); ++layer) {
+            const auto* material = effect.layers[layer];
+            if (!material) continue;
+            const auto fountain = reactions.decode(effect.name, layer, 0);
+            const auto& mesh = fountain.meshes.at(0);
+            const auto& texture = fountain.textures.at(mesh.texture.value());
+            if (!mesh.alpha_blend || !mesh.soft_depth || mesh.soft_depth->fountain != material->layer ||
+                mesh.indices.size() != (material->index_count ? material->index_count : 6) ||
+                mesh.casts_directional_shadow || texture.srgb)
+                throw std::runtime_error("Fountain lost its authored mesh and particle variant");
+            if (!material->index_count && mesh.soft_depth->furnishing_impact != native_scene::FurnishingImpact::ring)
+                throw std::runtime_error("Fountain ring missed the water height pass");
+            const auto jet_width = material->layer == Layer::jet ? 518u : material->layer == Layer::column ? 388u : 390u;
+            if (material->index_count && (texture.width != jet_width ||
+                                          mesh.surface_normals.size() != mesh.positions.size() ||
+                                          mesh.surface_tangents.size() != mesh.positions.size() ||
+                                          !native_scene::valid_vertex_coverage(mesh)))
+                throw std::runtime_error("Fountain jet lost its original maps, coverage, or normal stream");
+        }
+    }
     struct EmberFixture { std::string_view model, variant; float intensity; };
     for (const auto& fixture : {EmberFixture{"FtrFireplace", "FtrFireplaceReBody0", 2.f},
                                 EmberFixture{"FtrCampfire", {}, 3.5f}}) {

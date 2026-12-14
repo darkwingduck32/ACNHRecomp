@@ -1,6 +1,7 @@
 #pragma once
 
 #include "furnishing_flame.h"
+#include "fountain_effects.h"
 
 #include <algorithm>
 #include <array>
@@ -313,6 +314,7 @@ struct SoftDepthMaterial {
     std::optional<std::array<float, 3>> normal_billboard_shadow;
     bool furnishing_flow{};
     bool furnishing_shutoff{};
+    std::optional<fountain_effects::Layer> fountain;
     FurnishingImpact furnishing_impact{};
     bool furnishing_steam{};
     std::optional<ReactionWind> reaction_wind;

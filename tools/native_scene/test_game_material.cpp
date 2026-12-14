@@ -90,6 +90,26 @@ void check_reaction_list_atlas(const std::filesystem::path& romfs) {
             throw std::runtime_error("Reaction list arrows lost their opposing directions");
 }
 
+void check_pocket_artwork(const std::filesystem::path& romfs) {
+    const auto art = native_scene::read_pocket_artwork(romfs);
+    const std::array fixtures{
+        std::tuple{&art.panels[0], 606u, 394u}, std::tuple{&art.panels[1], 576u, 432u},
+        std::tuple{&art.panels[2], 576u, 500u}, std::tuple{&art.slot, 128u, 128u},
+        std::tuple{&art.equipped, 64u, 64u}, std::tuple{&art.cursor, 96u, 96u},
+        std::tuple{&art.action_panel, 320u, 256u},
+    };
+    for (const auto& [image, width, height] : fixtures) {
+        if (image->width != width || image->height != height || image->rgba.size() != size_t(width) * height * 4)
+            throw std::runtime_error("Unexpected pocket artwork dimensions");
+        uint8_t low = 255, high = 0;
+        for (size_t i = 3; i < image->rgba.size(); i += 4) {
+            low = std::min(low, image->rgba[i]);
+            high = std::max(high, image->rgba[i]);
+        }
+        if (low > 16 || high < 224) throw std::runtime_error("Pocket artwork lost authored mask coverage");
+    }
+}
+
 void check_resident_preload(const std::filesystem::path& romfs) {
     const native_scene::GameAssetArchive player(romfs, "PlayerBody");
     struct Fixture {
@@ -3697,6 +3717,7 @@ int main(int argc, char** argv) {
             check_chimney_smoke(argv[1]);
             check_fishing_cast(argv[1]);
             check_reaction_list_atlas(argv[1]);
+            check_pocket_artwork(argv[1]);
             check_resident_preload(argv[1]);
             check_signed_resident_faces(argv[1]);
             check_surface_emission(argv[1]);

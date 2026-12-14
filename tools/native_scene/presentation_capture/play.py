@@ -254,7 +254,7 @@ def supervise(player, command, env, logs, channel):
 
 def play(game, save, session, player, viewer, assets, *, clock=None, mute=False, deadlines=False,
          live_assets=False, furniture_untiler=None, live_minimap=False, live_shoreline=False, live_roads=False,
-         live_house=False, live_field_props=False, reaction_particles=False):
+         live_house=False, live_field_props=False, reaction_particles=False, authored_pocket_art=False):
     if os.name != 'nt':
         raise ValueError('The managed native viewer requires Windows')
     if session.is_relative_to(game) or game.is_relative_to(session):
@@ -266,6 +266,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         raise ValueError('Choose a built native scene viewer')
     verify_inputs(game / 'exefs/main', game / 'analysis/main.bin')
     profile = read_profile(assets, player)
+    if authored_pocket_art and not profile.get('dialogue', {}).get('runtime'):
+        raise ValueError('Authored Pockets art requires the runtime dialogue atlas')
     identity = dict(format=1, game_directory=str(game), catalog_sha256=profile['asset_sha256'])
     marker = session / SESSION_FILE
     streaming = ('stream_clothing', 'stream_faces', 'stream_terrain', 'stream_world', 'stream_field_props',
@@ -308,6 +310,8 @@ def play(game, save, session, player, viewer, assets, *, clock=None, mute=False,
         if deadlines:
             command.extend(('--deadline-trace', str(logs / 'viewer-deadlines.bin')))
         env = source_environment(session, logs, profile, channel, mute=mute, deadlines=deadlines)
+        if authored_pocket_art:
+            env['NX_NATIVE_SCENE_LIVE_POCKET_ART'] = '1'
         if stream_assets:
             command.extend(('--game-assets', str(game / 'romfs')))
             env['NX_NATIVE_SCENE_FURNITURE'] = env['NX_NATIVE_SCENE_HELD_TOOLS'] = '1'
@@ -351,6 +355,8 @@ def main():
     parser.add_argument('--live-house', action='store_true', help='Load the evaluated primary house models')
     parser.add_argument('--live-field-props', action='store_true', help='Load newly observed rigid outdoor models')
     parser.add_argument('--reaction-particles', action='store_true', help='Enable experimental native reaction particles')
+    parser.add_argument('--authored-pocket-art', action='store_true',
+                        help='Use the original Pockets artwork with the updated runtime atlas viewer')
     args = parser.parse_args()
     try:
         play(args.game.resolve(), args.save.resolve() if args.save else None, args.session.resolve(),
@@ -358,7 +364,8 @@ def main():
              clock=args.clock, mute=args.mute, deadlines=args.deadline_trace,
              live_assets=args.live_assets, furniture_untiler=args.furniture_untiler,
              live_minimap=args.live_minimap, live_shoreline=args.live_shoreline, live_roads=args.live_roads,
-             live_house=args.live_house, live_field_props=args.live_field_props, reaction_particles=args.reaction_particles)
+             live_house=args.live_house, live_field_props=args.live_field_props, reaction_particles=args.reaction_particles,
+             authored_pocket_art=args.authored_pocket_art)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'{parser.prog}: {error}\n')
     except KeyboardInterrupt:

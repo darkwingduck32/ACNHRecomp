@@ -173,6 +173,13 @@ struct NookPhoneArtwork {
 
 NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std::span<const std::string_view> icons);
 
+struct PocketArtwork {
+    std::array<Texture, 3> panels;
+    Texture slot, equipped, cursor, action_panel;
+};
+
+PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs);
+
 Texture read_indoor_projection_texture(const std::filesystem::path& romfs);
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs);
 Texture read_reaction_list_atlas(const std::filesystem::path& romfs);

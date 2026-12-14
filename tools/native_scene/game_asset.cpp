@@ -7446,6 +7446,41 @@ NookPhoneArtwork read_nook_phone_artwork(const std::filesystem::path& romfs, std
     return out;
 }
 
+PocketArtwork read_pocket_artwork(const std::filesystem::path& romfs) {
+    const std::array archives{load_archive(romfs, "PocketMenu", "Layout"),
+                             load_archive(romfs, "LPocketBtn", "Layout"),
+                             load_archive(romfs, "LCursor", "Layout"),
+                             load_archive(romfs, "LPocketSelWinPlayer", "Layout")};
+    constexpr std::array names{"PocketMenu.arc", "LPocketBtn.arc", "LCursor.arc", "LPocketSelWinPlayer.arc"};
+    std::array<std::vector<TextureRecord>, names.size()> textures;
+    for (size_t i = 0; i < archives.size(); ++i)
+        scan_textures(layout_member(layout_member(archives[i], names[i]), "timg/__Combined.bntx"), textures[i]);
+
+    const auto find = [&](size_t archive, std::string_view name, uint32_t format, uint32_t channels) -> const TextureRecord& {
+        const auto& records = textures[archive];
+        const auto entry = std::ranges::find(records, name, &TextureRecord::name);
+        if (entry == records.end() || entry->file.u16(entry->info + 0x18) != 1 ||
+            entry->file.u32(entry->info + 0x1c) != format || entry->file.u32(entry->info + 0x58) != channels ||
+            entry->file.u32(entry->info + 0x24) > 640 || entry->file.u32(entry->info + 0x28) > 640)
+            throw std::invalid_argument("invalid authored pocket texture " + std::string(name));
+        return *entry;
+    };
+    const auto mask = [&](size_t archive, std::string_view name) {
+        return tint_opacity(decode_color(find(archive, name, 0x1d01, 0x02010101), false), {1, 1, 1});
+    };
+    const auto color = [&](size_t archive, std::string_view name, uint32_t format, uint32_t block) {
+        const auto& record = find(archive, name, format, 0x05040302);
+        auto [width, height, linear] = untile_base_level(record, block, 16);
+        Texture image{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+        if (nx::nvn::astc_decode_image(linear.data(), width, height, 1, block, block, true, image.rgba.data()))
+            throw std::invalid_argument("invalid authored pocket ASTC texture " + std::string(name));
+        return image;
+    };
+    return {{mask(0, "PocketMenuBaseA^s"), mask(0, "PocketMenuBaseC^s"), mask(0, "PocketMenuBaseB^s")},
+            mask(1, "Maru128_00^s"), color(1, "PocketMenuEquipIcon^_A", 0x3106, 6),
+            color(2, "Cursor_00^w", 0x2d06, 4), mask(3, "SelWinBase4S^s")};
+}
+
 Texture read_reaction_wheel_atlas(const std::filesystem::path& romfs) {
     using namespace reaction_atlas;
     Texture atlas{width, height, std::vector<uint8_t>(size_t(width) * height * 4), false, true};

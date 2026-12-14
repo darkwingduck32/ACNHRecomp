@@ -11,6 +11,7 @@
 #include "../room_shade_projection.h"
 #include "../indoor_local_lights.h"
 #include "../ocean_waves.h"
+#include "../terrain_material/field_grass_wind.h"
 #include "../room_shadow_camera.h"
 #include "../scene_tone.h"
 #include "../sky_capture/park_sky_atmosphere.h"
@@ -60,6 +61,7 @@ struct RenderFrameInput {
     std::optional<IndoorLocalLights> indoor_local_lights{};
     std::optional<OceanWaves> ocean_waves{};
     std::optional<PlantWindFrame> plant_wind{};
+    std::optional<FieldGrassWind> field_grass_wind{};
     // The presentation ID can advance while the last world state is retained.
     uint64_t world_id{};
 };

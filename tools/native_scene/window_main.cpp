@@ -544,7 +544,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                                         input.greenhouse_probe ? &*input.greenhouse_probe : nullptr,
                                         input.waterfall_flow.value_or(std::array<float, 4>{}),
                                         input.indoor_local_lights ? &*input.indoor_local_lights : nullptr,
-                                        input.ocean_waves, input.plant_wind ? &*input.plant_wind : nullptr).report;
+                                        input.ocean_waves, input.plant_wind ? &*input.plant_wind : nullptr,
+                                        input.field_grass_wind).report;
     log_outdoor_probe(input.id, report);
     if (report.home_room_probe_atlas_updated)
         std::cout << "live home room probe atlas source=" << input.id
@@ -574,6 +575,9 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
                   << " active=" << report.plant_wind_instances << " color=" << report.plant_wind_draws
                   << " depth=" << report.plant_wind_shadow_draws << '\n';
     }
+    if (report.field_grass_draws)
+        std::cout << "live field grass wind source=" << input.id << " instances=" << report.field_grass_instances
+                  << " color=" << report.field_grass_draws << " depth=" << report.field_grass_shadow_draws << '\n';
     if (report.greenhouse_grass_draws)
         std::cout << "live greenhouse grass preview draws=" << report.greenhouse_grass_draws << " source=" << input.id << '\n';
     if (report.room_probe_atlas_complete && input.greenhouse_probe)
@@ -883,6 +887,13 @@ int wmain(int argc, wchar_t** argv) {
                                     .reflection_probe = reflection_probe, .park_surfaces = park_surfaces,
                                     .material_shadows = material_shadows, .defer_outdoor_probe = follow.has_value(),
                                     .prepare_streamed_effects = follow && game_assets});
+        std::optional<uint32_t> fishing_line_mesh;
+        if (follow && game_assets) {
+            const auto ribbon = fishing_line::ribbon();
+            fishing_line_mesh = renderer.register_asset(ribbon);
+            if (*fishing_line_mesh != live_meshes.size()) throw std::logic_error("fishing line mesh ID is misaligned");
+            live_meshes.push_back(mesh_uses(ribbon.meshes).front());
+        }
         LiveTextureStaging texture_staging(renderer);
         const win32_channel::Handle first_view_changed(follow ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr);
         std::optional<GameArchiveCache> streamed_archives;
@@ -1308,7 +1319,7 @@ int wmain(int argc, wchar_t** argv) {
                         if (terrain) terrain->resolve(live_frame, approaching ? &*approaching : nullptr);
                         if (world_models) world_models->resolve(live_frame, approaching ? &*approaching : nullptr);
                         if (island_layout) island_layout->resolve(live_frame);
-                        if (furniture) furniture->resolve(live_frame, live_meshes);
+                        if (furniture) furniture->resolve(live_frame, live_meshes, fishing_line_mesh);
                     }
                     live_frame_held = false;
                     scene_received = received;

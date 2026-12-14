@@ -675,6 +675,14 @@ private:
                 GameWorldAssets& world_assets, const std::optional<GameAssetArchive>& terrain) -> Decoded {
             if (!world_) {
                 const auto& entry = std::get<TerrainSource>(source);
+                if (entry.archive == "FldProcGrass") {
+                    try {
+                        if (auto grass = terrain->field_grass(entry.model, entry.shape))
+                            return {id, std::move(*grass), {}, {}, {}};
+                    } catch (const std::invalid_argument& error) {
+                        std::osyncstream(std::cerr) << "live field grass wind unavailable " << error.what() << '\n';
+                    }
+                }
                 if (entry.archive == "FldUnitFall") {
                     try {
                         if (auto surface = world_assets.waterfall(*terrain, entry.model, entry.shape)) {

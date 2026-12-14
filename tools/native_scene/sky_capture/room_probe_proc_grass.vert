@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "room_probe_proc_grass.glsl"
+#include "../terrain_material/procedural_grass.glsl"
 
 invariant gl_Position;
 
@@ -31,13 +32,7 @@ void main() {
     vec3 world = vec3(transform_point(position, draw.world_from_model[0]),
                       transform_point(position, draw.world_from_model[1]),
                       transform_point(position, draw.world_from_model[2]));
-    float wave = cos(fma(room.phase.x, room.wave.x, world.z * room.wave.z)) * room.wave.y;
-    float gust = cos(fma(room.phase.x, room.gust.x, world.z * room.gust.z)) * room.gust.y;
-    float bend = fma(wave, room.phase.y, gust * (room.phase.y * room.phase.z) * 0.2);
-    float offset = fma(bend, -pin, bend);
-    float inverse_length = inversesqrt(fma(position.y, position.y, offset * offset) + 9.999999051e-9);
-    world.x = fma(offset * inverse_length, position.y, world.x);
-    world.y += fma(inverse_length * abs(position.y), position.y, -position.y);
+    world = bend_procedural_grass(world, position.y, pin, room.wave.xyz, room.gust.xyz, room.phase.xyz);
 
     vec2 projected = vec2(transform_point(world, room.projection[0]), transform_point(world, room.projection[1]));
     normal_uv = fma(projected, material.normal_uv.xy, material.normal_uv.zw);

@@ -535,7 +535,24 @@ compile_native_scene_shader(sky_capture/room_probe_cliff_fringe.vert room_probe_
 compile_native_scene_shader(sky_capture/room_probe_cliff_fringe.frag room_probe_cliff_fringe_frag
     INCLUDES sky_capture/room_probe_cliff_fringe.glsl sky_capture/room_probe_grass_material.glsl)
 compile_native_scene_shader(sky_capture/room_probe_proc_grass.vert room_probe_proc_grass_vert
-    INCLUDES sky_capture/room_probe_proc_grass.glsl)
+    INCLUDES sky_capture/room_probe_proc_grass.glsl terrain_material/procedural_grass.glsl)
+compile_native_scene_shader(terrain_material/field_grass.vert field_grass_vert
+    INCLUDES drum.glsl terrain_material/field_grass_deformation.glsl terrain_material/procedural_grass.glsl)
+compile_native_scene_shader(terrain_material/field_grass.vert field_grass_shadow_vert
+    DEFINES NATIVE_SCENE_SHADOW=1
+    INCLUDES drum.glsl terrain_material/field_grass_deformation.glsl terrain_material/procedural_grass.glsl)
+foreach(variant IN ITEMS material material_edge receiver receiver_edge)
+    set(defines NATIVE_SCENE_FIELD_GRASS=1)
+    if(variant MATCHES "edge$")
+        list(APPEND defines NATIVE_GRASS_EDGE=1)
+    endif()
+    if(variant MATCHES "^receiver")
+        list(APPEND defines NATIVE_SCENE_MATERIAL_SHADOWS=1)
+    endif()
+    compile_native_scene_shader(terrain_grass.vert field_grass_${variant}_vert DEFINES ${defines}
+        INCLUDES drum.glsl terrain_material/grass_frame.glsl terrain_material/grass_lookup.glsl
+            terrain_material/field_grass_deformation.glsl terrain_material/procedural_grass.glsl)
+endforeach()
 compile_native_scene_shader(sky_capture/room_probe_proc_grass.frag room_probe_proc_grass_frag
     INCLUDES sky_capture/room_probe_proc_grass.glsl park_surface_probe.glsl)
 compile_native_scene_shader(sky_capture/room_probe_grass_xlu.vert room_probe_grass_xlu_vert

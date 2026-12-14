@@ -100,6 +100,32 @@ void check_plant_wind_stream() {
         throw std::runtime_error("field plant wind did not round-trip and clear between frames");
 }
 
+void check_field_grass_stream() {
+    std::stringstream stream(std::ios::binary | std::ios::in | std::ios::out);
+    FrameStreamWriter writer(stream, {1280, 720, 1, 2}, digest);
+    TypedSceneFrame frame{.id = 1, .width = 1280, .height = 720};
+    const FieldGrassWind wind{{{.8f, 1.5f, .21f, 0.f}, {.4f, .7f, .3f, 0.f}, {53.f, .7f, .1f, 0.f}},
+                              {425.f, 500.f}};
+    frame.field_grass_wind = wind;
+    require_rejection([&] { writer.append(frame); });
+    frame.instances.resize(1);
+    frame.field_grass_wind->height_limits[0] = std::numeric_limits<float>::infinity();
+    require_rejection([&] { writer.append(frame); });
+    frame.field_grass_wind = wind;
+    writer.append(frame);
+    ++frame.id;
+    frame.field_grass_wind.reset();
+    writer.append(frame);
+    writer.finish();
+
+    FrameStreamReader reader(stream, digest);
+    TypedSceneFrame decoded{};
+    if (!reader.next(decoded) || !decoded.field_grass_wind || decoded.instances.size() != 1 ||
+        decoded.field_grass_wind->wind != wind.wind || decoded.field_grass_wind->height_limits != wind.height_limits ||
+        !reader.next(decoded) || decoded.field_grass_wind || reader.next(decoded))
+        throw std::runtime_error("field grass wind did not round-trip and clear between frames");
+}
+
 void check_greenhouse_probe_cycle(RoomProbeScene scene, std::array<float, 4> receiver) {
     for (auto& face : scene.faces) {
         face.environment.lighting.probe_controls[2] = 1.f;
@@ -854,6 +880,7 @@ int main() {
         check_home_room_probe_stream();
         check_particle_material_stream();
         check_plant_wind_stream();
+        check_field_grass_stream();
         check_indoor_lighting_stream();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

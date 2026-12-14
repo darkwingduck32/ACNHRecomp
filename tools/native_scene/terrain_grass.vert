@@ -3,6 +3,11 @@
 #include "drum.glsl"
 #include "terrain_material/grass_frame.glsl"
 #include "terrain_material/grass_lookup.glsl"
+#ifdef NATIVE_SCENE_FIELD_GRASS
+#define FIELD_GRASS_SET 4
+#include "terrain_material/field_grass_deformation.glsl"
+layout(location = 5) in vec2 retract_and_pin;
+#endif
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 model_row_0;
@@ -24,10 +29,15 @@ layout(push_constant) uniform Camera {
 } camera;
 
 void main() {
+#ifdef NATIVE_SCENE_FIELD_GRASS
+    vec3 waved = field_grass_world(position, model_row_0, model_row_1, model_row_2,
+                                   retract_and_pin, camera.wave, camera.drum);
+#else
     vec4 local_position = vec4(position, 1.0);
     vec3 world = vec3(dot(model_row_0, local_position), dot(model_row_1, local_position),
                       dot(model_row_2, local_position));
     vec3 waved = wave_world(world, camera.wave);
+#endif
     uv = grass_material_uvs(waved, grass.project_u, grass.project_v,
                             vec4(grass.uv0.x, 0.0, 0.0, grass.uv0.y),
                             vec4(grass.uv1.x, 0.0, 0.0, grass.uv1.y),

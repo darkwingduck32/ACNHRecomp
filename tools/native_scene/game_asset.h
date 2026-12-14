@@ -40,11 +40,18 @@ struct GameMaterialVariant {
     uint64_t fingerprint{};
 };
 
+struct GameSkinnedPoint {
+    std::array<float, 3> position;
+    SkinInfluence skin;
+};
+
 struct DecodedGameModel {
     Scene scene;
     std::vector<GameSkinBinding> bindings;
     std::array<std::string, 2> variants;
     int32_t attachment{};
+    int32_t fishing_float_bone{-1};
+    std::optional<GameSkinnedPoint> fishing_rod_tip;
 };
 
 struct ParkSurfaceInputs {
@@ -263,6 +270,7 @@ public:
 
     size_t storage_bytes() const;
     Mesh mesh(std::string_view model, std::string_view shape, bool texcoords) const;
+    std::optional<Mesh> field_grass(std::string_view model, std::string_view shape) const;
     std::optional<Scene> waterfall(std::string_view model, std::string_view shape,
                                    const GameAssetArchive& field) const;
     // Local positions for a root-attached unskinned shape, without material or index decoding.

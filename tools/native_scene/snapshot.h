@@ -414,6 +414,11 @@ struct Mesh {
     };
     std::optional<UnderwaterRing> underwater_ring;
     std::optional<PlantWindMesh> plant_wind;
+    struct FieldGrass {
+        std::vector<float> pin;
+        bool retract_height;
+    };
+    std::optional<FieldGrass> field_grass;
 };
 
 inline void discard_park_surface(Mesh& mesh) {

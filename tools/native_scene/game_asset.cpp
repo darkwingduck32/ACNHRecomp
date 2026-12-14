@@ -2997,6 +2997,35 @@ public:
         return attributes<2>(stream);
     }
 
+    std::optional<std::vector<float>> procedural_grass_pins(uint64_t vertex, size_t vertices) const {
+        const auto stream = vertex_stream(vertex, "_c0");
+        if (stream.format != VertexFormat::unorm8x4 || stream.count != vertices) return {};
+        const auto colors = attributes<4>(stream);
+        std::vector<float> pins;
+        pins.reserve(vertices);
+        for (const auto& color : colors) pins.push_back(color[3]);
+        return pins;
+    }
+
+    std::optional<Mesh> field_grass(std::string_view model_name, std::string_view shape_name) const {
+        const auto model = model_record(model_name);
+        const auto shape = shape_record(model, shape_name);
+        const auto material = material_record(model, shape);
+        if (!root_surface(shape) || !material || file_.name(file_.u64(*material + 8)) != "mProcGrass") return {};
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            file_.name(file_.u64(assignment + 8)) != "park_uber") return {};
+        // Main programs v01064 and v01088 share blade pinning. The latter also retracts the blade height.
+        constexpr uint64_t border = 0xebf4033af1458a0cull, lawn = 0xdd7d03fd6bbf43abull;
+        const auto options = park_shader_fingerprint(assignment);
+        if (options != border && options != lawn) return {};
+        auto mesh = geometry(model, shape, false);
+        auto pins = procedural_grass_pins(file_.u64(shape + 16), mesh.positions.size());
+        if (!pins) return {};
+        mesh.field_grass = Mesh::FieldGrass{std::move(*pins), options == lawn};
+        return mesh;
+    }
+
     std::optional<RoomProbeProcGrassSource> room_probe_proc_grass(uint64_t model, uint64_t shape) const {
         if (!root_surface(shape) || file_.u8(shape + 91) != 1 || shape_name(shape) != "CliffC__mProcGrass") return {};
         const auto material = material_record(model, shape);
@@ -3042,14 +3071,13 @@ public:
 
         auto mesh = geometry(model, shape, false);
         const auto vertex_buffer = file_.u64(shape + 16);
-        const auto normal = vertex_stream(vertex_buffer, "_n0"), color = vertex_stream(vertex_buffer, "_c0");
-        if (normal.format != VertexFormat::snorm10x3 || color.format != VertexFormat::unorm8x4 ||
-            normal.count != mesh.positions.size() || color.count != mesh.positions.size()) return {};
+        const auto normal = vertex_stream(vertex_buffer, "_n0");
+        const auto pins = procedural_grass_pins(vertex_buffer, mesh.positions.size());
+        if (normal.format != VertexFormat::snorm10x3 || normal.count != mesh.positions.size() || !pins) return {};
         const auto normals = attributes<3>(normal);
-        const auto colors = attributes<4>(color);
         source.vertices.reserve(mesh.positions.size());
         for (size_t i = 0; i < mesh.positions.size(); ++i)
-            source.vertices.push_back({mesh.positions[i], normals[i], colors[i][3]});
+            source.vertices.push_back({mesh.positions[i], normals[i], (*pins)[i]});
         source.indices = std::move(mesh.indices);
         return source;
     }
@@ -3763,6 +3791,49 @@ public:
     bool vr_moon_screen_billboard() const {
         const auto root = skeleton(model_record(vr_moon_model), 1);
         return root && (file_.u32(file_.u64(*root + 16) + 52) & 0x00070000u) == 0x00020000u;
+    }
+
+    int32_t named_bone(uint64_t skeleton, std::string_view name) const {
+        constexpr uint64_t stride = 96;
+        const auto first = file_.u64(skeleton + 16);
+        const auto count = file_.u16(skeleton + 56);
+        file_.bytes(first, stride * count);
+        for (uint16_t index = 0; index < count; ++index) {
+            if (file_.name(file_.u64(first + index * stride)) == name) return index;
+        }
+        return -1;
+    }
+
+    std::optional<GameSkinnedPoint> fishing_rod_tip(uint64_t skeleton, const DecodedGameModel& model) const {
+        const auto end = named_bone(skeleton, "Z_Pole");
+        if (end < 0) return std::nullopt;
+        const auto bone = file_.u64(skeleton + 16) + 96 * uint64_t(end);
+        const auto parent = file_.u16(bone + 42);
+        const auto smooth = std::span(model.bindings).first(std::min<size_t>(model.bindings.size(), file_.u16(skeleton + 58)));
+        const auto bind = std::ranges::find(smooth, parent, &GameSkinBinding::bone);
+        if (bind == smooth.end()) return std::nullopt;
+        const std::array target{file_.f32(bone + 84), file_.f32(bone + 88), file_.f32(bone + 92)};
+        // Z_Pole provides the authored end direction. The visible rod can end short of its origin.
+        std::optional<GameSkinnedPoint> tip;
+        float best = std::numeric_limits<float>::infinity();
+        for (const auto& mesh : model.scene.meshes) {
+            if (mesh.skin.empty()) continue;
+            for (const auto vertex : mesh.indices) {
+                const auto& position = mesh.positions[vertex];
+                float distance = 0.f;
+                for (size_t axis = 0; axis < 3; ++axis) {
+                    const auto row = bind->inverse.data() + 4 * axis;
+                    const float delta = row[0] * position[0] + row[1] * position[1] +
+                                        row[2] * position[2] + row[3] - target[axis];
+                    distance += delta * delta;
+                }
+                if (distance < best) {
+                    best = distance;
+                    tip = GameSkinnedPoint{position, mesh.skin[vertex]};
+                }
+            }
+        }
+        return tip;
     }
 
     std::vector<std::optional<ModelSection>> sections(uint64_t model, bool animated, uint32_t mask,
@@ -7261,6 +7332,11 @@ size_t GameAssetArchive::storage_bytes() const { return archive_->bytes.size(); 
 
 Mesh GameAssetArchive::mesh(std::string_view model, std::string_view shape, bool texcoords) const {
     return ModelFile(model_member(archive_->members)).mesh(model, shape, texcoords);
+}
+
+std::optional<Mesh> GameAssetArchive::field_grass(std::string_view model, std::string_view shape) const {
+    if (archive_->name != "FldProcGrass") return {};
+    return ModelFile(model_member(archive_->members)).field_grass(model, shape);
 }
 
 std::optional<Scene> GameAssetArchive::waterfall(std::string_view model, std::string_view shape,
@@ -11616,6 +11692,10 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_model(std::string_vie
     for (auto& mesh : result.scene.meshes)
         if (!mesh.skin.empty()) mesh.joint_count = static_cast<uint32_t>(result.bindings.size());
     if (!result.bindings.empty()) result.attachment = -1;
+    if (is_tool && archive_->name.starts_with("ToolFishingrod")) {
+        if (model == "Sub") result.fishing_float_bone = file.named_bone(*skeleton, "Root_Sub");
+        else result.fishing_rod_tip = file.fishing_rod_tip(*skeleton, result);
+    }
     if (body_archive) result.variants[0] = body_archive->archive_->name;
     if (fabric_archive) result.variants[1] = fabric_archive->archive_->name;
     return result;

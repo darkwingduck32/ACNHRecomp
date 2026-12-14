@@ -8,6 +8,7 @@
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
 #include "viewer_texture_staging.h"
+#include "viewer_fishing_line.h"
 
 #include <charconv>
 #include <chrono>
@@ -223,7 +224,7 @@ public:
         return waiting;
     }
 
-    void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes) {
+    void resolve(TypedSceneFrame& frame, std::span<const MeshUse> meshes, std::optional<uint32_t> line_mesh) {
         if (frame.id < last_animated_frame_ || frame.id - last_animated_frame_ > 1)
             previous_animated_views_.clear();
         last_animated_frame_ = frame.id;
@@ -250,6 +251,7 @@ public:
         foliage_.clear();
         surface_emission_motion_.clear();
         particle_material_motion_.clear();
+        fishing_line::Anchor rod, bobber;
         InstanceMotionCursor<ParticleMaterialMotion> particle_motion(frame.particle_material_motion);
         InstanceMotionCursor<SurfaceEmissionMotion> emission_motion(frame.surface_emission_motion);
         for (size_t index = 0; index < frame.instances.size(); ++index) {
@@ -307,6 +309,14 @@ public:
                                 transformed.model[4 * row + col] = static_cast<float>(value);
                             }
                     }
+                }
+                if (pose->fishing_rod_tip && palette_start != UINT32_MAX) {
+                    const auto matrices = std::span(frame.bone_palette).subspan(palette_start, pose->binds.size());
+                    rod.observe(pose->fishing_line_item, fishing_line::skinned_point(*pose->fishing_rod_tip, matrices));
+                }
+                if (pose->fishing_float_bone >= 0) {
+                    const auto& matrix = frame.bone_palette[palette + pose->fishing_float_bone].model;
+                    bobber.observe(pose->fishing_line_item, {matrix[3], matrix[7], matrix[11]});
                 }
             } else if (range.shared_palette) {
                 if (!valid_palette_offset(palette, 30, frame.bone_palette.size()))
@@ -373,6 +383,19 @@ public:
                 instances_.push_back(section);
                 palettes_.push_back(skinned ? palette_start : UINT32_MAX);
                 foliage_.push_back(foliage);
+            }
+        }
+        if (line_mesh && remaining) {
+            if (const auto line = fishing_line::placement(*line_mesh, rod, bobber, frame.camera)) {
+                instances_.push_back(*line);
+                palettes_.push_back(UINT32_MAX);
+                foliage_.push_back(no_foliage);
+                if (fishing_line_trace_) {
+                    std::cout << "live fishing line frame=" << frame.id << " item=" << rod.item
+                              << " tip=" << rod.position[0] << ',' << rod.position[1] << ',' << rod.position[2]
+                              << " bobber=" << bobber.position[0] << ',' << bobber.position[1] << ','
+                              << bobber.position[2] << '\n';
+                }
             }
         }
         if (face_trace_) {
@@ -690,6 +713,9 @@ private:
         uint32_t source_bones;
         int32_t attachment;
         std::vector<Bind> binds;
+        int32_t fishing_float_bone{-1};
+        uint32_t fishing_line_item{};
+        std::optional<GameSkinnedPoint> fishing_rod_tip;
     };
     struct Result {
         uint32_t index{};
@@ -1117,7 +1143,8 @@ private:
             trace << " joints=" << decoded->bindings.size();
             if (!active_shapes.empty()) trace << " shapes=" << active_shapes;
             trace << " in C++\n";
-            request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings)};
+            request.pose = Pose{asset.bone_count, decoded->attachment, std::move(decoded->bindings),
+                                decoded->fishing_float_bone, asset.item_id, std::move(decoded->fishing_rod_tip)};
             std::cout << trace.str() << std::flush;
             return std::move(decoded->scene);
         }
@@ -1655,6 +1682,7 @@ private:
     size_t actor_warm_scheduled_{};
     std::map<ActorExpressionKey, Range> prepared_actor_expressions_;
     const bool face_trace_ = std::getenv("NX_NATIVE_SCENE_FACE_TRACE") != nullptr;
+    const bool fishing_line_trace_ = std::getenv("NX_NATIVE_SCENE_FISHING_LINE_TRACE") != nullptr;
     const bool animated_trace_ = std::getenv("NX_NATIVE_SCENE_ANIMATED_TEXTURE_TRACE") != nullptr;
     const bool room_decode_trace_ = std::getenv("NX_NATIVE_SCENE_ROOM_DECODE_TRACE") != nullptr;
     LiveAssetViewDemand view_demand_;

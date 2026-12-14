@@ -310,7 +310,8 @@ enum class ReactionWind { ribbon, wisp };
 
 enum class ParticleSurfaceMode { layer_mix, warped_mask, optical_sprite, leaf, leaf_palette, river_ripple, fire_smoke,
                                  swimming_sheet, swimming_foam, water_spray, field_burst, shovel_stamp, shovel_dust,
-                                 shovel_clump, shovel_palette_clump, shovel_refill_contact, fire_ignition, watering_damp };
+                                 shovel_clump, shovel_palette_clump, shovel_refill_contact, fire_ignition, watering_damp,
+                                 mapped_field_burst };
 
 struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;

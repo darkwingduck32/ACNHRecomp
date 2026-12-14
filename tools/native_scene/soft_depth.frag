@@ -42,7 +42,8 @@ vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
 bool leaf_particle_mode() { return material.color_mode == 30u || material.color_mode == 34u; }
 bool swimming_splash_mode() { return material.color_mode == 39u || material.color_mode == 40u; }
 bool lit_field_sprite() { return material.color_mode >= 41u && material.color_mode <= 44u; }
-bool shovel_clump_mode() { return material.color_mode == 45u || material.color_mode == 46u; }
+bool mapped_field_burst() { return material.color_mode == 50u; }
+bool normal_mapped_particle() { return material.color_mode == 45u || material.color_mode == 46u || mapped_field_burst(); }
 bool shovel_refill_contact_mode() { return material.color_mode == 47u; }
 bool fire_ignition_mode() { return material.color_mode == 48u; }
 bool watering_damp_mode() { return material.color_mode == 49u; }
@@ -113,15 +114,15 @@ vec4 leaf_particle_surface(ParticleMaterialParameters p) {
     return vec4(rgb, alpha);
 }
 
-vec4 shovel_clump_surface(ParticleMaterialParameters p) {
+vec4 normal_mapped_surface(ParticleMaterialParameters p) {
     vec4 shape = texture(albedo, particle_uv(p.primary_uv));
     vec2 normal_uv = particle_uv(p.secondary_uv);
-    vec3 normal = particle_tangent_normal(normal_uv, texture(secondary_map, normal_uv).xy);
+    vec3 normal = particle_tangent_normal(mapped_field_burst() ? uv : normal_uv, texture(secondary_map, normal_uv).xy);
     bool paletted = material.color_mode == 46u;
     vec3 color = paletted ? texture(mask_map, vec2(shape.r + p.texture_mix.x, p.texture_mix.y)).rgb * instance_color.rgb :
                            mix(p.texture_mix.rgb, instance_color.rgb, shape.rgb);
     vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * 0.318309886;
-    float alpha = clamp((paletted ? shape.a : 1.0) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+    float alpha = clamp((paletted || mapped_field_burst() ? shape.a : 1.0) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(color * light, alpha);
 }
 
@@ -160,7 +161,7 @@ vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
     if (leaf_particle_mode()) return leaf_particle_surface(p);
     if (swimming_splash_mode()) return swimming_splash_surface(p);
-    if (shovel_clump_mode()) return shovel_clump_surface(p);
+    if (normal_mapped_particle()) return normal_mapped_surface(p);
     if (watering_damp_mode()) return watering_damp_surface(p);
     if (fire_ignition_mode()) return fire_ignition_surface(p);
     if (lit_field_sprite() || shovel_refill_contact_mode()) {
@@ -471,7 +472,7 @@ void main() {
     if (fire_ignition_mode()) particle_alpha *= instance_color.a;
     if (particle_alpha <= material.alpha_reference) discard;
     if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u ||
-        lit_field_sprite() || shovel_clump_mode() || shovel_refill_contact_mode() || fire_ignition_mode()) {
+        lit_field_sprite() || normal_mapped_particle() || shovel_refill_contact_mode() || fire_ignition_mode()) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

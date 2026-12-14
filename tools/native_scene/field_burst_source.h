@@ -10,12 +10,13 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
     if (!resource || !count || count > emitter_limit || active >= 3 ||
         nx::ld<uint32_t>(resource + 0x954) != profile.program ||
         nx::ld<uint64_t>(resource + 0xa40) != profile.texture ||
-        nx::ld<uint64_t>(resource + 0xa60) != no_binding || nx::ld<uint64_t>(resource + 0xa80) != no_binding)
+        nx::ld<uint64_t>(resource + 0xa60) != profile.normal || nx::ld<uint64_t>(resource + 0xa80) != no_binding)
         return 0;
     const bool net = profile.program == 0x1b8;
+    const bool mapped = profile.normal != native_scene::field_bursts::no_normal;
     const bool scaled_opacity = net || !profile.depth_fade;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
-    const uint32_t supported_flags = profile.depth_fade ? 0x3f0001u : 0x3f0009u;
+    const uint32_t supported_flags = (profile.depth_fade ? 0x3f0001u : 0x3f0009u) | (mapped ? 0x400000u : 0u);
     if (flags & ~supported_flags) return 0;
     const auto angular = scaled_opacity ? read_billboard_angular_motion(resource, flags) : std::nullopt;
     const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
@@ -41,6 +42,8 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
     const auto origin = nx::ld<Vector>(resource + 0xd0);
     const auto atlas = nx::ld<Attribute>(resource + 0x300);
     const auto texture_offset = nx::ld<float>(resource + 0x2e0);
+    const auto normal_atlas = mapped ? nx::ld<Attribute>(resource + 0x350) : Attribute{};
+    const auto normal_offset = mapped ? nx::ld<float>(resource + 0x330) : 0.f;
     const auto texture_rotation = nx::ld<Attribute>(resource + 0x2f0);
     const auto brightness = nx::ld<float>(resource + 0x3b0);
     const auto color = nx::ld<Vector>(resource + 0x3c0);
@@ -55,6 +58,8 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
         !finite(texture_rotation) || !finite(color) || !finite(shade) ||
         !(atlas[0] > 0.f && atlas[1] > 0.f && atlas[2] > 0.f && atlas[3] > 0.f) ||
         !(brightness >= 0.f && brightness <= 8.f && stretch >= 0.f && stretch <= 8.f && distance_limit >= 0.f)) return 0;
+    if (mapped && !(finite(normal_atlas) && normal_atlas[0] > 0.f && normal_atlas[1] > 0.f &&
+                    normal_atlas[2] > 0.f && normal_atlas[3] > 0.f)) return 0;
     const DampedMotion motion{{gravity[0] * gravity[3], gravity[1] * gravity[3], gravity[2] * gravity[3]}, drag, stretch};
 
     size_t written{};
@@ -65,9 +70,15 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
             !std::ranges::all_of(seeds[i], [](float v) { return v >= 0.f && v <= 1.f; })) continue;
         const auto progress = elapsed / lifetime;
         const auto shape = growth.evaluate(progress);
-        const auto before = motion.displacement(velocities[i], elapsed);
-        const auto after = motion.displacement(velocities[i], elapsed + dynamic[2][3]);
         const std::array basis{row_x[i], row_y[i], row_z[i]};
+        auto birth_motion = motion;
+        if (mapped) {
+            for (size_t axis = 0; axis < 3; ++axis)
+                birth_motion.acceleration[axis] = basis[0][axis] * motion.acceleration[0] +
+                    basis[1][axis] * motion.acceleration[1] + basis[2][axis] * motion.acceleration[2];
+        }
+        const auto before = birth_motion.displacement(velocities[i], elapsed);
+        const auto after = birth_motion.displacement(velocities[i], elapsed + dynamic[2][3]);
         ParticlePlacement particle{.mesh = mesh, .effect = static_cast<uint32_t>(effects.size()), .billboard = true};
         particle.billboard_scale = {.5f * shape[0] * scales[i][0] * dynamic[3][1],
                                     .5f * shape[1] * scales[i][1] * dynamic[3][2], 1.f};
@@ -77,10 +88,23 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
         if (angular) particle.billboard_rotation = angular->rotation(rotations[i], seeds[i], elapsed);
         auto& material = particle.material_motion.emplace();
         material.primary_uv = {atlas[0] / atlas[2], atlas[1] / atlas[3], custom[i][0] * texture_offset, 0.f};
-        material.secondary_uv[0] = scaled_opacity ? 0.f : -std::fma(elapsed, texture_rotation[0],
-            std::fma(seeds[i][2], texture_rotation[2], texture_rotation[2] + texture_rotation[1]));
-        material.secondary_uv[1] = (flags & 0x80000u) && seeds[i][0] > .5f ? 1.f : 0.f;
-        material.secondary_uv[2] = (flags & 0x100000u) && seeds[i][1] > .5f ? 1.f : 0.f;
+        if (mapped) {
+            material.secondary_uv = {normal_atlas[0] / normal_atlas[2], normal_atlas[1] / normal_atlas[3],
+                                     custom[i][1] * normal_offset, 0.f};
+            const auto mirror = [](auto& transform, size_t axis) {
+                transform[axis + 2] += transform[axis];
+                transform[axis] = -transform[axis];
+            };
+            if ((flags & 0x80000u) && seeds[i][0] > .5f) mirror(material.primary_uv, 0);
+            if ((flags & 0x100000u) && seeds[i][1] > .5f) mirror(material.primary_uv, 1);
+            if ((flags & 0x200000u) && seeds[i][2] > .5f) mirror(material.secondary_uv, 0);
+            if ((flags & 0x400000u) && seeds[i][3] > .5f) mirror(material.secondary_uv, 1);
+        } else {
+            material.secondary_uv[0] = scaled_opacity ? 0.f : -std::fma(elapsed, texture_rotation[0],
+                std::fma(seeds[i][2], texture_rotation[2], texture_rotation[2] + texture_rotation[1]));
+            material.secondary_uv[1] = (flags & 0x80000u) && seeds[i][0] > .5f ? 1.f : 0.f;
+            material.secondary_uv[2] = (flags & 0x100000u) && seeds[i][1] > .5f ? 1.f : 0.f;
+        }
         material.texture_mix[3] = distance_limit;
         const float opacity = alpha.evaluate(progress)[0] * dynamic[0][3];
         material.opacity = {1.f, scaled_opacity ? 0.f : opacity,

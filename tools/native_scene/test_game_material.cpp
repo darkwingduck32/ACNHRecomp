@@ -471,6 +471,20 @@ void check_lit_field_billboards(const std::filesystem::path& romfs) {
     for (size_t pixel = 0; pixel < mask.rgba.size(); pixel += 4)
         if (mask.rgba[pixel] != mask.rgba[pixel + 3])
             throw std::runtime_error("Wet eating droplets need the original intensity and opacity swizzle");
+
+    const auto crumbs = effects.decode("Tool_EatSplash", 0, 0);
+    const auto& billboard = crumbs.meshes.at(0);
+    const auto& mapped = billboard.soft_depth.value().particle_surface.value();
+    const auto& intensity = crumbs.textures.at(billboard.texture.value());
+    const auto& normal = crumbs.textures.at(mapped.secondary_texture);
+    if (crumbs.meshes.size() != 1 || billboard.indices.size() != 6 || !billboard.alpha_blend ||
+        mapped.mode != ParticleSurfaceMode::mapped_field_burst || mapped.mask_texture ||
+        billboard.soft_depth->fade_range != 0.f || billboard.soft_depth->alpha_reference != .5f ||
+        intensity.width != 128 || intensity.height != 64 || intensity.srgb || intensity.clamp ||
+        normal.width != 64 || normal.height != 32 || !normal.bc5_signed || normal.clamp ||
+        intensity.lower_mips.size() != 7 || normal.lower_mips.size() != 6 ||
+        !valid_texture_mips(intensity) || !valid_texture_mips(normal))
+        throw std::runtime_error("Dry eating crumbs lost the original intensity, signed normal, or coverage");
 }
 
 void check_fishing_particles(const std::filesystem::path& romfs) {

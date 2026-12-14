@@ -6124,23 +6124,33 @@ struct GameReactionArchive::Archive {
         if (file.name(profile.ordinal) != profile.name || emitters.empty())
             throw std::invalid_argument("missing authored field contact emitter");
         const auto& emitter = emitters.front();
-        const auto& [opacity, unused, extra] = emitter.textures;
+        const auto& [opacity, normal, extra] = emitter.textures;
+        const bool mapped = profile.normal != field_bursts::no_normal;
         if (file.emitter_program(emitter) != profile.program || emitter.primitive != reaction_particles::no_binding ||
             opacity.identifier != profile.texture || opacity.sampling != profile.sampling ||
-            unused.identifier != reaction_particles::no_binding || extra.identifier != reaction_particles::no_binding)
-            throw std::invalid_argument("unexpected field contact opacity binding");
+            normal.identifier != profile.normal || (mapped && normal.sampling != profile.sampling) ||
+            extra.identifier != reaction_particles::no_binding)
+            throw std::invalid_argument("unexpected field contact texture bindings");
         const auto& source = file.texture(opacity.name);
-        if (!particle_opacity_mask(source)) throw std::invalid_argument("invalid field contact opacity encoding");
+        if (!(mapped ? particle_gray_alpha(source) : particle_opacity_mask(source)))
+            throw std::invalid_argument("invalid field contact opacity encoding");
         const auto depth = file.reaction_values<2>(emitter, 0x5f0)[1];
         const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
         if (!(cutoff >= 0.f && cutoff < 1.f) || !(profile.depth_fade ? depth > 0.f : depth == 0.f))
             throw std::invalid_argument("invalid field contact depth controls");
         auto mesh = particle_quad();
         mesh.soft_depth = SoftDepthMaterial{.fade_range = depth, .alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::field_burst, 0}};
+            .particle_surface = ParticleSurfaceMaterial{mapped ? ParticleSurfaceMode::mapped_field_burst :
+                ParticleSurfaceMode::field_burst, mapped ? 1u : 0u}};
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
-        return particle_surface(std::move(mesh), particle_mip_image(source, profile.sampling == 0x0202));
+        auto scene = particle_surface(std::move(mesh), particle_mip_image(source, profile.sampling == 0x0202));
+        if (mapped) {
+            auto bump = decode_surface_normal(file.texture(normal.name), true);
+            if (!bump) throw std::invalid_argument("invalid field contact normal encoding");
+            scene.textures.push_back(std::move(*bump));
+        }
+        return scene;
     }
 
     Scene shovel_dust(const shovel_contact::Effect& effect) {

@@ -4179,6 +4179,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::shovel_refill_contact: parameters.color_mode = 47u; break;
                 case ParticleSurfaceMode::fire_ignition: parameters.color_mode = 48u; break;
                 case ParticleSurfaceMode::watering_damp: parameters.color_mode = 49u; break;
+                case ParticleSurfaceMode::mapped_field_burst: parameters.color_mode = 50u; break;
                 }
                 parameters.effect_control = static_cast<float>(particle_slot);
             } else if (active_soft_depth->multiply_tint) {
@@ -5414,6 +5415,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::water_spray &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::watering_damp &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::field_burst &&
+                                  mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::mapped_field_burst &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_dust &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_clump &&
                                   mesh.soft_depth->particle_surface->mode != ParticleSurfaceMode::shovel_refill_contact &&
@@ -5792,6 +5794,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                                   surface.mode == ParticleSurfaceMode::shovel_palette_clump;
             const bool clump = surface.mode == ParticleSurfaceMode::shovel_clump ||
                                surface.mode == ParticleSurfaceMode::shovel_palette_clump;
+            const bool mapped_burst = surface.mode == ParticleSurfaceMode::mapped_field_burst;
             const bool ripple = surface.mode == ParticleSurfaceMode::river_ripple;
             const bool swim_sheet = surface.mode == ParticleSurfaceMode::swimming_sheet;
             const bool swim_foam = surface.mode == ParticleSurfaceMode::swimming_foam;
@@ -5802,7 +5805,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 resident_face || surface_emission || emissive || house_window || depth->house_entrance ||
                 depth->wisp_flame || depth->multiply_tint || depth->furnishing_flow ||
                 depth->furnishing_impact != FurnishingImpact::none ||
-                (!layered && !leaf && !clump && !ripple && !swim_sheet && !swim_foam && !ignition &&
+                (!layered && !leaf && !clump && !mapped_burst && !ripple && !swim_sheet && !swim_foam && !ignition &&
                  surface.mode != ParticleSurfaceMode::warped_mask &&
                  surface.mode != ParticleSurfaceMode::fire_smoke &&
                  surface.mode != ParticleSurfaceMode::water_spray &&
@@ -5813,7 +5816,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                  surface.mode != ParticleSurfaceMode::shovel_refill_contact &&
                  surface.mode != ParticleSurfaceMode::optical_sprite) ||
                 !color(*mesh.texture, layered || (leaf && !paletted) || ignition, ripple) ||
-                !((leaf || clump || swim_sheet || ignition) ? signed_normal : color(surface.secondary_texture, layered, ripple)) ||
+                !((leaf || clump || mapped_burst || swim_sheet || ignition) ? signed_normal :
+                    color(surface.secondary_texture, layered, ripple)) ||
                 (layered || paletted || swim_sheet || ignition) != surface.mask_texture.has_value() ||
                 (surface.mask_texture && !color(*surface.mask_texture, paletted || ignition)))
                 throw std::invalid_argument("invalid mapped particle material");

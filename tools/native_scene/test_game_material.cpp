@@ -456,6 +456,23 @@ void check_surface_splash(const std::filesystem::path& romfs) {
     }
 }
 
+void check_lit_field_billboards(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    GameReactionArchive effects(romfs);
+    const auto droplets = effects.decode("Tool_EatSplashWet", 0, 0);
+    const auto& quad = droplets.meshes.at(0);
+    const auto& mask = droplets.textures.at(quad.texture.value());
+    if (droplets.meshes.size() != 1 || quad.indices.size() != 6 || !quad.alpha_blend ||
+        !quad.soft_depth || !quad.soft_depth->particle_surface ||
+        quad.soft_depth->particle_surface->mode != ParticleSurfaceMode::field_burst ||
+        quad.soft_depth->fade_range != 0.f || mask.width != 64 || mask.height != 64 ||
+        mask.clamp || mask.srgb || !valid_texture_mips(mask))
+        throw std::runtime_error("Wet eating droplets lost the original mask or lit hard-depth material");
+    for (size_t pixel = 0; pixel < mask.rgba.size(); pixel += 4)
+        if (mask.rgba[pixel] != mask.rgba[pixel + 3])
+            throw std::runtime_error("Wet eating droplets need the original intensity and opacity swizzle");
+}
+
 void check_fishing_particles(const std::filesystem::path& romfs) {
     native_scene::GameReactionArchive effects(romfs);
     struct Layer { const char* name; uint32_t material, side; };
@@ -4891,6 +4908,7 @@ int main(int argc, char** argv) {
             check_shared_world_archive_cache(argv[1]);
             check_probe_terrain(argv[1]);
             check_chimney_smoke(argv[1]);
+            check_lit_field_billboards(argv[1]);
             check_fishing_particles(argv[1]);
             check_rain_streak(argv[1]);
             check_surface_splash(argv[1]);

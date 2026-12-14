@@ -6133,7 +6133,7 @@ struct GameReactionArchive::Archive {
         if (!particle_opacity_mask(source)) throw std::invalid_argument("invalid field contact opacity encoding");
         const auto depth = file.reaction_values<2>(emitter, 0x5f0)[1];
         const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
-        if (!(depth > 0.f && cutoff >= 0.f && cutoff < 1.f))
+        if (!(cutoff >= 0.f && cutoff < 1.f) || !(profile.depth_fade ? depth > 0.f : depth == 0.f))
             throw std::invalid_argument("invalid field contact depth controls");
         auto mesh = particle_quad();
         mesh.soft_depth = SoftDepthMaterial{.fade_range = depth, .alpha_reference = cutoff,

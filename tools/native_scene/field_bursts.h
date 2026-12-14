@@ -12,6 +12,7 @@ struct Profile {
     uint32_t program;
     uint64_t texture;
     uint32_t sampling;
+    bool depth_fade = true;
 };
 
 inline constexpr std::array profiles{
@@ -19,6 +20,7 @@ inline constexpr std::array profiles{
     Profile{"Mov_SmokeGrass", 0x429, 0x1ae, 0x1adbd3e8, 0x0202},
     Profile{"Mov_SmokeSoil",  0x432, 0x1ae, 0x1adbd3e8, 0x0202},
     Profile{"Net_StopSmoke",  0x444, 0x1b8, 0x1adbd3eb, 0x0101},
+    Profile{"Tool_EatSplashWet", 0x54d, 0x1db, 0xb06714cf, 0x0101, false},
 };
 
 inline constexpr const Profile* named(std::string_view name) {

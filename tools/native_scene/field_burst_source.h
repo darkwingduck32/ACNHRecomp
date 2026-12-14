@@ -13,22 +13,24 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
         nx::ld<uint64_t>(resource + 0xa60) != no_binding || nx::ld<uint64_t>(resource + 0xa80) != no_binding)
         return 0;
     const bool net = profile.program == 0x1b8;
+    const bool scaled_opacity = net || !profile.depth_fade;
     const auto flags = nx::ld<uint32_t>(resource + 0x50);
-    if (flags & ~0x3f0001u) return 0;
-    const auto angular = net ? read_billboard_angular_motion(resource, flags) : std::nullopt;
+    const uint32_t supported_flags = profile.depth_fade ? 0x3f0001u : 0x3f0009u;
+    if (flags & ~supported_flags) return 0;
+    const auto angular = scaled_opacity ? read_billboard_angular_motion(resource, flags) : std::nullopt;
     const auto buffer = nx::ld<Address>(emitter + 0x750 + active * sizeof(Address));
     std::array<Attribute, 4> dynamic{};
     std::array<Attribute, emitter_limit> positions, velocities, scales, seeds, rotations, row_x, row_y, row_z, custom;
     BillboardCurve growth, alpha, gain;
-    if ((net && !angular) || !read(dynamic.data(), buffer, sizeof(dynamic)) ||
+    if ((scaled_opacity && !angular) || !read(dynamic.data(), buffer, sizeof(dynamic)) ||
         !read_billboard_curve(resource + 0x600, growth, net ? 3 : 4) ||
-        !read_billboard_curve(resource + 0x440, alpha, net ? 3 : 2) ||
-        (!net && !read_billboard_curve(resource + 0x540, gain, 3)) ||
+        !read_billboard_curve(resource + 0x440, alpha, nx::ld<uint32_t>(resource + 0x64)) ||
+        (!scaled_opacity && !read_billboard_curve(resource + 0x540, gain, 3)) ||
         !read_attributes(emitter, 0x1d0, std::span(positions).first(count)) ||
         !read_attributes(emitter, 0x1d8, std::span(velocities).first(count)) ||
         !read_attributes(emitter, 0x1e8, std::span(scales).first(count)) ||
         !read_attributes(emitter, 0x1f0, std::span(seeds).first(count)) ||
-        (net && !read_attributes(emitter, 0x1f8, std::span(rotations).first(count))) ||
+        (angular && !read_attributes(emitter, 0x1f8, std::span(rotations).first(count))) ||
         !read_attributes(emitter, 0x108, std::span(row_x).first(count)) ||
         !read_attributes(emitter, 0x110, std::span(row_y).first(count)) ||
         !read_attributes(emitter, 0x118, std::span(row_z).first(count)) ||
@@ -75,13 +77,14 @@ inline size_t sample_field_burst(Address emitter, const native_scene::field_burs
         if (angular) particle.billboard_rotation = angular->rotation(rotations[i], seeds[i], elapsed);
         auto& material = particle.material_motion.emplace();
         material.primary_uv = {atlas[0] / atlas[2], atlas[1] / atlas[3], custom[i][0] * texture_offset, 0.f};
-        material.secondary_uv[0] = net ? 0.f : -std::fma(elapsed, texture_rotation[0],
+        material.secondary_uv[0] = scaled_opacity ? 0.f : -std::fma(elapsed, texture_rotation[0],
             std::fma(seeds[i][2], texture_rotation[2], texture_rotation[2] + texture_rotation[1]));
         material.secondary_uv[1] = (flags & 0x80000u) && seeds[i][0] > .5f ? 1.f : 0.f;
         material.secondary_uv[2] = (flags & 0x100000u) && seeds[i][1] > .5f ? 1.f : 0.f;
         material.texture_mix[3] = distance_limit;
         const float opacity = alpha.evaluate(progress)[0] * dynamic[0][3];
-        material.opacity = {1.f, net ? 0.f : opacity, net ? opacity : gain.evaluate(progress)[0] * dynamic[1][3], dynamic[3][0]};
+        material.opacity = {1.f, scaled_opacity ? 0.f : opacity,
+            scaled_opacity ? opacity : gain.evaluate(progress)[0] * dynamic[1][3], dynamic[3][0]};
         particle.rgba[3] = 1.f;
         for (size_t row = 0; row < 3; ++row) {
             particle.rgba[row] = color[row] * dynamic[0][row] * brightness;

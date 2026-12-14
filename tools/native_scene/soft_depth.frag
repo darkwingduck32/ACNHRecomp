@@ -40,14 +40,11 @@ vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
 
 bool leaf_particle_mode() { return material.color_mode == 30u || material.color_mode == 34u; }
 bool swimming_splash_mode() { return material.color_mode == 39u || material.color_mode == 40u; }
-bool lit_field_sprite() { return material.color_mode == 41u || material.color_mode == 42u || material.color_mode == 43u; }
+bool lit_field_sprite() { return material.color_mode >= 41u && material.color_mode <= 44u; }
+bool shovel_clump_mode() { return material.color_mode == 45u || material.color_mode == 46u; }
 
-vec4 leaf_particle_surface(ParticleMaterialParameters p) {
-    vec2 leaf_uv = particle_uv(p.primary_uv);
-    vec4 pigment = texture(albedo, leaf_uv);
-    bool paletted = material.color_mode == 34u;
-    vec2 tangent_normal = texture(secondary_map, paletted ? particle_uv(p.secondary_uv) : leaf_uv).xy;
-    vec2 uv_dx = dFdx(leaf_uv), uv_dy = dFdy(leaf_uv);
+vec3 particle_tangent_normal(vec2 coordinates, vec2 tangent_normal) {
+    vec2 uv_dx = dFdx(coordinates), uv_dy = dFdy(coordinates);
     vec3 position_dx = dFdx(light_position), position_dy = dFdy(light_position);
     vec3 normal = normalize(cross(position_dy, position_dx));
     float orientation = sign(uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x);
@@ -57,10 +54,31 @@ vec4 leaf_particle_surface(ParticleMaterialParameters p) {
         float z = sqrt(max(0.0, 1.0 - dot(tangent_normal, tangent_normal)));
         normal = normalize(mat3(tangent, bitangent, normal) * vec3(tangent_normal, z));
     }
+    return normal;
+}
+
+vec4 leaf_particle_surface(ParticleMaterialParameters p) {
+    vec2 leaf_uv = particle_uv(p.primary_uv);
+    vec4 pigment = texture(albedo, leaf_uv);
+    bool paletted = material.color_mode == 34u;
+    vec2 tangent_normal = texture(secondary_map, paletted ? particle_uv(p.secondary_uv) : leaf_uv).xy;
+    vec3 normal = particle_tangent_normal(leaf_uv, tangent_normal);
     vec3 base_color = paletted ? texture(mask_map, vec2(pigment.r + p.texture_mix.x, p.texture_mix.y)).rgb : pigment.rgb;
     vec3 rgb = base_color * instance_color.rgb * world_irradiance(normal) * 0.318309886;
     float alpha = clamp(pigment.a * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(rgb, alpha);
+}
+
+vec4 shovel_clump_surface(ParticleMaterialParameters p) {
+    vec4 shape = texture(albedo, particle_uv(p.primary_uv));
+    vec2 normal_uv = particle_uv(p.secondary_uv);
+    vec3 normal = particle_tangent_normal(normal_uv, texture(secondary_map, normal_uv).xy);
+    bool paletted = material.color_mode == 46u;
+    vec3 color = paletted ? texture(mask_map, vec2(shape.r + p.texture_mix.x, p.texture_mix.y)).rgb * instance_color.rgb :
+                           mix(p.texture_mix.rgb, instance_color.rgb, shape.rgb);
+    vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * 0.318309886;
+    float alpha = clamp((paletted ? shape.a : 1.0) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
+    return vec4(color * light, alpha);
 }
 
 vec4 swimming_splash_surface(ParticleMaterialParameters p) {
@@ -98,6 +116,7 @@ vec4 mapped_particle_surface() {
     ParticleMaterialParameters p = particles.materials[uint(material.effect_control)];
     if (leaf_particle_mode()) return leaf_particle_surface(p);
     if (swimming_splash_mode()) return swimming_splash_surface(p);
+    if (shovel_clump_mode()) return shovel_clump_surface(p);
     if (lit_field_sprite()) {
         bool burst = material.color_mode == 42u;
         float angle = burst ? p.secondary_uv.x : 0.0;
@@ -118,6 +137,10 @@ vec4 mapped_particle_surface() {
             float coverage = clamp((spray.a * detail * p.opacity.x - p.opacity.y) * 4.0, 0.0, 1.0);
             vec3 pigment = mix(p.texture_mix.rgb, instance_color.rgb, spray.rgb * spray.rgb);
             return vec4(pigment * light, clamp(coverage * p.opacity.z, 0.0, 1.0) * p.opacity.w);
+        }
+        if (material.color_mode == 44u) {
+            vec3 model_light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(facing) * 0.318309886;
+            return vec4(mix(p.texture_mix.rgb, instance_color.rgb, spray.rgb) * model_light, p.opacity.z * p.opacity.w);
         }
         vec3 pigment = burst ? mix(p.texture_mix.rgb, instance_color.rgb, spray.rgb) :
                                spray.rgb * instance_color.rgb + p.texture_mix.rgb;
@@ -395,7 +418,7 @@ void main() {
     float particle_alpha = clamp(particle.a * intersection_fade(), 0.0, 1.0);
     if (particle_alpha <= material.alpha_reference) discard;
     if (leaf_particle_mode() || swimming_splash_mode() || material.color_mode == 31u || material.color_mode == 35u ||
-        lit_field_sprite()) {
+        lit_field_sprite() || shovel_clump_mode()) {
         color = vec4(linear_to_display(particle.rgb), particle_alpha);
         return;
     }

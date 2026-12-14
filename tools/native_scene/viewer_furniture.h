@@ -640,6 +640,8 @@ private:
                 }
                 if (const auto* contact = shovel_contact::find(model))
                     shovel_dust_[contact - shovel_contact::effects.data()] = index;
+                if (const auto* opening = shovel_opening::material(model, asset.item_id))
+                    shovel_dust_[shovel_contact::effects.size() + (opening - shovel_opening::materials.data())] = index;
             }
             const bool room_floor = asset.kind == asset_channel::Kind::room_surface && asset_channel::room_floor(model);
             const bool tool_part = asset.kind == asset_channel::Kind::held_tool && model == "Sub";
@@ -1627,7 +1629,11 @@ private:
     std::map<uint64_t, std::string> television_programs_;
     std::optional<GameReactionArchive> reactions_;
     uint32_t watering_spray_{missing_asset}, net_dust_{missing_asset};
-    std::array<uint32_t, shovel_contact::effects.size()> shovel_dust_{missing_asset, missing_asset};
+    std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> shovel_dust_ = [] {
+        std::array<uint32_t, shovel_contact::effects.size() + shovel_opening::materials.size()> ids;
+        ids.fill(missing_asset);
+        return ids;
+    }();
     std::array<uint32_t, field_bursts::profiles.size()> movement_dust_ = [] {
         std::array<uint32_t, field_bursts::profiles.size()> ids;
         ids.fill(missing_asset);

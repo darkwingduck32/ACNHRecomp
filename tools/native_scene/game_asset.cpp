@@ -8,6 +8,7 @@
 #include "fire_smoke.h"
 #include "field_bursts.h"
 #include "shovel_contact.h"
+#include "shovel_opening.h"
 #include "watering_particles.h"
 #include "shoreline_foam_clip.h"
 #include "game_material.h"
@@ -756,6 +757,10 @@ public:
         return file_.u32(emitter.section.data + 0x954);
     }
 
+    uint64_t emitter_model(const ParticleEmitter& emitter) const {
+        return file_.u64(emitter.section.data + 0x910);
+    }
+
     void validate_swimming_wake(const ParticleEmitter& emitter, const swimming_wake::Layer& layer) const {
         using namespace swimming_wake;
         const auto resource = emitter.section.data;
@@ -877,9 +882,10 @@ public:
         const auto size = file_.u32(member + 0x1c);
         const auto model_count = file_.u16(member + 0xdc);
         const auto entry = table.data + static_cast<uint64_t>(model_index) * 24;
+        const auto following = model_index + 1 == model_count ? 0u : 24u;
         if (size < 0xde || member + size != models.offset + models.next || model_index >= model_count ||
             table.end + particle_section_bytes - table.data != 24ull * model_count ||
-            file_.u64(entry) != model_id || file_.u32(entry + 8) != 24 || file_.u32(entry + 12) != 8)
+            file_.u64(entry) != model_id || file_.u32(entry + 8) != following || file_.u32(entry + 12) != 8)
             throw std::invalid_argument("embedded particle model does not match its authored binding");
         return file_.bytes(member, size);
     }
@@ -5921,6 +5927,55 @@ struct GameReactionArchive::Archive {
         return scene;
     }
 
+    Scene shovel_opening(const native_scene::shovel_opening::Material& material) {
+        using native_scene::shovel_opening::Surface;
+        const auto emitters = file.emitters(material.ordinal);
+        if (file.name(material.ordinal) != material.name || material.slot >= emitters.size())
+            throw std::invalid_argument("missing original shovel opening emitter");
+        const auto& emitter = emitters[material.slot];
+        const auto& [albedo, normal, palette] = emitter.textures;
+        const bool paletted = material.surface == Surface::palette_clump;
+        const bool clump = paletted || material.surface == Surface::clump;
+        const auto model = material.model;
+        if (file.emitter_program(emitter) != material.program || emitter.primitive != reaction_particles::no_binding ||
+            albedo.identifier != material.albedo || normal.identifier != material.normal || palette.identifier != material.palette ||
+            albedo.sampling != 0x0101u || (clump && normal.sampling != 0x0101u) || (paletted && palette.sampling != 0x0202u) ||
+            file.emitter_model(emitter) != (model ? model->id : reaction_particles::no_binding))
+            throw std::invalid_argument("unexpected original shovel opening bindings");
+        const auto& source = file.texture(albedo.name);
+        if (!(clump ? particle_opacity_mask(source) : particle_gray_alpha(source)))
+            throw std::invalid_argument("invalid shovel opening albedo encoding");
+        auto mesh = model ? ModelFile(file.embedded_model(model->index, model->id))
+            .mesh(model->name, model->shape, true) : particle_quad();
+        if (model && mesh.indices.size() != model->indices)
+            throw std::invalid_argument("unexpected original shovel opening index count");
+        auto mode = ParticleSurfaceMode::field_burst;
+        switch (material.surface) {
+            case Surface::stamp: break;
+            case Surface::dust: mode = ParticleSurfaceMode::shovel_dust; break;
+            case Surface::clump: mode = ParticleSurfaceMode::shovel_clump; break;
+            case Surface::palette_clump: mode = ParticleSurfaceMode::shovel_palette_clump; break;
+        }
+        const auto cutoff = material.surface == Surface::stamp ? file.reaction_values<1>(emitter, 0x5e8).front() : 0.f;
+        if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid shovel opening cutoff");
+        mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
+            .particle_surface = ParticleSurfaceMaterial{mode, clump ? 1u : 0u, paletted ? std::optional{2u} : std::nullopt}};
+        mesh.rigid_wave = true;
+        mesh.casts_directional_shadow = false;
+        auto scene = particle_surface(std::move(mesh), particle_mip_image(source, false));
+        if (clump) {
+            auto bump = decode_surface_normal(file.texture(normal.name), true);
+            if (!bump) throw std::invalid_argument("invalid shovel opening normal encoding");
+            scene.textures.push_back(std::move(*bump));
+        }
+        if (paletted) {
+            auto lut = particle_mip_image(file.texture(palette.name), true);
+            if (!lut.srgb) throw std::invalid_argument("invalid shovel opening palette encoding");
+            scene.textures.push_back(std::move(lut));
+        }
+        return scene;
+    }
+
     Scene leaf_particle(const tree_leaf_particles::Effect& effect) {
         const auto emitters = file.emitters(effect.ordinal);
         if (file.name(effect.ordinal) != effect.name || emitters.size() != 1)
@@ -6948,6 +7003,8 @@ Scene GameReactionArchive::decode(std::string_view model, uint32_t item, uint64_
         return archive_->field_burst(*profile);
     if (const auto* contact = shovel_contact::find(model); contact && !item && !texture)
         return archive_->shovel_dust(*contact);
+    if (const auto* opening = shovel_opening::material(model, item); opening && !texture)
+        return archive_->shovel_opening(*opening);
     const auto effect = std::ranges::find(effects, model, &Effect::name);
     if (texture || effect == effects.end() || item >= effect->material_count || archive_->file.name(effect->ordinal) != model)
         throw std::invalid_argument("unknown live reaction effect");

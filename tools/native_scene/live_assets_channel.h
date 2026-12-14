@@ -4,6 +4,7 @@
 #include "fire_smoke.h"
 #include "field_bursts.h"
 #include "shovel_contact.h"
+#include "shovel_opening.h"
 #include "watering_particles.h"
 #include "fountain_effects.h"
 
@@ -350,6 +351,7 @@ struct Asset {
                                                        (!item_id && name(model) == fire_smoke::asset) ||
                                                        (!item_id && field_bursts::named(name(model))) ||
                                                        (!item_id && shovel_contact::find(name(model))) ||
+                                                       shovel_opening::material(name(model), item_id) ||
                                                        (!item_id && name(model) == watering_particles::name) ||
                                                        river_ripples::supports(name(model), item_id) ||
                                                        swimming_wake::supports(name(model), item_id) ||

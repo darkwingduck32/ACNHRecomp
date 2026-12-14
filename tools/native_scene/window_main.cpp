@@ -964,7 +964,7 @@ int wmain(int argc, wchar_t** argv) {
                         const auto scene_view = furniture->scene_view(live_frame);
                         const auto waiting = furniture->prioritize_view(live_frame);
                         size_t manifest_waiting = 0;
-                        if (first_view.needs_readiness(scene_view)) {
+                        if (first_view.needs_readiness(scene_view) && !first_view.source_is_superseded(live_frame.id)) {
                             if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
                             if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
                         }

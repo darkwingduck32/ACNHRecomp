@@ -53,9 +53,11 @@ public:
                                             (scene.room && revealed_->room != scene.room)));
     }
 
+    bool source_is_superseded(uint64_t source) const { return source < latest_loading_; }
+
     LiveFirstViewDecision evaluate(uint64_t source, const LiveSceneView& scene, size_t required_assets) {
         preparing_ = needs_readiness(scene);
-        const bool superseded = source < latest_loading_;
+        const bool superseded = source_is_superseded(source);
         if (preparing_ && (superseded || required_assets)) {
             const bool started = !waiting_;
             waiting_ = true;

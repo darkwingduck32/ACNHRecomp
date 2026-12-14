@@ -1,4 +1,5 @@
 #include "viewer_playback.h"
+#include "viewer_manifest_queue.h"
 
 #include <deque>
 #include <iostream>
@@ -200,12 +201,37 @@ void check_first_view_room_transitions() {
             gate.needs_readiness(different_floor_size),
             "a floor model change must arm the gate while in-place asset changes stay live");
     gate.note_loading(112);
+    require(gate.source_is_superseded(111) && !gate.source_is_superseded(112),
+            "an older scene could start speculative doorway work");
     const auto stale = gate.evaluate(111, home, 0);
     require(gate.needs_readiness(home) && stale.hold && stale.superseded,
             "an older room packet cleared a newer loading transition");
     require(!gate.evaluate(113, home, 0).hold, "a repeated room key failed to reveal after loading");
     gate.note_loading(112);
     require(!gate.needs_readiness(home), "an already seen loading status re-armed the gate");
+}
+
+void check_manifest_approach_queue() {
+    // Several placements become known before reveal, in archive listing order.
+    const std::array<std::string_view, 8> archives{"A", "B", "C", "D", "E", "B", "F", "G"};
+    const auto archive = [&](uint32_t id) { return archives.at(id); };
+    LiveManifestQueue queue;
+    const std::vector<uint32_t> requested{0, 1, 2, 3, 4, 5, 6, 7};
+    queue.update(requested, {3});
+    require(queue.take(archive) == std::vector<uint32_t>{3}, "doorway geometry was batched behind far sections");
+    queue.update({}, {});
+    require(queue.take(archive) == std::vector<uint32_t>({0, 1, 2, 5}),
+            "transition prefetch failed to bound archive work or split a selected archive");
+    // Foliage from the next part of a pan is already queued. Promote it without a duplicate request.
+    queue.update({}, {7});
+    require(queue.take(archive) == std::vector<uint32_t>{7}, "a queued model failed to follow the new view");
+    std::deque<uint32_t> ready{1, 3, 2, 7, 5};
+    queue.prioritize_ready(ready, [](auto id) { return id; });
+    require(ready == std::deque<uint32_t>({7, 1, 3, 2, 5}), "offscreen uploads hid a ready visible section");
+    queue.update({}, {4});
+    require(queue.take(archive) == std::vector<uint32_t>{4}, "active exterior work did not replace old demand");
+    require(queue.take(archive) == std::vector<uint32_t>{6} && queue.empty(),
+            "view changes orphaned or duplicated background archive requests");
 }
 
 void check_actor_expression_demand() {
@@ -274,6 +300,7 @@ int main() {
         check_live_asset_view_demand();
         check_first_view_geometry();
         check_first_view_room_transitions();
+        check_manifest_approach_queue();
         check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {

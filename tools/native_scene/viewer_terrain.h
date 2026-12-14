@@ -2,6 +2,7 @@
 
 #include "game_world.h"
 #include "render.h"
+#include "viewer_manifest_queue.h"
 #include "viewer_playback.h"
 #include "viewer_texture_digests.h"
 
@@ -39,6 +40,7 @@ public:
             std::lock_guard lock(mutex_);
             for (const auto id : failed_) resident_[id].finished = true;
             failed_.clear();
+            work_.prioritize_ready(ready_, [](const auto& item) { return item.id; });
             size_t texture_bytes = 0;
             while (!ready_.empty()) {
                 auto& next = ready_.front();
@@ -116,12 +118,22 @@ public:
             waiting.insert(id);
             request(id, new_ids);
         }
-        enqueue(new_ids, true);
-        return waiting.size();
+        const auto required = waiting.size();
+        if (!required) {
+            // The transition may still be waiting on furniture or the resident.
+            // The manifest is free to decode sections already referenced by this scene.
+            for (const auto& instance : frame.instances) {
+                const auto id = instance.mesh;
+                if (id < selected_.size() && selected_[id] && !resident_[id].finished) request(id, new_ids);
+            }
+        }
+        enqueue(new_ids, std::move(waiting));
+        return required;
     }
 
     void resolve(TypedSceneFrame& frame) {
         std::vector<uint32_t> new_ids;
+        std::set<uint32_t> visible_ids;
         auto shadow_placements = shadow_companions_for(frame.instances);
         size_t write = 0, loaded = 0, foliage = 0;
         size_t emission_write = 0, particle_write = 0;
@@ -134,7 +146,10 @@ public:
                 const auto& section = resident_[original];
                 instance.mesh = section.mesh;
                 if (instance.mesh == UINT32_MAX) {
-                    request(original, new_ids);
+                    if (!section.finished) {
+                        request(original, new_ids);
+                        if (!visible_ids.contains(original) && near_view(frame, frame.instances[read])) visible_ids.insert(original);
+                    }
                     continue;
                 }
                 if (section.shadow_alias != UINT32_MAX &&
@@ -176,7 +191,7 @@ public:
                           << std::endl;
             }
         }
-        enqueue(new_ids, false);
+        enqueue(new_ids, std::move(visible_ids));
         if (loaded && !reported_) {
             reported_ = true;
             std::cout << "live " << label() << " placed frame=" << frame.id << " instances=" << loaded << std::endl;
@@ -194,12 +209,12 @@ private:
         new_ids.push_back(id);
     }
 
-    void enqueue(const std::vector<uint32_t>& ids, bool first_view) {
-        if (ids.empty()) return;
+    void enqueue(const std::vector<uint32_t>& ids, std::set<uint32_t> visible_ids) {
+        if (ids.empty() && visible_ids.empty() && !has_near_demand_) return;
+        has_near_demand_ = !visible_ids.empty();
         std::lock_guard lock(mutex_);
-        const auto position = first_view ? pending_.begin() : pending_.end();
-        pending_.insert(position, ids.begin(), ids.end());
-        changed_.notify_one();
+        work_.update(ids, std::move(visible_ids));
+        if (!ids.empty()) changed_.notify_one();
     }
 
     struct Batch {
@@ -422,8 +437,10 @@ private:
             std::vector<uint32_t> ids;
             {
                 std::unique_lock lock(mutex_);
-                if (!changed_.wait(lock, stop, [&] { return !pending_.empty(); })) return;
-                pending_.swap(ids);
+                if (!changed_.wait(lock, stop, [&] { return !work_.empty(); })) return;
+                ids = work_.take([&](uint32_t id) {
+                    return std::visit([](const auto& source) -> std::string_view { return source.archive; }, *selected_[id]);
+                });
             }
             std::vector<Decoded> ready;
             try {
@@ -446,9 +463,11 @@ private:
     std::vector<bool> requested_;
     const bool world_, park_surfaces_, directional_shadows_;
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
+    bool has_near_demand_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
-    std::vector<uint32_t> pending_, failed_;
+    LiveManifestQueue work_;
+    std::vector<uint32_t> failed_;
     std::deque<Decoded> ready_;
     std::jthread worker_;
 };

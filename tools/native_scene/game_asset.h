@@ -297,7 +297,8 @@ public:
                                               GameMaterialVariant fabric, bool park_surfaces = false) const;
     std::optional<DecodedGameModel> field_model(std::string_view model, uint32_t bones, GameMaterialVariant body,
                                                 GameMaterialVariant fabric, uint32_t shape_mask = 0,
-                                                bool park_surfaces = false, bool greenhouse_grass = false) const;
+                                                bool park_surfaces = false, bool greenhouse_grass = false,
+                                                bool block_albedo = false) const;
     std::optional<DecodedGameModel> museum_exhibit(const GameMuseumExhibits& exhibits, std::string_view model,
                                                   uint32_t bones, uint32_t shape_mask) const;
     std::optional<DecodedGameModel> localized_sign(std::string_view model, uint32_t bones, uint32_t shape,
@@ -349,7 +350,8 @@ private:
     std::optional<DecodedGameModel> assemble_field(std::string_view model, uint32_t bones,
                                                    GameMaterialVariant body, GameMaterialVariant fabric,
                                                    const FieldSign* sign, uint32_t shape_mask = 0,
-                                                   bool park_surfaces = false, bool greenhouse_grass = false) const;
+                                                   bool park_surfaces = false, bool greenhouse_grass = false,
+                                                   bool block_albedo = false) const;
     std::optional<DecodedGameModel> assemble_model(std::string_view model, uint32_t bones,
                                                   const Assembly& assembly) const;
     std::optional<GameAssetArchive> select_variant(GameMaterialVariant request, std::string_view tag,

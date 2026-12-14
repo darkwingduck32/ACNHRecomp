@@ -4397,6 +4397,32 @@ public:
                (!embedded_alpha || uses_albedo_alpha(*material, assignment));
     }
 
+    bool field_albedo_sampler(uint64_t model, uint64_t shape, std::string_view color) const {
+        const auto material = material_record(model, shape);
+        if (!material || color.empty()) return false;
+        const auto assignment = file_.u64(*material + 32);
+        constexpr std::pair<std::string_view, std::string_view> state[]{
+            {"gsys_render_state_mode", "opaque"}, {"gsys_render_state_display_face", "front"},
+            {"gsys_render_state_blend_mode", "none"}, {"gsys_alpha_test_enable", "false"},
+        };
+        constexpr std::pair<std::string_view, std::string_view> options[]{
+            {"material_diffuse_color", "0"}, {"albed_texcoord", "0"}, {"tex_coord0_uv", "0"},
+            {"tex_coord0_mtx", "0"}, {"tex_coord0_calc", "0"}, {"enable_tex_coord0_parallax", "0"},
+        };
+        if (!assignment || file_.name(file_.u64(assignment)) != "Park_UBER" ||
+            !std::ranges::all_of(state, [&](const auto& pair) { return render_string(*material, pair.first) == pair.second; }) ||
+            !std::ranges::all_of(options, [&](const auto& pair) { return shader_option(assignment, pair.first) == pair.second; }) ||
+            !linear_anisotropic_sampler(*material, assignment, "_a0", color, SamplerAddress::repeat, true))
+            return false;
+        try {
+            const auto p = material_parameter(*material, "tex_srt0", 30, sizeof(TextureSrt));
+            return axis_aligned_texture_transform(TextureSrt{file_.u32(p), file_.f32(p + 4), file_.f32(p + 8),
+                file_.f32(p + 12), file_.f32(p + 16), file_.f32(p + 20)}) == std::array{1.f, 1.f, 0.f, 0.f};
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+    }
+
     bool clothing_display_mip_sampler(uint64_t model, const ModelSection& part, bool socks) const {
         const auto material = material_record(model, part.shape);
         if (!material || !part.opacity.empty()) return false;
@@ -7035,13 +7061,50 @@ std::vector<Texture> GameWorldAssets::textures(const WorldMaterial& material) {
     return result;
 }
 
+const TextureRecord* qualified_structure_albedo(std::string_view archive, std::string_view model_name,
+                                                const ModelFile& file, uint64_t model, uint64_t shape,
+                                                std::string_view color, const TextureRecord* source) {
+    if (!archive.starts_with("Strc") || !model_name.starts_with("Strc") ||
+        !complete_park_room_texture(source, 0x1a06, 0x05040302) ||
+        !file.field_albedo_sampler(model, shape, color))
+        return nullptr;
+    return source;
+}
+
+static std::optional<Texture> decode_structure_albedo(const TextureRecord* source) {
+    if (!source) return std::nullopt;
+    try {
+        auto texture = decode_park_color_blocks(*source);
+        // Preserve the existing display-encoded albedo-only draw.
+        texture.srgb = false;
+        return texture;
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+}
+
 Scene GameWorldAssets::decode(const WorldMeshRecipe& recipe) {
     const auto& asset = archive(recipe.archive);
     const ModelFile file(model_member(asset.archive_->members));
     const auto model = file.model_record(recipe.model);
     const auto shape = file.shape_record(model, recipe.shape);
-    auto material = materials_.find(recipe.material);
-    if (material == materials_.end()) material = materials_.emplace(recipe.material, textures(recipe.material)).first;
+    const auto& requested = recipe.material;
+    const TextureRecord* packed = nullptr;
+    if (block_albedo_ && recipe.faces == WorldFaces::front && !recipe.blend && !recipe.cutoff &&
+        requested.color && requested.color->archive == recipe.archive &&
+        !requested.opacity && !requested.gradient && !requested.tint && !requested.channel) {
+        packed = qualified_structure_albedo(recipe.archive, recipe.model, file, model, shape,
+            requested.color->name, asset.archive_->texture(requested.color->name));
+    }
+    const auto key = std::pair{requested, packed != nullptr};
+    auto material = materials_.find(key);
+    if (material == materials_.end()) {
+        auto color = decode_structure_albedo(packed);
+        std::vector<Texture> images;
+        if (color) images.push_back(std::move(*color));
+        else images = textures(requested);
+        material = materials_.emplace(key, std::move(images)).first;
+    }
     Scene scene{};
     scene.textures = material->second;
     auto mesh = file.geometry(model, shape, !scene.textures.empty());
@@ -9026,7 +9089,8 @@ std::optional<DecodedGameModel> GameAssetArchive::television(const GameAssetArch
 
 std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view model, uint32_t bones,
                                                             GameMaterialVariant body, GameMaterialVariant fabric,
-                                                            uint32_t shape_mask, bool park_surfaces, bool greenhouse_grass) const {
+                                                            uint32_t shape_mask, bool park_surfaces, bool greenhouse_grass,
+                                                            bool block_albedo) const {
     const auto museum = museum_rooms::archive(model);
     if (!field_resource(archive_->name) || !archive_name(model) || !field_resource(model) ||
         (shape_mask && !field_section_mask_model(model)) || (!museum.empty() && archive_->name != museum))
@@ -9087,7 +9151,7 @@ std::optional<DecodedGameModel> GameAssetArchive::field_model(std::string_view m
         result.scene.textures.push_back(std::move(palette));
         return result;
     }
-    return assemble_field(model, bones, body, fabric, nullptr, shape_mask, park_surfaces, greenhouse_grass);
+    return assemble_field(model, bones, body, fabric, nullptr, shape_mask, park_surfaces, greenhouse_grass, block_albedo);
 }
 
 std::optional<DecodedGameModel> GameAssetArchive::museum_exhibit(const GameMuseumExhibits& exhibits,
@@ -9144,7 +9208,7 @@ std::optional<DecodedGameModel> GameAssetArchive::localized_sign(std::string_vie
 std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_view model, uint32_t bones,
                                                                 GameMaterialVariant body, GameMaterialVariant fabric,
                                                                 const FieldSign* sign, uint32_t shape_mask,
-                                                                bool park_surfaces, bool greenhouse_grass) const {
+                                                                bool park_surfaces, bool greenhouse_grass, bool block_albedo) const {
     const ModelFile file(model_member(archive_->members));
     const auto record = file.model_record(model);
     const auto skeleton = file.skeleton(record, bones, false);
@@ -9220,7 +9284,14 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
         return sign ? external("RoomTexShareTexture", name, usage) : std::nullopt;
     };
 
-    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool>, uint32_t> materials;
+    std::map<std::tuple<std::string_view, std::string_view, std::optional<std::array<float, 3>>, bool, bool>,
+             uint32_t> materials;
+    const auto block_color = [&](const ModelSection& section) -> const TextureRecord* {
+        if (!block_albedo || sign || body_archive || fabric_archive || section.alpha_blend ||
+            section.alpha_cutoff || !section.opacity.empty() || section.tint) return nullptr;
+        return qualified_structure_albedo(archive_->name, model, file, record, section.shape,
+                                          section.color, archive_->texture(section.color));
+    };
     std::map<std::string_view, uint32_t> emission_textures;
     DecodedGameModel result{};
     std::optional<uint32_t> grass_texture_base;
@@ -9307,13 +9378,15 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                 continue;
             }
             const bool snow = section.material == "mWinterSnow";
+            const auto* packed = snow ? nullptr : block_color(section);
             const auto key = std::tuple{snow ? section.material : section.color, section.opacity, section.tint,
-                                        section.anisotropic_cutout};
+                                        section.anisotropic_cutout, packed != nullptr};
             auto material = materials.find(key);
             std::optional<Texture> pixels;
             if (material == materials.end()) {
+                pixels = decode_structure_albedo(packed);
                 if (snow) pixels = file.construction_snow_color(record, section.shape);
-                else if (!section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
+                else if (!pixels && !section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
                 if (!pixels && !section.tint) continue;
                 if (!section.opacity.empty()) {
                     const auto opacity = resolve(section.opacity, FieldTexture::opacity);

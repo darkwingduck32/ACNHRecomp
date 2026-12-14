@@ -334,6 +334,65 @@ bool matches_park_color(const native_scene::Texture& blocks, const native_scene:
     return pixels == reference.rgba;
 }
 
+void check_field_albedo_mips(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr std::pair<std::string_view, uint32_t> fixtures[]{{"StrcOfficeA01", 12}, {"StrcMuseumA01", 2}};
+    for (const auto& [model, bones] : fixtures) {
+        const GameAssetArchive archive(romfs, model);
+        const auto plain = archive.field_model(model, bones, {}, {});
+        const auto packed = archive.field_model(model, bones, {}, {}, 0, false, false, true);
+        if (!plain || !packed || plain->scene.meshes.empty() || plain->scene.meshes.size() != packed->scene.meshes.size())
+            throw std::runtime_error("Original field albedo changed the section roster");
+        for (size_t i = 0; i < plain->scene.meshes.size(); ++i) {
+            const auto& a = plain->scene.meshes[i];
+            const auto& b = packed->scene.meshes[i];
+            if (a.indices != b.indices || a.positions != b.positions || a.texcoords != b.texcoords ||
+                a.alpha_cutoff != b.alpha_cutoff || a.alpha_blend != b.alpha_blend)
+                throw std::runtime_error("Original field albedo changed section geometry");
+        }
+        const auto& a = plain->scene.textures.at(plain->scene.meshes.front().texture.value());
+        const auto& b = packed->scene.textures.at(packed->scene.meshes.front().texture.value());
+        if (a.bc1 || !a.lower_mips.empty() || !b.bc1 || b.srgb || b.clamp || b.clamp_v || b.repeat_v ||
+            !b.anisotropic_4x || b.width != 1024 || b.height != 1024 ||
+            b.lower_mips.size() != 10 || !valid_texture_mips(b))
+            throw std::runtime_error("Incorrect original field albedo mip chain and sampler");
+        std::vector<uint8_t> base(a.rgba.size());
+        nx::nvn::bc_decode(0x42, b.rgba.data(), b.width, b.height, 1, base.data());
+        if (base != a.rgba)
+            throw std::runtime_error("Original field albedo base level differs from the RGBA fallback");
+    }
+}
+
+void check_world_structure_albedo_mips(const std::filesystem::path& romfs) {
+    using namespace native_scene;
+    constexpr std::string_view rows[] {
+        R"({"archive":"StrcAirPortA00","model":"StrcAirPortA00","shape":"Antenna__mWall","color":["StrcAirPortA00","mWall_Alb"],"opacity":null,"joints":0,"cutoff":null,"blend":false,"bindings":[]})",
+        R"({"archive":"StrcMarketA01","model":"StrcMarketA01","shape":"Board1_low__mRoof","color":["StrcMarketA01","mRoof_Alb"],"opacity":null,"joints":0,"cutoff":null,"blend":false,"bindings":[]})",
+    };
+    GameWorldAssets plain(romfs), compressed(romfs, false, true);
+    for (const auto row : rows) {
+        auto recipe = read_world_recipe(row);
+        const auto before = plain.decode(recipe), after = compressed.decode(recipe);
+        const auto& a = before.meshes.at(0);
+        const auto& b = after.meshes.at(0);
+        const auto& original = before.textures.at(a.texture.value());
+        const auto& packed = after.textures.at(b.texture.value());
+        if (a.positions != b.positions || a.indices != b.indices || a.texcoords != b.texcoords ||
+            original.bc1 || !original.lower_mips.empty() || !packed.bc1 || packed.srgb ||
+            !packed.anisotropic_4x || packed.clamp || packed.repeat_v || packed.clamp_v ||
+            packed.lower_mips.size() != 10 || !valid_texture_mips(packed))
+            throw std::runtime_error("World structure did not retain original BC1 levels and geometry");
+        std::vector<uint8_t> base(original.rgba.size());
+        nx::nvn::bc_decode(0x42, packed.rgba.data(), packed.width, packed.height, 1, base.data());
+        if (base != original.rgba)
+            throw std::runtime_error("World structure BC1 base differs from its RGBA fallback");
+        recipe.cutoff = .5f;
+        const auto masked = compressed.decode(recipe);
+        if (masked.textures.at(masked.meshes.front().texture.value()) != original)
+            throw std::runtime_error("World structure texture cache mixed incompatible material formats");
+    }
+}
+
 void check_park_facade_admission(const std::filesystem::path& romfs) {
     using namespace native_scene;
     constexpr std::string_view office = "StrcOfficeA01", facade = "EntranceParts01_low__mWall";
@@ -3493,6 +3552,8 @@ int main(int argc, char** argv) {
         try {
             check_park_surface_inputs(argv[1]);
             check_park_facade_admission(argv[1]);
+            check_field_albedo_mips(argv[1]);
+            check_world_structure_albedo_mips(argv[1]);
             check_common_park_exteriors(argv[1]);
             check_museum_room_color_pass(argv[1]);
             check_room_projection_texture(argv[1]);

@@ -819,7 +819,10 @@ int wmain(int argc, wchar_t** argv) {
                                     .material_shadows = material_shadows});
         std::optional<LiveFurniture> furniture;
         std::optional<LiveTerrain> terrain, world_models;
-        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(), true, park_surfaces, shadows);
+        const bool structure_block_albedo = renderer.supports_streamed_block_texture(
+            Texture{.width = 8192, .height = 8192, .bc1 = true});
+        if (world_manifest) world_models.emplace(*game_assets, *world_manifest, live_meshes.size(),
+                                                 true, park_surfaces, shadows, structure_block_albedo);
         if (terrain_manifest) terrain.emplace(*game_assets, *terrain_manifest, live_meshes.size());
         std::optional<LiveIslandLayout> island_layout;
         if (live_minimap || live_shoreline)
@@ -827,7 +830,8 @@ int wmain(int argc, wchar_t** argv) {
         if (game_assets) {
             const Texture actor_albedo{.width = 8192, .height = 8192, .bc7 = true};
             furniture.emplace(*channel_name, *game_assets, park_surfaces,
-                              renderer.supports_streamed_block_texture(actor_albedo));
+                              renderer.supports_streamed_block_texture(actor_albedo),
+                              structure_block_albedo);
         }
         const bool greenhouse_preview = furniture && furniture->uses_greenhouse_preview();
         std::future<Texture> room_projection;

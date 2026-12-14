@@ -27,9 +27,9 @@ namespace native_scene {
 class LiveFurniture {
 public:
     LiveFurniture(std::wstring_view channel, std::filesystem::path romfs, bool park_surfaces = false,
-                  bool actor_block_albedo = false)
+                  bool actor_block_albedo = false, bool field_block_albedo = false)
         : registry_(channel, false), channel_(channel), romfs_(std::move(romfs)), park_surfaces_(park_surfaces),
-          actor_block_albedo_(actor_block_albedo),
+          actor_block_albedo_(actor_block_albedo), field_block_albedo_(field_block_albedo),
           worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     bool uses_greenhouse_preview() const { return greenhouse_grass_preview_; }
@@ -998,7 +998,8 @@ private:
             auto decoded = museum ? archive.museum_exhibit(*museum_exhibits_, model, asset.bone_count, asset.item_id) :
                 sign ? archive.localized_sign(model, asset.bone_count, asset.item_id, {body, asset.body_digest}) :
                 archive.field_model(model, asset.bone_count, {body, asset.body_digest},
-                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_, greenhouse_grass_preview_);
+                                    {Asset::name(asset.fabric), asset.fabric_digest}, asset.item_id, park_surfaces_,
+                                    greenhouse_grass_preview_, field_block_albedo_);
             if (!decoded) throw std::runtime_error(museum ? "no supported authored exhibit sections" :
                                                            "no supported authored field sections");
             if (asset.bone_count > 1)
@@ -1015,6 +1016,12 @@ private:
                       << " meshes=" << decoded->scene.meshes.size();
                 if (asset.item_id) trace << " shapes=0x" << std::hex << asset.item_id << std::dec;
             }
+            const auto packed_albedos = std::ranges::count_if(decoded->scene.meshes, [&](const auto& mesh) {
+                if (!mesh.texture || mesh.park_surface) return false;
+                const auto& texture = decoded->scene.textures[*mesh.texture];
+                return texture.bc1 && !texture.srgb && !texture.lower_mips.empty() && texture.anisotropic_4x;
+            });
+            if (packed_albedos) trace << " authored_albedo_mip_sections=" << packed_albedos;
             trace << " in C++\n";
             std::cout << trace.str() << std::flush;
             return std::move(decoded->scene);
@@ -1270,7 +1277,7 @@ private:
         const auto* value = std::getenv("NX_NATIVE_SCENE_GREENHOUSE_GRASS_PREVIEW");
         return value && std::string_view(value) == "1";
     }();
-    const bool actor_block_albedo_;
+    const bool actor_block_albedo_, field_block_albedo_;
     std::optional<GameItemResources> item_resources_;
     std::optional<GameMuseumExhibits> museum_exhibits_;
     std::optional<GameRoadResources> roads_;

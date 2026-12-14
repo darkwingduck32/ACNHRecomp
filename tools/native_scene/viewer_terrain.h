@@ -27,10 +27,10 @@ namespace native_scene {
 class LiveTerrain {
 public:
     LiveTerrain(const std::filesystem::path& romfs, const std::filesystem::path& manifest, size_t bootstrap_meshes,
-                bool world = false, bool park_surfaces = false, bool directional_shadows = false)
+                bool world = false, bool park_surfaces = false, bool directional_shadows = false, bool block_albedo = false)
         : romfs_(romfs), selected_(read_sources(manifest, bootstrap_meshes, world)), resident_(selected_.size()),
           requested_(resident_.size()), world_(world), park_surfaces_(park_surfaces), directional_shadows_(directional_shadows),
-          worker_([this](std::stop_token stop) { decode(stop); }) {}
+          block_albedo_(block_albedo), worker_([this](std::stop_token stop) { decode(stop); }) {}
 
     void set_loading(bool loading) {
         std::lock_guard lock(mutex_);
@@ -121,6 +121,12 @@ public:
             for (const auto& [anchor, companions] : ready.shadow_companions)
                 register_shadow_companions(renderer, meshes, anchor, companions);
             std::cout << "live " << label() << " registered sections=" << ready.ids.size() << std::endl;
+            const auto packed_albedos = std::ranges::count_if(world.meshes, [&](const auto& mesh) {
+                if (!mesh.texture || mesh.park_surface) return false;
+                const auto& texture = world.textures[*mesh.texture];
+                return texture.bc1 && !texture.srgb && !texture.lower_mips.empty() && texture.anisotropic_4x;
+            });
+            if (packed_albedos) std::cout << "live world authored albedo mips sections=" << packed_albedos << '\n';
         } catch (const std::length_error& error) {
             std::cerr << "live " << label() << " unavailable " << error.what() << std::endl;
         }
@@ -383,7 +389,7 @@ private:
                 if (index >= groups.size()) return;
                 const auto& [archive, slots] = *groups[index];
                 try {
-                    GameWorldAssets world_assets(romfs_, park_surfaces_);
+                    GameWorldAssets world_assets(romfs_, park_surfaces_, block_albedo_);
                     std::optional<GameAssetArchive> terrain;
                     if (!world_) terrain.emplace(romfs_, archive);
                     for (const auto id : slots) {
@@ -478,7 +484,7 @@ private:
     std::vector<std::optional<Source>> selected_;
     std::vector<ResidentSection> resident_;
     std::vector<bool> requested_;
-    const bool world_, park_surfaces_, directional_shadows_;
+    const bool world_, park_surfaces_, directional_shadows_, block_albedo_;
     bool reported_{}, reported_foliage_{}, has_shadow_companions_{}, reported_shadow_companions_{};
     bool has_near_demand_{}, loading_{true};
     std::mutex mutex_;

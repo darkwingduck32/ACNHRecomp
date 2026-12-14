@@ -34,8 +34,8 @@ WorldMeshRecipe read_world_recipe(std::string_view json);
 // A decode batch shares decompressed archives and material textures across sections.
 class GameWorldAssets {
 public:
-    explicit GameWorldAssets(const std::filesystem::path& romfs, bool park_surfaces = false)
-        : romfs_(romfs), park_surfaces_(park_surfaces) {}
+    explicit GameWorldAssets(const std::filesystem::path& romfs, bool park_surfaces = false, bool block_albedo = false)
+        : romfs_(romfs), park_surfaces_(park_surfaces), block_albedo_(block_albedo) {}
     Scene decode(const WorldMeshRecipe& recipe);
     Scene decode_shadow_companions(const WorldMeshRecipe& recipe);
 
@@ -44,9 +44,9 @@ private:
     std::vector<Texture> textures(const WorldMaterial& material);
 
     std::filesystem::path romfs_;
-    bool park_surfaces_;
+    bool park_surfaces_, block_albedo_;
     std::map<std::string, GameAssetArchive> archives_;
-    std::map<WorldMaterial, std::vector<Texture>> materials_;
+    std::map<std::pair<WorldMaterial, bool>, std::vector<Texture>> materials_;
 };
 
 }  // namespace native_scene

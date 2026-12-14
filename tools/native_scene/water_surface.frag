@@ -10,6 +10,9 @@ layout(set = 2, binding = 0) uniform sampler2D opaque_color;
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) flat in vec3 water_view;
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+layout(location = 5) in float vertex_coverage;
+#endif
 layout(location = 0) out vec4 color;
 
 #ifdef NATIVE_SCENE_WATER_FISH
@@ -83,7 +86,11 @@ void main() {
         color = vec4(linear_to_display(max(waterfall_light(material.water_phase), vec3(0.0))), instance_color.a);
         return;
     }
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+    const bool ocean = true;
+#else
     bool ocean = material.water_kind == 2u;
+#endif
     vec2 position = light_position.xz;
     float time = material.water_phase;
     vec3 wave;
@@ -121,5 +128,10 @@ void main() {
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
     linear = through_ocean(linear, wave.xy);
 #endif
-    color = vec4(linear_to_display(max(linear, vec3(0.0))), instance_color.a);
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+    float alpha = clamp(vertex_coverage, 0.0, 1.0);
+#else
+    float alpha = instance_color.a;
+#endif
+    color = vec4(linear_to_display(max(linear, vec3(0.0))), alpha);
 }

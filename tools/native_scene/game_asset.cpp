@@ -2814,6 +2814,16 @@ public:
 
     std::string_view shape_name(uint64_t shape) const { return file_.name(file_.u64(shape + 8)); }
 
+    void decode_shoreline_coverage(const SurfaceSection& section, Mesh& mesh) const {
+        const auto stream = vertex_stream(file_.u64(section.shape + 16), "_c0");
+        if (alpha_faces(section.material) != BlendFaces::front ||
+            stream.format != VertexFormat::unorm8x4 || stream.count != mesh.positions.size())
+            throw std::invalid_argument("unsupported authored translucent shoreline surface");
+        mesh.vertex_coverage.reserve(stream.count);
+        for (uint64_t i = 0; i < stream.count; ++i)
+            mesh.vertex_coverage.push_back(file_.u8(stream.offset + i * stream.stride + 3) / 255.f);
+    }
+
     std::vector<std::string_view> surface_textures(const SurfaceSection& surface) const {
         const auto count = file_.u8(surface.material + 157);
         const auto textures = file_.u64(surface.material + 48);
@@ -7835,7 +7845,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         {"mFldoutSeaReef", "mFldoutSeaReef_Alb"},
         {"mFldOutBridge", "mFldOutBridge_Alb", {1, 1, 1, 1}, {}, {167, 137, 101, 6}},
         {seabed, "mSeabedSand_AlbGry"},
-        {"mSeaWave", "", ocean, WaterSurface::ocean}, {"mSeaWaveXlu", "", ocean, WaterSurface::ocean},
+        {"mSeaWave", "", ocean, WaterSurface::ocean},
+        {"mSeaWaveXlu", "", ocean, WaterSurface::ocean_translucent},
     };
     struct Surface {
         Mesh mesh;
@@ -7883,6 +7894,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                     }
                     auto mesh = file.geometry(model, section.shape, textured);
                     mesh.water = material->water;
+                    if (mesh.water == WaterSurface::ocean_translucent)
+                        file.decode_shoreline_coverage(section, mesh);
                     if (section.material_name == seabed) {
                         // SeaBack faces down from the surface. SeaFloor faces up beneath it.
                         mesh.seabed = true;

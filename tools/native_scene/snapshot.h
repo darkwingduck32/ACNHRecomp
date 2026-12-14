@@ -158,7 +158,11 @@ inline bool valid_palette_offset(uint32_t offset, uint32_t joints, std::size_t m
     return joints ? joints <= matrices && offset <= matrices - joints : offset == no_bone_palette;
 }
 
-enum class WaterSurface : uint32_t { none, river, ocean, waterfall };
+enum class WaterSurface : uint32_t { none, river, ocean, waterfall, ocean_translucent };
+
+constexpr bool ocean_surface(WaterSurface water) {
+    return water == WaterSurface::ocean || water == WaterSurface::ocean_translucent;
+}
 
 struct EmissiveMaterial {
     uint32_t mask;
@@ -370,6 +374,9 @@ inline uint32_t surface_emission_shape(const Mesh& mesh) {
 }
 
 inline bool valid_vertex_coverage(const Mesh& mesh) {
+    if (mesh.water == WaterSurface::ocean_translucent)
+        return mesh.vertex_coverage.size() == mesh.positions.size() &&
+               std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0.f && value <= 1.f; });
     if (mesh.vertex_coverage.empty()) return !mesh.front_faces_only || mesh.foliage.has_value() || mesh.museum_water.has_value() || mesh.park_grass.has_value();
     const bool particle_coverage = mesh.soft_depth &&
         (mesh.soft_depth->furnishing_flow || mesh.soft_depth->furnishing_impact == FurnishingImpact::splash ||
@@ -392,7 +399,7 @@ inline bool valid_water_mesh(const Mesh& mesh) {
                !mesh.surface_emission && !mesh.resident_face && !mesh.soft_depth && !mesh.house_window &&
                !mesh.room_environment;
     return mesh.water == WaterSurface::none ||
-           ((mesh.water == WaterSurface::river || mesh.water == WaterSurface::ocean ||
+           ((mesh.water == WaterSurface::river || ocean_surface(mesh.water) ||
              mesh.water == WaterSurface::waterfall) &&
             !mesh.texture && !mesh.alpha_cutoff && !mesh.grass && !mesh.foliage && !mesh.joint_count);
 }

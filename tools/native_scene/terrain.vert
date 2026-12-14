@@ -16,6 +16,10 @@ layout(location = 3) out vec3 light_position;
 #ifdef NATIVE_SCENE_WATER
 layout(location = 4) flat out vec3 water_view;
 #endif
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+layout(location = 5) in vec3 coverage_vertex;
+layout(location = 5) out float vertex_coverage;
+#endif
 
 layout(push_constant) uniform Camera {
     vec4 camera_rows[4];
@@ -41,6 +45,9 @@ void main() {
 #ifdef NATIVE_SCENE_WATER
     vec3 axis = -camera.camera_rows[3].xyz;
     water_view = dot(axis, axis) > 1e-8 ? normalize(axis) : vec3(0.0, 1.0, 0.0);
+#endif
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+    vertex_coverage = coverage_vertex.z;
 #endif
     instance_color = color;
 }

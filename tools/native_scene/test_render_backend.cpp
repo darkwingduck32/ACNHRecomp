@@ -7,6 +7,7 @@
 #endif
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -847,6 +848,72 @@ void test_ocean_refraction_uses_opaque_scene_depth() {
     std::swap(instances[0], instances[1]);
     require(pixel(renderer.render(top_down, instances), 64, 48) == red,
             "ocean transparency depended on input draw ordering");
+}
+
+void test_river_mouth_translucency() {
+    constexpr std::array<float, 16> top_down{
+        1, 0, 0, 0,
+        0, 0, 1, 0,
+        0, -.05f, 0, .5f,
+        0, 0, 0, 1,
+    };
+    const Mesh quad{{{-.8f, 0, -.8f}, {.8f, 0, -.8f}, {-.8f, 0, .8f}, {.8f, 0, .8f}}, {0, 2, 1, 1, 2, 3}};
+    const Texture white{1, 1, {255, 255, 255, 255}};
+    OffscreenRenderer renderer(128, 96, std::span(&quad, 1), std::span(&white, 1),
+                               {.shadows = true, .material_shadows = true});
+    auto ocean = quad;
+    ocean.water = native_scene::WaterSurface::ocean;
+    auto mouth = ocean;
+    mouth.water = native_scene::WaterSurface::ocean_translucent;
+    mouth.vertex_coverage = {0, 1, 0, 1};
+    auto opaque_mouth = mouth;
+    opaque_mouth.vertex_coverage.assign(4, 1.f);
+    auto back_face = opaque_mouth;
+    back_face.indices = {0, 1, 2, 1, 3, 2};
+    auto marker = quad;
+    marker.texture = 0;
+    marker.texcoords.assign(4, {.5f, .5f});
+    marker.alpha_blend = true;
+    const auto first = renderer.register_asset({
+        .meshes = {ocean, mouth, opaque_mouth, back_face, marker},
+        .textures = {Texture{1, 1, {255, 255, 255, 255}}},
+    });
+    const auto sea = place(first, {30, 83, 120, 255}, 0, 0);
+    const auto edge = place(first + 1, {152, 99, 33, 255}, 0, 0);
+    auto full = edge;
+    full.mesh = first + 2;
+    // Coplanar samples must pass LEQUAL and composite over the depth-writing sea.
+    const auto base = renderer.render(top_down, std::span(&sea, 1));
+    const auto blended = renderer.render(top_down, std::array{sea, edge});
+    const auto reference = renderer.render(top_down, std::array{sea, full});
+    require(blended.rgba == renderer.render(top_down, std::array{edge, sea}).rgba,
+            "the river mouth depended on input order with opaque ocean");
+    for (const std::size_t x : {32, 94}) {
+        const auto background = pixel(base, x, 48);
+        const auto covered = pixel(reference, x, 48);
+        const auto actual = pixel(blended, x, 48);
+        const float coverage = ((2.f * (float(x) + .5f) / 128.f - 1.f) + .8f) / 1.6f;
+        require(background != covered, "coplanar river-mouth water was rejected by the ocean depth test");
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            const float expected = std::lerp(float(background[channel]), float(covered[channel]), coverage);
+            require(std::abs(float(actual[channel]) - expected) <= 2.f,
+                    "river-mouth coverage was not interpolated and composited as straight alpha");
+        }
+    }
+    auto culled = full;
+    culled.mesh = first + 3;
+    require(renderer.render(top_down, std::array{sea, culled}).rgba == base.rgba,
+            "river-mouth water drew its back face");
+    auto occluder = place(0, green, 0, 0);
+    occluder.model[7] = 4.f;
+    require(pixel(renderer.render(top_down, std::array{sea, full, occluder}), 64, 48) == green,
+            "river-mouth water ignored nearer opaque depth");
+    auto nearer_edge = edge;
+    nearer_edge.model[7] = 4.f;
+    auto later_marker = place(first + 4, red, 0, 0);
+    later_marker.model[7] = 2.f;
+    require(pixel(renderer.render(top_down, std::array{sea, nearer_edge, later_marker}), 64, 48) == red,
+            "river-mouth water wrote depth and hid a later translucent draw");
 }
 
 void test_directional_shadows() {
@@ -2040,6 +2107,7 @@ int main() {
         test_water_material();
         test_swimming_fish_water_mask();
         test_ocean_refraction_uses_opaque_scene_depth();
+        test_river_mouth_translucency();
         test_directional_shadows();
         test_park_wearable_shadow_opacity();
 #ifdef _WIN32

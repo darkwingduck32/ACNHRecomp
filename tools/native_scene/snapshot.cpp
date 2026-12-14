@@ -302,16 +302,17 @@ Scene load_snapshot(const std::filesystem::path& path) {
             const auto flags = input.read<uint32_t>();
             if (index < first_unused || index >= mesh_count || flags > 1) invalid("vertex coverage mesh reference");
             auto& mesh = scene.meshes[index];
-            if (!mesh.texture || !mesh.alpha_cutoff) invalid("vertex coverage requires a masked color material");
             input.require(uint64_t{mesh.positions.size()} * sizeof(float));
             mesh.vertex_coverage.resize(mesh.positions.size());
             input.read(mesh.vertex_coverage.data(), mesh.vertex_coverage.size());
-            if (!std::ranges::all_of(mesh.vertex_coverage, [](float value) { return value >= 0 && value <= 4; }))
-                invalid("vertex coverage range");
             mesh.front_faces_only = flags != 0;
+            if (!valid_vertex_coverage(mesh)) invalid("vertex coverage material or range");
             first_unused = index + 1;
         }
     }
+    if (std::ranges::any_of(scene.meshes, [](const Mesh& mesh) {
+            return mesh.water == WaterSurface::ocean_translucent && !valid_vertex_coverage(mesh);
+        })) invalid("translucent ocean requires vertex coverage");
     if (!input.empty()) invalid("trailing bytes");
     return scene;
 }

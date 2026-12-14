@@ -3630,6 +3630,12 @@ void check_shoreline_seabed(const std::filesystem::path& romfs) {
     const auto scene = shoreline.compose(acres);
     if (std::ranges::count_if(scene.meshes, &native_scene::Mesh::seabed) != 5)
         throw std::runtime_error("The shoreline lost an authored seabed or underside");
+    const auto seam = std::ranges::find(scene.meshes, native_scene::WaterSurface::ocean_translucent,
+                                        &native_scene::Mesh::water);
+    if (seam == scene.meshes.end() || !native_scene::valid_vertex_coverage(*seam) ||
+        !std::ranges::any_of(seam->vertex_coverage, [](float value) { return value > 0.f && value < 1.f; }) ||
+        std::ranges::find(scene.meshes, native_scene::WaterSurface::ocean, &native_scene::Mesh::water) == scene.meshes.end())
+        throw std::runtime_error("The river mouth lost its authored translucent seam or opaque ocean");
     for (const auto& mesh : scene.meshes) {
         if (!mesh.seabed) continue;
         if (!mesh.texture || *mesh.texture >= scene.textures.size() || !mesh.front_faces_only ||

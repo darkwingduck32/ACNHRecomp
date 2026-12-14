@@ -109,6 +109,8 @@
 #include "seabed_frag_spv.h"
 #include "ocean_frag_spv.h"
 #include "ocean_fish_frag_spv.h"
+#include "ocean_translucent_frag_spv.h"
+#include "ocean_translucent_vert_spv.h"
 #include "park_grass_vert_spv.h"
 #include "park_grass_frag_spv.h"
 #include "museum_water_frag_spv.h"
@@ -440,8 +442,8 @@ struct SurfaceBasis {
 
 void upload_texcoords(std::byte* destination, const Mesh& mesh) {
     auto* uv = reinterpret_cast<TexturedVertex*>(destination);
-    for (size_t i = 0; i < mesh.texcoords.size(); ++i) {
-        const auto& coord = mesh.texcoords[i];
+    for (size_t i = 0; i < mesh.positions.size(); ++i) {
+        const auto coord = mesh.texcoords.empty() ? std::array<float, 2>{} : mesh.texcoords[i];
         uv[i] = {coord[0], coord[1], mesh.vertex_coverage.empty() ? 1.f : mesh.vertex_coverage[i]};
     }
 }
@@ -449,7 +451,8 @@ void upload_texcoords(std::byte* destination, const Mesh& mesh) {
 enum class MaterialPass {
     flat, textured, masked, alpha_blend, grass, grass_detail, grass_edge, foliage, masked_foliage,
     water, sprite, shadow_apply, emissive, surface_emission, surface_emission_edge, resident_face, soft_depth,
-    soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish, ocean, ocean_fish, fish_mask, furnishing_water,
+    soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
+    ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, furnishing_ring, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface,
     mapped_particle, depth_biased_particle, museum_water, park_grass
@@ -1009,7 +1012,7 @@ private:
     double submit(const VertexConstants& constants, std::span<const Instance> instances,
                   std::span<const Sprite> sprites, std::optional<uint32_t> edge_texture,
                   const LightConstants& lighting, float water_phase, uint32_t opaque_count, uint32_t ring_count,
-                  uint32_t refraction_count,
+                  uint32_t refraction_count, uint32_t translucent_ocean_count,
                   const std::optional<VertexConstants>& shadow, std::span<const SurfaceEmissionDraw> surface_emission,
                   const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
                   const std::optional<SceneTone>& scene_tone, std::optional<size_t> moon_phase,
@@ -1052,7 +1055,7 @@ private:
     VkFramebuffer framebuffer_{};
     Pipeline flat_;
     Pipeline water_;
-    Pipeline water_fish_, ocean_, ocean_fish_;
+    Pipeline water_fish_, ocean_, ocean_fish_, ocean_translucent_;
     Pipeline seabed_;
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
@@ -1453,6 +1456,7 @@ private:
     DrumParameters bounded_drum_{};
     std::vector<Instance> visible_;
     std::vector<Instance> refractive_placements_;
+    std::vector<Instance> translucent_ocean_placements_;
     std::vector<Instance> furnishing_rings_;
     bool submission_unfinished_{};
     bool image_ready_{};
@@ -1560,6 +1564,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(water_fish_);
         destroy_pipeline(ocean_);
         destroy_pipeline(ocean_fish_);
+        destroy_pipeline(ocean_translucent_);
         destroy_pipeline(seabed_);
         destroy_pipeline(fish_mask_);
         destroy_pipeline(furnishing_water_);
@@ -1985,6 +1990,7 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
             throw std::invalid_argument("soft depth material requires a streamed asset");
         if (!valid_alpha_blend_mesh(mesh)) throw std::invalid_argument("invalid native alpha-blended mesh");
         if (!valid_vertex_coverage(mesh)) throw std::invalid_argument("invalid native vertex coverage");
+        has_texcoords_ |= mesh.water == WaterSurface::ocean_translucent;
         if (mesh.seabed && (!mesh.texture || !mesh.alpha_cutoff || mesh.joint_count || mesh.alpha_blend))
             throw std::invalid_argument("invalid native seabed material");
         has_water_ |= mesh.water != WaterSurface::none;
@@ -2030,7 +2036,7 @@ void OffscreenRenderer::Impl::upload_geometry(std::span<const Mesh> meshes, VkDe
                     mesh.positions.size() * sizeof(std::array<float, 3>));
         std::memcpy(bytes + index_offset_ + first_index * sizeof(std::uint32_t), mesh.indices.data(),
                     mesh.indices.size() * sizeof(std::uint32_t));
-        if (mesh.texture || mesh.foliage)
+        if (mesh.texture || mesh.foliage || mesh.water == WaterSurface::ocean_translucent)
             upload_texcoords(bytes + texcoords_offset_ + first_vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(bytes + skin_offset_ + first_vertex * sizeof(SkinInfluence), mesh.skin.data(),
@@ -2857,7 +2863,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool multiply_tint = material == MaterialPass::soft_depth_multiply;
     const bool soft_depth = material == MaterialPass::soft_depth || multiply_tint || house_entrance || furnishing_flow ||
                             furnishing_ring || furnishing_splash || wisp_flame || mapped_particle || depth_biased_particle;
-    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner || view_glass;
+    const bool ocean_translucent = material == MaterialPass::ocean_translucent;
+    const bool alpha_blend = material == MaterialPass::alpha_blend || emissive || soft_depth || wisp_inner ||
+                             view_glass || ocean_translucent;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
     const bool seabed = material == MaterialPass::seabed;
@@ -2867,14 +2875,14 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool grass_edge = material == MaterialPass::grass_edge;
     const bool ground = material == MaterialPass::grass || grass_detail || grass_edge;
     const bool sprite = material == MaterialPass::sprite;
-    const bool ocean = material == MaterialPass::ocean || material == MaterialPass::ocean_fish;
+    const bool ocean = material == MaterialPass::ocean || material == MaterialPass::ocean_fish || ocean_translucent;
     const bool water_fish = material == MaterialPass::water_fish || material == MaterialPass::ocean_fish;
     const bool water = material == MaterialPass::water || water_fish || ocean;
     const bool shadow_apply = material == MaterialPass::shadow_apply;
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
     auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) : foliage ? Bytecode(terrain_foliage_vert_spv) :
-                             water ? Bytecode(water_surface_vert_spv) :
+                             water ? (ocean_translucent ? Bytecode(ocean_translucent_vert_spv) : Bytecode(water_surface_vert_spv)) :
                              grass_edge ? Bytecode(terrain_grass_edge_vert_spv) :
                              ground ? Bytecode(terrain_grass_vert_spv) :
                              surface_basis ? (skinned ? Bytecode(surface_emission_edge_skinned_vert_spv) :
@@ -2888,6 +2896,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
+                                     ocean_translucent ? Bytecode(ocean_translucent_frag_spv) :
                                      ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      museum_water ? Bytecode(museum_water_frag_spv) :
@@ -3379,6 +3388,8 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = offsets.joint_count ? &skinned_textured_ : &textured_;
         else if (offsets.water == WaterSurface::ocean)
             selected = fish_mask_active_ ? &ocean_fish_ : &ocean_;
+        else if (offsets.water == WaterSurface::ocean_translucent)
+            selected = &ocean_translucent_;
         else if (offsets.water != WaterSurface::none)
             selected = fish_mask_active_ ? &water_fish_ : &water_;
         const Pipeline& program = *selected;
@@ -3413,7 +3424,7 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.museum_water)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &indoor_surface_set_, 0, nullptr);
-            if (offsets.furnishing_water || offsets.museum_water || offsets.water == WaterSurface::ocean ||
+            if (offsets.furnishing_water || offsets.museum_water || ocean_surface(offsets.water) ||
                 selected == &furnishing_ring_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                         &furnishing_set_, 0, nullptr);
@@ -3913,6 +3924,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
                                        std::span<const Instance> instances, std::span<const Sprite> sprites,
                                        std::optional<uint32_t> edge_texture, const LightConstants& lighting,
                                        float water_phase, uint32_t opaque_count, uint32_t ring_count, uint32_t refraction_count,
+                                       uint32_t translucent_ocean_count,
                                        const std::optional<VertexConstants>& shadow,
                                        std::span<const SurfaceEmissionDraw> surface_emission,
                                        const std::optional<SkyAtmosphereDraw>& sky, std::optional<ParkCloudModel> clouds,
@@ -4054,10 +4066,15 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         pass.clearValueCount = 0;
         pass.pClearValues = nullptr;
         vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
-        draw_instances(constants, instances.subspan(first_refractive, refraction_count), first_refractive,
+        const auto opaque_refractors = refraction_count - translucent_ocean_count;
+        draw_instances(constants, instances.subspan(first_refractive, opaque_refractors), first_refractive,
                        std::nullopt, lighting, {}, report);
         if (reads_opaque_depth()) vkCmdNextSubpass(commands_, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdPushConstants(commands_, flat_.layout, VK_SHADER_STAGE_FRAGMENT_BIT, light_offset, sizeof(lighting), lighting.data());
+        const auto first_ocean_overlay = first_refractive + opaque_refractors;
+        if (translucent_ocean_count)
+            draw_instances(constants, instances.subspan(first_ocean_overlay, translucent_ocean_count), first_ocean_overlay,
+                           std::nullopt, lighting, {}, report);
     }
     const auto first_alpha = first_refractive + refraction_count;
     if (first_alpha != instances.size())
@@ -4156,10 +4173,12 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
     create_commands();
     create_pipeline(flat_, MaterialPass::flat);
     if (has_water_) create_pipeline(water_, MaterialPass::water);
-    if (std::ranges::any_of(offsets_, [](const auto& mesh) { return mesh.water == WaterSurface::ocean; })) {
+    if (std::ranges::any_of(offsets_, [](const auto& mesh) { return ocean_surface(mesh.water); }))
         create_furnishing_water_resources();
+    if (std::ranges::any_of(offsets_, [](const auto& mesh) { return mesh.water == WaterSurface::ocean; }))
         create_pipeline(ocean_, MaterialPass::ocean);
-    }
+    if (std::ranges::any_of(offsets_, [](const auto& mesh) { return mesh.water == WaterSurface::ocean_translucent; }))
+        create_pipeline(ocean_translucent_, MaterialPass::ocean_translucent);
     if (!textures.empty()) {
         upload_textures(textures, texture_bytes);
         create_texture_descriptors(textures);
@@ -4321,11 +4340,14 @@ bool OffscreenRenderer::Impl::asset_materials_ready(std::span<const MeshOffsets>
             require_pipeline(skin ? skinned_furnishing_water_ : furnishing_water_, MaterialPass::furnishing_water, skin);
         } else if (mesh.water != WaterSurface::none) {
             require_pipeline(water_, MaterialPass::water);
-            if (mesh.water == WaterSurface::ocean) {
+            if (ocean_surface(mesh.water))
                 require_layout(furnishing_layout_, [&] { create_furnishing_water_resources(); });
+            if (mesh.water == WaterSurface::ocean) {
                 require_pipeline(ocean_, MaterialPass::ocean);
                 if (fish_layout_) require_pipeline(ocean_fish_, MaterialPass::ocean_fish);
             }
+            if (mesh.water == WaterSurface::ocean_translucent)
+                require_pipeline(ocean_translucent_, MaterialPass::ocean_translucent);
         } else if (mesh.foliage) {
             if (mesh.alpha_cutoff) {
                 require_pipeline(masked_foliage_, MaterialPass::masked_foliage);
@@ -4895,7 +4917,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         const auto vertex = VkDeviceSize(offset.first_vertex);
         std::memcpy(data + vertex * sizeof(mesh.positions.front()), mesh.positions.data(),
                     mesh.positions.size() * sizeof(mesh.positions.front()));
-        if (mesh.texture || mesh.foliage || mesh.animated_texture_unbound)
+        if (mesh.texture || mesh.foliage || mesh.animated_texture_unbound ||
+            mesh.water == WaterSurface::ocean_translucent)
             upload_texcoords(data + geometry.uv_offset + vertex * sizeof(TexturedVertex), mesh);
         if (mesh.joint_count)
             std::memcpy(data + geometry.skin_offset + vertex * sizeof(SkinInfluence), mesh.skin.data(),
@@ -5419,7 +5442,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     frame.height = extent_.height;
     const auto source_instances = instances;
     const auto refracts = [](const MeshOffsets& mesh) {
-        return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || mesh.water == WaterSurface::ocean;
+        return mesh.furnishing_water.has_value() || mesh.museum_water.has_value() || ocean_surface(mesh.water);
     };
     const auto draws_furnishing_ring = [](const MeshOffsets& mesh) {
         return mesh.soft_depth && mesh.soft_depth->furnishing_impact == FurnishingImpact::ring;
@@ -5518,16 +5541,21 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     }
     if (!shadow) shadow_light_region_ = {};
     auto opaque_count = static_cast<uint32_t>(instances.size());
-    uint32_t ring_count = 0, refraction_count = 0;
+    uint32_t ring_count = 0, refraction_count = 0, translucent_ocean_count = 0;
     if (separate_translucency) {
         const auto rigid = constants.without_wave();
         ordered_instances_.clear();
         ordered_instances_.reserve(instances.size());
         blended_placements_.clear();
         refractive_placements_.clear();
+        translucent_ocean_placements_.clear();
         furnishing_rings_.clear();
         for (const Instance& instance : instances) {
             const auto& mesh = offsets_[instance.mesh];
+            if (mesh.water == WaterSurface::ocean_translucent) {
+                translucent_ocean_placements_.push_back(instance);
+                continue;
+            }
             if (refracts(mesh)) {
                 refractive_placements_.push_back(instance);
                 continue;
@@ -5548,9 +5576,12 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         }
         opaque_count = static_cast<uint32_t>(ordered_instances_.size());
         ring_count = static_cast<uint32_t>(furnishing_rings_.size());
-        refraction_count = static_cast<uint32_t>(refractive_placements_.size());
+        translucent_ocean_count = static_cast<uint32_t>(translucent_ocean_placements_.size());
+        refraction_count = static_cast<uint32_t>(refractive_placements_.size()) + translucent_ocean_count;
         ordered_instances_.insert(ordered_instances_.end(), furnishing_rings_.begin(), furnishing_rings_.end());
         ordered_instances_.insert(ordered_instances_.end(), refractive_placements_.begin(), refractive_placements_.end());
+        ordered_instances_.insert(ordered_instances_.end(), translucent_ocean_placements_.begin(),
+                                  translucent_ocean_placements_.end());
         std::ranges::stable_sort(blended_placements_, std::greater{}, &BlendedPlacement::depth);
         auto* particle_buffer = static_cast<std::byte*>(particle_material_mapping_);
         for (const auto& placement : blended_placements_) {
@@ -5757,7 +5788,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     }
     const ParkProbeTerrainInputs probe_inputs{park_sky, probe, probe_surface, lighting, grass, drum, entrance, ground_light};
     frame.report.cpu_submission_ms = submit(constants, instances, sprites, edge_texture, light, water_phase,
-                                            opaque_count, ring_count, refraction_count, shadow, animated_draws, sky, clouds,
+                                            opaque_count, ring_count, refraction_count, translucent_ocean_count,
+                                            shadow, animated_draws, sky, clouds,
                                             scene_tone, moon_phase, probe_inputs, park_clouds, park_facade,
                                             room_probe, home_room_probe, greenhouse_probe, indoor_scene, source_frame, frame.report);
     if (sky) sky_atlas_parameters_ = sky->parameters.scatter;

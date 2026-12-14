@@ -65,7 +65,8 @@ def install(exefs, analysis, generated, output, catalog, *, hud_text=False, nook
         shutil.copyfile(Path(__file__).with_name('native_dialogue.h'), output / 'native_dialogue.h')
         shutil.copyfile(catalog / 'live_dialogue_catalog.h', output / 'live_dialogue_catalog.h')
     if nook_phone:
-        for header in ('native_nook_phone.h', 'phone_atlas_layout.h'):
+        for header in ('native_nook_phone.h', 'phone_atlas_layout.h', 'native_camera_guide.h',
+                       'camera_guide_atlas.h', 'layout_atlas.h'):
             shutil.copyfile(Path(__file__).with_name(header), output / header)
         if (catalog / 'live-nook-phone-atlas-slot.txt').is_file():
             shutil.copyfile(catalog / 'live_nook_phone_catalog.h', output / 'live_nook_phone_catalog.h')

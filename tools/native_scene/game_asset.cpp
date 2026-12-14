@@ -33,6 +33,7 @@
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/nook_miles_atlas.h"
 #include "hud_capture/map_facility_atlas.h"
+#include "hud_capture/camera_guide_atlas.h"
 #include "hud_capture/passport_atlas.h"
 #include "hud_capture/phone_atlas_layout.h"
 #include "hud_capture/software_keyboard_atlas.h"
@@ -9180,6 +9181,17 @@ Texture read_software_keyboard_atlas(const std::filesystem::path& romfs) {
     auto atlas = read_menu_layout_atlas(romfs, keyboard::width, keyboard::height, keyboard::artwork);
     for (const auto cell : {keyboard::board_bl, keyboard::board_br, keyboard::key_bl, keyboard::key_br})
         mirror_menu_atlas_rows(atlas, cell);
+    return atlas;
+}
+
+Texture read_camera_guide_atlas(const std::filesystem::path& romfs) {
+    namespace guide = camera_guide_atlas;
+    std::array<layout_atlas::Artwork, guide::pictures.size() + guide::window_art.size()> entries;
+    const auto remaining = std::ranges::copy(guide::pictures, entries.begin()).out;
+    std::ranges::copy(guide::window_art, remaining);
+    auto atlas = read_menu_layout_atlas(romfs, guide::width, guide::height, entries);
+    mirror_menu_atlas_rows(atlas, guide::corners[2]);
+    mirror_menu_atlas_rows(atlas, guide::corners[3]);
     return atlas;
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_road_picker.h"
+#include "native_camera_guide.h"
 #include "phone_atlas_layout.h"
 
 #include <span>
@@ -174,6 +175,7 @@ inline void observe(U pane) {
     if (!pane || !observing(frame)) return;
     const auto label = pane_name(pane);
     const auto name = label.name();
+    native_camera_guide::observe(frame, pane, name);
     if ((name == "P_Base_00" || name == "P_Icon_00" || name == "P_Ef_04") && observe_wipe(frame, pane, name)) return;
     const auto text = std::ranges::find(text_panes, name);
     const auto type = std::ranges::find(app_types, name);
@@ -289,6 +291,7 @@ inline void report(U frame, const std::optional<Result>& phone) {
 }
 
 inline std::optional<Result> append(U frame, std::vector<NativeSceneLiveSprite>& sprites) {
+    native_camera_guide::append(frame, sprites);
     if (!observing(frame)) return {};
     Phone phone;
     {

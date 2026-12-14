@@ -4,6 +4,10 @@
 #include "game_minimap.h"
 #include "game_world.h"
 #include "hud_capture/diy_recipe_atlas.h"
+#include "hud_capture/camera_guide_atlas.h"
+#ifdef _WIN32
+#include "hud_capture/camera_guide_runtime_atlas.h"
+#endif
 #include "hud_capture/critterpedia_atlas.h"
 #include "hud_capture/menu_icon_key.h"
 #include "hud_capture/map_facility_atlas.h"
@@ -324,6 +328,36 @@ void check_full_map_art(const std::filesystem::path& romfs) {
             }
         }
         if (!clear || !opaque) throw std::runtime_error("Full island map lost a facility cutout");
+    }
+}
+
+void check_camera_guide_art(const std::filesystem::path& romfs) {
+    namespace camera = native_scene::camera_guide_atlas;
+#ifdef _WIN32
+    const auto atlas = native_scene::load_camera_guide_atlas(romfs);
+    for (unsigned index = 0; index < camera::buttons.size(); ++index) {
+        const auto cell = camera::button(index);
+        bool covered = false;
+        for (unsigned y = cell.y; y < cell.y + cell.height && !covered; ++y)
+            for (unsigned x = cell.x; x < cell.x + cell.width && !covered; ++x)
+                covered = atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3] != 0;
+        if (!covered) throw std::runtime_error("Camera guide lost a ParkExt controller glyph");
+    }
+#else
+    const auto atlas = native_scene::read_camera_guide_atlas(romfs);
+#endif
+    if (atlas.width != camera::width || atlas.height != camera::height)
+        throw std::runtime_error("Camera guide artwork atlas extent differs from its source layout");
+    for (const auto cell : {camera::zoom_in, camera::gauge, camera::filter, camera::finder_center, camera::corners[0]}) {
+        auto min_alpha = 255u, max_alpha = 0u;
+        for (unsigned y = cell.y; y < cell.y + cell.height; ++y) {
+            for (unsigned x = cell.x; x < cell.x + cell.width; ++x) {
+                const auto alpha = unsigned(atlas.rgba[(size_t(y) * atlas.width + x) * 4 + 3]);
+                min_alpha = std::min(min_alpha, alpha);
+                max_alpha = std::max(max_alpha, alpha);
+            }
+        }
+        if (min_alpha >= max_alpha) throw std::runtime_error("Camera guide artwork lost authored coverage");
     }
 }
 
@@ -4513,6 +4547,16 @@ void check_shoreline_foam(const std::filesystem::path& romfs) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--camera-guide") {
+        try {
+            check_camera_guide_art(argv[2]);
+            std::cout << "Camera guide artwork decoded from the original game files\n";
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--software-keyboard") {
         try {
             check_software_keyboard_art(argv[2]);

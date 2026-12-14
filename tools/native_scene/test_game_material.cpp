@@ -3885,6 +3885,19 @@ void check_soft_depth_materials(const std::filesystem::path& romfs) {
             const auto& mesh = wake.meshes.at(0);
             using native_scene::swimming_wake::Surface;
             const auto surface = effect.layers[layer].surface;
+            if (native_scene::swimming_wake::is_depth_ring(surface)) {
+                const bool model = surface == Surface::ring_mesh;
+                if (mesh.underwater_ring_noise != 1 || mesh.alpha_cutoff != .5f ||
+                    mesh.alpha_blend || mesh.soft_depth || mesh.casts_directional_shadow || !mesh.rigid_wave ||
+                    (model ? mesh.positions.size() <= 4 : mesh.positions.size() != 4) ||
+                    wake.textures.size() != 2 || !wake.textures[0].clamp || wake.textures[1].clamp ||
+                    !std::ranges::all_of(wake.textures, [](const auto& texture) {
+                        return texture.width == 128 && texture.height == 128 &&
+                            native_scene::valid_texture_mips(texture);
+                    }))
+                    throw std::runtime_error("Underwater ring lost its original geometry, mask, or noise");
+                continue;
+            }
             if (surface == Surface::bubble) {
                 const bool kick = native_scene::swimming_wake::clips_at_water_surface(effect.layers[layer]);
                 if (!mesh.underwater_particle_ceiling ||

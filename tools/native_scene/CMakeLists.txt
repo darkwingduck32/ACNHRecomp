@@ -228,6 +228,7 @@ compile_native_scene_shader(furnishing_gradient.frag furnishing_gradient_frag
 compile_native_scene_shader(view_glass.frag view_glass_frag
     INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl)
 
+compile_native_scene_shader(underwater_ring.frag underwater_ring_frag INCLUDES ${lighting_deps})
 compile_native_scene_shader(soft_depth.frag mapped_particle_frag DEFINES NATIVE_SCENE_MAPPED_PARTICLE=1
     INCLUDES outdoor_lighting.glsl display_color.glsl house_capture/soft_depth_view.glsl furnishing_particle_lighting.glsl)
 compile_native_scene_shader(soft_depth.frag house_entrance_frag

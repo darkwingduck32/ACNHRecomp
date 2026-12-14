@@ -112,6 +112,7 @@ struct RenderReport {
     uint32_t indoor_projected_shade_draws{};
     uint32_t mapped_particle_draws{};
     uint32_t underwater_particle_draws{};
+    uint32_t underwater_ring_draws{};
     std::optional<uint32_t> room_probe_face;
     bool room_probe_atlas_updated{};
     bool room_probe_atlas_ready{};

@@ -14,11 +14,19 @@ inline constexpr uint64_t no_binding = UINT64_MAX;
 inline constexpr uint64_t splash_intensity = 0x1be03f71;
 inline constexpr uint64_t splash_normal = 0x779f136b;
 inline constexpr uint64_t splash_sphere = 0x7b3bb8b5;
+inline constexpr uint64_t ring_mesh = 0x643917f;
+inline constexpr uint32_t ring_mesh_index = 39;
+inline constexpr uint64_t ring_noise = 0x2041f8bc;
+inline constexpr uint64_t ring_mask = 0x78582410;
 
-enum class Surface : uint8_t { ribbon, height_quad, droplet, sheet, foam, bubble };
+enum class Surface : uint8_t { ribbon, height_quad, droplet, sheet, foam, bubble, ring_mesh, ring_quad };
 
 constexpr bool is_splash(Surface surface) {
     return surface == Surface::sheet || surface == Surface::foam;
+}
+
+constexpr bool is_depth_ring(Surface surface) {
+    return surface == Surface::ring_mesh || surface == Surface::ring_quad;
 }
 
 struct Layer {
@@ -55,6 +63,16 @@ constexpr bool clips_at_water_surface(const Layer& layer) {
     return layer.program == 0x1d9 || layer.program == 0x1d8;
 }
 
+constexpr uint64_t model_binding(const Layer& layer) {
+    if (layer.surface == Surface::ribbon) return wake_model;
+    return layer.surface == Surface::ring_mesh ? ring_mesh : no_binding;
+}
+
+constexpr uint64_t detail_binding(const Layer& layer) {
+    if (layer.surface == Surface::sheet) return splash_normal;
+    return is_depth_ring(layer.surface) ? ring_mask : no_binding;
+}
+
 struct Effect {
     std::string_view name;
     uint32_t ordinal;
@@ -64,6 +82,7 @@ struct Effect {
 
 inline constexpr std::array effects{
     Effect{"Swm_DiveBubble", 1319, {depth_bubble(0, 0x324, 0)}},
+    Effect{"Swm_DiveBubbleLimit", 1320, {Layer{0, 0x4b8, ring_noise, 0x0101, Surface::ring_mesh, 0}}},
     Effect{"Swm_DiveInRipple", 1322, {dive_wake, dive_burst, dive_droplet(4, 0x32d), splash_sheet(6, 0x19f)}, 4},
     Effect{"Swm_DiveJumpOutRipple", 1323, {Layer{0, 0x507, 0x2041f8bc, 0x0101, Surface::ribbon, 1},
                                           Layer{1, 0xf9, 0xd4c62ba3, 0, Surface::height_quad, 1},
@@ -72,7 +91,8 @@ inline constexpr std::array effects{
                                       Layer{1, 0xf9, 0xd4c62ba3, 0, Surface::height_quad, 1},
                                       dive_droplet(3, 0x32d), splash_sheet(5, 0x19f)}, 4},
     Effect{"Swm_DiveRipple", 1325, {Layer{0, 0xf7, 0xa2be061, 0, Surface::height_quad, 1}, dive_droplet(1, 0x32c)}, 2},
-    Effect{"Swm_DiveRippleBubble", 1326, {depth_bubble(2, 0x1d1)}},
+    Effect{"Swm_DiveRippleBubble", 1326, {depth_bubble(2, 0x1d1),
+                                         Layer{1, 0x1ab, ring_noise, 0x0101, Surface::ring_quad, 1}}, 2},
     Effect{"Swm_DiveWaterColumn", 1327, {dive_droplet(3, 0x32c), splash_sheet(2, 0x1a0)}, 2},
     Effect{"Swm_DiveWaterSplash", 1328, {splash_sheet(2, 0x1a0)}},
     Effect{"Swm_EmoteRipple", 1329, {surface_foam(0)}},

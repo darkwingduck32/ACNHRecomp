@@ -406,6 +406,7 @@ struct Mesh {
     std::vector<std::array<uint8_t, 4>> vertex_colors;
     std::vector<std::array<uint16_t, 2>> indoor_light_uv;
     std::optional<float> underwater_particle_ceiling;
+    std::optional<uint32_t> underwater_ring_noise;
 };
 
 inline void discard_park_surface(Mesh& mesh) {

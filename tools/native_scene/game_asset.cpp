@@ -762,10 +762,11 @@ public:
         const auto& [primary, detail, intensity] = emitter.textures;
         if (emitter_program(emitter) != layer.program || emitter.primitive != no_binding ||
             file_.u32(resource + 0x958) != UINT32_MAX || file_.u8(resource + 0x792) != layer.mode ||
-            file_.u64(resource + 0x910) != (layer.surface == Surface::ribbon ? wake_model : no_binding) ||
+            file_.u64(resource + 0x910) != model_binding(layer) ||
             primary.identifier != layer.texture || primary.sampling != layer.sampling ||
-            detail.identifier != (sheet ? splash_normal : no_binding) ||
+            detail.identifier != detail_binding(layer) ||
             intensity.identifier != (sheet ? splash_intensity : no_binding) ||
+            (is_depth_ring(layer.surface) && detail.sampling != 0x0202) ||
             (sheet && (detail.sampling != 0x0101 || intensity.sampling != 0x0201)))
             throw std::invalid_argument("unexpected swimming wake emitter bindings");
     }
@@ -5967,6 +5968,25 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected swimming wake emitter set");
         const auto& emitter = emitters[layer.emitter];
         file.validate_swimming_wake(emitter, layer);
+        if (is_depth_ring(layer.surface)) {
+            const auto& noise = file.texture(emitter.textures[0].name);
+            const auto& mask = file.texture(emitter.textures[1].name);
+            const auto cutoff = file.reaction_values<1>(emitter, 0x5e8).front();
+            if (!particle_opacity_mask(noise) || !particle_opacity_mask(mask) ||
+                !(cutoff > 0.f && cutoff < 1.f) ||
+                file.reaction_values<2>(emitter, 0x100) != std::array{.03f, .03f})
+                throw std::invalid_argument("invalid underwater ring maps or cutoff");
+            auto mesh = layer.surface == Surface::ring_mesh
+                ? ModelFile(file.embedded_model(ring_mesh_index, ring_mesh)).mesh("semicircle03", "pCube1__phong1", true)
+                : particle_quad();
+            mesh.alpha_cutoff = cutoff;
+            mesh.underwater_ring_noise = 1;
+            mesh.rigid_wave = true;
+            mesh.casts_directional_shadow = false;
+            auto scene = textured_surface(std::move(mesh), particle_mip_image(mask, true));
+            scene.textures.push_back(particle_mip_image(noise, false));
+            return scene;
+        }
         if (layer.surface == Surface::bubble) {
             const auto& mask = file.texture(emitter.textures[0].name);
             if (!particle_opacity_mask(mask))

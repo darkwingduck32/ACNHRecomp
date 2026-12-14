@@ -18,7 +18,7 @@ struct ParticleMaterialParameters {
     Row opacity{1.f, 0.f, 1.f, 1.f};  // Mask gain, threshold, curve opacity, emitter opacity.
     Row texture_mix{};  // Color blend threshold, mask rotation in radians, U and V noise displacement.
                         // A seasonal leaf uses the first two lanes for palette bias and row.
-                        // Underwater bubbles use the first three lanes for their secondary linear color.
+                        // Underwater cutouts use the first three lanes for their secondary linear color.
 
     bool operator==(const ParticleMaterialParameters&) const = default;
 };

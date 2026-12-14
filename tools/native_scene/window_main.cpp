@@ -593,6 +593,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live mapped particle draws=" << report.mapped_particle_draws << " source=" << input.id << '\n';
     if (stages && report.underwater_particle_draws)
         std::cout << "live underwater particle draws=" << report.underwater_particle_draws << " source=" << input.id << '\n';
+    if (stages && report.underwater_ring_draws)
+        std::cout << "live underwater ring draws=" << report.underwater_ring_draws << " source=" << input.id << '\n';
     if (report.room_probe_face)
         std::cout << "live room probe face=" << *report.room_probe_face << " source=" << input.id << '\n';
     if (report.room_probe_atlas_updated)

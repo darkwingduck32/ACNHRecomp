@@ -37,6 +37,7 @@ struct Layer {
     uint32_t sampling;
     Surface surface;
     uint8_t mode;
+    bool keyed_palette{};
 };
 
 inline constexpr Layer dive_wake{1, 0x507, 0x2041f8bc, 0x0101, Surface::ribbon, 1};
@@ -57,7 +58,7 @@ constexpr Layer surface_foam(uint32_t emitter) {
 }
 
 constexpr Layer depth_bubble(uint32_t emitter, uint32_t program, uint8_t mode = 1) {
-    return {emitter, program, 0xb06714cf, 0x0101, Surface::bubble, mode};
+    return {emitter, program, 0xb06714cf, 0x0101, Surface::bubble, mode, mode == 0};
 }
 
 constexpr Layer depth_ring(uint32_t emitter, uint32_t program) {
@@ -90,7 +91,8 @@ struct Effect {
 
 inline constexpr std::array effects{
     Effect{"Swm_DiveBubble", 1319, {depth_bubble(0, 0x324, 0)}},
-    Effect{"Swm_DiveBubbleLimit", 1320, {Layer{0, 0x4b8, ring_noise, 0x0101, Surface::ring_mesh, 0}}},
+    Effect{"Swm_DiveBubbleLimit", 1320, {Layer{0, 0x4b8, ring_noise, 0x0101, Surface::ring_mesh, 0, true}}},
+    Effect{"Swm_DiveFishGetSmoke", 1321, {Layer{1, 0x420, ring_noise, 0x0101, Surface::ring_mesh, 1, true}}},
     Effect{"Swm_DiveInRipple", 1322, {dive_wake, dive_burst, dive_droplet(4, 0x32d), splash_sheet(6, 0x19f),
                                      depth_ring(0, 0x1bf), depth_ring(3, 0xf6)}, 6},
     Effect{"Swm_DiveJumpOutRipple", 1323, {Layer{0, 0x507, 0x2041f8bc, 0x0101, Surface::ribbon, 1},

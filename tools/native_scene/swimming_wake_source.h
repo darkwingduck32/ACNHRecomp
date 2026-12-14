@@ -75,8 +75,8 @@ inline size_t sample_swimming_layer(Address set, Address emitter, Address resour
         if (!finite(gravity) || !(splash_motion.drag > 0.f && splash_motion.drag <= 1.f)) return 0;
     }
     if (bubble || ring) {
-        const auto primary_keys = layer.mode ? 0u : nx::ld<uint32_t>(resource + 0x60);
-        const auto secondary_keys = layer.mode ? 0u : nx::ld<uint32_t>(resource + 0x68);
+        const auto primary_keys = layer.keyed_palette ? nx::ld<uint32_t>(resource + 0x60) : 0u;
+        const auto secondary_keys = layer.keyed_palette ? nx::ld<uint32_t>(resource + 0x68) : 0u;
         if (!read_billboard_color(resource + (primary_keys ? 0x3c0 : 0x9f0), depth_primary, primary_keys) ||
             !read_billboard_color(resource + (secondary_keys ? 0x4c0 : 0xa00), depth_secondary, secondary_keys) ||
             !read_billboard_curve(resource + 0x540, secondary_alpha_curve, nx::ld<uint32_t>(resource + 0x6c))) return 0;

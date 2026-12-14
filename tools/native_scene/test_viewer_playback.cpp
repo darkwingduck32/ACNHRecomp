@@ -1,10 +1,12 @@
 #include "viewer_playback.h"
 #include "viewer_manifest_queue.h"
+#include "texture_upload_rows.h"
 
 #include <deque>
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 namespace {
 using namespace native_scene;
@@ -328,6 +330,61 @@ void check_actor_expression_demand() {
     require(!failed.required_count() && !failed.priority(408), "terminal head failures must release startup");
 }
 
+void check_texture_upload_rows() {
+    Texture rgba{3, 5, std::vector<uint8_t>(60)};
+    rgba.lower_mips.emplace_back(8);
+    require(!plan_texture_upload_rows(rgba, 0, 0, 11), "RGBA upload accepted less than a texel row");
+    const auto first = plan_texture_upload_rows(rgba, 0, 0, 29);
+    require(first && first->source_offset == 0 && first->byte_count == 24 &&
+            first->texel_y == 0 && first->texel_width == 3 && first->texel_height == 2 &&
+            first->next_row == 2 && !first->mip_complete, "RGBA rows did not follow the byte budget");
+    const auto tail = plan_texture_upload_rows(rgba, 0, 2, 128);
+    require(tail && tail->source_offset == 24 && tail->byte_count == 36 &&
+            tail->texel_y == 2 && tail->texel_width == 3 && tail->texel_height == 3 &&
+            tail->next_row == 5 && tail->mip_complete, "RGBA tail did not stop at the mip edge");
+    const auto rgba_mip = plan_texture_upload_rows(rgba, 1, 1, 4);
+    require(rgba_mip && rgba_mip->source_offset == 4 && rgba_mip->byte_count == 4 &&
+            rgba_mip->texel_y == 1 && rgba_mip->texel_width == 1 && rgba_mip->texel_height == 1 &&
+            rgba_mip->next_row == 2 && rgba_mip->mip_complete, "RGBA mip did not use its own narrower row stride");
+
+    constexpr std::pair<bool Texture::*, size_t> compressed[]{
+        {&Texture::bc1, 8}, {&Texture::bc7, 16}, {&Texture::bc5_signed, 16}, {&Texture::bc4, 8},
+    };
+    for (const auto& [encoding, block_bytes] : compressed) {
+        const auto row_bytes = 2 * block_bytes;
+        Texture texture{7, 10, std::vector<uint8_t>(3 * row_bytes)};
+        texture.*encoding = true;
+        texture.lower_mips = {std::vector<uint8_t>(2 * block_bytes), std::vector<uint8_t>(block_bytes),
+                              std::vector<uint8_t>(block_bytes)};
+        require(!plan_texture_upload_rows(texture, 0, 0, row_bytes - 1),
+                "compressed upload accepted less than a block row");
+        const auto middle = plan_texture_upload_rows(texture, 0, 0, 2 * row_bytes - 1);
+        require(middle && middle->source_offset == 0 && middle->byte_count == row_bytes &&
+                middle->texel_y == 0 && middle->texel_width == 7 && middle->texel_height == 4 &&
+                middle->next_row == 1 && !middle->mip_complete, "compressed upload split an interior block row");
+        const auto edge = plan_texture_upload_rows(texture, 0, 1, 4 * row_bytes);
+        require(edge && edge->source_offset == row_bytes && edge->byte_count == 2 * row_bytes &&
+                edge->texel_y == 4 && edge->texel_width == 7 && edge->texel_height == 6 &&
+                edge->next_row == 3 && edge->mip_complete, "compressed edge did not consume its full final block");
+        const auto mip_edge = plan_texture_upload_rows(texture, 1, 1, block_bytes);
+        require(mip_edge && mip_edge->source_offset == block_bytes && mip_edge->byte_count == block_bytes &&
+                mip_edge->texel_y == 4 && mip_edge->texel_width == 3 && mip_edge->texel_height == 1 &&
+                mip_edge->next_row == 2 && mip_edge->mip_complete, "compressed mip lost its separate last block row");
+        for (uint32_t mip = 2; mip <= 3; ++mip) {
+            const auto tiny = plan_texture_upload_rows(texture, mip, 0, block_bytes);
+            require(tiny && tiny->source_offset == 0 && tiny->byte_count == block_bytes &&
+                    tiny->texel_y == 0 && tiny->texel_width == 1 && tiny->texel_height == (mip == 2 ? 2u : 1u) &&
+                    tiny->next_row == 1 && tiny->mip_complete,
+                    "sub-block mip did not consume one full block from its own payload");
+        }
+        require(!plan_texture_upload_rows(texture, 4, 0, row_bytes) &&
+                !plan_texture_upload_rows(texture, 0, 3, row_bytes), "compressed upload accepted an exhausted cursor");
+    }
+    rgba.lower_mips.front().pop_back();
+    require(!plan_texture_upload_rows(rgba, 1, 0, 4) && !plan_texture_upload_rows(rgba, 32, 0, 4),
+            "upload accepted a truncated mip payload or out-of-range shift");
+}
+
 void check_live_asset_view_demand() {
     struct Request { uint32_t index; bool warm{}; };
     std::deque<Request> scene{{270}, {269}, {348}};
@@ -370,6 +427,7 @@ int main() {
         check_first_view_room_transitions();
         check_manifest_approach_queue();
         check_background_upload_budget();
+        check_texture_upload_rows();
         check_actor_expression_demand();
         return 0;
     } catch (const std::exception& error) {

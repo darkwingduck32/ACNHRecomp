@@ -95,6 +95,15 @@ void test_streamed_texture_sharing() {
     const Texture compressed{.width = 4, .height = 4, .rgba = red_block, .srgb = true,
         .lower_mips = {red_block, blue_block}, .bc1 = true};
     if (!renderer.supports_streamed_block_texture(compressed)) return;
+    uint64_t staged_bytes = 0;
+    bool staged = false;
+    for (size_t attempt = 0; attempt < 12 && !staged; ++attempt) {
+        const auto progress = renderer.stage_asset_textures(std::span(&compressed, 1), std::span(&digest, 1), 8);
+        staged = progress.ready;
+        staged_bytes += progress.submitted_bytes;
+        renderer.render(identity, instances);
+    }
+    require(staged && staged_bytes == 24, "each authored BC1 mip must be uploaded under the slice allowance");
     auto minified = repeat;
     minified.texcoords = {{0, 0}, {1024, 0}, {0, 1024}};
     const auto compressed_id = renderer.register_asset({.meshes = {repeat, minified}, .textures = {compressed}},
@@ -106,6 +115,55 @@ void test_streamed_texture_sharing() {
     const auto compressed_frame = renderer.render(identity, compressed_instances);
     require(pixel(compressed_frame, 32, 48) == red && pixel(compressed_frame, 96, 48) == blue,
             "streamed BC1 sampling lost the base image or final authored mip");
+}
+
+void test_sliced_asset_texture() {
+    const Mesh panel{
+        .positions = {{-.8f, -.8f, 0}, {.8f, -.8f, 0}, {.8f, .8f, 0}, {-.8f, .8f, 0}},
+        .indices = {0, 1, 2, 0, 2, 3},
+        .texcoords = {{0, 0}, {1, 0}, {1, 1}, {0, 1}},
+        .texture = 0,
+    };
+    const Texture bootstrap{1, 1, {255, 0, 0, 255}};
+    Texture stripe{3, 11, {}};
+    for (uint8_t row = 0; row < stripe.height; ++row)
+        for (size_t x = 0; x < stripe.width; ++x)
+            stripe.rgba.insert(stripe.rgba.end(), {static_cast<uint8_t>(12 * row), 255, static_cast<uint8_t>(20 * x), 255});
+    stripe.lower_mips.emplace_back(20, 255);
+    OffscreenRenderer renderer(128, 96, std::span(&panel, 1), std::span(&bootstrap, 1));
+    const native_scene::Scene asset{.meshes = {panel}, .textures = {stripe}};
+    const std::array<native_scene::StreamedTextureDigest, 1> digests{{{1, 8}}};
+    const Rgba white{255, 255, 255, 255};
+    const auto existing = std::array{place(0, white, 0, .2f)};
+    const auto existing_pixels = renderer.render(identity, existing).rgba;
+
+    auto progress = renderer.stage_asset_textures(asset.textures, digests, 11);
+    require(!progress.ready && !progress.submitted_bytes, "an RGBA row exceeded its slice allowance");
+    progress = renderer.stage_asset_textures(asset.textures, digests, 24);
+    require(!progress.ready && progress.submitted_bytes == 24, "the first RGBA slice did not fill two rows");
+    renderer.discard_staged_asset_textures();
+    const auto ordinary = renderer.register_asset(asset);
+    const auto expected = renderer.render(identity, std::array{place(ordinary, white, 0, .2f)}).rgba;
+    const auto before = renderer.streamed_asset_usage();
+    size_t submitted = 0;
+    for (size_t attempt = 0; attempt < 30; ++attempt) {
+        progress = renderer.stage_asset_textures(asset.textures, digests, 24);
+        require(progress.submitted_bytes <= 24, "the staged transfer bypassed its frame allowance");
+        submitted += progress.submitted_bytes;
+        if (progress.ready) break;
+        require(renderer.render(identity, existing).rgba == existing_pixels,
+                "the private slice changed an existing mesh or texture slot");
+    }
+    require(progress.ready && submitted == native_scene::texture_storage_bytes(stripe) &&
+            renderer.streamed_asset_usage().bytes == before.bytes,
+            "the canceled or unpublished slices altered the published cache");
+    const auto published = renderer.register_asset(asset, digests);
+    require(published == ordinary + 1 &&
+            renderer.streamed_asset_usage().bytes - before.bytes == before.bytes &&
+            renderer.render(identity, std::array{place(published, white, 0, .2f)}).rgba == expected,
+            "publishing the uploaded slices changed the mesh slot or texture");
+    const auto cache_hit = renderer.stage_asset_textures(asset.textures, digests, 1);
+    require(cache_hit.ready && !cache_hit.submitted_bytes, "the same installed image was streamed again");
 }
 
 void require_rejected_frame(OffscreenRenderer& renderer, const std::array<float, 16>& camera,
@@ -1874,6 +1932,7 @@ int main() {
         run();
         test_textures();
         test_streamed_texture_sharing();
+        test_sliced_asset_texture();
         test_park_sky_atmosphere();
         test_frustum_culling();
         test_texture_alpha_mask();

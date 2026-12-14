@@ -883,7 +883,7 @@ int wmain(int argc, wchar_t** argv) {
         LiveFirstViewGate first_view;
         LiveBackgroundUploads background_uploads;
         bool loading_objects = true;
-        constexpr std::array background_queues{"objects", "terrain", "world", "minimap"};
+        constexpr std::array background_queues{"objects", "terrain", "world", "minimap", "shoreline"};
         size_t next_background = 0;
         const auto begin_asset_transition = [&] {
             if (loading_objects) return;
@@ -977,7 +977,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     const auto next = channel_closed ? SceneChannelRead{.closed = true} : follow->next(live_frame);
                     const auto received = performance_counter_ns();
-                    if (island_layout) island_layout->collect_layout();
+                    if (island_layout) island_layout->collect_layout(renderer);
                     channel_closed = next.closed;
                     recovered_scene_frames += next.recovered;
                     const bool interactive = progress.phase == scene_status::Phase::title || progress.phase == scene_status::Phase::saved;
@@ -1003,6 +1003,7 @@ int wmain(int argc, wchar_t** argv) {
                                     case 1: uploaded = terrain && terrain->poll(renderer, live_meshes, after, bytes); break;
                                     case 2: uploaded = world_models && world_models->poll(renderer, live_meshes, after, bytes); break;
                                     case 3: uploaded = island_layout && island_layout->poll_minimap(renderer, bytes); break;
+                                    case 4: uploaded = island_layout && island_layout->poll_shoreline_upload(renderer, bytes); break;
                                     }
                                     if (!uploaded) continue;
                                     const auto complete = performance_counter_ns();
@@ -1072,6 +1073,14 @@ int wmain(int argc, wchar_t** argv) {
                         size_t manifest_waiting = 0;
                         bool shoreline_waiting = false;
                         if (!superseded) {
+                            const auto prioritize = [&] {
+                                waiting = furniture->prioritize_view(live_frame, loading_objects);
+                                manifest_waiting = 0;
+                                if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
+                                if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
+                            };
+                            // Give the other decode workers the upcoming view before submitting coast slices.
+                            prioritize();
                             if (island_layout) {
                                 if (shoreline_needed) show_status(scene_status::Phase::loading, live_frame.id);
                                 const auto shore = island_layout->prepare_shoreline(renderer, live_meshes, live_frame,
@@ -1086,15 +1095,9 @@ int wmain(int argc, wchar_t** argv) {
                                     first_view.require_preparation();
                                     begin_asset_transition();
                                     preparing = true;
+                                    prioritize();
                                 }
                             }
-                            const auto prioritize = [&] {
-                                waiting = furniture->prioritize_view(live_frame, loading_objects);
-                                manifest_waiting = 0;
-                                if (terrain) manifest_waiting += terrain->prepare_view(live_frame);
-                                if (world_models) manifest_waiting += world_models->prepare_view(live_frame);
-                            };
-                            prioritize();
                             const auto required = LiveUploadScope::required;
                             const bool furniture_uploaded = furniture->poll(renderer, live_meshes, required);
                             const bool terrain_uploaded = terrain && terrain->poll(renderer, live_meshes, required);

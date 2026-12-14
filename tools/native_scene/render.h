@@ -132,6 +132,11 @@ struct StreamedAssetCacheUsage {
     uint64_t reused_textures{};
 };
 
+struct StreamedTextureStage {
+    size_t submitted_bytes{};
+    bool ready{};
+};
+
 struct ParkProbeTerrainInputs;
 
 struct OutdoorPrewarmResult {
@@ -161,6 +166,12 @@ public:
     // Optional digests cover each texture's base and mip payloads in order.
     // Call on the render thread after the bootstrap's texture layout exists.
     std::uint32_t register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
+    // Stage one candidate on the render thread. Each call submits at most the byte allowance.
+    // Images become visible to draws only when register_asset consumes them.
+    // Discard outstanding staging before switching to a different candidate.
+    StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
+                                              std::span<const StreamedTextureDigest> digests, size_t byte_budget);
+    void discard_staged_asset_textures();
     // Returns no ID while a registration layout or pipeline is cold. A successful call still uploads asset data.
     std::optional<uint32_t> register_ready_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests = {});
     // A layout or pipeline created since a declined registration may make it ready.

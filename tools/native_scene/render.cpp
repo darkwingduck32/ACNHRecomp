@@ -1,5 +1,6 @@
 #include "render_vulkan.h"
 #include "rigid_bounds.h"
+#include "texture_upload_rows.h"
 #include "game_asset.h"
 #include "room_environment.h"
 #include "sky_capture/home_room_probe_ranges.h"
@@ -166,6 +167,8 @@ constexpr VkExtent2D shadow_extent{2048, 2048};
 constexpr VkPipelineStageFlags depth_tests = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                                             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 constexpr VkImageUsageFlags texture_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+constexpr VkDeviceSize max_streamed_asset_bytes = 64ull << 20;
+constexpr VkDeviceSize max_streamed_cache_bytes = 512ull << 20;
 constexpr VkFormat texture_format(const Texture& texture) {
     if (texture.bc4) return VK_FORMAT_BC4_UNORM_BLOCK;
     if (texture.bc5_signed) return VK_FORMAT_BC5_SNORM_BLOCK;
@@ -204,6 +207,10 @@ struct StreamedTextureKey {
     VkFormat format;
     auto operator<=>(const StreamedTextureKey&) const = default;
 };
+
+StreamedTextureKey streamed_texture_key(const Texture& texture, const StreamedTextureDigest& digest) {
+    return {digest, texture.width, texture.height, texture.lower_mips.size(), texture_format(texture)};
+}
 
 struct SkyAtmosphereDraw {
     std::array<float, 16> inverse_projection;
@@ -792,6 +799,9 @@ public:
     std::optional<uint32_t> register_asset(const Scene& asset, bool resident_materials,
                                            std::span<const StreamedTextureDigest> digests = {},
                                            AssetRegistrationMode mode = AssetRegistrationMode::immediate);
+    StreamedTextureStage stage_asset_textures(std::span<const Texture> textures,
+                                              std::span<const StreamedTextureDigest> digests, size_t byte_budget);
+    void discard_texture_uploads();
     bool asset_materials_ready(std::span<const MeshOffsets> meshes, const AssetMaterialLayouts& layouts, bool create);
     uint64_t asset_material_generation() const noexcept { return asset_material_generation_; }
     StreamedAssetCacheUsage streamed_asset_usage() const noexcept { return {live_asset_bytes_, reused_live_textures_}; }
@@ -876,12 +886,18 @@ private:
     void upload_resident_faces(std::span<const ResidentFaceConstants> materials);
     void upload_house_windows(std::span<const HouseWindowMaterial> materials);
     void upload_textures(std::span<const Texture> textures, VkDeviceSize bytes,
-                         std::span<const uint32_t> image_sources = {});
+                         std::span<const uint32_t> image_sources = {},
+                         std::span<const StreamedTextureDigest> digests = {});
     void upload_texture_images(std::span<const Texture> textures, std::span<Image> images, VkDeviceSize bytes,
                                std::span<const uint32_t> image_sources = {});
     template<class Upload>
     void upload_texture_payloads(std::span<const Upload> textures, std::span<Image> images, VkDeviceSize bytes,
                                   std::span<const uint32_t> image_sources = {});
+    void validate_streamed_asset_texture(const Texture& texture) const;
+    VkDeviceSize staged_texture_bytes() const;
+    bool poll_texture_upload();
+    size_t upload_texture_slice(const Texture& texture, const StreamedTextureKey& key, size_t budget);
+    void destroy_texture_upload();
     void bind_geometry(uint32_t batch, VkBuffer instances);
     void create_texture_descriptors(std::span<const Texture> textures);
     void append_texture_descriptors(std::span<const Texture> textures);
@@ -1341,6 +1357,26 @@ private:
     uint64_t asset_material_generation_{};
     uint64_t reused_live_textures_{};
     std::map<StreamedTextureKey, uint32_t> streamed_texture_images_;
+    struct PendingTextureUpload {
+        StreamedTextureKey key;
+        Image image{};
+        size_t bytes{};
+        uint32_t mip{}, row{};
+        bool complete{};
+    };
+    struct StagedTextureImage {
+        Image image;
+        size_t bytes;
+    };
+    VkCommandPool texture_slice_pool_{};
+    VkCommandBuffer texture_slice_commands_{};
+    VkFence texture_slice_fence_{};
+    Buffer texture_slice_staging_{};
+    void* texture_slice_mapping_{};
+    size_t texture_slice_capacity_{};
+    bool texture_slice_in_flight_{}, texture_slice_discard_{};
+    std::optional<PendingTextureUpload> pending_texture_upload_;
+    std::map<StreamedTextureKey, StagedTextureImage> staged_texture_images_;
     VkDeviceSize texcoords_offset_{};
     VkDeviceSize skin_offset_{};
     VkDeviceSize index_offset_{};
@@ -1447,6 +1483,7 @@ OffscreenRenderer::Impl::~Impl() {
             vkDeviceWaitIdle(device_);
         else if (submission_unfinished_)
             vkWaitForFences(device_, 1, &finished_, VK_TRUE, UINT64_MAX);
+        destroy_texture_upload();
         vkDestroyCommandPool(device_, command_pool_, nullptr);
         vkDestroyFence(device_, finished_, nullptr);
         vkDestroyQueryPool(device_, timestamps_, nullptr);
@@ -2115,9 +2152,16 @@ void OffscreenRenderer::Impl::upload_house_windows(std::span<const HouseWindowMa
 }
 
 void OffscreenRenderer::Impl::upload_textures(std::span<const Texture> textures, VkDeviceSize total,
-                                              std::span<const uint32_t> image_sources) {
+                                              std::span<const uint32_t> image_sources,
+                                              std::span<const StreamedTextureDigest> digests) {
     const auto first_texture = texture_images_.size();
     texture_images_.resize(first_texture + textures.size());
+    for (size_t i = 0; i < digests.size(); ++i) {
+        const auto slot = first_texture + i;
+        if (image_sources[i] != slot) continue;
+        auto staged = staged_texture_images_.extract(streamed_texture_key(textures[i], digests[i]));
+        if (!staged.empty()) texture_images_[slot] = staged.mapped().image;
+    }
     upload_texture_images(textures, std::span(texture_images_).subspan(first_texture), total, image_sources);
 }
 
@@ -2131,7 +2175,9 @@ void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> te
                                                       VkDeviceSize total, std::span<const uint32_t> image_sources) {
     size_t copy_count = 0;
     std::vector<VkImageMemoryBarrier> barriers;
+    std::vector<size_t> upload_slots;
     barriers.reserve(textures.size());
+    upload_slots.reserve(textures.size());
     for (std::size_t i = 0; i < textures.size(); ++i) {
         const auto& texture = textures[i];
         auto& image = images[i];
@@ -2140,8 +2186,10 @@ void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> te
             image.view = texture_images_[image_sources[i]].view;
             continue;
         }
+        if (image.handle) continue;
         const auto levels = 1u + static_cast<uint32_t>(texture.lower_mips.size());
         copy_count += levels;
+        upload_slots.push_back(i);
         create_image(image, texture_format(texture), texture_usage, VK_IMAGE_ASPECT_COLOR_BIT,
                      {texture.width, texture.height}, levels);
         auto& barrier = barriers.emplace_back();
@@ -2163,8 +2211,7 @@ void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> te
     check(vkMapMemory(device_, texture_upload_.memory, 0, total, 0, &mapped), "vkMapMemory (textures)");
     auto* bytes = static_cast<std::byte*>(mapped);
     VkDeviceSize offset = 0;
-    for (size_t i = 0; i < textures.size(); ++i) {
-        if (!images[i].handle) continue;
+    for (const auto i : upload_slots) {
         const auto& texture = textures[i];
         offset = texture_offset(offset, texture);
         uint32_t level = 0;
@@ -2206,6 +2253,48 @@ void OffscreenRenderer::Impl::upload_texture_payloads(std::span<const Upload> te
     submit_commands();
     destroy_buffer(texture_upload_);
     texture_upload_ = {};
+}
+
+#include "streamed_texture_upload.inc"
+
+void OffscreenRenderer::Impl::validate_streamed_asset_texture(const Texture& texture) const {
+    if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp) ||
+        !texture.width || !texture.height || texture.width > 8192 || texture.height > 8192 ||
+        (texture_block_bytes(texture) && !supports_streamed_block_texture(texture)) ||
+        texture_payload_bytes(texture) != texture.rgba.size() || !valid_texture_mips(texture))
+        throw std::invalid_argument("unsupported streamed asset texture");
+}
+
+VkDeviceSize OffscreenRenderer::Impl::staged_texture_bytes() const {
+    VkDeviceSize bytes = pending_texture_upload_ ? pending_texture_upload_->bytes : 0;
+    for (const auto& [key, stage] : staged_texture_images_) bytes += stage.bytes;
+    return bytes;
+}
+
+StreamedTextureStage OffscreenRenderer::Impl::stage_asset_textures(std::span<const Texture> textures,
+    std::span<const StreamedTextureDigest> digests, size_t byte_budget) {
+    if (textures.size() != digests.size() || (!textures.empty() && !texture_layout_))
+        throw std::invalid_argument("staged textures require a digest for each texture");
+    if (!poll_texture_upload()) return {};
+    // An ordinary registration can cache the same texture while its private upload is in flight.
+    if (pending_texture_upload_ && streamed_texture_images_.contains(pending_texture_upload_->key)) {
+        destroy_image(pending_texture_upload_->image);
+        pending_texture_upload_.reset();
+    }
+    for (size_t i = 0; i < textures.size(); ++i) {
+        const auto& texture = textures[i];
+        const auto key = streamed_texture_key(texture, digests[i]);
+        if (streamed_texture_images_.contains(key) || staged_texture_images_.contains(key)) continue;
+        if (!byte_budget) return {};
+        if (!pending_texture_upload_) {
+            validate_streamed_asset_texture(texture);
+            const auto total = staged_texture_bytes() + texture_storage_bytes(texture);
+            if (total > max_streamed_asset_bytes || live_asset_bytes_ + total > max_streamed_cache_bytes)
+                throw std::length_error("staged textures exceed the graphics cache budget");
+        }
+        return {.submitted_bytes = upload_texture_slice(texture, key, byte_budget)};
+    }
+    return {.ready = true};
 }
 
 void OffscreenRenderer::Impl::create_texture_descriptors(std::span<const Texture> textures) {
@@ -4732,20 +4821,16 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     }
     VkDeviceSize texture_bytes = 0;
     uint64_t reused_textures = 0;
+    VkDeviceSize immediate_texture_bytes = 0, adopted_texture_bytes = 0;
     std::map<StreamedTextureKey, uint32_t> new_textures;
     std::vector<uint32_t> image_sources;
     image_sources.reserve(digests.size());
     for (size_t i = 0; i < asset.textures.size(); ++i) {
         const auto& texture = asset.textures[i];
-        if ((texture.repeat_v && !texture.clamp) || (texture.clamp_v && texture.clamp) ||
-            !texture.width || !texture.height ||
-            texture.width > 8192 || texture.height > 8192 ||
-            (texture_block_bytes(texture) && !supports_streamed_block_texture(texture)) ||
-            texture_payload_bytes(texture) != texture.rgba.size() || !valid_texture_mips(texture))
-            throw std::invalid_argument("unsupported streamed asset texture");
+        validate_streamed_asset_texture(texture);
+        const auto bytes = texture_storage_bytes(texture);
         if (!digests.empty()) {
-            const StreamedTextureKey key{digests[i], texture.width, texture.height,
-                                         texture.lower_mips.size(), texture_format(texture)};
+            const auto key = streamed_texture_key(texture, digests[i]);
             const auto cached = streamed_texture_images_.find(key);
             const auto slot = first_texture + static_cast<uint32_t>(i);
             const auto source = cached != streamed_texture_images_.end() ? cached->second :
@@ -4755,8 +4840,14 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 ++reused_textures;
                 continue;
             }
+            if (const auto staged = staged_texture_images_.find(key); staged != staged_texture_images_.end()) {
+                texture_bytes = texture_offset(texture_bytes, texture) + bytes;
+                adopted_texture_bytes += staged->second.bytes;
+                continue;
+            }
         }
-        texture_bytes = texture_offset(texture_bytes, texture) + texture_storage_bytes(texture);
+        immediate_texture_bytes = texture_offset(immediate_texture_bytes, texture) + bytes;
+        texture_bytes = texture_offset(texture_bytes, texture) + bytes;
     }
     const auto position_bytes = VkDeviceSize(vertices) * sizeof(std::array<float, 3>);
     const auto uv_bytes = VkDeviceSize(vertices) * sizeof(TexturedVertex);
@@ -4768,8 +4859,9 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     const auto surface_bytes = surface_basis ? VkDeviceSize(vertices) * sizeof(SurfaceBasis) : 0;
     const auto vertex_bytes = position_bytes + uv_bytes + skin_bytes + surface_bytes;
     const auto geometry_bytes = vertex_bytes + VkDeviceSize(indices) * sizeof(uint32_t);
-    if (texture_bytes + geometry_bytes > (64ull << 20) ||
-        live_asset_bytes_ + texture_bytes + geometry_bytes > (512ull << 20))
+    if (texture_bytes + geometry_bytes > max_streamed_asset_bytes ||
+        live_asset_bytes_ + texture_bytes + geometry_bytes + staged_texture_bytes() - adopted_texture_bytes >
+            max_streamed_cache_bytes)
         throw std::length_error("streamed asset exceeds the graphics cache budget");
 
     const AssetMaterialLayouts layouts{
@@ -4821,8 +4913,9 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     vkUnmapMemory(device_, geometry.buffer.memory);
 
     if (!asset.textures.empty()) {
-        check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
-        upload_textures(asset.textures, texture_bytes, image_sources);
+        if (immediate_texture_bytes)
+            check(vkResetCommandPool(device_, command_pool_, 0), "vkResetCommandPool (streamed asset)");
+        upload_textures(asset.textures, immediate_texture_bytes, image_sources, digests);
         append_texture_descriptors(asset.textures);
     }
     if (surface_map_count) append_surface_maps(offsets, asset.textures, first_texture, surface_map_count);
@@ -5111,7 +5204,7 @@ uint32_t OffscreenRenderer::Impl::register_texture(const Texture& texture, bool 
         texture.rgba.size() != texture_payload_bytes(texture) || !valid_texture_mips(texture))
         throw std::invalid_argument("invalid streamed overlay texture");
     const auto bytes = texture_storage_bytes(texture);
-    if (live_asset_bytes_ + bytes > (512ull << 20))
+    if (live_asset_bytes_ + bytes + staged_texture_bytes() > max_streamed_cache_bytes)
         throw std::length_error("streamed overlay exceeds the graphics cache budget");
     const auto slot = static_cast<uint32_t>(texture_sets_.size());
     const auto input = std::span(&texture, 1);
@@ -5213,6 +5306,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
         wait_for_submission();
     }
+    if (texture_slice_discard_) poll_texture_upload();
     if (room_probe_scene_seed_.imageView && room_probe_opaque_.textures)
         room_probe_opaque_.textures->release_staging();
     if (!finite(camera))
@@ -5710,6 +5804,13 @@ OffscreenRenderer::~OffscreenRenderer() = default;
 std::uint32_t OffscreenRenderer::register_asset(const Scene& asset, std::span<const StreamedTextureDigest> digests) {
     return impl_->register_asset(asset, false, digests).value();
 }
+
+StreamedTextureStage OffscreenRenderer::stage_asset_textures(std::span<const Texture> textures,
+    std::span<const StreamedTextureDigest> digests, size_t byte_budget) {
+    return impl_->stage_asset_textures(textures, digests, byte_budget);
+}
+
+void OffscreenRenderer::discard_staged_asset_textures() { impl_->discard_texture_uploads(); }
 
 std::optional<uint32_t> OffscreenRenderer::register_ready_asset(
     const Scene& asset, std::span<const StreamedTextureDigest> digests) {

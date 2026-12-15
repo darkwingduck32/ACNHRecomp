@@ -814,4 +814,8 @@ The donut timing was rerun on a quiet machine. Every run presented 59 of 59 fram
 | Probe light baseline | 36.9–38.4 ms | 7.7–10.6 ms | +11.4 to +12.0 ms | +5.2 to +7.0 ms |
 | Stock water | 36.8–41.0 ms | 8.1–11.9 ms | +11.7 to +12.0 ms | +3.5 to +7.8 ms |
 
-The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The waterfall and airport-coast routes can't be compared right now: the dense and shoreline fixtures no longer reproduce their recorded stock framing and layout. Still open: wave crests (`_487`), water shadows, and the river-mouth translucent program `613329b58bbd1870`.
+The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The waterfall and airport-coast routes can't be compared right now: the dense and shoreline fixtures no longer reproduce their recorded stock framing and layout. Wave crests and water shadows are ported. The open-sea crest (`_487` in `fa26b7e08e326558`) lights the sea where both raw choppy normal samples are flat. It is limited to a band near the shore and scaled by coverage. Its four outdoor constants (Common[82], [34], [36], [51]) are captured values, not streamed ones.
+
+Stock water also reads the directional shadow map (`_513`). Shadow removes direct light and dims the reflection by 0.7 × (0.5 + 0.75 |n·l|) of its strength. The ocean and river stock programs now have material-shadow variants that read the Park surface set's shadow bindings 4 and 5. A debug pass showed the dock and the swimmer casting onto the sea at F3108. Swim luminance is 1.03, river 0.98, donut 1.03 and umbrellas 1.04, and all nine renderer tests passed.
+
+Still open: the river-mouth translucent program `613329b58bbd1870`.

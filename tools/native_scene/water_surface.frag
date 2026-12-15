@@ -206,7 +206,8 @@ vec3 stock_water_radiance(vec3 normal) {
         transmitted = stock_water_untone(texture(opaque_color, refracted).rgb);
     }
     vec3 body = stock_water_body(water, normal, transmitted, fog_thickness);
-    vec3 surface = stock_water_surface(water, normal, to_viewer, light_position.z, 1.0);
+    vec3 surface = stock_water_surface(water, normal, to_viewer, light_position.z,
+                                         stock_water_shadow(view_position));
     // The open sea adds its crest lit by the sun and const_color4 beneath the depth fog.
     vec3 radiance = body + surface + stock_water_crest * stock_scene.light_rgb.rgb * water.color4.rgb;
 #ifdef NATIVE_SCENE_WATER_FISH

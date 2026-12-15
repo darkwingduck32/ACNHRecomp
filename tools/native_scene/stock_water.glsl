@@ -86,8 +86,27 @@ vec3 stock_water_body(StockWaterMaterial water, vec3 normal, vec3 transmitted, f
 
 // Water surface: probe-derived scatter lit by diffuse probe and sun, sun GGX, and the
 // Fresnel-weighted probe reflection with the evaluated edge light.
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+#include "directional_shadow.glsl"
+// The Park surface set's material shadow map and receiver rows (bindings 4 and 5).
+layout(set = 3, binding = 4) uniform sampler2DShadow stock_light_depth;
+layout(set = 3, binding = 5, std140) uniform StockWaterShadow {
+    vec4 light_camera[4];
+    vec4 parameters;  // Strength and receiver depth bias.
+} stock_shadow;
+
+// Stock _513: shadowed fraction times Common[17].w, the receiver strength.
+float stock_water_shadow(vec3 view_world) {
+    if (stock_shadow.parameters.x <= 0.0) return 0.0;
+    return park_saturate(stock_shadow.parameters.x) *
+           directional_shadow_occlusion(stock_light_depth, view_world, stock_shadow.light_camera, stock_shadow.parameters.y);
+}
+#else
+float stock_water_shadow(vec3 view_world) { return 0.0; }
+#endif
+
 vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, float unshifted_z,
-                         float shadow_visibility) {
+                         float shadow) {
     const float inverse_pi = 0.3183098733;
     float ndotv = park_saturate(dot(normal, to_viewer));
     float grazing = 1.0 - ndotv;
@@ -97,7 +116,7 @@ vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, 
     float f0 = water.surface.y;
     float fresnel_power = pow(1.0 - park_saturate(dot(halfway, to_light)), 5.0);
     float fresnel = park_saturate(fresnel_power + f0 * (1.0 - fresnel_power));
-    vec3 direct = stock_scene.light_rgb.rgb * shadow_visibility;
+    vec3 direct = stock_scene.light_rgb.rgb * (1.0 - shadow);
 
     vec3 probe = park_sample_diffuse_probe(stock_probe_atlas, normal);
     bool river = stock_water_river(water);
@@ -145,7 +164,9 @@ vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, 
     float environment_fresnel = pow(grazing, 5.0);
     float environment_weight = ndotv * view_visibility * view_visibility *
                                park_saturate(environment_fresnel + f0 * (1.0 - environment_fresnel));
-    vec3 reflected = ndotv * environment * environment_weight + edge_light;
+    // Shadow dims the reflection by 0.7 (0.5 + 0.75 |n.l|) of its strength (_541; Common[55].x is 0).
+    float reflection_shadow = shadow * 0.7 * fma(abs(dot(normal, to_light)), 0.75, 0.5);
+    vec3 reflected = ndotv * environment * environment_weight * (1.0 - reflection_shadow) + edge_light;
     return diffuse + sun + reflected;
 }
 

@@ -126,6 +126,11 @@
 #include "ocean_translucent_stock_frag_spv.h"
 #include "river_surface_stock_frag_spv.h"
 #include "river_fish_stock_frag_spv.h"
+#include "ocean_stock_shadow_frag_spv.h"
+#include "ocean_fish_stock_shadow_frag_spv.h"
+#include "ocean_translucent_stock_shadow_frag_spv.h"
+#include "river_surface_stock_shadow_frag_spv.h"
+#include "river_fish_stock_shadow_frag_spv.h"
 #include "water_fish_frag_spv.h"
 #include "river_fish_frag_spv.h"
 #include "river_surface_frag_spv.h"
@@ -3495,13 +3500,20 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      shoreline_foam ? Bytecode(shoreline_foam_frag_spv) :
                                      waterfall ? Bytecode(waterfall_frag_spv) :
                                      riverbed ? Bytecode(riverbed_frag_spv) :
-                                     ocean_translucent ? (stock_water_variant_ ? Bytecode(ocean_translucent_stock_frag_spv) :
-                                                                                Bytecode(ocean_translucent_frag_spv)) :
+                                     // Stock water reads the Park set's material shadow bindings when they exist.
+                                     ocean_translucent ? (stock_water_variant_
+                                                  ? (material_shadows_ ? Bytecode(ocean_translucent_stock_shadow_frag_spv)
+                                                                       : Bytecode(ocean_translucent_stock_frag_spv))
+                                                  : Bytecode(ocean_translucent_frag_spv)) :
                                      ocean ? (stock_water_variant_
-                                                  ? (water_fish ? Bytecode(ocean_fish_stock_frag_spv) : Bytecode(ocean_stock_frag_spv))
+                                                  ? (material_shadows_
+                                                         ? (water_fish ? Bytecode(ocean_fish_stock_shadow_frag_spv) : Bytecode(ocean_stock_shadow_frag_spv))
+                                                         : (water_fish ? Bytecode(ocean_fish_stock_frag_spv) : Bytecode(ocean_stock_frag_spv)))
                                                   : (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv))) :
                                      river_wave ? (stock_water_variant_
-                                                  ? (river_fish ? Bytecode(river_fish_stock_frag_spv) : Bytecode(river_surface_stock_frag_spv))
+                                                  ? (material_shadows_
+                                                         ? (river_fish ? Bytecode(river_fish_stock_shadow_frag_spv) : Bytecode(river_surface_stock_shadow_frag_spv))
+                                                         : (river_fish ? Bytecode(river_fish_stock_frag_spv) : Bytecode(river_surface_stock_frag_spv)))
                                                   : (river_fish ? Bytecode(river_fish_frag_spv) : Bytecode(river_surface_frag_spv))) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      museum_water ? Bytecode(museum_water_frag_spv) :

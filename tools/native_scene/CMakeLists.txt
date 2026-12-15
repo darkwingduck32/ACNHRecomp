@@ -79,15 +79,20 @@ list(APPEND shader_headers "${water_fish_frag}" "${water_fish_depth_vert}")
 
 set(stock_water_deps "${CMAKE_CURRENT_SOURCE_DIR}/stock_water.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/scene_tone.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/park_atmosphere.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_probe.glsl"
-    "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl")
-foreach(river_shader IN ITEMS river_surface river_fish river_surface_stock river_fish_stock)
+    "${CMAKE_CURRENT_SOURCE_DIR}/park_surface_brdf.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/display_color.glsl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/directional_shadow.glsl")
+foreach(river_shader IN ITEMS river_surface river_fish river_surface_stock river_fish_stock
+                            river_surface_stock_shadow river_fish_stock_shadow)
     set(header "${CMAKE_CURRENT_BINARY_DIR}/${river_shader}_frag_spv.h")
     set(defines -DNATIVE_SCENE_RIVER_WAVES=1)
     if(river_shader MATCHES "^river_fish")
         list(APPEND defines -DNATIVE_SCENE_WATER_FISH=1)
     endif()
-    if(river_shader MATCHES "_stock$")
+    if(river_shader MATCHES "_stock")
         list(APPEND defines -DNATIVE_SCENE_STOCK_WATER=1)
+    endif()
+    if(river_shader MATCHES "_shadow$")
+        list(APPEND defines -DNATIVE_SCENE_MATERIAL_SHADOWS=1)
     endif()
     add_custom_command(OUTPUT "${header}"
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${defines} --vn "${river_shader}_frag_spv"
@@ -97,7 +102,8 @@ foreach(river_shader IN ITEMS river_surface river_fish river_surface_stock river
         VERBATIM)
     list(APPEND shader_headers "${header}")
 endforeach()
-foreach(ocean_shader IN ITEMS ocean ocean_fish ocean_translucent ocean_stock ocean_fish_stock ocean_translucent_stock)
+foreach(ocean_shader IN ITEMS ocean ocean_fish ocean_translucent ocean_stock ocean_fish_stock ocean_translucent_stock
+                            ocean_stock_shadow ocean_fish_stock_shadow ocean_translucent_stock_shadow)
     set(header "${CMAKE_CURRENT_BINARY_DIR}/${ocean_shader}_frag_spv.h")
     set(ocean_defines -DNATIVE_SCENE_OCEAN_REFRACTION=1)
     if(ocean_shader MATCHES "^ocean_fish")
@@ -105,8 +111,11 @@ foreach(ocean_shader IN ITEMS ocean ocean_fish ocean_translucent ocean_stock oce
     elseif(ocean_shader MATCHES "^ocean_translucent")
         list(APPEND ocean_defines -DNATIVE_SCENE_OCEAN_TRANSLUCENT=1)
     endif()
-    if(ocean_shader MATCHES "_stock$")
+    if(ocean_shader MATCHES "_stock")
         list(APPEND ocean_defines -DNATIVE_SCENE_STOCK_WATER=1)
+    endif()
+    if(ocean_shader MATCHES "_shadow$")
+        list(APPEND ocean_defines -DNATIVE_SCENE_MATERIAL_SHADOWS=1)
     endif()
     add_custom_command(OUTPUT "${header}"
         COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 ${ocean_defines}

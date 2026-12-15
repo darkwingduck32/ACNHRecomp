@@ -877,29 +877,97 @@ constexpr uint32_t water_kind_offset = 100, water_phase_offset = 104, front_face
 constexpr uint32_t light_offset = 112;
 
 constexpr float outdoor_light_exposure = 0.1f;
+constexpr uint32_t stock_scene_light_bit = 0x40000000u;
+// The diffuse level of the outdoor reflection atlas sampled by the Park material.
+constexpr uint32_t probe_ambient_level = 4;
+constexpr uint32_t probe_ambient_width = park_probe_atlas_width >> probe_ambient_level;
+constexpr uint32_t probe_ambient_height = park_probe_atlas_height >> probe_ambient_level;
+constexpr VkDeviceSize probe_ambient_bytes = VkDeviceSize(probe_ambient_width) * probe_ambient_height * 8;
 
-LightConstants light_constants(const std::optional<OutdoorLighting>& lighting) {
+// Sky (+Y) and ground (-Y) radiance of the diffuse reflection level.
+struct ProbeAmbient {
+    std::array<float, 3> sky, ground;
+};
+
+// Inputs of the stock outdoor exposure model shared with the Park material.
+struct StockSceneLight {
+    ProbeAmbient ambient;
+    float probe_gain = 1.f;
+    float log_exposure = 0.f;
+};
+
+float half_to_float(uint16_t value) {
+    const uint32_t sign = uint32_t(value & 0x8000u) << 16, exponent = (value >> 10) & 0x1fu, mantissa = value & 0x3ffu;
+    uint32_t bits;
+    if (exponent == 0) {
+        if (!mantissa) bits = sign;
+        else {
+            float subnormal = std::ldexp(float(mantissa), -24);
+            return sign ? -subnormal : subnormal;
+        }
+    } else if (exponent == 31) bits = sign | 0x7f800000u | (mantissa << 13);
+    else bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
+    float result;
+    std::memcpy(&result, &bits, sizeof result);
+    return result;
+}
+
+// Average the polar rows of the diffuse level. The atlas maps +Y to its first row.
+std::optional<ProbeAmbient> decode_probe_ambient(const void* pixels) {
+    const auto* texels = static_cast<const uint16_t*>(pixels);
+    ProbeAmbient result{};
+    for (uint32_t x = 0; x < probe_ambient_width; ++x)
+        for (uint32_t c = 0; c < 3; ++c) {
+            result.sky[c] += half_to_float(texels[x * 4 + c]) / probe_ambient_width;
+            result.ground[c] += half_to_float(texels[((probe_ambient_height - 1) * probe_ambient_width + x) * 4 + c]) /
+                                probe_ambient_width;
+        }
+    for (uint32_t c = 0; c < 3; ++c)
+        if (!(result.sky[c] >= 0.f && result.sky[c] < 1.e4f && result.ground[c] >= 0.f && result.ground[c] < 1.e4f))
+            return std::nullopt;
+    return result;
+}
+
+LightConstants light_constants(const std::optional<OutdoorLighting>& lighting,
+                               const std::optional<StockSceneLight>& stock = std::nullopt) {
     if (!lighting) return {};
     if (!valid_outdoor_lighting(*lighting)) throw std::invalid_argument("invalid outdoor lighting");
-    // The game supplies HDR light intensities. Use a fixed exposure so the
-    // player's adaptation does not cancel the day-to-night change.
-    const auto pack = [](const auto& color, float intensity) {
+    const auto pack = [](const std::array<float, 3>& color) {
         uint32_t packed = 0;
         for (size_t i = 0; i < 3; ++i) {
             // Square-root encoding preserves precision for low night-time intensities.
-            const float scaled = std::sqrt(std::min(color[i] * intensity * outdoor_light_exposure, 4.0f)) * (1023.0f / 2.0f);
+            const float scaled = std::sqrt(std::clamp(color[i], 0.f, 16.f)) * (1023.0f / 4.0f);
             packed |= uint32_t(std::round(scaled)) << (10 * i);
         }
         return packed;
+    };
+    const auto scaled = [](const auto& color, float scale) {
+        return std::array{color[0] * scale, color[1] * scale, color[2] * scale};
     };
     uint32_t direction = 0;
     for (size_t i = 0; i < 3; ++i) {
         const float component = std::clamp(-lighting->direction[i], -1.0f, 1.0f);
         direction |= uint32_t(std::round((component + 1.0f) * (1023.0f / 2.0f))) << (10 * i);
     }
-    return {pack(lighting->direct_color, lighting->direct_intensity),
-            pack(lighting->sky_color, lighting->hemisphere_intensity),
-            pack(lighting->ground_color, lighting->hemisphere_intensity), direction};
+    if (stock) {
+        // Match the Park material: the sun's Lambert term divided by pi, the diffuse
+        // probe with its archive and material gain, and the evaluated exposure.
+        constexpr float archive_probe_gain = 0.9523809552f, dielectric_transmission = 0.96f;
+        const float exposure = std::exp(stock->log_exposure);
+        const float probe = archive_probe_gain * dielectric_transmission * stock->probe_gain * exposure;
+        const auto sun = scaled(lighting->direct_color, lighting->direct_intensity * exposure / std::numbers::pi_v<float>);
+        auto sky = scaled(stock->ambient.sky, probe), ground = scaled(stock->ambient.ground, probe);
+        for (size_t i = 0; i < 3; ++i) {
+            sky[i] += lighting->sky_color[i] * lighting->hemisphere_intensity * exposure;
+            ground[i] += lighting->ground_color[i] * lighting->hemisphere_intensity * exposure;
+        }
+        return {pack(sun), pack(sky), pack(ground), direction | stock_scene_light_bit};
+    }
+    // Without the probe, the game's HDR light intensities use a fixed exposure so the
+    // player's adaptation does not cancel the day-to-night change.
+    return {pack(scaled(lighting->direct_color, lighting->direct_intensity * outdoor_light_exposure)),
+            pack(scaled(lighting->sky_color, lighting->hemisphere_intensity * outdoor_light_exposure)),
+            pack(scaled(lighting->ground_color, lighting->hemisphere_intensity * outdoor_light_exposure)), direction};
 }
 
 struct GrassUniform {
@@ -1463,6 +1531,13 @@ private:
     std::optional<uint64_t> probe_after_present_frame_;
     uint32_t probe_next_face_{}, probe_next_atlas_{};
     std::array<bool, 2> probe_atlas_initialized_{};
+    // Host copy of the diffuse atlas level. Path-B outdoor materials use its polar rows
+    // as the sky and ground light, with the stock exposure and tone of the Park material.
+    Buffer probe_ambient_readback_;
+    void* probe_ambient_mapping_{};
+    bool probe_ambient_pending_{};
+    std::optional<ProbeAmbient> probe_ambient_;
+    bool stock_scene_light_active_{};
     std::optional<uint32_t> park_surface_atlas_, park_surface_slot_;
     VkDescriptorSetLayout park_surface_scene_layout_{};
     VkDescriptorPool park_surface_pool_{};
@@ -1965,6 +2040,9 @@ OffscreenRenderer::Impl::~Impl() {
         if (shadow_instance_mapping_)
             vkUnmapMemory(device_, shadow_instances_.memory);
         destroy_buffer(readback_);
+        if (probe_ambient_mapping_)
+            vkUnmapMemory(device_, probe_ambient_readback_.memory);
+        destroy_buffer(probe_ambient_readback_);
         destroy_buffer(instances_);
         destroy_buffer(sprites_);
         destroy_buffer(palette_buffer_);
@@ -4269,7 +4347,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 }
             } else if (active_soft_depth->chimney_smoke) {
                 parameters.color_mode = 9u;
-                parameters.effect_control = 1.f / (outdoor_light_exposure * std::numbers::pi_v<float>);
+                // The stock light model packs the sun divided by pi with its exposure.
+                parameters.effect_control = stock_scene_light_active_ ? 1.f :
+                    1.f / (outdoor_light_exposure * std::numbers::pi_v<float>);
             } else if (active_soft_depth->furnishing_steam) {
                 parameters.color_mode = 14u;
             } else if (active_soft_depth->reaction_wind) {
@@ -6674,11 +6754,20 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     if (greenhouse_probe && (lighting || !indoor_lighting || !room_probe_matches_receiver_eye(*greenhouse_probe,
                                                                                   indoor_surface->probe_eye_gain)))
         greenhouse_probe = nullptr;
-    const auto light = light_constants(lighting);
     if (submission_unfinished_) {
         if (!options_.queue_ordered) throw std::runtime_error("previous native Vulkan submission did not complete");
         wait_for_submission();
     }
+    if (probe_ambient_pending_ && !submission_unfinished_) {
+        if (const auto ambient = decode_probe_ambient(probe_ambient_mapping_)) probe_ambient_ = ambient;
+        probe_ambient_pending_ = false;
+    }
+    std::optional<StockSceneLight> stock_light;
+    if (lighting && probe_ambient_ && options_.park_surfaces)
+        stock_light = StockSceneLight{*probe_ambient_, probe ? probe->material_probe_gain : 1.f,
+                                      scene_tone ? scene_tone->log_exposure : 0.f};
+    stock_scene_light_active_ = stock_light.has_value();
+    const auto light = light_constants(lighting, stock_light);
     field_grass_wind_active_ = field_grass_mapping_ && field_grass_wind.has_value();
     if (field_grass_mapping_) {
         FieldGrassUniform wind{};

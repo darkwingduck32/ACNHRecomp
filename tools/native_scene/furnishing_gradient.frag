@@ -55,5 +55,5 @@ void main() {
         diffuse = (diffuse + hemisphere * parameters.diffuse_probe_gain) * world_irradiance(mapped);
     }
     vec3 surface = diffuse * display_to_linear(instance_color.rgb) + emission;
-    color = vec4(linear_to_display(surface), vertex_coverage);
+    color = vec4(scene_display(surface), vertex_coverage);
 }

@@ -48,5 +48,5 @@ void main() {
                                                     vec3(0.04), bed.tint_roughness.w, ao);
         lit = base * (diffuse * ao.environment_color + direct.diffuse_weight) + direct.specular;
     }
-    color = vec4(linear_to_display(max(lit, vec3(0.0))), 1.0);
+    color = vec4(scene_display(lit), 1.0);
 }

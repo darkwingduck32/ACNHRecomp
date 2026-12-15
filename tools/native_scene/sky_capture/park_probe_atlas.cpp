@@ -173,7 +173,8 @@ VkPipeline ParkProbeAtlas::create_pipeline(std::span<const uint32_t> shader, con
 }
 
 void ParkProbeAtlas::record(VkCommandBuffer commands, uint32_t slot_index, bool reused, VkPipelineStageFlags shader_stages,
-                            std::span<const ParkProbeLobe> base, std::span<const ParkProbeLobe> diffuse) const {
+                            std::span<const ParkProbeLobe> base, std::span<const ParkProbeLobe> diffuse,
+                            VkBuffer diffuse_readback) const {
     const auto& slot = slots_.at(slot_index);
     if (!shader_stages) throw std::invalid_argument("Park probe requires a sampling stage");
     const AtlasDraw project = draw_parameters(0, base);
@@ -222,6 +223,15 @@ void ParkProbeAtlas::record(VkCommandBuffer commands, uint32_t slot_index, bool 
     write_level(filters_[1], slot.sets[3], 2, draw_parameters(2, {}));
     write_level(filters_[1], slot.sets[4], 3, draw_parameters(3, {}));
     write_level(filters_[1], slot.sets[5], 4, diffuse_blur);
+    if (diffuse_readback) {
+        // The scratch buffer still holds the final diffuse level, tightly packed.
+        const VkBufferCopy pixels{0, 0, VkDeviceSize(park_probe_atlas_width >> 4) * (park_probe_atlas_height >> 4) * 8};
+        vkCmdCopyBuffer(commands, scratch_, diffuse_readback, 1, &pixels);
+        const VkBufferMemoryBarrier to_host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            diffuse_readback, 0, pixels.size};
+        vkCmdPipelineBarrier(commands, transfer, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &to_host, 0, nullptr);
+    }
 
     atlas_ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
     atlas_ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;

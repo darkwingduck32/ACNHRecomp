@@ -30,7 +30,8 @@ public:
     // for material draws. Use shader_stages from the queue that consumes it.
     // reused is true only if the slot already ended in the sampled layout.
     void record(VkCommandBuffer commands, uint32_t slot, bool reused, VkPipelineStageFlags shader_stages,
-                std::span<const ParkProbeLobe> base = {}, std::span<const ParkProbeLobe> diffuse = {}) const;
+                std::span<const ParkProbeLobe> base = {}, std::span<const ParkProbeLobe> diffuse = {},
+                VkBuffer diffuse_readback = VK_NULL_HANDLE) const;
     VkDescriptorImageInfo sampled(uint32_t slot) const;
     VkImage image(uint32_t slot) const;
 

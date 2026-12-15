@@ -47,5 +47,5 @@ void main() {
     vec3 surface = clamp(base + rim, 0.0, 1.0) * instance_color.rgb;
     if (material.lights.w != 0u)
         surface *= world_irradiance(mapped);
-    color = vec4(linear_to_display(surface), 1.0);
+    color = vec4(scene_display(surface), 1.0);
 }

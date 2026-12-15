@@ -42,5 +42,5 @@ void main() {
         float fresnel = mix(pane.controls.z, 1.0, pow(grazing, 5.0));
         surface += fresnel * mix(ground, sky, clamp(0.5 + 0.5 * reflection.y, 0.0, 1.0));
     }
-    color = vec4(linear_to_display(surface), 1.0);
+    color = vec4(scene_display(surface), 1.0);
 }

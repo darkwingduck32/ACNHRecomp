@@ -39,8 +39,9 @@ vec3 light_grass_receiver(vec3 linear) {
     vec3 sun = unpack_light_color(material.lights.x);
     vec3 sky = unpack_light_color(material.lights.y);
     float lambert = max(unpack_light_vector(material.lights.w).y - 1.0, 0.0);
-    // Keep the existing +Y hemisphere and diffuse bounce. The map attenuates the direct Lambert term.
-    return linear * (sky + sun * (0.2 + lambert * visibility));
+    // Keep the +Y hemisphere and any legacy bounce. The map attenuates the direct Lambert term.
+    float bounce = stock_scene_light() ? 0.0 : 0.2;
+    return scene_output(linear * (sky + sun * (bounce + lambert * visibility)));
 }
 #endif
 

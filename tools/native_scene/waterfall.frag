@@ -72,5 +72,5 @@ void main() {
         specular = direct.specular + sky * mix(waterfall.optics.w, 1.0, pow(grazing, 5.0)) * edge;
     }
     vec3 linear = (tint + vec3(foam)) * diffuse + specular;
-    color = vec4(linear_to_display(max(linear, vec3(0.0))), surface_color.a);
+    color = vec4(scene_display(linear), surface_color.a);
 }

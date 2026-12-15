@@ -167,8 +167,16 @@ void OffscreenRenderer::Impl::record_park_probe_step(const ParkProbeTerrainInput
     // reaches the atlas stage, so material consumers can retain the last result.
     // Keep the last terrain atlas intact across cards, indoor views, and sky-only cycles.
     const auto slot = park_surface_atlas_ ? 1 - *park_surface_atlas_ : probe_next_atlas_;
+    // A terrain atlas also lights the path-B outdoor materials through its diffuse level.
+    if (probe_face_has_terrain_ && !probe_ambient_readback_.handle) {
+        create_buffer(probe_ambient_readback_, probe_ambient_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        check(vkMapMemory(device_, probe_ambient_readback_.memory, 0, VK_WHOLE_SIZE, 0, &probe_ambient_mapping_),
+              "vkMapMemory (probe ambient)");
+    }
     probe_atlas_->record(commands_, slot, probe_atlas_initialized_[slot],
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {}, {},
+                         probe_face_has_terrain_ ? probe_ambient_readback_.handle : VK_NULL_HANDLE);
+    probe_ambient_pending_ |= probe_face_has_terrain_;
     probe_atlas_initialized_[slot] = true;
     probe_next_atlas_ = 1 - slot;
     // The evaluated atmosphere and terrain can light materials while a cloud layer is unavailable.

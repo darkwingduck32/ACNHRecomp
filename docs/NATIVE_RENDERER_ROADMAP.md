@@ -775,3 +775,32 @@ The candidate's blue channel rose from 0.035 to 0.11 against stock's 0.14 on the
 | Probe light (3 runs) | 33.44–33.47 ms | 39.8–41.0 ms | 9.6–11.0 ms | +10.7 to +11.6 ms | +0.8 to +3.6 ms |
 
 Median GPU frame time is unchanged at about 2.4 ms. The candidate shows one or two isolated GPU frames of about 8 ms per 59-frame window that the baseline did not, at F1564, F1536 and F1584 in these runs. The cause is open. Check whether they align with atlas rebuilds.
+
+## 2026-12-15 Stock water lighting and the probe sun lobe
+
+Ocean and inland river surfaces now run ports of the stock Park_UBER water programs instead of the legacy light. The open sea uses `fa26b7e08e326558` and the inland river `587e1cd12261624a`. The material rows come from each section's `const_color0..4` and `const_float0..7`. The surface binds the outdoor probe atlas and scene block as set 3. The ocean fades its wave slopes with radial depth below the scatter origin, Common[80], over the captured Common[29].x of 250. The river uses the stock day fog color, a grazing albedo blend, and a refraction offset scale of 7. The seabed moved to the stock light and reads the texture alpha mask, as stock `2905ec1beeded0ed` does. Its red channel carried a tile grid.
+
+Three faults hid the port at first:
+- **View vector.** The water view vector used the unbent position against a bent camera eye. That pushed every pixel toward grazing view and inflated edge light, Fresnel and scatter about five times. `terrain.vert` now emits the bent `view_position`.
+- **Probe sun.** The outdoor probe drew a Mie sun disc from the sky sun (Common[33]). A raw RGBA16F stock atlas (fa26 at F3108) has no disc there. The stock sun is one GGX lobe added by `932dcd22d8d82ad3`, tinted by the shading light. The native atlas now adds that lobe along the shading light, with roughness 0.1775 and 0.0024 of the direct radiance. The atmosphere pass no longer adds a direct term. The stock lobe sits about 11° above the streamed shading light, with the same azimuth. Its direction source is open: room probes read lobes from guest memory, and the outdoor probe could too.
+- **Seabed mask.** Covered above.
+
+| Matched route (30 fps, interpolation off) | Stock / native luminance, legacy water | Stock water |
+| --- | ---: | ---: |
+| Swimming, ocean | 0.80 | 1.03 |
+| Inland river lower bank | 0.97 | 0.98 |
+| Donut, land (regression) | 1.01 | 1.03 |
+
+Lower-ocean linear RGB at F3108 is now 0.027 / 0.207 / 0.804 against stock 0.026 / 0.190 / 0.636; it was 0.034 / 0.307 / 0.787 on the legacy light. Remaining differences:
+- The dock base near the swimmer reads lighter than stock through the water.
+- The crest term `_487` and water shadows are not ported.
+- The river-mouth translucent program `613329b58bbd1870` is unchecked.
+
+All nine renderer tests passed. Three alternating donut scores were noisy for both builds; the earlier session's baseline had zero late frames. Every run presented 59 of 59 frames with no missing frames and zero guest graphics commands.
+
+| Donut score (3 runs each) | P99 viewer work | P99 slack | P01 slack | Late |
+| --- | ---: | ---: | ---: | ---: |
+| Probe light baseline | 22.1–23.8 ms | +11.3 to +12.4 ms | −7.5 to −6.2 ms | 1, 1, 4 |
+| Stock water | 17.7–27.4 ms | +11.8 to +12.7 ms | −12.2 to −1.1 ms | 3, 3, 6 |
+
+Rerun these on a quiet machine before reading a cost into the difference. [Receipts and comparisons](/H:/ACNH/ACNHRecomp/private/parity-water)

@@ -10,7 +10,7 @@ void main() {
     if (!gl_FrontFacing)
         discard;
 
-    // The stock seaside material colors the alpha mask with the atmosphere
+    // Stock 2905ec1beeded0ed colors the texture's alpha mask with the atmosphere
     // sampled by the seabed pass. Its dark borders retain const_color2.
     const vec3 tint = vec3(0.3, 0.19, 0.124);
     const vec3 scattering = vec3(0.0, 0.0155248, 0.0203023);
@@ -20,6 +20,6 @@ void main() {
     vec3 atmosphere = material.lights.w == 0u ? vec3(0.07, 0.12, 0.18)
                     : stock_scene_light() ? unpack_light_color(material.lights.y) / 0.914285714
                                           : legacy_light_color(material.lights.y, false);
-    vec3 bed = clamp(atmosphere * tint + scattering, 0.0, 1.0) * mix(edge, vec3(1.0), texture(edge_mask, uv).r);
+    vec3 bed = clamp(atmosphere * tint + scattering, 0.0, 1.0) * mix(edge, vec3(1.0), texture(edge_mask, uv).a);
     color = vec4(scene_display(bed), 1.0);
 }

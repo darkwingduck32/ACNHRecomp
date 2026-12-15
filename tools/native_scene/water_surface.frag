@@ -57,6 +57,10 @@ vec2 refracted_water_uv(vec2 uv, float depth, vec2 slope) {
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 3) in vec3 light_position;
 layout(location = 4) flat in vec3 water_view;
+#ifdef NATIVE_SCENE_STOCK_WATER
+// The bent position for view vectors; light_position stays unbent for the stock lighting space.
+layout(location = 6) in vec3 view_position;
+#endif
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
 layout(location = 5) in vec3 ocean_uv_coverage;
 #endif
@@ -177,7 +181,7 @@ StockWaterMaterial stock_water_rows() {
 // Stock water: transmitted scene and deep-water fog beneath the Park_UBER surface lighting.
 vec3 stock_water_radiance(vec3 normal) {
     StockWaterMaterial water = stock_water_rows();
-    vec3 to_viewer = normalize(stock_scene.camera_position.xyz - light_position);
+    vec3 to_viewer = normalize(stock_scene.camera_position.xyz - view_position);
     vec2 uv = gl_FragCoord.xy * view.inverse_extent;
     float scene_depth = texture(opaque_depth, uv).r;
     float thickness = water_scene_thickness(uv, scene_depth);

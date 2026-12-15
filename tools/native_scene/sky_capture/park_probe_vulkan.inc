@@ -173,8 +173,19 @@ void OffscreenRenderer::Impl::record_park_probe_step(const ParkProbeTerrainInput
         check(vkMapMemory(device_, probe_ambient_readback_.memory, 0, VK_WHOLE_SIZE, 0, &probe_ambient_mapping_),
               "vkMapMemory (probe ambient)");
     }
+    // Stock 932dcd22d8d82ad3 adds the sun to the projected atlas as one GGX lobe (the dome
+    // itself carries no direct disc). A raw stock atlas at the swim witness gives a lobe of
+    // roughness 0.1775 tinted by the shading light at 0.0024 of its radiance.
+    std::vector<ParkProbeLobe> sun_lobe;
+    if (inputs.lighting && valid_environment_lighting(*inputs.lighting)) {
+        const auto& light = *inputs.lighting;
+        constexpr float lobe_roughness = 0.1775f, lobe_gain = 0.0024f;
+        const float scale = light.direct_intensity * lobe_gain;
+        sun_lobe.push_back({{light.direction[0], light.direction[1], -light.direction[2]}, lobe_roughness,
+                            {light.direct_color[0] * scale, light.direct_color[1] * scale, light.direct_color[2] * scale}});
+    }
     probe_atlas_->record(commands_, slot, probe_atlas_initialized_[slot],
-                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {}, {},
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, sun_lobe, {},
                          probe_face_has_terrain_ ? probe_ambient_readback_.handle : VK_NULL_HANDLE);
     probe_ambient_pending_ |= probe_face_has_terrain_;
     probe_atlas_initialized_[slot] = true;

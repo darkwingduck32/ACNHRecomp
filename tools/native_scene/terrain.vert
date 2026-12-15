@@ -15,6 +15,8 @@ layout(location = 3) out vec3 light_position;
 #endif
 #ifdef NATIVE_SCENE_WATER
 layout(location = 4) flat out vec3 water_view;
+// The position the camera sees: after the Drum bend, in the eye's space.
+layout(location = 6) out vec3 view_position;
 #endif
 #ifdef NATIVE_SCENE_OCEAN_VERTEX
 layout(location = 5) in vec3 stored_ocean_uv_coverage;
@@ -43,6 +45,7 @@ void main() {
                        dot(camera.camera_rows[2], world_position),
                        dot(camera.camera_rows[3], world_position));
 #ifdef NATIVE_SCENE_WATER
+    view_position = world_position.xyz;
     vec3 axis = -camera.camera_rows[3].xyz;
     water_view = dot(axis, axis) > 1e-8 ? normalize(axis) : vec3(0.0, 1.0, 0.0);
 #endif

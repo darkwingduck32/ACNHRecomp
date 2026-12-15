@@ -32,7 +32,6 @@ void main() {
     vec2 uv = vec2((ray.z > 0.0 ? 0.5 : -0.5) * angles.x, angles.y) * park_sky_inv_pi;
     vec3 scatter = park_sky_scattered(texture(atmosphere_atlas, uv).rgb, ray, sky.sun.xyz,
                                       sky.tint.rgb, sky.atmosphere.yz);
-    vec3 direct = park_sky_direct(normalize(world), sky.light_direction.xyz, sky.light.rgb,
-                                 sky.lobes, sky.exposure.xyz);
-    color = vec4(scatter * sky.eye_gain.w + direct, 1.0);
+    // The stock probe dome has no direct sun; the atlas adds it as a lobe along the shading light.
+    color = vec4(scatter * sky.eye_gain.w, 1.0);
 }

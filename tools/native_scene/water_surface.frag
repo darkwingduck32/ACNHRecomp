@@ -83,6 +83,25 @@ float fish_coverage() {
 
 const vec3 luma_weights = vec3(0.2126, 0.7152, 0.0722);
 
+#ifdef NATIVE_SCENE_STOCK_WATER
+// The stock open sea (fa26b7e08e326558) refracts a half-resolution copy of the opaque scene (tcb_2C).
+// A linear tap at the corner of four full-resolution texels is their 2x2 box average, which is one
+// half-resolution texel; filtering four of them bilinearly reproduces the stock sample.
+vec3 stock_sea_half_resolution(vec2 uv) {
+    vec2 full = vec2(textureSize(opaque_color, 0));
+    vec2 half_texel = uv * full * 0.5 - 0.5;
+    vec2 base = floor(half_texel);
+    vec2 weight = half_texel - base;
+    vec2 corner = (base * 2.0 + 1.0) / full;
+    vec2 step = 2.0 / full;
+    vec3 a = texture(opaque_color, corner).rgb;
+    vec3 b = texture(opaque_color, corner + vec2(step.x, 0.0)).rgb;
+    vec3 c = texture(opaque_color, corner + vec2(0.0, step.y)).rgb;
+    vec3 d = texture(opaque_color, corner + step).rgb;
+    return mix(mix(a, b, weight.x), mix(c, d, weight.x), weight.y);
+}
+#endif
+
 // World-space phase keeps independently published tiles continuous. Fade
 // each wave when its projected period is too small to resolve.
 vec3 ripple(vec2 position, vec2 frequency, float shift, float amplitude) {
@@ -203,7 +222,8 @@ vec3 stock_water_radiance(vec3 normal) {
             ? clamp(uv + offset * clamp(warped_thickness / thickness, 0.5, 1.0), 0.0, 1.0) : uv;
         float refracted_depth = texture(opaque_depth, refracted).r;
         fog_thickness = refracted_depth < 1.0 ? max(water_scene_thickness(refracted, refracted_depth), 0.0) : 1.0e4;
-        transmitted = stock_water_untone(texture(opaque_color, refracted).rgb);
+        transmitted = stock_water_untone(stock_water_river(water) ? texture(opaque_color, refracted).rgb
+                                                                   : stock_sea_half_resolution(refracted));
     }
     // Stock 911007845f398fde turns the surface normal with the drum bend, as Park surfaces do;
     // the view vector above already comes from the bent position.

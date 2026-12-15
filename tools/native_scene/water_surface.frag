@@ -40,6 +40,10 @@ vec2 water_rotation(vec2 value, vec2 row) {
     return vec2(dot(value, vec2(row.x, -row.y)), dot(value, row.yx));
 }
 
+vec2 water_normal_uv(vec2 position, vec4 origin_scale, vec4 rotation) {
+    return water_rotation(position - origin_scale.xy, rotation.xy) * origin_scale.zw;
+}
+
 vec2 water_normal_layer(sampler2D map, vec2 position, vec4 origin_scale, vec4 rotation) {
     vec2 uv = water_rotation(position - origin_scale.xy, rotation.xy) * origin_scale.zw;
     return water_rotation(texture(map, uv).xy, rotation.xy) * rotation.z;
@@ -178,6 +182,9 @@ StockWaterMaterial stock_water_rows() {
 #undef STOCK_WATER_ROW
 }
 
+// Stock open-sea crest weight (_487), set while the wave slopes are built.
+float stock_water_crest = 0.0;
+
 // Stock water: transmitted scene and deep-water fog beneath the Park_UBER surface lighting.
 vec3 stock_water_radiance(vec3 normal) {
     StockWaterMaterial water = stock_water_rows();
@@ -200,7 +207,8 @@ vec3 stock_water_radiance(vec3 normal) {
     }
     vec3 body = stock_water_body(water, normal, transmitted, fog_thickness);
     vec3 surface = stock_water_surface(water, normal, to_viewer, light_position.z, 1.0);
-    vec3 radiance = body + surface;
+    // The open sea adds its crest lit by the sun and const_color4 beneath the depth fog.
+    vec3 radiance = body + surface + stock_water_crest * stock_scene.light_rgb.rgb * water.color4.rgb;
 #ifdef NATIVE_SCENE_WATER_FISH
     radiance = mix(radiance, radiance * vec3(0.75, 0.39, 1.11), fish_coverage());
 #endif
@@ -239,6 +247,16 @@ void main() {
                 normal_height = sqrt(max(0.0, 1.0 - dot(coarse, coarse)));
             }
             wave = vec3(-slopes.x, slopes.y, 0.0);
+#ifdef NATIVE_SCENE_STOCK_WATER
+            {
+                // Stock fa26b7e08e326558 lights crests where both raw choppy samples are flat:
+                // pow(prod(0.5 - 0.5 |slope|), Common[51].x) * Common[51].w with the captured 7.2 and 1.4e8.
+                vec2 first = texture(ocean_normal, water_normal_uv(position, view.ocean_waves[0], view.ocean_waves[1])).xy;
+                vec2 second = texture(ocean_normal_ory, water_normal_uv(position, view.ocean_waves[2], view.ocean_waves[3])).xy;
+                vec4 flatness = fma(abs(vec4(first, second)), vec4(-0.5), vec4(0.5));
+                stock_water_crest = clamp(pow(flatness.x * flatness.y * flatness.z * flatness.w, 7.2) * 1.4e8, 0.0, 1.0);
+            }
+#endif
         } else
 #endif
         {
@@ -268,6 +286,13 @@ void main() {
             float depth = length(scene_row.yz) - length(vec2(light_position.y, shifted_z));
             float fade = max(clamp(depth / scene_row.w, 0.0, 1.0), 1.0 - stock_scene.drum_feature.z);
             wave.xy *= fade;
+#ifdef NATIVE_SCENE_OCEAN_REFRACTION
+            // Crest band near the shore (Common[82] = 0.75, 10; Common[36].w = 5) plus the coverage term
+            // (Common[34].w = 3.5), both captured outdoor values that are not streamed.
+            float band = clamp(depth / 10.0, 0.0, 1.0) * (1.0 - clamp(depth / scene_row.w, 0.0, 1.0));
+            band = clamp(clamp(band - 0.75, 0.0, 1.0) * 5.0, 0.0, stock_scene.drum_feature.z);
+            stock_water_crest *= clamp(band + pow(clamp(ocean_uv_coverage.z, 0.0, 1.0), 3.5), 0.0, 1.0);
+#endif
         }
     }
 #endif

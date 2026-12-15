@@ -56,8 +56,13 @@ bool stock_water_river(StockWaterMaterial water) { return water.fog.z > 0.5; }
 vec3 stock_water_untone(vec3 display) {
     if (stock_scene.tone.z == 0.0)
         return display_to_linear(display);
+    // apply_scene_tone scales the exposed color by its luminance curve (1 - exp(-y)) / y, and only blends to
+    // per-channel 1 - exp(-x) by luminance squared. Inverting through luminance keeps saturated colors from
+    // overshooting, which a per-channel inverse does: it turned submerged lilac hair blue.
     vec3 toned = clamp(display_to_linear(display), 0.0, 0.999);
-    return -log(1.0 - toned) * exp(-stock_scene.tone.x);
+    float toned_luma = min(dot(toned, vec3(0.2989119887, 0.5866109729, 0.1144779995)), 0.999);
+    vec3 exposed = toned_luma > 1.0e-5 ? toned * (-log(1.0 - toned_luma) / toned_luma) : toned;
+    return exposed * exp(-stock_scene.tone.x);
 }
 
 // Screen offset in the original 1280x720 target units, scaled by the surface normal.

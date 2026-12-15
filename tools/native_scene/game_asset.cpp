@@ -3282,6 +3282,28 @@ public:
         }
     }
 
+    // Park shoreline programs 668f14369a81bea2, 82549b79f473ba2f and b990a82ebc37b161 fade submerged
+    // rock into the seabed color, clamp(probe * const_color0 + const_color1), by vertex alpha squared.
+    // Such sections join the seabed pass with one minus their vertex alpha as coverage.
+    bool decode_submerged_blend(const SurfaceSection& section, Mesh& mesh) const {
+        constexpr std::array<std::array<float, 3>, 2> seabed{{{0.3f, 0.19f, 0.124f}, {0.f, 0.0155248f, 0.0203023f}}};
+        try {
+            for (size_t i = 0; i < seabed.size(); ++i) {
+                const auto offset = material_parameter(section.material, "const_color" + std::to_string(i), 15, 16);
+                for (size_t c = 0; c < 3; ++c)
+                    if (std::abs(file_.f32(offset + 4 * c) - seabed[i][c]) > 1e-4f) return false;
+            }
+            const auto colors = unorm_vertex_colors(section.shape, mesh.positions.size());
+            if (colors.size() != mesh.positions.size()) return false;
+            mesh.vertex_coverage.resize(colors.size());
+            // Coverage 1 is plain seabed, the default for meshes without the stream.
+            for (size_t i = 0; i < colors.size(); ++i) mesh.vertex_coverage[i] = 1.f - colors[i][3] / 255.f;
+            return true;
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+    }
+
     bool decode_ocean_base_wave(const SurfaceSection& section, Mesh& mesh) const {
         const auto shader = file_.u64(section.material + 32);
         if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" ||
@@ -10020,7 +10042,12 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                         file.decode_shoreline_coverage(section, mesh);
                     if (ocean_clip && ocean_surface(mesh.water))
                         file.decode_ocean_base_wave(section, mesh);
-                    if (section.material_name == seabed) {
+                    if (textured && material->foam == Foam::none && section.material_name != seabed &&
+                        file.decode_submerged_blend(section, mesh)) {
+                        mesh.seabed = true;
+                        mesh.front_faces_only = true;
+                        mesh.alpha_cutoff = 0.f;
+                    } else if (section.material_name == seabed) {
                         // SeaBack faces down from the surface. SeaFloor faces up beneath it.
                         mesh.seabed = true;
                         mesh.front_faces_only = true;

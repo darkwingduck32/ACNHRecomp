@@ -805,9 +805,13 @@ All nine renderer tests passed. Three alternating donut scores were noisy for bo
 
 Rerun these on a quiet machine before reading a cost into the difference. [Receipts and comparisons](/H:/ACNH/ACNHRecomp/private/parity-water)
 
-Resume point, submerged shoreline. The light patch around the swimmer at F3108 is the dock's rock foundation seen through shallow water. The water body matches stock. Stock draws shoreline rock with Park programs `668f14369a81bea2`, `82549b79f473ba2f`, `872f0da126e7376c` and `b990a82ebc37b161` (vertex `a67736d80b96b162`).
-- **Stock blend:** output = mix(seabed tint, lit surface, a²), where a is vertex attribute 12's alpha (`_50.w`).
-- **Seabed tint:** clamp(probe(up) × c6[13] + c6[14]) × mix(c6[15], 1, mask), with the same constants as the seabed: (0.3, 0.19, 0.124), (0, 0.0155, 0.0203), (0.15, 0.1, 0.15). The mask is texture 12's x channel.
-- **Native:** the rock stays fully lit. It is not a shoreline section. A test that added this blend to every shoreline section with the seabed constants matched none. The rock comes from a world model, likely the dock base, so the blend belongs where that model's Park materials are decoded.
+Submerged shoreline rock. The light patch around the swimmer at F3108 was the dock's rock foundation seen through shallow water. Stock draws shoreline rock with Park programs `668f14369a81bea2`, `82549b79f473ba2f` and `b990a82ebc37b161`. They fade the lit surface into the seabed color, clamp(probe × const_color0 + const_color1), by the squared alpha of vertex color `_c0`. The native shoreline now detects sections with the seabed's const_color0 and const_color1 and draws them in the seabed pass. Their coverage carries one minus that alpha. The rock now fades into the water as it does in stock. Around the dock base, linear RGB moved from 0.052 / 0.222 / 0.770 to 0.053 / 0.238 / 0.858, against stock's 0.061 / 0.262 / 0.838. Swim luminance is 1.02, donut 1.03 and umbrellas 1.04. All nine renderer tests passed.
 
-The next step is to identify the model and port the blend there. Vertex attribute 12 is `_c0`. The seabed pass's `terrain_textured.vert` coverage slot can carry one minus that alpha; 1 means plain seabed. The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The waterfall and airport-coast routes can't be compared right now: the dense and shoreline fixtures no longer reproduce their recorded stock framing and layout.
+The donut timing was rerun on a quiet machine. Every run presented 59 of 59 frames with zero late or missing deadlines.
+
+| Donut score (3 runs each, quiet) | P99 presentation interval | P99 viewer work | P99 slack | P01 slack |
+| --- | ---: | ---: | ---: | ---: |
+| Probe light baseline | 36.9–38.4 ms | 7.7–10.6 ms | +11.4 to +12.0 ms | +5.2 to +7.0 ms |
+| Stock water | 36.8–41.0 ms | 8.1–11.9 ms | +11.7 to +12.0 ms | +3.5 to +7.8 ms |
+
+The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The waterfall and airport-coast routes can't be compared right now: the dense and shoreline fixtures no longer reproduce their recorded stock framing and layout. Still open: wave crests (`_487`), water shadows, and the river-mouth translucent program `613329b58bbd1870`.

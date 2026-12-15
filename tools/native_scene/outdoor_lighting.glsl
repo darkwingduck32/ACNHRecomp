@@ -83,6 +83,17 @@ vec3 world_irradiance(vec3 normal) {
            sun * (bounce + max(dot(normal, direction), 0.0));
 }
 
+// Stock effect programs read the incidence floor from the effect lighting block
+// (c13[0].y, 0.8 in every captured outdoor frame). The legacy model keeps no floor.
+vec3 effect_irradiance(vec3 normal) {
+    if (!stock_scene_light()) return world_irradiance(normal);
+    vec3 direction = unpack_light_vector(material.lights.w) - 1.0;
+    vec3 sun = unpack_light_color(material.lights.x);
+    vec3 sky = unpack_light_color(material.lights.y);
+    vec3 ground = unpack_light_color(material.lights.z);
+    return mix(ground, sky, clamp(0.5 + 0.5 * normal.y, 0.0, 1.0)) + sun * max(dot(normal, direction), 0.8);
+}
+
 // Water materials keep the legacy light (fixed 0.1 exposure, no hemisphere) until
 // their own stock comparison. Under the stock model the sun is packed divided by pi.
 vec3 legacy_light_color(uint packed, bool sun) {

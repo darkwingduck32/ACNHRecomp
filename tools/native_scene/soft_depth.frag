@@ -152,7 +152,9 @@ vec4 swimming_splash_surface(ParticleMaterialParameters p) {
     }
     vec3 weight = detailed ? 1.0 - intensity.rgb * intensity.rgb : intensity.rgb;
     vec3 dye = mix(p.texture_mix.rgb, instance_color.rgb, weight);
-    vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * particle_light_scale();
+    // The stock splash sheet and foam programs floor the sun incidence at the effect
+    // lighting minimum (0.8), so sheets turned from the sun still read as bright foam.
+    vec3 light = material.lights.w == 0u ? vec3(1.0) : effect_irradiance(normal) * particle_light_scale();
     float alpha = clamp((intensity.a - p.opacity.y) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(dye * light + specular, alpha);
 }

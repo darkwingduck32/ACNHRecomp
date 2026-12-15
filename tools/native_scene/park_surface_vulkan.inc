@@ -7,9 +7,10 @@ void OffscreenRenderer::Impl::create_park_surface_layout() {
         VkDescriptorSetLayoutBinding{4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
         VkDescriptorSetLayoutBinding{5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
         VkDescriptorSetLayoutBinding{6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
     };
     const VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        nullptr, 0, material_shadows_ ? 5u : 2u, bindings.data()};
+        nullptr, 0, material_shadows_ ? 6u : 2u, bindings.data()};
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
           "create Park surface scene layout");
 }
@@ -17,7 +18,7 @@ void OffscreenRenderer::Impl::create_park_surface_layout() {
 void OffscreenRenderer::Impl::create_park_surface_scene() {
     const uint32_t slots = material_shadows_ ? 4 : 2;
     const VkDescriptorPoolSize sizes[]{
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, material_shadows_ ? 6u : 2u}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slots},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, material_shadows_ ? 8u : 2u}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slots},
     };
     const VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, sizes};
     check(vkCreateDescriptorPool(device_, &pool, nullptr, &park_surface_pool_), "create Park surface atlas descriptors");
@@ -40,6 +41,7 @@ void OffscreenRenderer::Impl::create_park_surface_scene() {
         if (material_shadows_) {
             write_material_shadow_descriptors(park_surface_sets_[slot], 4, 5);
             write_overhead_descriptor(park_surface_sets_[slot], 6);
+            write_overhead_descriptor(park_surface_sets_[slot], 7, clamp_sampler_);
         }
     }
 }

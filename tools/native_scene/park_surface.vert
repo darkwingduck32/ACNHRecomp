@@ -24,6 +24,8 @@ layout(location = 2) out float original_z;
 layout(location = 3) out vec3 surface_tangent;
 layout(location = 4) out vec3 surface_bitangent;
 layout(location = 5) out vec3 surface_normal;
+// Height before the Drum bend, for the top-down spatial occlusion.
+layout(location = 8) out float original_y;
 
 vec3 posed_direction(vec3 local_direction) {
 #ifdef NATIVE_SCENE_SKINNING
@@ -43,6 +45,7 @@ void main() {
     bent_world = deform_world(posed, camera.wave, camera.drum);
     gl_Position = transform_clip_position(camera.camera_rows, bent_world);
     original_z = posed.z;
+    original_y = posed.y;
     surface_uv = texcoord_coverage.xy;
 #ifdef NATIVE_SCENE_INDOOR_SKYLIGHT
     // The original skylight projection uses the world position before the Drum bend.

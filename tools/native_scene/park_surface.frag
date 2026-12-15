@@ -26,7 +26,24 @@ layout(set = 2, binding = 4) uniform sampler2DShadow light_depth;
 layout(set = 2, binding = 5, std140) uniform DirectionalShadowReceiver {
     vec4 light_camera[4];
     vec4 parameters; // Strength and receiver depth bias.
+    vec4 overhead_camera[4];
+    vec4 overhead_parameters; // Enabled, receiver bias, top height and height span.
 } receiver_shadow;
+// Straight-down depth of the structures that stand in the sea (stock tcb_24 covers them).
+layout(set = 2, binding = 7) uniform sampler2D overhead_height;
+
+// Stock _418: Park opaque programs darken a surface by the height of what stands above it in the top-down map.
+// Common c7[4] = (0.4, 0) and c7[5] = (0.5, 0.2) give 0.4 * sqrt(1 - exp(-0.2 * (above - y))).
+float park_spatial_occlusion(vec3 unbent_world) {
+    if (receiver_shadow.overhead_parameters.x <= 0.0) return 0.0;
+    vec4 world = vec4(unbent_world, 1.0);
+    vec2 uv = vec2(dot(receiver_shadow.overhead_camera[0], world), dot(receiver_shadow.overhead_camera[1], world)) * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return 0.0;
+    float depth = textureLod(overhead_height, uv, 0.0).r;
+    if (depth >= 1.0) return 0.0;
+    float above = receiver_shadow.overhead_parameters.z - depth * receiver_shadow.overhead_parameters.w;
+    return 0.4 * sqrt(park_saturate(1.0 - exp(-0.2 * (above - unbent_world.y))));
+}
 #define PARK_SHADOWED_DIRECT(radiance) ((radiance) * shadow_visibility)
 #else
 #define PARK_SHADOWED_DIRECT(radiance) radiance
@@ -78,6 +95,7 @@ layout(location = 2) in float unshifted_world_z;
 layout(location = 3) in vec3 tangent;
 layout(location = 4) in vec3 bitangent;
 layout(location = 5) in vec3 normal;
+layout(location = 8) in float unshifted_world_y;
 layout(location = 0) out vec4 color;
 
 void main() {
@@ -132,7 +150,11 @@ void main() {
 #endif
 
     // Authored AO and the independent feature AO still apply without projected World AO.
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+    float spatial_occlusion = park_spatial_occlusion(vec3(world_position.x, unshifted_world_y, unshifted_world_z));
+#else
     const float spatial_occlusion = 0.0;
+#endif
     const float shadow_strength = 0.0;
     float world_occlusion = park_world_occlusion(feature, 0.95, scene.feature_targets.w, spatial_occlusion);
     ParkOcclusion occlusion = park_occlusion(mix_sample.g, world_occlusion, albedo,

@@ -1190,7 +1190,7 @@ private:
     void create_sampled_depth_target(Image& image, VkRenderPass& pass, VkFramebuffer& framebuffer, VkExtent2D size);
     void create_shadow_targets();
     void write_material_shadow_descriptors(VkDescriptorSet set, uint32_t map_binding, uint32_t uniform_binding);
-    void write_overhead_descriptor(VkDescriptorSet set, uint32_t binding);
+    void write_overhead_descriptor(VkDescriptorSet set, uint32_t binding, VkSampler sampler = VK_NULL_HANDLE);
     void create_fish_targets();
     void create_soft_depth_resources();
     void create_furnishing_water_resources();
@@ -1666,7 +1666,7 @@ private:
     std::uint32_t overhead_instance_capacity_{};
     std::vector<Instance> overhead_casters_;
     std::optional<VertexConstants> overhead_;
-    float overhead_bias_{};
+    float overhead_bias_{}, overhead_top_{}, overhead_span_{};
     bool overhead_initialized_{};
     std::array<Interval, 3> shadow_light_region_{};
     Buffer material_shadow_uniform_{};
@@ -3370,8 +3370,9 @@ void OffscreenRenderer::Impl::write_material_shadow_descriptors(VkDescriptorSet 
                             sizeof(MaterialShadowUniform), uniform_binding);
 }
 
-void OffscreenRenderer::Impl::write_overhead_descriptor(VkDescriptorSet set, uint32_t binding) {
-    const VkDescriptorImageInfo image{shadow_sampler_, overhead_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+void OffscreenRenderer::Impl::write_overhead_descriptor(VkDescriptorSet set, uint32_t binding, VkSampler sampler) {
+    const VkDescriptorImageInfo image{sampler ? sampler : shadow_sampler_, overhead_depth_.view,
+                                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
     const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
         .dstBinding = binding, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .pImageInfo = &image};
@@ -4671,6 +4672,8 @@ void OffscreenRenderer::Impl::prepare_overhead(const VertexConstants& constants,
     projection[15] = 1.0f;
     // A caster must hang at least half a unit above the water it covers.
     overhead_bias_ = static_cast<float>(0.5 / span);
+    overhead_top_ = static_cast<float>(top);
+    overhead_span_ = static_cast<float>(span);
     std::ranges::sort(overhead_casters_, {}, &Instance::mesh);
     constexpr auto limit = std::min<std::uint64_t>(UINT32_MAX, std::numeric_limits<std::size_t>::max() / sizeof(Instance));
     grow_upload(overhead_instances_, overhead_instance_mapping_, overhead_instance_capacity_,
@@ -5043,7 +5046,7 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         }
         if (overhead_) {
             uniform.overhead_camera = overhead_->camera;
-            uniform.overhead_parameters = {1.f, overhead_bias_, 0, 0};
+            uniform.overhead_parameters = {1.f, overhead_bias_, overhead_top_, overhead_span_};
         }
         std::memcpy(material_shadow_mapping_, &uniform, sizeof(uniform));
     }

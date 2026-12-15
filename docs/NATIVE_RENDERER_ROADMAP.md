@@ -755,3 +755,23 @@ Commit `fcfe711e` renders the title's evaluated quantity, ingredient costs, arro
 The solo combined Release score ran in the background at 30 fps with full supported fidelity, interpolation and readback off, and zero guest graphics commands. All 591 source frames met their deadlines. The viewer presented 588, with 15 late and three missing at the start of the crafting sequence, F5242 to F5244. P99 source interval was 33.51 ms, presentation interval 50.58 ms, viewer work 17.59 ms, and deadline slack +21.66 ms. P01 slack was -3.59 ms. All nine renderer tests and the full original-ROMFS and focused Workbench artwork checks passed. [Matched Release audit](/H:/ACNH/ACNHRecomp/private/native-workbench-quantity/aggregate-release-audit.json) · [Score receipt](/H:/ACNH/ACNHRecomp/private/native-workbench-quantity/native-quantity-combined-score/receipt.json) · [Original-ROMFS checks](/H:/ACNH/ACNHRecomp/private/native-workbench-quantity/romfs-combined.log)
 
 For each follow-up, record the change, what remains, and a receipt or commit. Compare representative scenes against stock in motion at 30 fps with interpolation off and full supported fidelity. Record p99 presentation interval, p99 viewer work time, p99 deadline slack, and missed deadlines from background desktop runs. Favor coverage across asset families and complete interactions before tuning minor color differences.
+
+## 2026-12-15 Shared outdoor light from the reflection probe
+
+The native lawn, foliage, trees, textured and cutout furnishings, umbrellas, lit particles, resident faces, furnishing gradients and house windows lit with a fixed 0.1 exposure. The game publishes a hemisphere intensity of zero, so these materials received no sky or ground light and skipped the stock outdoor tone curve. Only Park_UBER surfaces used the probe and the tone curve. A typed-stream dump confirmed evaluated log exposure 0 and hemisphere intensity 0 on every outdoor route checked. Commits `43eb734a` and `6b9c0adc` copy the diffuse level of the outdoor reflection atlas to the host when it rebuilds (a 4 KiB copy). The atlas's polar rows supply sky and ground light with the Park material's archive and material probe gain. The sun is packed as the Park Lambert term divided by pi, the evaluated exposure is baked in, and a flag bit selects the stock model and tone curve in the shared GLSL helpers. Without a terrain atlas the legacy model is unchanged. Ocean and river surfaces, waterfalls, riverbed, seabed and fountain flow stay on the legacy light: under the stock model the ocean blew out to flat cyan and the river turned pale. Those materials need their own stock comparison. [Receipts and comparisons](/H:/ACNH/ACNHRecomp/private/parity-shared-lighting)
+
+| Matched route (30 fps, interpolation off) | Stock / native linear luminance, before | After |
+| --- | ---: | ---: |
+| Donut, lawn and orchard | 2.44 | 1.01 |
+| Rain with umbrellas | 2.60 | 1.04 |
+| Inland river lower bank | 1.99 | 0.97 |
+| Swimming, ocean | 0.85 | 0.80 |
+
+The candidate's blue channel rose from 0.035 to 0.11 against stock's 0.14 on the donut route. Native tree shadows and the distant grass edge highlight are slightly lighter than stock. All nine renderer tests passed. Six alternating background scores on the donut route ran at full supported fidelity with readback and interpolation off. Each presented 59 of 59 frames with zero late or missing deadlines and zero guest graphics commands.
+
+| Donut score | P99 source interval | P99 presentation interval | P99 viewer work | P99 slack | P01 slack |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline (3 runs) | 33.33–33.37 ms | 36.9–38.2 ms | 6.6–8.9 ms | +11.3 to +12.0 ms | +2.6 to +6.2 ms |
+| Probe light (3 runs) | 33.44–33.47 ms | 39.8–41.0 ms | 9.6–11.0 ms | +10.7 to +11.6 ms | +0.8 to +3.6 ms |
+
+Median GPU frame time is unchanged at about 2.4 ms. The candidate shows one or two isolated GPU frames of about 8 ms per 59-frame window that the baseline did not, at F1564, F1536 and F1584 in these runs. The cause is open. Check whether they align with atlas rebuilds.

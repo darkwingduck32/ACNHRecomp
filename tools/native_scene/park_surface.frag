@@ -22,6 +22,15 @@ layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 #ifdef NATIVE_SCENE_PARK_EMISSIVE
 layout(set = 1, binding = 2) uniform sampler2D emission_texture;
 #endif
+#ifdef NATIVE_SCENE_PARK_TINT
+// Stock 8fd3c4f2e0249eda multiplies albedo by mix(c14, c13, mask): c14 is the live instance color and
+// c13 the authored const_color0.
+layout(set = 1, binding = 2) uniform ParkTint {
+    vec4 fixed_color;
+} tint;
+layout(set = 1, binding = 3) uniform sampler2D tint_mask;
+layout(location = 9) flat in vec3 live_tint;
+#endif
 layout(set = 2, binding = 0) uniform sampler2D probe_atlas;
 #ifdef NATIVE_SCENE_MATERIAL_SHADOWS
 #include "directional_shadow.glsl"
@@ -126,6 +135,9 @@ void main() {
     vec3 source_albedo = source.rgb;
 #else
     vec3 source_albedo = texture(albedo_texture, uv).rgb;
+#endif
+#ifdef NATIVE_SCENE_PARK_TINT
+    source_albedo *= mix(live_tint, tint.fixed_color.rgb, texture(tint_mask, uv).r);
 #endif
     float ndotv = park_saturate(dot(mapped_normal, to_viewer));
     float output_gain = 1.0;

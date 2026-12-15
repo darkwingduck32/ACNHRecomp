@@ -90,6 +90,7 @@ struct MeshUse {
     bool animated_texture_unbound{};
     FurnishingUvMotion furnishing_uv{FurnishingUvMotion::none};
     uint32_t furnishing_shape = UINT32_MAX;
+    bool park_tint{};  // Reads the instance color as its live TEV tint (field_material_tint.h).
 };
 
 inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
@@ -101,7 +102,7 @@ inline std::vector<MeshUse> mesh_uses(std::span<const Mesh> meshes) {
                           mesh.underwater_particle_ceiling.has_value() || mesh.underwater_ring.has_value() ||
                               (mesh.soft_depth && mesh.soft_depth->particle_surface.has_value()),
                           mesh.animated_texture_shape, mesh.animated_texture_unbound, mesh.furnishing_uv,
-                          mesh.furnishing_shape});
+                          mesh.furnishing_shape, mesh.park_surface && mesh.park_surface->tint.has_value()});
     return result;
 }
 

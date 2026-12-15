@@ -3,6 +3,7 @@
 #include "design_channel.h"
 #include "game_asset.h"
 #include "furnishing_texture_motion.h"
+#include "field_material_tint.h"
 #include "furnishing_visibility.h"
 #include "game_world.h"
 #include "live_assets_channel.h"
@@ -374,6 +375,8 @@ public:
                 if (!furnishing_visibility::visible(visible, base.furnishing_shape)) continue;
                 if (entry.furnishing_texture_motion && base.furnishing_uv == FurnishingUvMotion::none)
                     std::ranges::fill(section.rgba, 1.f);
+                // A tinted structure's instance color is the live TEV color: only its tinted sections read it.
+                if (entry.field_tint && !base.park_tint) std::ranges::fill(section.rgba, 1.f);
                 if (animated_view != missing_asset && base.animated_texture_shape == animated_shape)
                     section.mesh = animated_view;
                 else if (base.animated_texture_unbound)
@@ -696,6 +699,7 @@ private:
             entry.rooted_crop = asset.kind == asset_channel::Kind::rooted_crop;
             entry.furnishing_texture_motion = asset.kind == asset_channel::Kind::furniture &&
                 furnishing_texture_motion_profile(model);
+            entry.field_tint = asset.kind == asset_channel::Kind::field && field_material_tint::profile(model);
             entry.outdoor_fire = asset.kind == asset_channel::Kind::furniture &&
                 std::ranges::any_of(furnishing_flame::effects, [&](const auto& effect) {
                     return effect.style != furnishing_flame::Style::fireplace && model == effect.model;
@@ -795,6 +799,7 @@ private:
         uint32_t animated_base{missing_asset}, animated_shape{missing_asset}, animated_view{missing_asset};
         std::optional<rigid_bounds::Bounds> rigid_bounds;
         bool watering_tool{}, net_tool{}, shovel_tool{}, outdoor_fire{}, rooted_crop{}, furnishing_texture_motion{};
+        bool field_tint{};
     };
 
     struct PlacedAnimatedView {

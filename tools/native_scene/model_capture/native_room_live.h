@@ -11,6 +11,7 @@
 #include "animated_texture_source.h"
 #include "../furnishing_texture_motion.h"
 #include "../furnishing_visibility.h"
+#include "../field_material_tint.h"
 #include "texture_srt.h"
 #if __has_include("park_clouds.h")
 #include "park_clouds.h"
@@ -964,6 +965,29 @@ inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
     return {};
 }
 
+// Reads the live RGB of a field structure's runtime TEV color (field_material_tint.h).
+inline std::optional<std::array<float, 4>> find_field_material_tint(
+    const native_scene::field_material_tint::Profile& profile, const native_models::EvaluatedModel& model, U wrapper) {
+    U materials{}, label{};
+    uint16_t material_count{};
+    if (!read(material_count, model.resource + 108) || !material_count || material_count > 64 ||
+        !read(materials, wrapper + 0x120) || !materials) return {};
+    for (uint16_t slot = 0; slot < material_count; ++slot) {
+        const auto parameters = material_parameters(materials + 0x80 * slot);
+        if (!parameters || !read(label, parameters->resource + 8) || !material_name(label, profile.material)) continue;
+        std::array<float, 4> color{};
+        for (uint16_t i = 0; i < parameters->count; ++i) {
+            if (!read_material_parameter(color, parameters->records + 32 * i, parameters->values, profile.parameter, 15))
+                continue;
+            if (!std::ranges::all_of(color, [](float value) { return value >= 0.f && value <= 1.f; })) return {};
+            color[3] = 1.f;
+            return color;
+        }
+        return {};
+    }
+    return {};
+}
+
 inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedModel& evaluated, U wrapper, bool field) {
     if (!native_furniture_source::enabled() || evaluated.bone_count > 256) return {};
     if (native_scene::room_environment::model(evaluated.name())) return find_room_environment(evaluated, wrapper);
@@ -990,6 +1014,9 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
                                                                   remakes, field, shape_mask);
     if (!reference) return {};
     pose.mesh = *reference;
+    if (field)
+        if (const auto* tint = native_scene::field_material_tint::profile(evaluated.name()))
+            if (const auto live = find_field_material_tint(*tint, evaluated, wrapper)) pose.instance_parameters = *live;
     if (const auto binding = find_animated_texture_binding(evaluated, wrapper))
         if (const auto animated = native_furniture_source::animated_texture_reference(
                 evaluated.name(), evaluated.bone_count, *reference, *binding)) pose.mesh = *animated;

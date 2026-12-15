@@ -15,6 +15,11 @@ layout(location = 6) out vec2 surface_light_mask_uv;
 #else
 layout(location = 5) in vec3 texcoord_coverage;
 #endif
+#ifdef NATIVE_SCENE_PARK_TINT
+// The live TEV color the producer reads for this field structure (field_material_tint.h).
+layout(location = 4) in vec4 instance_color;
+layout(location = 9) flat out vec3 live_tint;
+#endif
 layout(location = 9) in vec3 local_normal;
 layout(location = 10) in vec4 local_tangent;
 
@@ -47,6 +52,9 @@ void main() {
     original_z = posed.z;
     original_y = posed.y;
     surface_uv = texcoord_coverage.xy;
+#ifdef NATIVE_SCENE_PARK_TINT
+    live_tint = instance_color.rgb;
+#endif
 #ifdef NATIVE_SCENE_INDOOR_SKYLIGHT
     // The original skylight projection uses the world position before the Drum bend.
     skylight_position = vec2(posed.x, fma(camera.drum.z, camera.drum.y, posed.z));

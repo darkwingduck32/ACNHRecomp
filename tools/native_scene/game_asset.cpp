@@ -655,6 +655,22 @@ std::optional<Texture> decode_surface_normal(const TextureRecord& source, bool a
     return normal;
 }
 
+// A Park TEV tint mask: unsigned BC4 with a red-broadcast view and its authored mip chain.
+std::optional<Texture> decode_park_tint_mask(const TextureRecord& source) {
+    const auto& [file, info, name] = source;
+    const auto width = file.u32(info + 0x24), height = file.u32(info + 0x28);
+    const auto levels = file.u16(info + 0x16);
+    if (file.u32(info + 0x1c) != 0x1d01 || file.u32(info + 0x58) != 0x02020202 || file.u16(info + 0x18) != 1 ||
+        !width || !height || width > 4096 || height > 4096 || levels != std::bit_width(std::max(width, height)))
+        return {};
+    Texture result{.width = width, .height = height, .rgba = untile_level(source, 4, 8).bytes,
+                   .anisotropic_4x = true, .bc4 = true};
+    result.lower_mips.reserve(levels - 1);
+    for (uint32_t level = 1; level < levels; ++level)
+        result.lower_mips.push_back(untile_level(source, 4, 8, 0, level).bytes);
+    return result;
+}
+
 std::optional<Texture> decode_waterfall_mask(const TextureRecord* source) {
     if (!source) return {};
     const auto& [file, info, name] = *source;
@@ -1915,6 +1931,7 @@ struct ParkOpaqueSurface {
     ParkSurfaceSource maps;
     ParkSurfaceMaterial material;
     uint64_t fingerprint{};
+    std::string_view tint_mask;
 };
 
 enum class HomeProbeFinish { embedded, wall, ceiling_and_wall, curtain, stairs };
@@ -1965,6 +1982,8 @@ constexpr uint64_t park_opaque_tool = 0x479a9cf462534b5dull;
 constexpr uint64_t park_opaque_wearable = 0x85d047a106469680ull;
 // Park_UBER_All options for the exterior program with emission (bc449fbb2be39f27).
 constexpr uint64_t park_opaque_emissive = 0xf9913864d9db7fc5ull;
+// 8fd3c4f2e0249eda: bc449fbb2be39f27 with albedo times mix(const_color1, const_color0, _ex0).
+constexpr uint64_t park_opaque_tinted = 0x94117e2585b861ffull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
@@ -4626,7 +4645,8 @@ public:
             for (uint64_t i = 0; i < joints.count; ++i)
                 if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
         } else {
-            if ((!sampler_texture(*material, assignment, "_e0").empty() && fingerprint != park_opaque_emissive) ||
+            if ((!sampler_texture(*material, assignment, "_e0").empty() && fingerprint != park_opaque_emissive &&
+                 fingerprint != park_opaque_tinted) ||
                 !sampler_texture(*material, assignment, "_op0").empty())
                 return std::nullopt;
             if (influences && !posed &&
@@ -4669,7 +4689,17 @@ public:
             if (!grazing.valid()) return std::nullopt;
             result.grazing_diffuse = grazing;
         }
-        return ParkOpaqueSurface{*surface, result, fingerprint};
+        std::string_view tint_mask;
+        if (fingerprint == park_opaque_tinted) {
+            tint_mask = sampler_texture(*material, assignment, "_ex0");  // Material sampler _albgry0.
+            const auto fixed = material_parameter(*material, "const_color0", 15, 16);
+            const std::array color{file_.f32(fixed), file_.f32(fixed + 4), file_.f32(fixed + 8)};
+            if (tint_mask.empty() || !linear_anisotropic_sampler(*material, assignment, "_ex0", tint_mask, address, true) ||
+                !std::ranges::all_of(color, [](float value) { return value >= 0.f && value <= 1.f; }))
+                return std::nullopt;
+            result.tint = ParkSurfaceMaterial::Tint{0, color};
+        }
+        return ParkOpaqueSurface{*surface, result, fingerprint, tint_mask};
     }
 
     std::optional<ParkOpaqueSurface> park_masked_garment_surface(uint64_t model, const ModelSection& part) const {
@@ -5576,7 +5606,9 @@ private:
         case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
         // bc449fbb2be39f27 is a30679e7f8e12246 plus emission (tcb_E times material_emission_intensity); exterior
         // sections take it only when that intensity is zero, which park_opaque_surface checks.
-        case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull || fingerprint == park_opaque_emissive;
+        case ParkOpaqueProfile::exterior:
+            return fingerprint == 0x5d229200df881600ull || fingerprint == park_opaque_emissive ||
+                   fingerprint == park_opaque_tinted;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
         case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
         case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;
@@ -8536,7 +8568,9 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
         (mesh.surface_emission && (mesh.surface_emission->edge || mesh.surface_emission->opacity ||
                                    mesh.surface_emission->alpha_mask_color ||
-                                   mesh.surface_emission->shape != UINT32_MAX ||
+                                   // Field emissions carry their section ordinal for motion, which the
+                                   // producer sends only for event models and furniture.
+                                   (mesh.surface_emission->shape != UINT32_MAX && !facility) ||
                                    mesh.surface_emission->uv_transform != std::array{1.f, 1.f, 0.f, 0.f})))
         return;
     const bool facade = archive_->name == "StrcOfficeA01" && model_name == "StrcOfficeA01" &&
@@ -8587,13 +8621,18 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
 
         // Park shades RGB for both maps. Keep the original blocks and the
         // already decoded fallback in its original slot.
+        std::optional<Texture> tint_mask;
+        if (!surface->tint_mask.empty()) {
+            const auto* record = archive_->texture(surface->tint_mask);
+            if (!record || !(tint_mask = decode_park_tint_mask(*record))) return;
+        }
         auto albedo = decode_park_color_blocks(*color);
         auto inputs = decode_park_surface_inputs(file, model, shape, surface->maps, normal, mix, true);
         if (!inputs || inputs->basis.positions != mesh.positions || inputs->basis.indices != mesh.indices ||
             inputs->basis.texcoords != mesh.texcoords || !valid_texture_mips(inputs->mix))
             return;
 
-        scene.textures.reserve(scene.textures.size() + 3);
+        scene.textures.reserve(scene.textures.size() + 4);
         auto& material = surface->material;
         material.albedo = static_cast<uint32_t>(scene.textures.size());
         material.normal = material.albedo + 1;
@@ -8601,6 +8640,10 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         scene.textures.push_back(std::move(albedo));
         scene.textures.push_back(std::move(inputs->normal));
         scene.textures.push_back(std::move(inputs->mix));
+        if (tint_mask) {
+            material.tint->mask = static_cast<uint32_t>(scene.textures.size());
+            scene.textures.push_back(std::move(*tint_mask));
+        }
         mesh.surface_normals = std::move(inputs->basis.surface_normals);
         mesh.surface_tangents = std::move(inputs->basis.surface_tangents);
         if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f) {

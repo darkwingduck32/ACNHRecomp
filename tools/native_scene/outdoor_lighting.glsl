@@ -83,6 +83,20 @@ vec3 world_irradiance(vec3 normal) {
            sun * (bounce + max(dot(normal, direction), 0.0));
 }
 
+// Water materials keep the legacy light (fixed 0.1 exposure, no hemisphere) until
+// their own stock comparison. Under the stock model the sun is packed divided by pi.
+vec3 legacy_light_color(uint packed, bool sun) {
+    vec3 color = unpack_light_color(packed);
+    if (!stock_scene_light()) return color;
+    return sun ? color * 0.314159265 : vec3(0.0);
+}
+
+vec3 legacy_world_irradiance(vec3 normal) {
+    if (!stock_scene_light()) return world_irradiance(normal);
+    vec3 direction = unpack_light_vector(material.lights.w) - 1.0;
+    return legacy_light_color(material.lights.x, true) * (0.2 + max(dot(normal, direction), 0.0));
+}
+
 vec3 light_surface(vec3 display, vec3 world) {
     if (material.lights.w == 0u) return display;
     vec3 normal = cross(dFdy(world), dFdx(world));

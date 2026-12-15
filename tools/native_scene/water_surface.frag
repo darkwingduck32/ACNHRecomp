@@ -92,7 +92,7 @@ vec3 waterfall_light(float time) {
                     ripple(surface, vec2(-0.53, 1.31), 41.0 * time, 0.13).z;
     float foam = smoothstep(0.09, 0.39, ribbons);
     vec3 water = display_to_linear(instance_color.rgb) * (0.88 + ribbons * 0.6);
-    vec3 diffusion = material.lights.w == 0u ? vec3(0.9, 1.0, 1.1) : world_irradiance(normal);
+    vec3 diffusion = material.lights.w == 0u ? vec3(0.9, 1.0, 1.1) : legacy_world_irradiance(normal);
     return mix(water, vec3(0.62, 0.82, 0.9), foam * 0.8) * diffusion;
 }
 
@@ -206,10 +206,10 @@ void main() {
     vec3 normal = normalize(vec3(-wave.x, normal_height, -wave.y));
     vec3 up = vec3(0.0, 1.0, 0.0);
     bool lit = material.lights.w != 0u;
-    vec3 illumination = lit ? world_irradiance(up) : vec3(0.9, 1.0, 1.1);
+    vec3 illumination = lit ? legacy_world_irradiance(up) : vec3(0.9, 1.0, 1.1);
     float diffuse = dot(illumination, luma_weights);
     vec3 light = lit ? unpack_light_vector(material.lights.w) - 1.0 : normalize(vec3(-0.4, 0.8, 0.4));
-    vec3 sky = lit ? unpack_light_color(material.lights.y) : vec3(0.07, 0.12, 0.18);
+    vec3 sky = lit ? legacy_light_color(material.lights.y, false) : vec3(0.07, 0.12, 0.18);
 
     // The water body scatters light with its own tint. The reflected lobe
     // carries the outdoor palette at a lower chroma than opaque lighting.

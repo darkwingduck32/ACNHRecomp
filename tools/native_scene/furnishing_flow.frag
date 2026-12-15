@@ -20,7 +20,7 @@ vec3 fountain_sky_scatter(vec3 sight) {
     if (material.lights.w == 0u) return vec3(0.0);
     vec3 sunlight_direction = unpack_light_vector(material.lights.w) - 1.0;
     float cosine = dot(sight, sunlight_direction);
-    return unpack_light_color(material.lights.y) * (0.75 * (1.0 + cosine * cosine));
+    return legacy_light_color(material.lights.y, false) * (0.75 * (1.0 + cosine * cosine));
 }
 
 void main() {

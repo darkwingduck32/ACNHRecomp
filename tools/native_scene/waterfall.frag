@@ -62,15 +62,15 @@ void main() {
     vec3 specular = vec3(0.0);
     if (material.lights.w != 0u) {
         vec3 to_light = normalize(unpack_light_vector(material.lights.w) - 1.0);
-        vec3 sun = unpack_light_color(material.lights.x);
+        vec3 sun = legacy_light_color(material.lights.x, true);
         ParkOcclusion ao = ParkOcclusion(vec3(1.0), vec3(1.0), 1.0);
         ParkDirectional direct = park_directional(normal, normal, -view_direction, to_light, sun,
                                                    vec3(waterfall.optics.w), 0.1 + waterfall.optics.z, ao);
-        vec3 sky = unpack_light_color(material.lights.y);
-        vec3 ground = unpack_light_color(material.lights.z);
+        vec3 sky = legacy_light_color(material.lights.y, false);
+        vec3 ground = legacy_light_color(material.lights.z, false);
         diffuse = mix(ground, sky, normal.y * 0.5 + 0.5) + direct.diffuse_weight;
         specular = direct.specular + sky * mix(waterfall.optics.w, 1.0, pow(grazing, 5.0)) * edge;
     }
     vec3 linear = (tint + vec3(foam)) * diffuse + specular;
-    color = vec4(scene_display(linear), surface_color.a);
+    color = vec4(linear_to_display(max(linear, vec3(0.0))), surface_color.a);
 }

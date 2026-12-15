@@ -39,14 +39,14 @@ void main() {
     vec3 lit = base;
     if (material.lights.w != 0u) {
         vec3 direction = unpack_light_vector(material.lights.w) - 1.0;
-        vec3 sky = unpack_light_color(material.lights.y);
-        vec3 ground = unpack_light_color(material.lights.z);
-        vec3 sun = unpack_light_color(material.lights.x);
+        vec3 sky = legacy_light_color(material.lights.y, false);
+        vec3 ground = legacy_light_color(material.lights.z, false);
+        vec3 sun = legacy_light_color(material.lights.x, true);
         vec3 diffuse = mix(ground, sky, park_saturate(0.5 + 0.5 * normal.y));
         ParkOcclusion ao = park_occlusion(occlusion, 0.0, base, 0.0, 0.0);
         ParkDirectional direct = park_directional(normal, normal, normalize(-from_eye), direction, sun,
                                                     vec3(0.04), bed.tint_roughness.w, ao);
         lit = base * (diffuse * ao.environment_color + direct.diffuse_weight) + direct.specular;
     }
-    color = vec4(scene_display(lit), 1.0);
+    color = vec4(linear_to_display(max(lit, vec3(0.0))), 1.0);
 }

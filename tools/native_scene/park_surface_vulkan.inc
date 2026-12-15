@@ -59,6 +59,23 @@ bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
     return created;
 }
 
+// Each water pipeline that exists gets a stock-lit twin once the Park scene layout exists.
+void OffscreenRenderer::Impl::prepare_stock_water_pipelines() {
+    const std::array<std::tuple<const Pipeline*, Pipeline*, MaterialPass>, 5> variants{{
+        {&ocean_, &ocean_stock_, MaterialPass::ocean},
+        {&ocean_fish_, &ocean_fish_stock_, MaterialPass::ocean_fish},
+        {&ocean_translucent_, &ocean_translucent_stock_, MaterialPass::ocean_translucent},
+        {&river_wave_, &river_wave_stock_, MaterialPass::river_wave},
+        {&river_wave_fish_, &river_wave_fish_stock_, MaterialPass::river_wave_fish},
+    }};
+    for (const auto& [base, stock, pass] : variants) {
+        if (!base->handle || stock->handle) continue;
+        stock_water_variant_ = true;
+        create_pipeline(*stock, pass);
+        stock_water_variant_ = false;
+    }
+}
+
 void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosphereDraw>& sky,
                                                  const ParkProbeTerrainInputs& inputs,
                                                  const std::optional<ParkFacadeControls>& facade,
@@ -114,6 +131,7 @@ void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosph
     };
     prepare_park_surface_pipelines();
     if (!park_surface_pool_) create_park_surface_scene();
+    if (ocean_stock_water_ || river_stock_water_) prepare_stock_water_pipelines();
 
     constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
     constexpr auto fragment = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;

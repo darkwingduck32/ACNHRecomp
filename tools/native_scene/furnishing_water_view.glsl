@@ -13,6 +13,10 @@ layout(set = 2, binding = 2, std140) uniform WaterView {
     vec4 ocean_waves[4]; // Two rows per layer: origin/scale, then rotation/strength.
     vec4 ocean_base_uv;
     vec4 ocean_base_controls;
+#ifdef NATIVE_SCENE_STOCK_WATER
+    vec4 stock_water[9];
+    vec4 stock_water_scene;
+#endif
 #endif
 } view;
 

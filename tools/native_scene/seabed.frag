@@ -15,7 +15,11 @@ void main() {
     const vec3 tint = vec3(0.3, 0.19, 0.124);
     const vec3 scattering = vec3(0.0, 0.0155248, 0.0203023);
     const vec3 edge = vec3(0.15, 0.1, 0.15);
-    vec3 atmosphere = material.lights.w != 0u ? legacy_light_color(material.lights.y, false) : vec3(0.07, 0.12, 0.18);
-    vec3 bed = clamp(atmosphere * tint + scattering, 0.0, 1.0);
-    color = vec4(linear_to_display(bed * mix(edge, vec3(1.0), texture(edge_mask, uv).r)), 1.0);
+    // Under the stock light the packed sky is the probe's upper row times 0.952381 * 0.96 and the
+    // material probe gain, so dividing restores the atmosphere the original seabed samples.
+    vec3 atmosphere = material.lights.w == 0u ? vec3(0.07, 0.12, 0.18)
+                    : stock_scene_light() ? unpack_light_color(material.lights.y) / 0.914285714
+                                          : legacy_light_color(material.lights.y, false);
+    vec3 bed = clamp(atmosphere * tint + scattering, 0.0, 1.0) * mix(edge, vec3(1.0), texture(edge_mask, uv).r);
+    color = vec4(scene_display(bed), 1.0);
 }

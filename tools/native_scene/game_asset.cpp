@@ -3257,6 +3257,31 @@ public:
             mesh.vertex_coverage.push_back(file_.u8(stream.offset + i * stream.stride + 3) / 255.f);
     }
 
+    // The stock water programs read these authored rows from the Park_UBER material block.
+    std::optional<StockWaterMaterial> stock_water_material(uint64_t material) const {
+        try {
+            StockWaterMaterial water{};
+            for (size_t i = 0; i < 5; ++i) {
+                const auto offset = material_parameter(material, "const_color" + std::to_string(i), 15, 16);
+                for (size_t c = 0; c < 4; ++c) water.rows[i][c] = file_.f32(offset + 4 * c);
+            }
+            const auto scalar = [&](const std::string& name) {
+                return file_.f32(material_parameter(material, name, 12, 4));
+            };
+            for (size_t i = 0; i < 8; ++i) water.rows[5 + i / 4][i % 4] = scalar("const_float" + std::to_string(i));
+            water.rows[7] = {scalar("material_roughness"), scalar("material_fresnel_offset"),
+                             scalar("water_fog_start_depth"), scalar("water_fog_limit_depth")};
+            water.rows[8] = {scalar("water_fog_limit_alpha"), 1.f, 0.f, 0.f};
+            const bool finite_rows = std::ranges::all_of(water.rows, [](const auto& row) {
+                return std::ranges::all_of(row, [](float value) { return std::isfinite(value); });
+            });
+            if (!finite_rows || !(water.rows[7][2] < water.rows[7][3])) return std::nullopt;
+            return water;
+        } catch (const std::invalid_argument&) {
+            return std::nullopt;
+        }
+    }
+
     bool decode_ocean_base_wave(const SurfaceSection& section, Mesh& mesh) const {
         const auto shader = file_.u64(section.material + 32);
         if (!shader || file_.name(file_.u64(shader)) != "Park_UBER" ||
@@ -3967,6 +3992,7 @@ public:
         surface.fog_start = scalar("water_fog_start_depth");
         surface.fog_end = scalar("water_fog_limit_depth");
         surface.fog_alpha = scalar("water_fog_limit_alpha");
+        surface.stock_water = stock_water_material(*material);
         const auto unit = [](float value) { return value >= 0.f && value <= 1.f; };
         if (!std::ranges::all_of(surface.transmission, unit) || !std::ranges::all_of(surface.day_fog, unit) ||
             !std::ranges::all_of(surface.night_fog, unit) || !unit(surface.fog_alpha) ||
@@ -9927,6 +9953,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
         std::vector<Surface> surfaces;
         std::exception_ptr error;
         uint32_t first_mesh{};
+        std::optional<StockWaterMaterial> stock_water;
     };
     std::vector<Part> parts;
     std::array<std::optional<size_t>, std::tuple_size_v<ShorelineAcres>> assignments{};
@@ -9986,6 +10013,8 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
                     }
                     auto mesh = file.geometry(model, section.shape, textured);
                     mesh.water = material->water;
+                    if (mesh.water == WaterSurface::ocean && !part.stock_water)
+                        part.stock_water = file.stock_water_material(section.material);
                     const auto color = foam ? file.decode_shoreline_foam(section, mesh, foam) : material->color;
                     if (mesh.water == WaterSurface::ocean_translucent)
                         file.decode_shoreline_coverage(section, mesh);
@@ -10031,6 +10060,7 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
     };
     for (auto& part : parts) {
         if (part.error) std::rethrow_exception(part.error);
+        if (!map && !scene.ocean_stock_water) scene.ocean_stock_water = part.stock_water;
         part.first_mesh = static_cast<uint32_t>(scene.meshes.size());
         for (auto& surface : part.surfaces) {
             const auto texture = surface.material->texture;

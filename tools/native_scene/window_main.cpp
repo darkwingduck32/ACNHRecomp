@@ -582,6 +582,8 @@ bool Presenter::frame(OffscreenRenderer& renderer, const RenderFrameInput& input
         std::cout << "live ocean wave draws=" << report.ocean_wave_draws << " source=" << input.id << '\n';
         if (report.ocean_base_wave_draws)
             std::cout << "live ocean base wave draws=" << report.ocean_base_wave_draws << " source=" << input.id << '\n';
+        if (report.stock_water_draws)
+            std::cout << "live stock water draws=" << report.stock_water_draws << " source=" << input.id << '\n';
         if (input.id % 15 == 0) {
             const auto& [first, second] = *input.ocean_waves;
             std::cout << "live ocean wave origin source=" << input.id << " first=" << first.origin[0] << ',' << first.origin[1]

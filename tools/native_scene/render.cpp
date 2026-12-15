@@ -121,6 +121,11 @@
 #include "material_shadow_park_wearable_frag_spv.h"
 #include "material_shadow_park_masked_wearable_frag_spv.h"
 #include "water_surface_frag_spv.h"
+#include "ocean_stock_frag_spv.h"
+#include "ocean_fish_stock_frag_spv.h"
+#include "ocean_translucent_stock_frag_spv.h"
+#include "river_surface_stock_frag_spv.h"
+#include "river_fish_stock_frag_spv.h"
 #include "water_fish_frag_spv.h"
 #include "river_fish_frag_spv.h"
 #include "river_surface_frag_spv.h"
@@ -838,17 +843,29 @@ struct alignas(16) FurnishingWaterView {
     std::array<float, 4> screen_right, screen_down;
     OceanWaves ocean_waves{};
     std::array<float, 4> ocean_base_uv{}, ocean_base_controls{};
+    StockWaterMaterial stock_water{};
+    std::array<float, 4> stock_water_scene{};  // Common[80].xyz scatter origin, Common[29].x slope fade distance
 };
 struct alignas(16) RiverWaveView {
     OceanWaves waves{};
     std::array<float, 4> transmission{}, day_fog{}, night_fog{}, fog_limits{};
+    StockWaterMaterial stock_water{};
+    std::array<float, 4> stock_water_scene{};
 };
-static_assert(sizeof(RiverWaveView) == 128);
+static_assert(sizeof(RiverWaveView) == 288);
+// The stock water fades its wave slopes with radial depth below the evaluated scatter origin
+// (Common[80]) over Common[29].x. The captured outdoor value of that distance is 250.
+constexpr float stock_water_slope_fade_distance = 250.f;
+std::array<float, 4> stock_water_scene(const std::optional<ParkProbeSkyState>& probe) {
+    if (!probe) return {};
+    const auto& origin = probe->scatter_origin;
+    return {origin[0], origin[1], origin[2], stock_water_slope_fade_distance};
+}
 struct alignas(16) MuseumWaterConstants {
     std::array<std::array<float, 4>, 4> uv_rows;
     std::array<float, 4> color0, color1, optics, fresnel;
 };
-static_assert(sizeof(FurnishingWaterView) == 208 && offsetof(FurnishingWaterView, screen_right) == 80 &&
+static_assert(sizeof(FurnishingWaterView) == 368 && offsetof(FurnishingWaterView, screen_right) == 80 &&
               sizeof(FurnishingWaterConstants) == 24 && sizeof(MuseumWaterConstants) == 128);
 struct alignas(16) SoftDepthView {
     std::array<float, 4> clip_to_world_w;
@@ -1344,6 +1361,12 @@ private:
     Buffer furnishing_uniform_;
     bool ocean_normal_maps_ready_{}, ocean_waves_active_{};
     std::optional<OceanBaseWave> ocean_base_wave_;
+    // Authored rows for the stock water lighting; available once the materials decode.
+    std::optional<StockWaterMaterial> ocean_stock_water_, river_stock_water_;
+    // Water pipelines that light with the stock model and bind the Park scene as set 3.
+    Pipeline ocean_stock_, ocean_fish_stock_, ocean_translucent_stock_, river_wave_stock_, river_wave_fish_stock_;
+    bool stock_water_variant_{};
+    void prepare_stock_water_pipelines();
     VkDescriptorSetLayout river_wave_layout_{};
     VkDescriptorPool river_wave_pool_{};
     VkDescriptorSet river_wave_set_{};
@@ -1914,6 +1937,9 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(ocean_);
         destroy_pipeline(ocean_fish_);
         destroy_pipeline(ocean_translucent_);
+        for (auto* stock : {&ocean_stock_, &ocean_fish_stock_, &ocean_translucent_stock_, &river_wave_stock_,
+                            &river_wave_fish_stock_})
+            destroy_pipeline(*stock);
         destroy_pipeline(shoreline_foam_);
         destroy_pipeline(waterfall_);
         destroy_pipeline(riverbed_);
@@ -3469,9 +3495,14 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      shoreline_foam ? Bytecode(shoreline_foam_frag_spv) :
                                      waterfall ? Bytecode(waterfall_frag_spv) :
                                      riverbed ? Bytecode(riverbed_frag_spv) :
-                                     ocean_translucent ? Bytecode(ocean_translucent_frag_spv) :
-                                     ocean ? (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv)) :
-                                     river_wave ? (river_fish ? Bytecode(river_fish_frag_spv) : Bytecode(river_surface_frag_spv)) :
+                                     ocean_translucent ? (stock_water_variant_ ? Bytecode(ocean_translucent_stock_frag_spv) :
+                                                                                Bytecode(ocean_translucent_frag_spv)) :
+                                     ocean ? (stock_water_variant_
+                                                  ? (water_fish ? Bytecode(ocean_fish_stock_frag_spv) : Bytecode(ocean_stock_frag_spv))
+                                                  : (water_fish ? Bytecode(ocean_fish_frag_spv) : Bytecode(ocean_frag_spv))) :
+                                     river_wave ? (stock_water_variant_
+                                                  ? (river_fish ? Bytecode(river_fish_stock_frag_spv) : Bytecode(river_surface_stock_frag_spv))
+                                                  : (river_fish ? Bytecode(river_fish_frag_spv) : Bytecode(river_surface_frag_spv))) :
                                      water ? (water_fish ? Bytecode(water_fish_frag_spv) : Bytecode(water_surface_frag_spv)) :
                                      museum_water ? Bytecode(museum_water_frag_spv) :
                                      furnishing_water ? Bytecode(furnishing_water_frag_spv) :
@@ -3754,8 +3785,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      surface_basis || surface_cutout ? surface_map_layout_ : texture_layout_,
                                      resident_face ? resident_face_layout_ : surface_emission_layout_};
     const std::array ocean_layouts{water_fish ? fish_layout_ : furnishing_layout_,
-                                   furnishing_layout_, furnishing_layout_};
-    const std::array river_layouts{river_fish ? fish_layout_ : texture_layout_, river_wave_layout_, furnishing_layout_};
+                                   furnishing_layout_, furnishing_layout_, park_surface_scene_layout_};
+    const std::array river_layouts{river_fish ? fish_layout_ : texture_layout_, river_wave_layout_, furnishing_layout_,
+                                   park_surface_scene_layout_};
+    const uint32_t water_set_count = stock_water_variant_ ? 4u : 3u;
     const std::array park_grass_layouts{park_grass_material_layout_, indoor_surface_layout_};
     const std::array park_layouts{texture_layout_, park_wearable ? park_wearable_map_layout_ : surface_map_layout_,
         indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, indoor_skylight ? texture_layout_ : palette_layout_};
@@ -3775,10 +3808,10 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         layout.setLayoutCount = static_cast<uint32_t>(postprocess_layouts.size());
         layout.pSetLayouts = postprocess_layouts.data();
     } else if (ocean) {
-        layout.setLayoutCount = static_cast<uint32_t>(ocean_layouts.size());
+        layout.setLayoutCount = water_set_count;
         layout.pSetLayouts = ocean_layouts.data();
     } else if (river_wave) {
-        layout.setLayoutCount = static_cast<uint32_t>(river_layouts.size());
+        layout.setLayoutCount = water_set_count;
         layout.pSetLayouts = river_layouts.data();
     } else if (water_fish) {
         layout.setLayoutCount = 1;
@@ -4091,6 +4124,23 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             selected = fish_mask_active_ ? &river_wave_fish_ : &river_wave_;
         else if (offsets.water != WaterSurface::none)
             selected = fish_mask_active_ ? &water_fish_ : &water_;
+        // The stock water lighting needs the Park scene of this frame and the authored rows.
+        bool stock_water = false;
+        if (park_surface_slot_) {
+            const std::array<std::tuple<const Pipeline*, const Pipeline*, bool>, 5> variants{{
+                {&ocean_, &ocean_stock_, ocean_stock_water_.has_value()},
+                {&ocean_fish_, &ocean_fish_stock_, ocean_stock_water_.has_value()},
+                {&ocean_translucent_, &ocean_translucent_stock_, ocean_stock_water_.has_value()},
+                {&river_wave_, &river_wave_stock_, river_stock_water_.has_value()},
+                {&river_wave_fish_, &river_wave_fish_stock_, river_stock_water_.has_value()},
+            }};
+            for (const auto& [base, variant, ready] : variants)
+                if (selected == base && ready && variant->handle) {
+                    selected = variant;
+                    stock_water = true;
+                    break;
+                }
+        }
         const Pipeline& program = *selected;
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
@@ -4120,10 +4170,15 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             if (offsets.house_window)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &house_window_set_, 0, nullptr);
-            if (selected == &water_fish_ || selected == &ocean_fish_ || selected == &river_wave_fish_)
+            if (selected == &water_fish_ || selected == &ocean_fish_ || selected == &river_wave_fish_ ||
+                selected == &ocean_fish_stock_ || selected == &river_wave_fish_stock_)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0, 1,
                                         &fish_set_, 0, nullptr);
-            const bool river_wave = selected == &river_wave_ || selected == &river_wave_fish_;
+            const bool river_wave = selected == &river_wave_ || selected == &river_wave_fish_ ||
+                                    selected == &river_wave_stock_ || selected == &river_wave_fish_stock_;
+            if (stock_water)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                        &park_surface_sets_[*park_surface_slot_], 0, nullptr);
             if (river_wave)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &river_wave_set_, 0, nullptr);
@@ -4426,7 +4481,11 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             report.field_grass_instances += end - first;
         }
         report.ocean_base_wave_draws += ocean_waves_active_ && ocean_base_wave_ && ocean_surface(offsets.water);
-        report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_;
+        report.river_wave_draws += selected == &river_wave_ || selected == &river_wave_fish_ ||
+                                   selected == &river_wave_stock_ || selected == &river_wave_fish_stock_;
+        report.stock_water_draws += selected == &ocean_stock_ || selected == &ocean_fish_stock_ ||
+                                    selected == &ocean_translucent_stock_ || selected == &river_wave_stock_ ||
+                                    selected == &river_wave_fish_stock_;
         report.mapped_particle_draws += mapped != nullptr;
         if (mapped && mapped->mode == ParticleSurfaceMode::watering_damp)
             report.watering_damp_draws += end - first;
@@ -6182,6 +6241,7 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         }
         ocean_normal_maps_ready_ = true;
     }
+    if (asset.ocean_stock_water && !ocean_stock_water_) ocean_stock_water_ = asset.ocean_stock_water;
     if (asset.ocean_base_wave && !ocean_base_wave_) {
         const auto& base = *asset.ocean_base_wave;
         for (uint32_t layer = 0; layer < base.textures.size(); ++layer) {
@@ -6588,6 +6648,9 @@ void OffscreenRenderer::Impl::register_river_surface(const InlandRiverSurface& s
     std::ranges::copy(surface.day_fog, river_wave_view_.day_fog.begin());
     std::ranges::copy(surface.night_fog, river_wave_view_.night_fog.begin());
     river_wave_view_.fog_limits = {surface.fog_start, surface.fog_end, surface.fog_alpha, 0.f};
+    river_stock_water_ = surface.stock_water;
+    if (river_stock_water_) river_stock_water_->rows[8][2] = 1.f;  // inland river model
+    if (river_stock_water_) river_wave_view_.stock_water = *river_stock_water_;
     if (!furnishing_layout_) create_furnishing_water_resources();
     const std::array slots{register_texture(normals[0], true), register_texture(normals[1], true)};
     const std::array bindings{
@@ -7197,6 +7260,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
     ocean_waves_active_ = refraction_count && ocean_normal_maps_ready_ && ocean_waves.has_value();
     if (river_waves_active_) {
         river_wave_view_.waves = *ocean_waves;
+        river_wave_view_.stock_water_scene = stock_water_scene(probe);
         river_wave_view_.fog_limits[3] = park_sky ? park_sky->transition[0] : 0.f;
         std::memcpy(river_wave_mapping_, &river_wave_view_, sizeof(RiverWaveView));
     }
@@ -7241,6 +7305,8 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
             view.screen_right = screen_axis(0);
             view.screen_down = screen_axis(4);
         }
+        if (ocean_stock_water_) view.stock_water = *ocean_stock_water_;
+        view.stock_water_scene = stock_water_scene(probe);
         std::memcpy(furnishing_mapping_, &view, sizeof(view));
     }
     std::optional<MenuPreviewDraw> ordered_preview;

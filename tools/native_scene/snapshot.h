@@ -274,10 +274,18 @@ struct FurnishingWaterMaterial {
     float fog_start, fog_end, fog_alpha, fog_ramp_position;
 };
 
+// Authored Park_UBER water rows in the order the stock material block uses them:
+// const_color0..4 (Material[13..17]), const_float0..3 and 4..7 (Material[18..19]),
+// then roughness, Fresnel offset, fog start and limit depths, and the fog limit alpha.
+struct StockWaterMaterial {
+    std::array<std::array<float, 4>, 9> rows{};
+};
+
 struct InlandRiverSurface {
     std::array<Texture, 2> normals;
     std::array<float, 3> transmission, day_fog, night_fog;
     float fog_start, fog_end, fog_alpha;
+    std::optional<StockWaterMaterial> stock_water{};
 };
 
 struct RiverbedMaterial {
@@ -546,6 +554,7 @@ struct Scene {
     std::optional<GrassEdgeParameters> grass_edge;
     std::optional<std::array<uint32_t, 2>> ocean_normal_maps{};
     std::optional<OceanBaseWave> ocean_base_wave{};
+    std::optional<StockWaterMaterial> ocean_stock_water{};
 };
 
 Scene load_snapshot(const std::filesystem::path& path);

@@ -24,7 +24,15 @@ layout(set = 1, binding = 2, std140) uniform RiverWaveView {
     vec4 day_fog;
     vec4 night_fog;
     vec4 fog_limits;
+#ifdef NATIVE_SCENE_STOCK_WATER
+    vec4 stock_water[9];
+    vec4 stock_water_scene;
+#endif
 } river_waves;
+#endif
+
+#ifdef NATIVE_SCENE_STOCK_WATER
+#include "stock_water.glsl"
 #endif
 
 #if defined(NATIVE_SCENE_OCEAN_REFRACTION) || defined(NATIVE_SCENE_RIVER_WAVES)
@@ -153,6 +161,49 @@ vec3 through_river(vec3 surface, vec3 normal) {
 }
 #endif
 
+#ifdef NATIVE_SCENE_STOCK_WATER
+StockWaterMaterial stock_water_rows() {
+#ifdef NATIVE_SCENE_RIVER_WAVES
+#define STOCK_WATER_ROW(i) river_waves.stock_water[i]
+#else
+#define STOCK_WATER_ROW(i) view.stock_water[i]
+#endif
+    return StockWaterMaterial(STOCK_WATER_ROW(0), STOCK_WATER_ROW(1), STOCK_WATER_ROW(2), STOCK_WATER_ROW(3),
+                              STOCK_WATER_ROW(4), STOCK_WATER_ROW(5), STOCK_WATER_ROW(6), STOCK_WATER_ROW(7),
+                              STOCK_WATER_ROW(8));
+#undef STOCK_WATER_ROW
+}
+
+// Stock water: transmitted scene and deep-water fog beneath the Park_UBER surface lighting.
+vec3 stock_water_radiance(vec3 normal) {
+    StockWaterMaterial water = stock_water_rows();
+    vec3 to_viewer = normalize(stock_scene.camera_position.xyz - light_position);
+    vec2 uv = gl_FragCoord.xy * view.inverse_extent;
+    float scene_depth = texture(opaque_depth, uv).r;
+    float thickness = water_scene_thickness(uv, scene_depth);
+    vec3 transmitted = vec3(0.0);
+    // Behind the water is open sky or nothing: the depth fog reaches the deep color.
+    float fog_thickness = 1.0e4;
+    if (scene_depth < 1.0 && thickness > 0.0) {
+        vec2 offset = stock_water_refraction_offset(water, normal, thickness, stock_water_drum_angle(light_position.z));
+        vec2 warped = clamp(uv + offset, 0.0, 1.0);
+        float warped_thickness = water_scene_thickness(warped, texture(opaque_depth, warped).r);
+        vec2 refracted = warped_thickness >= 0.0
+            ? clamp(uv + offset * clamp(warped_thickness / thickness, 0.5, 1.0), 0.0, 1.0) : uv;
+        float refracted_depth = texture(opaque_depth, refracted).r;
+        fog_thickness = refracted_depth < 1.0 ? max(water_scene_thickness(refracted, refracted_depth), 0.0) : 1.0e4;
+        transmitted = stock_water_untone(texture(opaque_color, refracted).rgb);
+    }
+    vec3 body = stock_water_body(water, normal, transmitted, fog_thickness);
+    vec3 surface = stock_water_surface(water, normal, to_viewer, light_position.z, 1.0);
+    vec3 radiance = body + surface;
+#ifdef NATIVE_SCENE_WATER_FISH
+    radiance = mix(radiance, radiance * vec3(0.75, 0.39, 1.11), fish_coverage());
+#endif
+    return stock_water_finish(radiance, light_position, to_viewer);
+}
+#endif
+
 void main() {
     if (material.water_kind == 3u) {
         color = vec4(linear_to_display(max(waterfall_light(material.water_phase), vec3(0.0))), instance_color.a);
@@ -200,10 +251,37 @@ void main() {
                ripple(position, vec2(-0.38, 1.12), 103.0 * time, 0.07);
 #endif
     }
+#ifdef NATIVE_SCENE_STOCK_WATER
+    {
+        // Stock wave slopes fade with radial depth below the scatter origin around the drum axis.
+#ifdef NATIVE_SCENE_RIVER_WAVES
+        vec4 scene_row = river_waves.stock_water_scene;
+#else
+        vec4 scene_row = view.stock_water_scene;
+#endif
+        if (scene_row.w > 0.0) {
+            float shifted_z = light_position.z + stock_scene.drum_feature.y * stock_scene.drum_feature.z;
+            float depth = length(scene_row.yz) - length(vec2(light_position.y, shifted_z));
+            float fade = max(clamp(depth / scene_row.w, 0.0, 1.0), 1.0 - stock_scene.drum_feature.z);
+            wave.xy *= fade;
+        }
+    }
+#endif
 #ifdef NATIVE_SCENE_OCEAN_REFRACTION
     if (view.impact.w > 0.0) wave.xy += swimming_wake_slope();
 #endif
     vec3 normal = normalize(vec3(-wave.x, normal_height, -wave.y));
+#ifdef NATIVE_SCENE_STOCK_WATER
+    {
+#ifdef NATIVE_SCENE_OCEAN_TRANSLUCENT
+        float stock_alpha = clamp(ocean_uv_coverage.z, 0.0, 1.0);
+#else
+        float stock_alpha = instance_color.a;
+#endif
+        color = vec4(linear_to_display(max(stock_water_radiance(normal), vec3(0.0))), stock_alpha);
+        return;
+    }
+#endif
     vec3 up = vec3(0.0, 1.0, 0.0);
     bool lit = material.lights.w != 0u;
     vec3 illumination = lit ? legacy_world_irradiance(up) : vec3(0.9, 1.0, 1.1);

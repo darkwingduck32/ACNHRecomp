@@ -112,6 +112,7 @@ struct RenderReport {
     uint32_t plant_wind_instances{}, plant_wind_draws{}, plant_wind_shadow_draws{};
     uint32_t field_grass_instances{}, field_grass_draws{}, field_grass_shadow_draws{};
     uint32_t ocean_base_wave_draws{};
+    uint32_t stock_water_draws{};
     uint32_t river_wave_draws{};
     uint32_t riverbed_draws{};
     uint32_t greenhouse_grass_draws{};

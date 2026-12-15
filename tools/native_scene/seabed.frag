@@ -6,6 +6,7 @@ layout(set = 0, binding = 0) uniform sampler2D edge_mask;
 #ifdef NATIVE_SCENE_STOCK_SEABED
 // The Park scene's probe atlas (park_surface_scene set, binding 0).
 layout(set = 1, binding = 0) uniform sampler2D seabed_probe;
+layout(set = 2, binding = 0) uniform sampler2D island_mask;
 #endif
 layout(location = 0) flat in vec4 instance_color;
 layout(location = 1) in vec2 uv;
@@ -38,8 +39,13 @@ void main() {
     // and 84 (1/1440 and 1/1280, captured outdoor values); the mesh UVs repeat it per tile.
     bool rock = vertex_coverage > 1.5;
     vec4 surface_texel = texture(edge_mask, uv);
-    // Rock binds its albedo here, not the island mask its stock program samples, so it keeps the full tint.
+#ifdef NATIVE_SCENE_STOCK_SEABED
+    // Rock binds its albedo in set 0; its stock program (668f14369a81bea2) samples the island mask
+    // with the same projection, bound here for both rock and seabed.
+    float mask = texture(island_mask, light_position.xz * vec2(0.000694444, 0.00078125)).a;
+#else
     float mask = rock ? 1.0 : texture(edge_mask, light_position.xz * vec2(0.000694444, 0.00078125)).a;
+#endif
     vec3 bed = clamp(atmosphere * tint + scattering, 0.0, 1.0) * mix(edge, vec3(1.0), mask);
     // Park shoreline rock (668f14369a81bea2 and siblings) fades from its lit surface to this color by alpha squared.
     float above = rock ? 1.0 - clamp(vertex_coverage - 2.0, 0.0, 1.0) : 0.0;

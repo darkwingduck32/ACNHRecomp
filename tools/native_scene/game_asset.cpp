@@ -10157,6 +10157,9 @@ Scene GameShoreline::compose(const ShorelineAcres& acres, std::stop_token stop, 
             } else if (!texture.empty()) {
                 surface.mesh.texture = texture_slot(texture, false);
             }
+            if (surface.mesh.seabed && !surface.mesh.vertex_coverage.empty() &&
+                std::ranges::any_of(surface.mesh.vertex_coverage, [](float value) { return value > 1.5f; }))
+                surface.mesh.seabed_mask = texture_slot(std::string(seabed) + "_AlbGry", false);
             scene.meshes.push_back(std::move(surface.mesh));
         }
     }

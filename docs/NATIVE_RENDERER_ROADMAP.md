@@ -829,5 +829,5 @@ The river-mouth program `613329b58bbd1870` is the open-sea program without the s
 Raw stock captures settled this: mip levels 1–5 of the probe atlas (stock level 4 reads 3.45 blue toward straight up) and stock's half-resolution scene colour and linear depth at F3108. Native scene depth matched stock to within a few units. Near-ocean linear RGB at F3108 is now 0.023 / 0.176 / 0.672 against stock 0.026 / 0.190 / 0.636. At F3200 it is 0.012 / 0.071 / 0.250 against 0.013 / 0.077 / 0.247. Swim luminance is 1.04, donut 1.03, umbrellas 1.04 and river 0.96, and all nine renderer tests passed.
 
 Still open:
-- Submerged shoreline rock keeps the full seabed tint because the native rock pass does not bind the island mask its stock program samples.
+- Submerged shoreline rock now binds the island seabed mask (`mSeabedSand_AlbGry`) in set 2 of the stock seabed pipeline, as program `668f14369a81bea2` does. Swim F3108 is unchanged to three decimals (native 0.089 / 0.292 / 0.894, stock 0.099 / 0.322 / 0.905), so the mask is near 1 at the dock. The remaining gap there is the submerged dock pilings: stock shows them dark teal, native pale blue.
 - The stock open sea removes surface lighting under overhead objects through a screen-space mask (`tcb_1E`, `_595`). Native does not.

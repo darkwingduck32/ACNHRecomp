@@ -420,6 +420,9 @@ struct Mesh {
     std::optional<RiverbedMaterial> riverbed;
     std::optional<FurnishingWaterMaterial> furnishing_water;
     bool seabed{};
+    // Submerged shoreline rock binds its own albedo; its stock program samples the island
+    // seabed mask (the seabed section's texture) here.
+    std::optional<uint32_t> seabed_mask;
     std::optional<WispMaterial> wisp;
     std::optional<ParkSurfaceMaterial> park_surface;
     uint32_t animated_texture_shape = UINT32_MAX;

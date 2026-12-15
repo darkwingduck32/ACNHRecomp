@@ -450,6 +450,7 @@ struct MeshOffsets {
     std::optional<FurnishingWaterMaterial> furnishing_water;
     VkDescriptorSet furnishing_maps{};
     bool seabed{};
+    std::optional<uint32_t> seabed_mask;
     std::optional<WispMaterial> wisp;
     VkDescriptorSet wisp_maps{};
     VkDescriptorSet particle_maps{};
@@ -2418,6 +2419,9 @@ VkDeviceSize OffscreenRenderer::Impl::prepare_geometry(std::span<const Mesh> mes
                             mesh.joint_count, mesh.grass, mesh.foliage, mesh.water, mesh.alpha_blend, 0,
                             mesh.front_faces_only, {}, mesh.rigid_wave});
         offsets_.back().seabed = mesh.seabed;
+        if (mesh.seabed_mask && (!mesh.seabed || *mesh.seabed_mask >= textures.size()))
+            throw std::invalid_argument("invalid native seabed mask");
+        offsets_.back().seabed_mask = mesh.seabed_mask;
         offsets_.back().casts_directional_shadow = mesh.casts_directional_shadow;
         offsets_.back().directional_shadow_only = mesh.directional_shadow_only;
         offsets_.back().directional_shadow_fallback = mesh.directional_shadow_fallback;
@@ -3793,7 +3797,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                         furnishing_layout_, surface_map_layout_};
     const std::array shoreline_layouts{texture_layout_, surface_map_layout_, texture_layout_};
-    const std::array seabed_stock_layouts{texture_layout_, park_surface_scene_layout_};
+    const std::array seabed_stock_layouts{texture_layout_, park_surface_scene_layout_, texture_layout_};
     const std::array waterfall_layouts{texture_layout_, waterfall_layout_};
     const std::array riverbed_layouts{riverbed_layout_, grass_layout_};
     const std::array museum_water_layouts{texture_layout_, indoor_surface_layout_, furnishing_layout_, museum_water_layout_};
@@ -4274,6 +4278,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
         if (offsets.furnishing_opacity)
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
                                     &texture_sets_[*offsets.furnishing_opacity], 0, nullptr);
+        // The stock seabed and submerged rock both sample the island seabed mask from set 2.
+        if (selected == &seabed_stock_ && texture)
+            vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 2, 1,
+                                    &texture_sets_[offsets.seabed_mask.value_or(*texture)], 0, nullptr);
         if (ring)
             vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                     &texture_sets_[ring->detail_texture], 0, nullptr);
@@ -6025,6 +6033,11 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             ++surface_map_count;
         }
         offsets.back().seabed = mesh.seabed;
+        if (mesh.seabed_mask) {
+            if (!mesh.seabed || *mesh.seabed_mask >= asset.textures.size())
+                throw std::invalid_argument("invalid streamed seabed mask");
+            offsets.back().seabed_mask = *mesh.seabed_mask + first_texture;
+        }
         if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
             !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
             !mesh.water_mask && !mesh.soft_depth && !mesh.seabed && !mesh.wisp && !mesh.room_environment &&

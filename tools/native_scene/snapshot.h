@@ -237,6 +237,9 @@ struct ParkSurfaceMaterial {
     std::optional<float> indoor_environment_intensity;
     std::optional<IndoorSkylight> indoor_skylight;
     bool indoor_light_mask{};
+    // Park exterior emission (bc449fbb2be39f27): the emission map times material_emission_intensity.
+    std::optional<uint32_t> emission;
+    float emission_intensity{};
 };
 
 struct ParkGrassMaterial {

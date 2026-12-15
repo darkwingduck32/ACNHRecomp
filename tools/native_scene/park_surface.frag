@@ -19,6 +19,9 @@ layout(set = 1, binding = 2, std140) uniform ParkWearableEdge {
 #ifdef NATIVE_SCENE_PARK_MASKED_WEARABLE
 layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 #endif
+#ifdef NATIVE_SCENE_PARK_EMISSIVE
+layout(set = 1, binding = 2) uniform sampler2D emission_texture;
+#endif
 layout(set = 2, binding = 0) uniform sampler2D probe_atlas;
 #ifdef NATIVE_SCENE_MATERIAL_SHADOWS
 #include "directional_shadow.glsl"
@@ -82,6 +85,11 @@ layout(push_constant) uniform ParkSurfacePush {
     float view_axis_x;
     float view_axis_y;
     float view_axis_z;
+#elif defined(NATIVE_SCENE_PARK_EMISSIVE)
+    // Exterior Park draws always push feature 1; the emissive variant carries the emission intensity there.
+    float emission_intensity;
+    uint grazing_profile;
+    float probe_roughness_floor;
 #else
     float feature;
     uint grazing_profile;
@@ -134,7 +142,7 @@ void main() {
     vec3 mix_sample = texture(mix_texture, uv).rgb;
 #endif
     float metalness = mix_sample.r;
-#ifdef NATIVE_SCENE_PARK_WEARABLE
+#if defined(NATIVE_SCENE_PARK_WEARABLE) || defined(NATIVE_SCENE_PARK_EMISSIVE)
     float feature = park_feature_amount(scene.drum_feature.w, 1.0);
 #else
     float feature = park_feature_amount(scene.drum_feature.w, material.feature);
@@ -223,6 +231,10 @@ void main() {
         scene.scatter_color, scene.scatter_range, vec2(-1.89999997616, 0.05038760975),
         vec2(0.5866109729, 0.1144779995));
     vec3 radiance = (diffuse + PARK_SHADOWED_DIRECT(primary.specular) + environment_specular + scattering) * output_gain;
+#ifdef NATIVE_SCENE_PARK_EMISSIVE
+    // Stock bc449fbb2be39f27 adds tcb_E times material_emission_intensity (c6[8].w) to the lit color.
+    radiance += texture(emission_texture, uv).rgb * material.emission_intensity;
+#endif
     if (scene.tone.z != 0.0)
         radiance = apply_scene_tone(radiance, scene.tone.x, scene.tone.y);
 #ifdef NATIVE_SCENE_PARK_MASKED_WEARABLE

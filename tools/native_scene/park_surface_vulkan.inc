@@ -13,6 +13,16 @@ void OffscreenRenderer::Impl::create_park_surface_layout() {
         nullptr, 0, material_shadows_ ? 6u : 2u, bindings.data()};
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
           "create Park surface scene layout");
+    // Normal, mix and emission maps of an emissive exterior surface.
+    const std::array maps{
+        VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+    };
+    const VkDescriptorSetLayoutCreateInfo emissive{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        nullptr, 0, static_cast<uint32_t>(maps.size()), maps.data()};
+    check(vkCreateDescriptorSetLayout(device_, &emissive, nullptr, &park_emissive_map_layout_),
+          "create Park emissive material layout");
 }
 
 void OffscreenRenderer::Impl::create_park_surface_scene() {
@@ -56,6 +66,10 @@ bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
     };
     prepare(park_surface_, MaterialPass::park_surface);
     if (palette_layout_) prepare(skinned_park_surface_, MaterialPass::park_surface, true);
+    if (has_park_emission_) {
+        prepare(park_emissive_surface_, MaterialPass::park_emissive_surface);
+        if (palette_layout_) prepare(skinned_park_emissive_surface_, MaterialPass::park_emissive_surface, true);
+    }
     for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
         auto& material = park_wearables_[masked];
         const auto pass = masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
@@ -258,7 +272,9 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const auto& skylight = surface.indoor_skylight;
     const auto& program = skylight ? indoor_skylight_ : surface.indoor_light_mask ? indoor_light_mask_ :
                           indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
-                          wearable ? park_wearables_[masked].pipeline[skinned] : (skinned ? skinned_park_surface_ : park_surface_);
+                          wearable ? park_wearables_[masked].pipeline[skinned] :
+                          surface.emission ? (skinned ? skinned_park_emissive_surface_ : park_emissive_surface_) :
+                          (skinned ? skinned_park_surface_ : park_surface_);
     static_assert(park_surface_material_offset == light_offset);
     const auto environment = indoors ? indoor_surface_set_ : park_surface_sets_[*park_surface_slot_];
     const auto fourth_set = skylight ? texture_sets_[skylight->texture] : palette_set_;
@@ -282,7 +298,9 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
         vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_FRAGMENT_BIT, park_surface_material_offset,
                            sizeof(room_material), &room_material);
     } else {
-        const ParkSurfacePush material{surface.dielectric_f0, 1.f, surface.grazing_profile, surface.probe_roughness_floor};
+        // The emissive variant reads its intensity from the feature slot and fixes feature at 1.
+        const ParkSurfacePush material{surface.dielectric_f0, surface.emission ? surface.emission_intensity : 1.f,
+                                       surface.grazing_profile, surface.probe_roughness_floor};
         const auto& camera = constants.camera;
         const std::array wearable_material{surface.dielectric_f0, camera[12], camera[13], camera[14]};
         static_assert(sizeof(wearable_material) == sizeof(material));

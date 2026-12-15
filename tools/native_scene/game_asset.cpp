@@ -1914,6 +1914,7 @@ struct ParkSurfaceSource {
 struct ParkOpaqueSurface {
     ParkSurfaceSource maps;
     ParkSurfaceMaterial material;
+    uint64_t fingerprint{};
 };
 
 enum class HomeProbeFinish { embedded, wall, ceiling_and_wall, curtain, stairs };
@@ -4641,7 +4642,7 @@ public:
         const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
         const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
         if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
-            ((facade || fingerprint == park_opaque_emissive) && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
+            (facade && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
@@ -4668,7 +4669,7 @@ public:
             if (!grazing.valid()) return std::nullopt;
             result.grazing_diffuse = grazing;
         }
-        return ParkOpaqueSurface{*surface, result};
+        return ParkOpaqueSurface{*surface, result, fingerprint};
     }
 
     std::optional<ParkOpaqueSurface> park_masked_garment_surface(uint64_t model, const ModelSection& part) const {
@@ -8533,7 +8534,10 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     if ((!facility && !house_shell && !plaza && !board && !furniture) || !mesh.texture ||
         *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
-        (mesh.surface_emission && (mesh.surface_emission->intensity != 0.f || mesh.surface_emission->edge)))
+        (mesh.surface_emission && (mesh.surface_emission->edge || mesh.surface_emission->opacity ||
+                                   mesh.surface_emission->alpha_mask_color ||
+                                   mesh.surface_emission->shape != UINT32_MAX ||
+                                   mesh.surface_emission->uv_transform != std::array{1.f, 1.f, 0.f, 0.f})))
         return;
     const bool facade = archive_->name == "StrcOfficeA01" && model_name == "StrcOfficeA01" &&
         shape_name == "EntranceParts01_low__mWall";
@@ -8549,6 +8553,9 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         if (furniture && ((!posed && !file.skeleton(model, 1)) || file.has_uncaptured_animations(posed))) return;
         auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, posed);
         if (!surface) return;
+        // Only the emissive exterior program adds the emission map; other variants have none to add.
+        if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f && surface->fingerprint != park_opaque_emissive)
+            return;
 
         const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
                                           uint32_t facade_size, uint32_t facade_levels) -> const TextureRecord* {
@@ -8596,6 +8603,11 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         scene.textures.push_back(std::move(inputs->mix));
         mesh.surface_normals = std::move(inputs->basis.surface_normals);
         mesh.surface_tangents = std::move(inputs->basis.surface_tangents);
+        if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f) {
+            material.emission = mesh.surface_emission->texture;
+            material.emission_intensity = mesh.surface_emission->intensity;
+            mesh.surface_emission.reset();
+        }
         mesh.park_surface = material;
     } catch (const std::invalid_argument&) {
         // Missing or incompatible optional maps leave the fallback draw usable.

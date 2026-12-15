@@ -804,3 +804,10 @@ All nine renderer tests passed. Three alternating donut scores were noisy for bo
 | Stock water | 17.7–27.4 ms | +11.8 to +12.7 ms | −12.2 to −1.1 ms | 3, 3, 6 |
 
 Rerun these on a quiet machine before reading a cost into the difference. [Receipts and comparisons](/H:/ACNH/ACNHRecomp/private/parity-water)
+
+Resume point, submerged shoreline. The light patch around the swimmer at F3108 is the dock's rock foundation seen through shallow water. The water body matches stock. Stock draws shoreline rock with Park programs `668f14369a81bea2`, `82549b79f473ba2f`, `872f0da126e7376c` and `b990a82ebc37b161` (vertex `a67736d80b96b162`).
+- **Stock blend:** output = mix(seabed tint, lit surface, a²), where a is vertex attribute 12's alpha (`_50.w`).
+- **Seabed tint:** clamp(probe(up) × c6[13] + c6[14]) × mix(c6[15], 1, mask), with the same constants as the seabed: (0.3, 0.19, 0.124), (0, 0.0155, 0.0203), (0.15, 0.1, 0.15). The mask is texture 12's x channel.
+- **Native:** the shoreline materials (`mFldoutSeaReef`, `mFldoutReef`, `mSandStone`, `mBeach`) use fixed colors and don't decode vertex color, so submerged rock stays fully lit.
+
+The next step is decoding `_c0` for these sections and porting the blend. The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The waterfall and airport-coast routes can't be compared right now: the dense and shoreline fixtures no longer reproduce their recorded stock framing and layout.

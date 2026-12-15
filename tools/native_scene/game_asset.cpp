@@ -1962,6 +1962,8 @@ struct HomeProbeShellSection {
 enum class ParkOpaqueProfile { facade, exterior, plaza, furniture, equipment };
 constexpr uint64_t park_opaque_tool = 0x479a9cf462534b5dull;
 constexpr uint64_t park_opaque_wearable = 0x85d047a106469680ull;
+// Park_UBER_All options for the exterior program with emission (bc449fbb2be39f27).
+constexpr uint64_t park_opaque_emissive = 0xf9913864d9db7fc5ull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
@@ -4623,7 +4625,7 @@ public:
             for (uint64_t i = 0; i < joints.count; ++i)
                 if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
         } else {
-            if (!sampler_texture(*material, assignment, "_e0").empty() ||
+            if ((!sampler_texture(*material, assignment, "_e0").empty() && fingerprint != park_opaque_emissive) ||
                 !sampler_texture(*material, assignment, "_op0").empty())
                 return std::nullopt;
             if (influences && !posed &&
@@ -4639,7 +4641,7 @@ public:
         const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
         const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
         if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
-            (facade && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
+            ((facade || fingerprint == park_opaque_emissive) && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
@@ -5571,7 +5573,9 @@ private:
         // 364a1f65925a1ce3 (plaza paving) and 9a9f1ce023c5b9cd (opaque furniture).
         switch (profile) {
         case ParkOpaqueProfile::facade: return fingerprint == 0xf9913864d9db7fc5ull;
-        case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull;
+        // bc449fbb2be39f27 is a30679e7f8e12246 plus emission (tcb_E times material_emission_intensity); exterior
+        // sections take it only when that intensity is zero, which park_opaque_surface checks.
+        case ParkOpaqueProfile::exterior: return fingerprint == 0x5d229200df881600ull || fingerprint == park_opaque_emissive;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
         case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
         case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;

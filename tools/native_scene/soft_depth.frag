@@ -39,6 +39,12 @@ layout(set = 2, binding = 2, std430) readonly buffer ParticleMaterialBuffer {
 
 vec2 particle_uv(vec4 transform) { return uv * transform.xy + transform.zw; }
 
+// Mapped particles carry the material slot in the integer part of effect_control and
+// half the emitter's authored sun incidence floor in the fraction.
+vec3 particle_irradiance(vec3 normal) {
+    return effect_irradiance(normal, 2.0 * fract(material.effect_control)) * particle_light_scale();
+}
+
 bool leaf_particle_mode() { return material.color_mode == 30u || material.color_mode == 34u; }
 bool swimming_splash_mode() { return material.color_mode == 39u || material.color_mode == 40u; }
 bool lit_field_sprite() { return material.color_mode >= 41u && material.color_mode <= 44u; }
@@ -109,7 +115,7 @@ vec4 leaf_particle_surface(ParticleMaterialParameters p) {
     vec2 tangent_normal = texture(secondary_map, paletted ? particle_uv(p.secondary_uv) : leaf_uv).xy;
     vec3 normal = particle_tangent_normal(leaf_uv, tangent_normal);
     vec3 base_color = paletted ? texture(mask_map, vec2(pigment.r + p.texture_mix.x, p.texture_mix.y)).rgb : pigment.rgb;
-    vec3 rgb = base_color * instance_color.rgb * world_irradiance(normal) * particle_light_scale();
+    vec3 rgb = base_color * instance_color.rgb * particle_irradiance(normal);
     float alpha = clamp(pigment.a * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(rgb, alpha);
 }
@@ -121,7 +127,7 @@ vec4 normal_mapped_surface(ParticleMaterialParameters p) {
     bool paletted = material.color_mode == 46u;
     vec3 color = paletted ? texture(mask_map, vec2(shape.r + p.texture_mix.x, p.texture_mix.y)).rgb * instance_color.rgb :
                            mix(p.texture_mix.rgb, instance_color.rgb, shape.rgb);
-    vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * particle_light_scale();
+    vec3 light = material.lights.w == 0u ? vec3(1.0) : particle_irradiance(normal);
     float alpha = clamp((paletted || mapped_field_burst() ? shape.a : 1.0) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(color * light, alpha);
 }
@@ -152,9 +158,7 @@ vec4 swimming_splash_surface(ParticleMaterialParameters p) {
     }
     vec3 weight = detailed ? 1.0 - intensity.rgb * intensity.rgb : intensity.rgb;
     vec3 dye = mix(p.texture_mix.rgb, instance_color.rgb, weight);
-    // The stock splash sheet and foam programs floor the sun incidence at the effect
-    // lighting minimum (0.8), so sheets turned from the sun still read as bright foam.
-    vec3 light = material.lights.w == 0u ? vec3(1.0) : effect_irradiance(normal) * particle_light_scale();
+    vec3 light = material.lights.w == 0u ? vec3(1.0) : particle_irradiance(normal);
     float alpha = clamp((intensity.a - p.opacity.y) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
     return vec4(dye * light + specular, alpha);
 }
@@ -178,7 +182,7 @@ vec4 mapped_particle_surface() {
         vec3 facing = normalize(cross(right, up));
         bool model = material.color_mode == 43u || material.color_mode == 44u || shovel_refill_contact_mode();
         vec3 normal = model ? facing : normalize(facing + (2.0 * uv.x - 1.0) * right + (1.0 - 2.0 * uv.y) * up);
-        vec3 light = material.lights.w == 0u ? vec3(1.0) : world_irradiance(normal) * particle_light_scale();
+        vec3 light = material.lights.w == 0u ? vec3(1.0) : particle_irradiance(normal);
         if (material.color_mode == 43u) {
             float c = cos(p.mask_uv.x), s = sin(p.mask_uv.x);
             vec2 detail_uv = mix(uv, 1.0 - uv, p.mask_uv.yz);
@@ -204,7 +208,7 @@ vec4 mapped_particle_surface() {
         float opacity = clamp((shape * noise - p.opacity.y) * p.opacity.z, 0.0, 1.0) * p.opacity.w;
         vec3 facing = cross(dFdy(light_position), dFdx(light_position));
         facing *= inversesqrt(max(dot(facing, facing), 1e-20));
-        vec3 pigment = instance_color.rgb * world_irradiance(facing) * particle_light_scale();
+        vec3 pigment = instance_color.rgb * particle_irradiance(facing);
         return vec4(pigment, opacity);
     }
     if (material.color_mode == 31u) {
@@ -217,7 +221,7 @@ vec4 mapped_particle_surface() {
         vec3 n = cross(dFdy(light_position), dFdx(light_position));
         n *= inversesqrt(max(dot(n, n), 1e-20));
         if (n.y < 0.0) n = -n;
-        vec3 rgb = max(pigment, vec3(0.0)) * world_irradiance(n) * particle_light_scale();
+        vec3 rgb = max(pigment, vec3(0.0)) * particle_irradiance(n);
         float alpha = clamp(fma(primary.a - detail.a, p.opacity.x, -p.opacity.y) * p.opacity.z, 0.0, 1.0);
         return vec4(rgb, alpha * p.opacity.w);
     }

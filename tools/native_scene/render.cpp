@@ -4407,7 +4407,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                 case ParticleSurfaceMode::watering_damp: parameters.color_mode = 49u; break;
                 case ParticleSurfaceMode::mapped_field_burst: parameters.color_mode = 50u; break;
                 }
-                parameters.effect_control = static_cast<float>(particle_slot);
+                // The integer part selects the material slot; half the fraction carries the
+                // emitter's authored sun incidence floor.
+                parameters.effect_control = static_cast<float>(particle_slot) + 0.5f * std::min(mapped->incidence_floor, 1.f);
             } else if (active_soft_depth->multiply_tint) {
                 parameters.color_mode = active_soft_depth->near_surface ? 11u : 10u;
             } else if (active_soft_depth->near_surface) {

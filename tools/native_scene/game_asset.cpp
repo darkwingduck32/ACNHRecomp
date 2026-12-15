@@ -995,6 +995,15 @@ public:
         return particle_values<Size>(file_, emitter.section.data + offset);
     }
 
+    // The emitter's lighting block (resource + 0xb30) feeds the stock effect programs'
+    // c13 bank; its second lane floors the sun incidence of lit particles.
+    float incidence_floor(const ParticleEmitter& emitter) const {
+        const auto lighting = reaction_values<2>(emitter, 0xb30);
+        if (lighting[0] != 0.f || !(lighting[1] >= 0.f && lighting[1] <= 1.f))
+            throw std::invalid_argument("unexpected particle lighting block");
+        return lighting[1];
+    }
+
     SoftDepthMaterial scare_material(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) const {
         using reaction_particles::ScareLayer;
         if (file_.u32(emitter.section.data + 0x954) != profile.program ||
@@ -6130,7 +6139,7 @@ struct GameReactionArchive::Archive {
         if (!particle_opacity_mask(shape_source) || !particle_opacity_mask(noise_source))
             throw std::invalid_argument("unexpected fire smoke mask format");
         auto mesh = particle_quad();
-        mesh.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::fire_smoke, 1}};
+        mesh.soft_depth = SoftDepthMaterial{.particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::fire_smoke, 1, {}, file.incidence_floor(*emitter)}};
         auto scene = particle_surface(std::move(mesh), particle_mip_image(shape_source, true));
         scene.textures.push_back(particle_mip_image(noise_source, false));
         return scene;
@@ -6188,7 +6197,7 @@ struct GameReactionArchive::Archive {
         if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid watering shower cutoff");
         auto mesh = particle_quad();
         mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0}};
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::water_spray, 0, {}, file.incidence_floor(emitter)}};
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
         return particle_surface(std::move(mesh), particle_mip_image(source, true));
@@ -6291,7 +6300,7 @@ struct GameReactionArchive::Archive {
         auto mesh = particle_quad();
         mesh.soft_depth = SoftDepthMaterial{.fade_range = depth, .alpha_reference = cutoff,
             .particle_surface = ParticleSurfaceMaterial{mapped ? ParticleSurfaceMode::mapped_field_burst :
-                ParticleSurfaceMode::field_burst, mapped ? 1u : 0u}};
+                ParticleSurfaceMode::field_burst, mapped ? 1u : 0u, {}, file.incidence_floor(emitter)}};
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
         auto scene = particle_surface(std::move(mesh), particle_mip_image(source, profile.sampling == 0x0202));
@@ -6327,7 +6336,7 @@ struct GameReactionArchive::Archive {
             throw std::invalid_argument("unexpected original shovel refill index count");
         const auto mode = stamp ? ParticleSurfaceMode::shovel_stamp : ParticleSurfaceMode::shovel_refill_contact;
         mesh.soft_depth = SoftDepthMaterial{.fade_range = controls[5], .alpha_reference = controls[2],
-            .particle_surface = ParticleSurfaceMaterial{mode, stamp ? 1u : 0u}};
+            .particle_surface = ParticleSurfaceMaterial{mode, stamp ? 1u : 0u, {}, file.incidence_floor(emitter)}};
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
         auto scene = particle_surface(std::move(mesh), particle_mip_image(shape, stamp));
@@ -6371,7 +6380,8 @@ struct GameReactionArchive::Archive {
         const auto cutoff = material.surface == Surface::stamp ? file.reaction_values<1>(emitter, 0x5e8).front() : 0.f;
         if (!(cutoff >= 0.f && cutoff < 1.f)) throw std::invalid_argument("invalid shovel opening cutoff");
         mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{mode, clump ? 1u : 0u, paletted ? std::optional{2u} : std::nullopt}};
+            .particle_surface = ParticleSurfaceMaterial{mode, clump ? 1u : 0u, paletted ? std::optional{2u} : std::nullopt,
+                                                        file.incidence_floor(emitter)}};
         mesh.rigid_wave = true;
         mesh.casts_directional_shadow = false;
         auto scene = particle_surface(std::move(mesh), particle_mip_image(source, false));
@@ -6419,7 +6429,7 @@ struct GameReactionArchive::Archive {
             mesh.indices.insert(mesh.indices.end(), back.begin(), back.end());
         }
         mesh.soft_depth = SoftDepthMaterial{.alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::leaf_palette, 1, 2u}};
+            .particle_surface = ParticleSurfaceMaterial{ParticleSurfaceMode::leaf_palette, 1, 2u, file.incidence_floor(emitter)}};
         mesh.casts_directional_shadow = false;
         auto scene = particle_surface(std::move(mesh), std::move(image));
         scene.textures.push_back(std::move(*bump));
@@ -6453,7 +6463,8 @@ struct GameReactionArchive::Archive {
         const auto mode = paletted ? ParticleSurfaceMode::leaf_palette : ParticleSurfaceMode::leaf;
         mesh.soft_depth = SoftDepthMaterial{
             .alpha_reference = cutoff,
-            .particle_surface = ParticleSurfaceMaterial{mode, 1, paletted ? std::optional<uint32_t>{2} : std::nullopt},
+            .particle_surface = ParticleSurfaceMaterial{mode, 1, paletted ? std::optional<uint32_t>{2} : std::nullopt,
+                                                        file.incidence_floor(emitter)},
         };
         auto scene = particle_surface(std::move(mesh), std::move(image));
         scene.textures.push_back(std::move(*normal_image));
@@ -6566,7 +6577,7 @@ struct GameReactionArchive::Archive {
                 .fade_range = controls[3], .alpha_reference = controls[0],
                 .particle_surface = ParticleSurfaceMaterial{
                     mapped ? ParticleSurfaceMode::swimming_sheet : ParticleSurfaceMode::swimming_foam,
-                    mapped ? 1u : 0u, mapped ? std::optional{2u} : std::nullopt,
+                    mapped ? 1u : 0u, mapped ? std::optional{2u} : std::nullopt, file.incidence_floor(emitter),
                 },
             };
             mesh.rigid_wave = true;

@@ -339,6 +339,7 @@ struct ParticleSurfaceMaterial {
     ParticleSurfaceMode mode;
     uint32_t secondary_texture;
     std::optional<uint32_t> mask_texture;  // The season palette for leaf_palette.
+    float incidence_floor{};  // Authored minimum sun incidence of lit emitters (resource + 0xb34).
 };
 
 struct ViewGlassMaterial {

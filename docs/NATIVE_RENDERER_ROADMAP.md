@@ -818,6 +818,8 @@ The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The wa
 
 Stock water also reads the directional shadow map (`_513`). Shadow removes direct light and dims the reflection by 0.7 × (0.5 + 0.75 |n·l|) of its strength. The ocean and river stock programs now have material-shadow variants that read the Park surface set's shadow bindings 4 and 5. A debug pass showed the dock and the swimmer casting onto the sea at F3108. Swim luminance is 1.03, river 0.98, donut 1.03 and umbrellas 1.04, and all nine renderer tests passed.
 
+The stock seabed programs `2905ec1beeded0ed` and `668f14369a81bea2` read no shadow map, but native's screen-space shadow pass darkened the seabed. Seen through the sea, that showed the swimmer's sun shadow, which looked like a creature shadow, and the dock's diagonal shadow. Stock shows neither. The seabed pipelines now write the receiver stencil bit, so the pass skips them. At swim F3080 the old shadow spot reads (45, 124, 228) beside (45, 125, 229), where it read (33, 102, 192). Ruled out on the way: the fish water-mask tint and the water's own `_513` shadow term; zeroing each left the shape in place.
+
 The river-mouth program `613329b58bbd1870` is the open-sea program without the screen-space shoreline alpha. It reads its coverage from vertex alpha and mixes the coarse base wave by it. Native `mSeaWaveXlu` sections already decode base-wave UVs and vertex coverage and draw through the same stock path. Its material rows equal the open sea's except c6[3], which the fragment program does not read.
 
 **Deep water and the seabed.** The overhead ocean at F3200 was twice as bright as stock: blue 0.49 against 0.25. The cause was the seabed seen through the water:

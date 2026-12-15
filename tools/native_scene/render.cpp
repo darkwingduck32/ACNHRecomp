@@ -3769,9 +3769,11 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     if (material_shadows_ && !depth_only && (shadow_apply || depth.depthWriteEnable)) {
         // The nearest opaque surface owns this stencil bit, even when a fallback draw covers a native receiver.
+        // The stock seabed programs (2905ec1beeded0ed, 668f14369a81bea2) read no shadow map, so the seabed
+        // also opts out of the screen-space shadow.
         const VkStencilOpState stencil{VK_STENCIL_OP_KEEP, shadow_apply ? VK_STENCIL_OP_KEEP : VK_STENCIL_OP_REPLACE,
             VK_STENCIL_OP_KEEP, shadow_apply ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_ALWAYS, 1,
-            shadow_apply ? 0u : 1u, 0};
+            shadow_apply ? 0u : 1u, seabed ? 1u : 0u};
         depth.stencilTestEnable = VK_TRUE;
         depth.front = depth.back = stencil;
     }

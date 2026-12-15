@@ -135,6 +135,7 @@
 #include "river_fish_frag_spv.h"
 #include "river_surface_frag_spv.h"
 #include "seabed_frag_spv.h"
+#include "seabed_stock_frag_spv.h"
 #include "ocean_frag_spv.h"
 #include "ocean_fish_frag_spv.h"
 #include "ocean_translucent_frag_spv.h"
@@ -609,7 +610,7 @@ enum class MaterialPass {
     soft_depth_multiply, view_glass, furnishing_gradient, house_entrance, house_window, room_environment, water_fish,
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
-    furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, wisp_outer, wisp_inner, wisp_flame, park_surface,
+    furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, seabed_stock, wisp_outer, wisp_inner, wisp_flame, park_surface,
     park_wearable, park_masked_wearable, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
     park_grass, shoreline_foam, waterfall, riverbed, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv,
@@ -1336,7 +1337,7 @@ private:
     Pipeline flat_;
     Pipeline water_, river_wave_, river_wave_fish_;
     Pipeline water_fish_, ocean_, ocean_fish_, ocean_translucent_, shoreline_foam_, waterfall_, riverbed_;
-    Pipeline seabed_;
+    Pipeline seabed_, seabed_stock_;
     Pipeline fish_mask_;
     Pipeline furnishing_water_, skinned_furnishing_water_;
     Pipeline park_grass_;
@@ -1949,6 +1950,7 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(waterfall_);
         destroy_pipeline(riverbed_);
         destroy_pipeline(seabed_);
+        destroy_pipeline(seabed_stock_);
         destroy_pipeline(fish_mask_);
         destroy_pipeline(furnishing_water_);
         destroy_pipeline(skinned_furnishing_water_);
@@ -3453,7 +3455,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                              view_glass || ocean_translucent || shoreline_foam || waterfall;
     const bool fish_mask = material == MaterialPass::fish_mask;
     const bool depth_only = caster || fish_mask;
-    const bool seabed = material == MaterialPass::seabed;
+    // The stock seabed variant reads the Park scene's probe atlas from set 1.
+    const bool seabed_stock = material == MaterialPass::seabed_stock;
+    const bool seabed = material == MaterialPass::seabed || seabed_stock;
     const bool rotating_uv = material == MaterialPass::rotating_furnishing_uv;
     const bool animated_uv = material == MaterialPass::animated_furnishing_uv || rotating_uv || animated_mask;
     const bool textured = furnishing_gradient || material == MaterialPass::masked || material == MaterialPass::textured ||
@@ -3524,7 +3528,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                      grass_edge ? Bytecode(terrain_grass_edge_frag_spv) :
                                      grass_detail ? Bytecode(terrain_grass_detail_frag_spv) :
                                      ground ? Bytecode(terrain_grass_frag_spv) :
-                                     seabed ? Bytecode(seabed_frag_spv) :
+                                     seabed ? (seabed_stock ? Bytecode(seabed_stock_frag_spv) : Bytecode(seabed_frag_spv)) :
                                      animated_mask ? Bytecode(furnishing_masked_frag_spv) :
                                      masked ? Bytecode(terrain_masked_frag_spv) :
                                      emissive ? Bytecode(emissive_frag_spv) :
@@ -3789,6 +3793,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const std::array furnishing_layouts{texture_layout_, skinned ? palette_layout_ : texture_layout_,
                                         furnishing_layout_, surface_map_layout_};
     const std::array shoreline_layouts{texture_layout_, surface_map_layout_, texture_layout_};
+    const std::array seabed_stock_layouts{texture_layout_, park_surface_scene_layout_};
     const std::array waterfall_layouts{texture_layout_, waterfall_layout_};
     const std::array riverbed_layouts{riverbed_layout_, grass_layout_};
     const std::array museum_water_layouts{texture_layout_, indoor_surface_layout_, furnishing_layout_, museum_water_layout_};
@@ -3879,6 +3884,9 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (animated_mask) {
         layout.setLayoutCount = static_cast<uint32_t>(animated_mask_layouts.size());
         layout.pSetLayouts = animated_mask_layouts.data();
+    } else if (seabed_stock) {
+        layout.setLayoutCount = static_cast<uint32_t>(seabed_stock_layouts.size());
+        layout.pSetLayouts = seabed_stock_layouts.data();
     } else if (textured || sprite) {
         layout.setLayoutCount = skinned ? 2 : 1;
         layout.pSetLayouts = set_layouts.data();
@@ -4153,6 +4161,10 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                     break;
                 }
         }
+        // Stock 2905ec1beeded0ed lights the seabed from the probe atlas of the same Park scene.
+        const bool stock_seabed = park_surface_slot_ && selected == &seabed_ && seabed_stock_.handle &&
+                                  stock_scene_light_active_;
+        if (stock_seabed) selected = &seabed_stock_;
         const Pipeline& program = *selected;
         if (active != &program) {
             vkCmdBindPipeline(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.handle);
@@ -4190,6 +4202,9 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
                                     selected == &river_wave_stock_ || selected == &river_wave_fish_stock_;
             if (stock_water)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 3, 1,
+                                        &park_surface_sets_[*park_surface_slot_], 0, nullptr);
+            if (stock_seabed)
+                vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
                                         &park_surface_sets_[*park_surface_slot_], 0, nullptr);
             if (river_wave)
                 vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 1, 1,
@@ -5171,8 +5186,9 @@ void OffscreenRenderer::Impl::initialize(std::span<const Mesh> meshes, std::span
         upload_textures(textures, texture_bytes);
         create_texture_descriptors(textures);
         create_pipeline(textured_, MaterialPass::textured);
-        if (std::ranges::any_of(offsets_, &MeshOffsets::seabed))
+        if (std::ranges::any_of(offsets_, &MeshOffsets::seabed)) {
             create_pipeline(seabed_, MaterialPass::seabed);
+        }
         if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.alpha_blend && !mesh.joint_count; }))
             create_pipeline(alpha_blend_, MaterialPass::alpha_blend);
         if (std::ranges::any_of(offsets_, [](const MeshOffsets& mesh) { return mesh.texture && mesh.alpha_cutoff && !mesh.joint_count; }))

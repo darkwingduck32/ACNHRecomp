@@ -818,4 +818,16 @@ The rain-with-umbrellas route stayed at 1.04 after the probe-lobe change. The wa
 
 Stock water also reads the directional shadow map (`_513`). Shadow removes direct light and dims the reflection by 0.7 × (0.5 + 0.75 |n·l|) of its strength. The ocean and river stock programs now have material-shadow variants that read the Park surface set's shadow bindings 4 and 5. A debug pass showed the dock and the swimmer casting onto the sea at F3108. Swim luminance is 1.03, river 0.98, donut 1.03 and umbrellas 1.04, and all nine renderer tests passed.
 
-Still open: the river-mouth translucent program `613329b58bbd1870`.
+The river-mouth program `613329b58bbd1870` is the open-sea program without the screen-space shoreline alpha. It reads its coverage from vertex alpha and mixes the coarse base wave by it. Native `mSeaWaveXlu` sections already decode base-wave UVs and vertex coverage and draw through the same stock path. Its material rows equal the open sea's except c6[3], which the fragment program does not read.
+
+**Deep water and the seabed.** The overhead ocean at F3200 was twice as bright as stock: blue 0.49 against 0.25. The cause was the seabed seen through the water:
+- Stock vertex `24c87778151b348e` projects `mSeabedSand_AlbGry` over the whole island from unbent world X and Z. It uses Common rows 83–84, 1/1440 and 1/1280 (captured outdoor values). The native seabed sampled the mesh UVs, which repeat per tile.
+- The texture is BC4 with an all-red swizzle, so the stock `w` lane is the grey value. Native decoding gave one- and two-channel formats an alpha of 1. `decode_color` now takes alpha from the BNTX swizzle's alpha selector. RGB is unchanged.
+- The seabed reads the probe atlas at LOD 4 and UV (−0.25, 0) through a stock pipeline twin that binds the Park scene set. The packed light colour is no longer used for it.
+- The water normal now turns with the drum bend, as in stock vertex `911007845f398fde`.
+
+Raw stock captures settled this: mip levels 1–5 of the probe atlas (stock level 4 reads 3.45 blue toward straight up) and stock's half-resolution scene colour and linear depth at F3108. Native scene depth matched stock to within a few units. Near-ocean linear RGB at F3108 is now 0.023 / 0.176 / 0.672 against stock 0.026 / 0.190 / 0.636. At F3200 it is 0.012 / 0.071 / 0.250 against 0.013 / 0.077 / 0.247. Swim luminance is 1.04, donut 1.03, umbrellas 1.04 and river 0.96, and all nine renderer tests passed.
+
+Still open:
+- Submerged shoreline rock keeps the full seabed tint because the native rock pass does not bind the island mask its stock program samples.
+- The stock open sea removes surface lighting under overhead objects through a screen-space mask (`tcb_1E`, `_595`). Native does not.

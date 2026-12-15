@@ -169,6 +169,13 @@ add_custom_command(OUTPUT "${seabed_frag}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag" ${lighting_deps}
     VERBATIM)
 list(APPEND shader_headers "${seabed_frag}")
+set(seabed_stock_frag "${CMAKE_CURRENT_BINARY_DIR}/seabed_stock_frag_spv.h")
+add_custom_command(OUTPUT "${seabed_stock_frag}"
+    COMMAND "${NATIVE_SCENE_GLSLANG}" --target-env vulkan1.0 -DNATIVE_SCENE_STOCK_SEABED=1 --vn seabed_stock_frag_spv
+            -o "${seabed_stock_frag}" "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/seabed.frag" ${lighting_deps}
+    VERBATIM)
+list(APPEND shader_headers "${seabed_stock_frag}")
 
 set(emissive_frag "${CMAKE_CURRENT_BINARY_DIR}/emissive_frag_spv.h")
 add_custom_command(OUTPUT "${emissive_frag}"

@@ -74,6 +74,8 @@ void OffscreenRenderer::Impl::prepare_stock_water_pipelines() {
         create_pipeline(*stock, pass);
         stock_water_variant_ = false;
     }
+    // The seabed's stock twin samples the same Park scene's probe atlas.
+    if (seabed_.handle && !seabed_stock_.handle) create_pipeline(seabed_stock_, MaterialPass::seabed_stock);
 }
 
 void OffscreenRenderer::Impl::record_park_surface(const std::optional<SkyAtmosphereDraw>& sky,

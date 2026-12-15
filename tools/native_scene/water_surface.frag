@@ -205,8 +205,14 @@ vec3 stock_water_radiance(vec3 normal) {
         fog_thickness = refracted_depth < 1.0 ? max(water_scene_thickness(refracted, refracted_depth), 0.0) : 1.0e4;
         transmitted = stock_water_untone(texture(opaque_color, refracted).rgb);
     }
-    vec3 body = stock_water_body(water, normal, transmitted, fog_thickness);
-    vec3 surface = stock_water_surface(water, normal, to_viewer, light_position.z,
+    // Stock 911007845f398fde turns the surface normal with the drum bend, as Park surfaces do;
+    // the view vector above already comes from the bent position.
+    float drum_angle = stock_water_drum_angle(light_position.z);
+    vec2 turned = vec2(cos(drum_angle) * normal.y - sin(drum_angle) * normal.z,
+                       sin(drum_angle) * normal.y + cos(drum_angle) * normal.z);
+    vec3 bent_normal = normalize(vec3(normal.x, mix(normal.yz, turned, stock_scene.drum_feature.z)));
+    vec3 body = stock_water_body(water, bent_normal, transmitted, fog_thickness);
+    vec3 surface = stock_water_surface(water, bent_normal, to_viewer, light_position.z,
                                          stock_water_shadow(view_position));
     // The open sea adds its crest lit by the sun and const_color4 beneath the depth fog.
     vec3 radiance = body + surface + stock_water_crest * stock_scene.light_rgb.rgb * water.color4.rgb;

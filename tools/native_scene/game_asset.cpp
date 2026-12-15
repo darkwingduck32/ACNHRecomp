@@ -460,6 +460,9 @@ Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0
     } else {
         std::vector<uint8_t> compact(pixels * channels);
         nx::nvn::bc_decode(format.nvn, linear.data(), width, height, 1, compact.data());
+        // The texture view's alpha selector (top byte: 0 zero, 1 one, 2-5 R, G, B, A) decides what
+        // the original shaders read as w; BC4 and BC5 have no stored alpha lane of their own.
+        const auto alpha_source = file.u32(info + 0x58) >> 24;
         for (size_t i = 0; i < pixels; ++i) {
             const auto red = compact[channels * i];
             const auto green = channels == 1 ? red : compact[2 * i + 1];
@@ -467,7 +470,9 @@ Texture decode_color(const TextureRecord& texture, bool mask, uint32_t level = 0
             result.rgba[4 * i] = red;
             result.rgba[4 * i + 1] = green;
             result.rgba[4 * i + 2] = blue;
-            result.rgba[4 * i + 3] = 255;
+            result.rgba[4 * i + 3] = alpha_source == 2 ? compact[channels * i] :
+                                     alpha_source == 3 ? (channels == 2 ? compact[2 * i + 1] : uint8_t{0}) :
+                                     alpha_source == 0 || alpha_source == 4 ? uint8_t{0} : uint8_t{255};
         }
     }
     return result;
@@ -3296,8 +3301,9 @@ public:
             const auto colors = unorm_vertex_colors(section.shape, mesh.positions.size());
             if (colors.size() != mesh.positions.size()) return false;
             mesh.vertex_coverage.resize(colors.size());
-            // Coverage 1 is plain seabed, the default for meshes without the stream.
-            for (size_t i = 0; i < colors.size(); ++i) mesh.vertex_coverage[i] = 1.f - colors[i][3] / 255.f;
+            // Coverage 1 is plain seabed, the default for meshes without the stream. Rock carries its
+            // coverage offset by 2 so the seabed pass knows not to read its albedo as the island mask.
+            for (size_t i = 0; i < colors.size(); ++i) mesh.vertex_coverage[i] = 3.f - colors[i][3] / 255.f;
             return true;
         } catch (const std::invalid_argument&) {
             return false;

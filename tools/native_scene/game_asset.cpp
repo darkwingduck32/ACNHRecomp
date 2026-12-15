@@ -172,6 +172,42 @@ private:
     uint32_t count_{}, stride_{}, columns_{};
 };
 
+std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t limit);
+
+// Excavated holes multiply their albedo by the dig color of the ground attribute they
+// open (ColGroundAttributeParam), bound per draw as c4[8] in the stock material program.
+std::array<float, 3> ground_dig_color(const std::filesystem::path& romfs, uint16_t attribute) {
+    const auto data = read_asset_file(romfs / "Bcsv/ColGroundAttributeParam.bcsv", 1ull << 20);
+    const BcsvTable table(data);
+    const auto id = table.column(0x54706054, 2), color = table.column(0x2e1e45c3, 16);
+    for (uint32_t row = 0; row < table.count(); ++row) {
+        const auto record = table.row(row);
+        if (record.u16(id) != attribute) continue;
+        const auto text = record.bytes(color, 8);
+        if (text[0] != '#') break;
+        std::array<float, 3> rgb{};
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const std::string digits(reinterpret_cast<const char*>(text.data()) + 1 + 2 * channel, 2);
+            size_t used = 0;
+            const auto value = std::stoul(digits, &used, 16);
+            if (used != 2) throw std::invalid_argument("invalid ground dig color");
+            rgb[channel] = static_cast<float>(value) / 255.f;
+        }
+        return rgb;
+    }
+    throw std::invalid_argument("missing ground dig color");
+}
+
+void tint_display_texels(std::vector<uint8_t>& rgba, const std::array<float, 3>& tint) {
+    const auto to_linear = [](float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
+    const auto to_display = [](float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f; };
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4)
+        for (size_t channel = 0; channel < 3; ++channel) {
+            const float linear = to_linear(rgba[i + channel] / 255.f) * tint[channel];
+            rgba[i + channel] = static_cast<uint8_t>(std::lround(std::clamp(to_display(linear), 0.f, 1.f) * 255.f));
+        }
+}
+
 std::vector<uint8_t> read_asset_file(const std::filesystem::path& path, uint64_t limit) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
@@ -11846,7 +11882,8 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                 continue;
             }
             const bool snow = section.material == "mWinterSnow";
-            const auto* packed = snow ? nullptr : block_color(section);
+            const bool excavated = !field_excavation::archive(model).empty();
+            const auto* packed = snow || excavated ? nullptr : block_color(section);
             const auto key = std::tuple{snow ? section.material : section.color, section.opacity, section.tint,
                                         section.anisotropic_cutout, packed != nullptr};
             auto material = materials.find(key);
@@ -11856,6 +11893,26 @@ std::optional<DecodedGameModel> GameAssetArchive::assemble_field(std::string_vie
                 if (snow) pixels = file.construction_snow_color(record, section.shape);
                 else if (!pixels && !section.color.empty()) pixels = resolve(section.color, FieldTexture::color);
                 if (!pixels && !section.tint) continue;
+                if (excavated && pixels) {
+                    // Decode the authored albedo so its display texels can take the dig color.
+                    // The grass attribute (0) is the lawn where the producer places holes.
+                    const auto* source = archive_->texture(section.color);
+                    if (!source) continue;
+                    auto decoded = decode_color(*source, false);
+                    decoded.srgb = pixels->srgb;
+                    decoded.clamp = pixels->clamp;
+                    decoded.repeat_v = pixels->repeat_v;
+                    decoded.clamp_v = pixels->clamp_v;
+                    const auto tint = ground_dig_color(archive_->romfs, 0);
+                    tint_display_texels(decoded.rgba, tint);
+                    const uint32_t levels = source->file.u16(source->info + 0x16);
+                    for (uint32_t level = 1; level < levels; ++level) {
+                        auto lower = decode_color(*source, false, level);
+                        tint_display_texels(lower.rgba, tint);
+                        decoded.lower_mips.push_back(std::move(lower.rgba));
+                    }
+                    pixels = std::move(decoded);
+                }
                 if (!section.opacity.empty()) {
                     const auto opacity = resolve(section.opacity, FieldTexture::opacity);
                     if (!opacity) continue;

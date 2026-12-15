@@ -212,6 +212,16 @@ vec3 stock_water_radiance(vec3 normal) {
                        sin(drum_angle) * normal.y + cos(drum_angle) * normal.z);
     vec3 bent_normal = normalize(vec3(normal.x, mix(normal.yz, turned, stock_scene.drum_feature.z)));
     vec3 body = stock_water_body(water, bent_normal, transmitted, fog_thickness);
+    if (!stock_water_river(water)) {
+        // Stock takes the larger of the mask at this pixel and at its refracted pixel, so water also loses its
+        // specular where the scene seen through it lies beneath the object.
+        float seen = fog_thickness < 1.0e4 ? fog_thickness : 0.0;
+        float ray = min(seen / max(dot(to_viewer, water_view), 0.2), 64.0);
+        // Only the plan position matters: test the seen point at the water's height.
+        vec3 seen_point = light_position - to_viewer * ray;
+        stock_water_overhead_open = min(stock_water_open_sky(light_position),
+                                        stock_water_open_sky(vec3(seen_point.x, light_position.y, seen_point.z)));
+    }
     vec3 surface = stock_water_surface(water, bent_normal, to_viewer, light_position.z,
                                          stock_water_shadow(view_position));
     // The open sea adds its crest lit by the sun and const_color4 beneath the depth fog.

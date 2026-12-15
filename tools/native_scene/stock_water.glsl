@@ -93,7 +93,19 @@ layout(set = 3, binding = 4) uniform sampler2DShadow stock_light_depth;
 layout(set = 3, binding = 5, std140) uniform StockWaterShadow {
     vec4 light_camera[4];
     vec4 parameters;  // Strength and receiver depth bias.
+    vec4 overhead_camera[4];
+    vec4 overhead_parameters;  // Enabled and receiver depth bias.
 } stock_shadow;
+// Straight-down depth of objects hanging over the sea (stock tcb_1E).
+layout(set = 3, binding = 6) uniform sampler2DShadow stock_overhead_depth;
+
+// Stock _595: clamp((1 + c7[32].x - covered) * c7[32].y) with c7[32] = (0, 7.5); 0 under the airport deck.
+float stock_water_open_sky(vec3 view_world) {
+    if (stock_shadow.overhead_parameters.x <= 0.0) return 1.0;
+    float covered = directional_shadow_occlusion(stock_overhead_depth, view_world, stock_shadow.overhead_camera,
+                                                 stock_shadow.overhead_parameters.y);
+    return park_saturate((1.0 - covered) * 7.5);
+}
 
 // Stock _513: shadowed fraction times Common[17].w, the receiver strength.
 float stock_water_shadow(vec3 view_world) {
@@ -103,7 +115,10 @@ float stock_water_shadow(vec3 view_world) {
 }
 #else
 float stock_water_shadow(vec3 view_world) { return 0.0; }
+float stock_water_open_sky(vec3 view_world) { return 1.0; }
 #endif
+// Set per fragment by the open sea; it scales the surface specular (stock _587).
+float stock_water_overhead_open = 1.0;
 
 vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, float unshifted_z,
                          float shadow) {
@@ -167,7 +182,7 @@ vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, 
     // Shadow dims the reflection by 0.7 (0.5 + 0.75 |n.l|) of its strength (_541; Common[55].x is 0).
     float reflection_shadow = shadow * 0.7 * fma(abs(dot(normal, to_light)), 0.75, 0.5);
     vec3 reflected = ndotv * environment * environment_weight * (1.0 - reflection_shadow) + edge_light;
-    return diffuse + sun + reflected;
+    return diffuse + (sun + reflected) * stock_water_overhead_open;
 }
 
 vec3 stock_water_finish(vec3 radiance, vec3 world_position, vec3 to_viewer) {

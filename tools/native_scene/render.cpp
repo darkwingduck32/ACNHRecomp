@@ -684,8 +684,12 @@ static_assert(sizeof(ShadowUniform) == 144);
 struct MaterialShadowUniform {
     Matrix light_camera;
     std::array<float, 4> parameters;
+    // Straight-down depth of objects hanging over the ocean (stock tcb_1E), its rows and
+    // (enabled, receiver bias) for the open sea.
+    Matrix overhead_camera;
+    std::array<float, 4> overhead_parameters;
 };
-static_assert(sizeof(MaterialShadowUniform) == 80);
+static_assert(sizeof(MaterialShadowUniform) == 160);
 
 std::optional<Matrix> inverse(const Matrix& matrix) {
     std::array<std::array<double, 8>, 4> rows{};
@@ -1186,6 +1190,7 @@ private:
     void create_sampled_depth_target(Image& image, VkRenderPass& pass, VkFramebuffer& framebuffer, VkExtent2D size);
     void create_shadow_targets();
     void write_material_shadow_descriptors(VkDescriptorSet set, uint32_t map_binding, uint32_t uniform_binding);
+    void write_overhead_descriptor(VkDescriptorSet set, uint32_t binding);
     void create_fish_targets();
     void create_soft_depth_resources();
     void create_furnishing_water_resources();
@@ -1306,6 +1311,10 @@ private:
                         uint64_t source_frame = 0, const std::array<float, 4>& waterfall_flow = {});
     void upload_sprites(std::span<const Sprite> sprites);
     void draw_sprites(std::span<const Sprite> sprites, RenderReport& report);
+    void prepare_overhead(const VertexConstants& constants, std::span<const Instance> instances,
+                          std::span<const BoneMatrix> palette);
+    void draw_casters(VkFramebuffer framebuffer, std::span<const Instance> casters, VkBuffer instance_buffer,
+                      const VertexConstants& constants, RenderReport* report);
     std::optional<VertexConstants> prepare_shadows(const VertexConstants& constants, std::span<const Instance> instances,
         std::span<const BoneMatrix> palette, const OutdoorLighting& lighting, const WorldBounds& receivers,
         std::span<const SurfaceEmissionMotion> emission_motion, RenderReport& report);
@@ -1650,6 +1659,15 @@ private:
     std::uint32_t shadow_instance_capacity_{};
     std::vector<Instance> shadow_casters_;
     std::vector<std::array<Interval, 3>> shadow_caster_regions_;
+    Image overhead_depth_;
+    VkFramebuffer overhead_framebuffer_{};
+    Buffer overhead_instances_;
+    void* overhead_instance_mapping_{};
+    std::uint32_t overhead_instance_capacity_{};
+    std::vector<Instance> overhead_casters_;
+    std::optional<VertexConstants> overhead_;
+    float overhead_bias_{};
+    bool overhead_initialized_{};
     std::array<Interval, 3> shadow_light_region_{};
     Buffer material_shadow_uniform_{};
     void* material_shadow_mapping_{};
@@ -2005,6 +2023,8 @@ OffscreenRenderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, shadow_layout_, nullptr);
         vkDestroySampler(device_, shadow_sampler_, nullptr);
         vkDestroyFramebuffer(device_, shadow_framebuffer_, nullptr);
+        vkDestroyFramebuffer(device_, overhead_framebuffer_, nullptr);
+        destroy_image(overhead_depth_);
         vkDestroyRenderPass(device_, shadow_pass_, nullptr);
         destroy_image(shadow_depth_);
         if (material_shadow_mapping_) vkUnmapMemory(device_, material_shadow_uniform_.memory);
@@ -2092,6 +2112,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_buffer(field_grass_buffer_);
         destroy_buffer(shadow_uniform_);
         destroy_buffer(shadow_instances_);
+        if (overhead_instance_mapping_) vkUnmapMemory(device_, overhead_instances_.memory);
+        destroy_buffer(overhead_instances_);
         while (!staged_geometry_.empty()) discard_staged_asset_geometry(staged_geometry_.begin()->first);
         for (const auto& batch : geometry_batches_) destroy_buffer(batch.buffer);
         destroy_buffer(geometry_);
@@ -3330,6 +3352,7 @@ void OffscreenRenderer::Impl::create_shadow_targets() {
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     if (material_shadows_) {
+        create_sampled_depth_target(overhead_depth_, shadow_pass_, overhead_framebuffer_, shadow_extent);
         create_buffer(material_shadow_uniform_, sizeof(MaterialShadowUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         check(vkMapMemory(device_, material_shadow_uniform_.memory, 0, VK_WHOLE_SIZE, 0, &material_shadow_mapping_),
               "vkMapMemory (material shadows)");
@@ -3345,6 +3368,14 @@ void OffscreenRenderer::Impl::write_material_shadow_descriptors(VkDescriptorSet 
     vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
     write_buffer_descriptor(set, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, material_shadow_uniform_,
                             sizeof(MaterialShadowUniform), uniform_binding);
+}
+
+void OffscreenRenderer::Impl::write_overhead_descriptor(VkDescriptorSet set, uint32_t binding) {
+    const VkDescriptorImageInfo image{shadow_sampler_, overhead_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+        .dstBinding = binding, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &image};
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 }
 
 void OffscreenRenderer::Impl::create_fish_targets() {
@@ -4586,6 +4617,71 @@ bool OffscreenRenderer::Impl::shadow_caster_ready(const MeshOffsets& mesh, bool 
     return pipeline.handle != VK_NULL_HANDLE;
 }
 
+// Stock open sea (fa26b7e08e326558) drops its surface specular where tcb_1E marks an object hanging over the
+// water, such as the airport deck. Native records the same coverage as straight-down depth, in unbent world
+// space over the whole sea, of rigid opaque casters that stand in the sea and rise above it.
+void OffscreenRenderer::Impl::prepare_overhead(const VertexConstants& constants, std::span<const Instance> instances,
+                                               std::span<const BoneMatrix> palette) {
+    overhead_.reset();
+    overhead_casters_.clear();
+    if (!material_shadows_ || instances.empty()) return;
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    double sea = -infinity;
+    std::array<double, 2> sea_lo{infinity, infinity}, sea_hi{-infinity, -infinity};
+    for (const auto& instance : instances) {
+        const auto& mesh = offsets_[instance.mesh];
+        if (!ocean_surface(mesh.water) || mesh.joint_count) continue;
+        const auto affine = affine_bounds(bounds_[instance.mesh], instance.model);
+        if (!affine.bounded) continue;
+        sea = std::max(sea, affine.hi[1]);
+        sea_lo = {std::min(sea_lo[0], affine.lo[0]), std::min(sea_lo[1], affine.lo[2])};
+        sea_hi = {std::max(sea_hi[0], affine.hi[0]), std::max(sea_hi[1], affine.hi[2])};
+    }
+    if (!std::isfinite(sea) || sea_hi[0] <= sea_lo[0] || sea_hi[1] <= sea_lo[1]) return;
+    double top = sea + 1.0;
+    // Park structures such as the airport deck and seaplane are skinned to a few joints; characters carry
+    // 22 or more and stay out of the mask, as in stock.
+    constexpr uint32_t structure_joints = 16;
+    for (const auto& instance : instances) {
+        const auto& mesh = offsets_[instance.mesh];
+        if (!casts_shadow(mesh) || mesh.joint_count > structure_joints || mesh.alpha_cutoff || mesh.field_grass_height ||
+            mesh.grass || mesh.foliage || mesh.plant_wind || mesh.directional_shadow_only)
+            continue;
+        const auto affine = mesh.joint_count
+            ? skin_world_bounds(skin_bounds_[instance.mesh], palette.subspan(instance.palette_offset, mesh.joint_count), instance)
+            : affine_bounds(bounds_[instance.mesh], instance.model);
+        if (!affine.bounded || affine.lo[1] >= sea - 0.25 || affine.hi[1] <= sea + 0.5) continue;
+        if (affine.hi[0] < sea_lo[0] || affine.lo[0] > sea_hi[0] || affine.hi[2] < sea_lo[1] || affine.lo[2] > sea_hi[1])
+            continue;
+        top = std::max(top, affine.hi[1] + 1.0);
+        overhead_casters_.push_back(instance);
+    }
+    static int area_frame = 0;
+    if (overhead_casters_.empty()) return;
+    const double bottom = sea - 8.0, span = top - bottom;
+    const std::array<double, 2> center{0.5 * (sea_lo[0] + sea_hi[0]), 0.5 * (sea_lo[1] + sea_hi[1])};
+    const double half_x = 0.5 * (sea_hi[0] - sea_lo[0]), half_z = 0.5 * (sea_hi[1] - sea_lo[1]);
+    Matrix projection{};
+    projection[0] = static_cast<float>(1.0 / half_x);
+    projection[3] = static_cast<float>(-center[0] / half_x);
+    projection[6] = static_cast<float>(1.0 / half_z);
+    projection[7] = static_cast<float>(-center[1] / half_z);
+    projection[9] = static_cast<float>(-1.0 / span);
+    projection[11] = static_cast<float>(top / span);
+    projection[15] = 1.0f;
+    // A caster must hang at least half a unit above the water it covers.
+    overhead_bias_ = static_cast<float>(0.5 / span);
+    std::ranges::sort(overhead_casters_, {}, &Instance::mesh);
+    constexpr auto limit = std::min<std::uint64_t>(UINT32_MAX, std::numeric_limits<std::size_t>::max() / sizeof(Instance));
+    grow_upload(overhead_instances_, overhead_instance_mapping_, overhead_instance_capacity_,
+                static_cast<uint32_t>(overhead_casters_.size()), static_cast<uint32_t>(limit),
+                sizeof(Instance), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(overhead_instance_mapping_, overhead_casters_.data(), overhead_casters_.size() * sizeof(Instance));
+    // Unbent world space: the water samples it with its undeformed position.
+    overhead_ = VertexConstants{projection, DrumParameters{}};
+    (void)constants;
+}
+
 std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const VertexConstants& constants,
     std::span<const Instance> instances, std::span<const BoneMatrix> palette, const OutdoorLighting& light,
     const WorldBounds& receivers, std::span<const SurfaceEmissionMotion> emission_motion, RenderReport& report) {
@@ -4751,17 +4847,23 @@ std::optional<VertexConstants> OffscreenRenderer::Impl::prepare_shadows(const Ve
 }
 
 void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, RenderReport& report) {
+    draw_casters(shadow_framebuffer_, shadow_casters_, shadow_instances_.handle, constants, &report);
+}
+
+void OffscreenRenderer::Impl::draw_casters(VkFramebuffer framebuffer, std::span<const Instance> casters,
+                                           VkBuffer instance_buffer, const VertexConstants& constants,
+                                           RenderReport* report) {
     VkClearValue clear{};
     clear.depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo pass{};
     pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     pass.renderPass = shadow_pass_;
-    pass.framebuffer = shadow_framebuffer_;
+    pass.framebuffer = framebuffer;
     pass.renderArea = {{0, 0}, shadow_extent};
     pass.clearValueCount = 1;
     pass.pClearValues = &clear;
     vkCmdBeginRenderPass(commands_, &pass, VK_SUBPASS_CONTENTS_INLINE);
-    if (shadow_casters_.empty()) {
+    if (casters.empty()) {
         vkCmdEndRenderPass(commands_);
         return;
     }
@@ -4769,14 +4871,14 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
     const Pipeline* active = nullptr;
     const auto rigid = constants.without_wave();
     std::optional<bool> rigid_wave;
-    for (uint32_t first = 0; first < shadow_casters_.size();) {
-        const auto mesh_index = shadow_casters_[first].mesh;
+    for (uint32_t first = 0; first < casters.size();) {
+        const auto mesh_index = casters[first].mesh;
         uint32_t end = first + 1;
-        while (end < shadow_casters_.size() && shadow_casters_[end].mesh == mesh_index) ++end;
+        while (end < casters.size() && casters[end].mesh == mesh_index) ++end;
         const MeshOffsets& mesh = offsets_[mesh_index];
         if (geometry_batch != mesh.geometry_batch) {
             geometry_batch = mesh.geometry_batch;
-            bind_geometry(geometry_batch, shadow_instances_.handle);
+            bind_geometry(geometry_batch, instance_buffer);
         }
         const Pipeline& program = shadow_caster_pipeline(mesh);
         if (active != &program) {
@@ -4815,11 +4917,13 @@ void OffscreenRenderer::Impl::draw_shadows(const VertexConstants& constants, Ren
                                sizeof(mask), &mask);
         }
         vkCmdDrawIndexed(commands_, mesh.index_count, end - first, mesh.first_index, mesh.first_vertex, first);
-        ++report.shadow_draws;
-        report.plant_wind_shadow_draws += mesh.plant_wind.has_value();
-        report.field_grass_shadow_draws += field_grass_wind_active_ && mesh.field_grass_height.has_value();
-        report.shadow_only_draws += mesh.directional_shadow_only;
-        report.shadow_triangles += static_cast<uint64_t>(mesh.index_count / 3) * (end - first);
+        if (report) {
+            ++report->shadow_draws;
+            report->plant_wind_shadow_draws += mesh.plant_wind.has_value();
+            report->field_grass_shadow_draws += field_grass_wind_active_ && mesh.field_grass_height.has_value();
+            report->shadow_only_draws += mesh.directional_shadow_only;
+            report->shadow_triangles += static_cast<uint64_t>(mesh.index_count / 3) * (end - first);
+        }
         first = end;
     }
     vkCmdEndRenderPass(commands_);
@@ -4925,12 +5029,21 @@ double OffscreenRenderer::Impl::submit(const VertexConstants& constants,
         draw_shadows(shadow.value_or(VertexConstants{}), report);
         shadow_image_initialized_ = true;
     }
+    if (material_shadows_ && (overhead_ || !overhead_initialized_)) {
+        draw_casters(overhead_framebuffer_, overhead_ ? std::span<const Instance>(overhead_casters_) : std::span<const Instance>{},
+                     overhead_instances_.handle, overhead_.value_or(VertexConstants{}), nullptr);
+        overhead_initialized_ = true;
+    }
     if (material_shadows_) {
         material_shadow_ready_ = shadow && probe.surface && valid_park_probe_surface(*probe.surface);
         MaterialShadowUniform uniform{};
         if (material_shadow_ready_) {
             uniform.light_camera = shadow->camera;
             uniform.parameters = {std::clamp(probe.surface->directional_shadow_weight, 0.f, 1.f), shadow_depth_bias_, 0, 0};
+        }
+        if (overhead_) {
+            uniform.overhead_camera = overhead_->camera;
+            uniform.overhead_parameters = {1.f, overhead_bias_, 0, 0};
         }
         std::memcpy(material_shadow_mapping_, &uniform, sizeof(uniform));
     }
@@ -7122,6 +7235,7 @@ RenderedFrame OffscreenRenderer::Impl::render(const std::array<float, 16>& camer
         frame.report.shadow_prepare_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
     if (!shadow) shadow_light_region_ = {};
+    if (options_.shadows) prepare_overhead(constants, source_instances, palette);
     auto opaque_count = static_cast<uint32_t>(instances.size());
     uint32_t ring_count = 0, refraction_count = 0, translucent_ocean_count = 0;
     bool swimming_wake = false;

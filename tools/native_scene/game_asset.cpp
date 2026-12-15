@@ -996,12 +996,11 @@ public:
     }
 
     // The emitter's lighting block (resource + 0xb30) feeds the stock effect programs'
-    // c13 bank; its second lane floors the sun incidence of lit particles.
+    // c13 bank. The shaders read only its second lane, which floors the sun incidence of
+    // lit particles. A value outside the incidence range keeps the unfloored light.
     float incidence_floor(const ParticleEmitter& emitter) const {
-        const auto lighting = reaction_values<2>(emitter, 0xb30);
-        if (lighting[0] != 0.f || !(lighting[1] >= 0.f && lighting[1] <= 1.f))
-            throw std::invalid_argument("unexpected particle lighting block");
-        return lighting[1];
+        const float floor = reaction_values<2>(emitter, 0xb30)[1];
+        return floor >= 0.f && floor <= 1.f ? floor : 0.f;
     }
 
     SoftDepthMaterial scare_material(const ParticleEmitter& emitter, const reaction_particles::AuthoredBillboard& profile) const {

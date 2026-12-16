@@ -122,7 +122,7 @@ float stock_water_shadow(vec3 view_world) {
 float stock_water_shadow(vec3 view_world) { return 0.0; }
 float stock_water_open_sky(vec3 view_world) { return 1.0; }
 #endif
-// Set per fragment by the open sea; it scales the surface specular (stock _587).
+// Set per fragment by the open sea; it scales the whole surface term (stock _587).
 float stock_water_overhead_open = 1.0;
 
 vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, float unshifted_z,
@@ -187,7 +187,9 @@ vec3 stock_water_surface(StockWaterMaterial water, vec3 normal, vec3 to_viewer, 
     // Shadow dims the reflection by 0.7 (0.5 + 0.75 |n.l|) of its strength (_541; Common[55].x is 0).
     float reflection_shadow = shadow * 0.7 * fma(abs(dot(normal, to_light)), 0.75, 0.5);
     vec3 reflected = ndotv * environment * environment_weight * (1.0 - reflection_shadow) + edge_light;
-    return diffuse + (sun + reflected) * stock_water_overhead_open;
+    // Stock _587 sums the diffuse (_135 * _517 * _2822), sun and reflection before _595 scales it, so water
+    // beneath an overhead object loses its whole surface term, not only the specular.
+    return (diffuse + sun + reflected) * stock_water_overhead_open;
 }
 
 vec3 stock_water_finish(vec3 radiance, vec3 world_position, vec3 to_viewer) {

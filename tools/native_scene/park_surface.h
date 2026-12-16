@@ -41,6 +41,9 @@ inline constexpr size_t park_surface_grazing_capacity =
 
 // The fragment range follows the vertex constants in the same pipeline layout.
 inline constexpr uint32_t park_surface_material_offset = 112;
+// Set in ParkSurfacePush::grazing_profile when the mix map keeps roughness in alpha (an RGBA BC7 mix).
+// The low 31 bits stay the profile index; 0x7fffffff, like UINT32_MAX, selects no grazing profile.
+inline constexpr uint32_t park_alpha_roughness_flag = 0x80000000u;
 struct alignas(16) ParkSurfacePush {
     float dielectric_f0{};  // Material[7].w
     float feature{};        // Material[23].w

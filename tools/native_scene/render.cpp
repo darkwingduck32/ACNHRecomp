@@ -53,6 +53,7 @@
 #include "park_surface_frag_spv.h"
 #include "park_surface_wearable_frag_spv.h"
 #include "park_surface_emissive_frag_spv.h"
+#include "park_surface_indexed_emissive_frag_spv.h"
 #include "park_surface_masked_wearable_frag_spv.h"
 #include "park_indoor_surface_frag_spv.h"
 #include "park_indoor_skylight_frag_spv.h"
@@ -127,6 +128,7 @@
 #include "material_shadow_park_frag_spv.h"
 #include "material_shadow_park_wearable_frag_spv.h"
 #include "material_shadow_park_emissive_frag_spv.h"
+#include "material_shadow_park_indexed_emissive_frag_spv.h"
 #include "material_shadow_park_tint_frag_spv.h"
 #include "material_shadow_park_vertex_tint_frag_spv.h"
 #include "material_shadow_park_masked_wearable_frag_spv.h"
@@ -415,6 +417,8 @@ struct ParkSurfaceBinding {
     bool indoor_light_mask{};
     std::optional<uint32_t> emission;
     float emission_intensity{};
+    bool indexed_emission{};
+    bool alpha_roughness{};  // An RGBA BC7 mix keeps roughness in alpha rather than blue.
     std::optional<ParkSurfaceMaterial::Tint> tint;
 
     bool wearable() const {
@@ -628,7 +632,7 @@ enum class MaterialPass {
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, seabed_stock, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    park_wearable, park_masked_wearable, park_emissive_surface, park_tint_surface, park_vertex_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
+    park_wearable, park_masked_wearable, park_emissive_surface, park_indexed_emissive_surface, park_tint_surface, park_vertex_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
     park_grass, shoreline_foam, waterfall, riverbed, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv,
     masked_furnishing_uv
@@ -1275,6 +1279,7 @@ private:
     void create_park_surface_layout();
     void create_park_surface_scene();
     bool prepare_park_surface_pipelines();
+    void create_park_emissive_map_layout();
     void create_indoor_surface_scene();
     void record_indoor_surface(std::optional<IndoorSurfaceScene> scene,
                                const std::optional<VkDescriptorImageInfo>& probe, const IndoorLocalLights* local_lights);
@@ -1282,7 +1287,7 @@ private:
                              const std::optional<ParkFacadeControls>& facade,
                              const std::optional<SceneTone>& tone);
     void draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
-                           uint32_t count, uint32_t first, RenderReport& report);
+                           uint32_t count, uint32_t first, RenderReport& report, uint32_t emission_material = 0);
     void draw_sky(bool linear);
     void create_sky_tone();
     void resolve_sky(SceneTone tone);
@@ -1604,6 +1609,7 @@ private:
     Pipeline park_surface_, skinned_park_surface_;
     // Exterior Park surfaces with an emission map (stock bc449fbb2be39f27).
     Pipeline park_emissive_surface_, skinned_park_emissive_surface_;
+    Pipeline park_indexed_emissive_surface_, skinned_park_indexed_emissive_surface_;
     // Exterior Park surfaces with a TEV albedo tint (stock 8fd3c4f2e0249eda).
     Pipeline park_tint_surface_, skinned_park_tint_surface_;
     Pipeline park_vertex_tint_surface_, skinned_park_vertex_tint_surface_;
@@ -1628,7 +1634,7 @@ private:
     bool indoor_local_lights_active_{};
     VkImageView indoor_surface_probe_view_{};
     bool indoor_surface_ready_{}, indoor_surface_probe_ready_{}, indoor_surface_initialized_{};
-    bool has_park_surfaces_{}, has_park_emission_{}, has_park_tint_{}, has_park_vertex_tint_{};
+    bool has_park_surfaces_{}, has_park_emission_{}, has_park_indexed_emission_{}, has_park_tint_{}, has_park_vertex_tint_{};
     struct ParkCloudResources {
         struct Geometry {
             Buffer vertices, indices;
@@ -1909,6 +1915,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_park_surface_);
         destroy_pipeline(park_surface_);
         destroy_pipeline(skinned_park_emissive_surface_);
+        destroy_pipeline(skinned_park_indexed_emissive_surface_);
+        destroy_pipeline(park_indexed_emissive_surface_);
         destroy_pipeline(skinned_park_tint_surface_);
         destroy_pipeline(park_tint_surface_);
         destroy_pipeline(skinned_park_vertex_tint_surface_);
@@ -3503,7 +3511,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool indoor_surface = material == MaterialPass::park_indoor_surface || indoor_skylight || indoor_light_mask;
     const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
     const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
-    const bool park_emissive = material == MaterialPass::park_emissive_surface;
+    const bool park_indexed_emissive = material == MaterialPass::park_indexed_emissive_surface;
+    const bool park_emissive = material == MaterialPass::park_emissive_surface || park_indexed_emissive;
     const bool park_vertex_tint = material == MaterialPass::park_vertex_tint_surface;
     const bool park_tint = material == MaterialPass::park_tint_surface || park_vertex_tint;
     const bool park_surface = material == MaterialPass::park_surface || park_emissive || park_tint || park_wearable ||
@@ -3573,6 +3582,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                          indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
+                         park_indexed_emissive ? Bytecode(park_surface_indexed_emissive_frag_spv) :
                          park_emissive ? Bytecode(park_surface_emissive_frag_spv) :
                          park_vertex_tint ? Bytecode(park_surface_vertex_tint_frag_spv) :
                          park_tint ? Bytecode(park_surface_tint_frag_spv) :
@@ -3655,6 +3665,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     } else if (material_shadow_receiver) {
         fragment_code = park_masked_wearable ? Bytecode(material_shadow_park_masked_wearable_frag_spv) :
             park_wearable ? Bytecode(material_shadow_park_wearable_frag_spv) :
+            park_indexed_emissive ? Bytecode(material_shadow_park_indexed_emissive_frag_spv) :
             park_emissive ? Bytecode(material_shadow_park_emissive_frag_spv) :
             park_vertex_tint ? Bytecode(material_shadow_park_vertex_tint_frag_spv) :
             park_tint ? Bytecode(material_shadow_park_tint_frag_spv) : Bytecode(material_shadow_park_frag_spv);
@@ -3888,9 +3899,12 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                                    park_surface_scene_layout_};
     const uint32_t water_set_count = stock_water_variant_ ? 4u : 3u;
     const std::array park_grass_layouts{park_grass_material_layout_, indoor_surface_layout_};
+    // The indexed emissive variant reads its surface emission entry from set 4; surface emission meshes always
+    // create the palette layout that fills set 3.
     const std::array park_layouts{texture_layout_, park_wearable || park_tint ? park_wearable_map_layout_ :
                                                    park_emissive ? park_emissive_map_layout_ : surface_map_layout_,
-        indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, indoor_skylight ? texture_layout_ : palette_layout_};
+        indoor_surface ? indoor_surface_layout_ : park_surface_scene_layout_, indoor_skylight ? texture_layout_ : palette_layout_,
+        surface_emission_layout_};
     if (field_grass) {
         layout.setLayoutCount = ground ? static_cast<uint32_t>(field_grass_layouts.size()) : 1;
         layout.pSetLayouts = ground ? field_grass_layouts.data() : &field_grass_layout_;
@@ -3898,7 +3912,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         layout.setLayoutCount = static_cast<uint32_t>(park_grass_layouts.size());
         layout.pSetLayouts = park_grass_layouts.data();
     } else if (park_surface) {
-        layout.setLayoutCount = skinned || indoor_skylight ? 4 : 3;
+        layout.setLayoutCount = park_indexed_emissive ? 5 : skinned || indoor_skylight ? 4 : 3;
         layout.pSetLayouts = park_layouts.data();
     } else if (shadow_apply) {
         layout.setLayoutCount = 1;
@@ -4132,14 +4146,15 @@ void OffscreenRenderer::Impl::draw_instances(const VertexConstants& constants,
             first = end;
             continue;
         }
-        if (offsets.park_surface && !animated &&
+        if (offsets.park_surface && (!animated || offsets.park_surface->indexed_emission) &&
             (offsets.park_surface->indoor_roughness_scale ?
                 indoor_surface_ready_ && (!offsets.park_surface->indoor_probe_required || indoor_surface_probe_ready_ ||
                     (offsets.park_surface->indoor_environment_intensity && indoor_local_lights_active_)) :
                 park_surface_slot_.has_value())) {
             // Equipment shares its field deformation with the fallback color and shadow draws.
             const auto& draw = offsets.park_surface->equipment && !offsets.rigid_wave ? constants : rigid;
-            draw_park_surface(draw, offsets, end - first, first_instance + first, report);
+            draw_park_surface(draw, offsets, end - first, first_instance + first, report,
+                              surface_binding ? surface_binding->material : 0);
             shared_lighting_current = false;
             active = nullptr;
             first = end;
@@ -6203,7 +6218,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         if (options_.park_surfaces && mesh.park_surface && !resident_materials && texture && !mesh.alpha_blend &&
             !mesh.grass && !mesh.foliage && mesh.water == WaterSurface::none &&
             !mesh.water_mask && !mesh.soft_depth && !mesh.seabed && !mesh.wisp && !mesh.room_environment &&
-            (!mesh.surface_emission || (!mesh.surface_emission->edge && mesh.surface_emission->intensity == 0.f)) &&
+            (!mesh.surface_emission || (!mesh.surface_emission->edge && mesh.surface_emission->intensity == 0.f) ||
+             (mesh.park_surface->indexed_emission && offsets.back().surface_emission)) &&
             !mesh.house_window && !mesh.resident_face && !mesh.emissive &&
             !mesh.furnishing_water && valid_surface_basis(mesh)) {
             const auto& surface = *mesh.park_surface;
@@ -6231,7 +6247,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 surface.normal < textures.size() && surface.mix < textures.size() &&
                 textures[surface.albedo].srgb && !textures[surface.albedo].bc5_signed && textures[surface.normal].bc5_signed &&
                 (!surface.indoor_light_mask || textures[surface.mix].bc7) &&
-                !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && surface.roughness_channel == (wearable ? 3u : 2u) &&
+                !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && (surface.roughness_channel == (wearable ? 3u : 2u) ||
+                 (!wearable && surface.roughness_channel == 3 && textures[surface.mix].bc7 && !surface.indoor_roughness_scale)) &&
                 (!wearable || (textures[surface.albedo].bc7 && textures[surface.mix].bc7)) &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
                 (!surface.indoor_environment_intensity || (surface.indoor_roughness_scale &&
@@ -6249,12 +6266,19 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                         surface.indoor_environment_intensity,
                         skylight ? std::optional{ParkSurfaceMaterial::IndoorSkylight{skylight->texture + first_texture, skylight->uv}}
                                  : std::nullopt, surface.indoor_light_mask};
+                    offsets.back().park_surface->alpha_roughness = !wearable && surface.roughness_channel == 3;
                     if (surface.emission) {
                         if (*surface.emission >= asset.textures.size() || wearable || surface.indoor_roughness_scale ||
                             !std::isfinite(surface.emission_intensity) || surface.emission_intensity < 0.f)
                             throw std::invalid_argument("invalid Park surface emission");
                         offsets.back().park_surface->emission = *surface.emission + first_texture;
                         offsets.back().park_surface->emission_intensity = surface.emission_intensity;
+                        if (surface.indexed_emission) {
+                            const auto& binding = offsets.back().surface_emission;
+                            if (!binding || binding->opacity || binding->texture != *surface.emission + first_texture)
+                                throw std::invalid_argument("invalid indexed Park surface emission");
+                            offsets.back().park_surface->indexed_emission = true;
+                        }
                     }
                     if (const auto& tint = surface.tint) {
                         const bool mask_valid = tint->mask ? *tint->mask < asset.textures.size() &&
@@ -6482,7 +6506,10 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         return mesh.park_surface && !mesh.park_surface->indoor_roughness_scale;
     });
     has_park_emission_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
-        return mesh.park_surface && mesh.park_surface->emission;
+        return mesh.park_surface && mesh.park_surface->emission && !mesh.park_surface->indexed_emission;
+    });
+    has_park_indexed_emission_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
+        return mesh.park_surface && mesh.park_surface->indexed_emission;
     });
     has_park_tint_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
         return mesh.park_surface && mesh.park_surface->tint && mesh.park_surface->tint->mask;
@@ -6672,6 +6699,7 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             continue;
         }
         if (auto& surface = mesh.park_surface; surface && surface->emission) {
+            create_park_emissive_map_layout();
             allocation.descriptorSetCount = 1;
             allocation.pSetLayouts = &park_emissive_map_layout_;
             check(vkAllocateDescriptorSets(device_, &allocation, &surface->maps), "allocate Park emissive material set");
@@ -6679,7 +6707,8 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             write_texture_descriptor(surface->maps, 1, surface->mix, sampler_for(textures[surface->mix - first_texture]));
             write_texture_descriptor(surface->maps, 2, *surface->emission,
                                      sampler_for(textures[*surface->emission - first_texture]));
-            continue;
+            // Indexed emission keeps its surface emission maps for the fallback draw before the Park scene is ready.
+            if (!surface->indexed_emission) continue;
         }
         auto& emission = mesh.surface_emission;
         auto& face = mesh.resident_face;

@@ -13,6 +13,12 @@ void OffscreenRenderer::Impl::create_park_surface_layout() {
         nullptr, 0, material_shadows_ ? 6u : 2u, bindings.data()};
     check(vkCreateDescriptorSetLayout(device_, &layout, nullptr, &park_surface_scene_layout_),
           "create Park surface scene layout");
+    create_park_emissive_map_layout();
+}
+
+// Emissive Park meshes can register before the first Park scene, so their material sets create this on demand.
+void OffscreenRenderer::Impl::create_park_emissive_map_layout() {
+    if (park_emissive_map_layout_) return;
     // Normal, mix and emission maps of an emissive exterior surface.
     const std::array maps{
         VkDescriptorSetLayoutBinding{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
@@ -77,6 +83,10 @@ bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
     if (has_park_emission_) {
         prepare(park_emissive_surface_, MaterialPass::park_emissive_surface);
         if (palette_layout_) prepare(skinned_park_emissive_surface_, MaterialPass::park_emissive_surface, true);
+    }
+    if (has_park_indexed_emission_) {
+        prepare(park_indexed_emissive_surface_, MaterialPass::park_indexed_emissive_surface);
+        prepare(skinned_park_indexed_emissive_surface_, MaterialPass::park_indexed_emissive_surface, true);
     }
     for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
         auto& material = park_wearables_[masked];
@@ -271,7 +281,8 @@ void OffscreenRenderer::Impl::record_indoor_surface(std::optional<IndoorSurfaceS
 }
 
 void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants, const MeshOffsets& mesh,
-                                               uint32_t count, uint32_t first, RenderReport& report) {
+                                               uint32_t count, uint32_t first, RenderReport& report,
+                                               uint32_t emission_material) {
     const auto& surface = *mesh.park_surface;
     const bool indoors = surface.indoor_roughness_scale.has_value();
     const bool skinned = mesh.joint_count != 0;
@@ -281,6 +292,8 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const auto& program = skylight ? indoor_skylight_ : surface.indoor_light_mask ? indoor_light_mask_ :
                           indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
                           wearable ? park_wearables_[masked].pipeline[skinned] :
+                          surface.indexed_emission ?
+                              (skinned ? skinned_park_indexed_emissive_surface_ : park_indexed_emissive_surface_) :
                           surface.emission ? (skinned ? skinned_park_emissive_surface_ : park_emissive_surface_) :
                           surface.tint && !surface.tint->mask ?
                               (skinned ? skinned_park_vertex_tint_surface_ : park_vertex_tint_surface_) :
@@ -295,6 +308,9 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
         vkCmdSetStencilReference(commands_, VK_STENCIL_FACE_FRONT_AND_BACK, material_shadow_ready_);
     vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 0,
                             skinned || skylight ? 4u : 3u, sets.data(), 0, nullptr);
+    if (surface.indexed_emission)
+        vkCmdBindDescriptorSets(commands_, VK_PIPELINE_BIND_POINT_GRAPHICS, program.layout, 4, 1,
+                                &surface_emission_set_, 0, nullptr);
     vkCmdPushConstants(commands_, program.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(constants), &constants);
     if (indoors) {
         if (skylight)
@@ -310,8 +326,13 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                            sizeof(room_material), &room_material);
     } else {
         // The emissive variant reads its intensity from the feature slot and fixes feature at 1.
-        const ParkSurfacePush material{surface.dielectric_f0, surface.emission ? surface.emission_intensity : 1.f,
-                                       surface.grazing_profile, surface.probe_roughness_floor};
+        // The indexed variant reads its surface emission entry index from that slot.
+        const ParkSurfacePush material{surface.dielectric_f0,
+                                       surface.indexed_emission ? std::bit_cast<float>(emission_material) :
+                                       surface.emission ? surface.emission_intensity : 1.f,
+                                       (surface.grazing_profile & ~park_alpha_roughness_flag) |
+                                           (surface.alpha_roughness ? park_alpha_roughness_flag : 0u),
+                                       surface.probe_roughness_floor};
         const auto& camera = constants.camera;
         const std::array wearable_material{surface.dielectric_f0, camera[12], camera[13], camera[14]};
         static_assert(sizeof(wearable_material) == sizeof(material));

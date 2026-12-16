@@ -1990,6 +1990,10 @@ constexpr uint64_t park_opaque_vertex_tinted = 0xb7dba66cf8e2e460ull;
 // c00bdd7202fc831d (airport and museum lobby): bc449fbb2be39f27 with the emission added before the final
 // term rather than after it; the two agree when the emission intensity is zero.
 constexpr uint64_t park_opaque_lobby = 0x462d07c0eb0f697eull;
+// c91d4451a6f97857 (carousel body): the furniture program 9a9f1ce023c5b9cd plus TEV0's emission,
+// _e0 x const_color4.a x (1 - edge) x material_emission_intensity. The edge is
+// min(pow(1 - N.V, emission_edge_gradation_sharpness), emission_edge_intensity) on the mapped normal.
+constexpr uint64_t park_opaque_furniture_emissive = 0x4a49a6804964078eull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
@@ -2080,15 +2084,34 @@ public:
             throw std::invalid_argument("invalid BFRES GPU buffer base");
     }
 
-    bool has_uncaptured_animations(bool skeletal_pose_available) const {
+    bool has_uncaptured_animations(bool skeletal_pose_available,
+                                   std::optional<std::pair<uint64_t, uint64_t>> section = std::nullopt) const {
         const auto populated = [](Bytes fields) {
             return std::ranges::any_of(fields, [](uint8_t byte) { return byte != 0; });
         };
         // BFRES 9 stores five value/dictionary pointer pairs, then five counts
         // for skeletal, material, bone visibility, shape, and scene animation.
         const auto first = skeletal_pose_available ? 1u : 0u;
-        return populated(file_.bytes(0x58 + first * 16, (5 - first) * 16)) ||
-               populated(file_.bytes(0xe2 + first * 2, (5 - first) * 2));
+        if (!section || !skeletal_pose_available)
+            return populated(file_.bytes(0x58 + first * 16, (5 - first) * 16)) ||
+                   populated(file_.bytes(0xe2 + first * 2, (5 - first) * 2));
+        // A section is unaffected by material animations that target only other materials, such as the
+        // carousel's marquee tex_srt0 on mLight. Each 0x70-byte FMAA lists 0x40-byte material entries by name.
+        if (populated(file_.bytes(0x58 + 2 * 16, 3 * 16)) || populated(file_.bytes(0xe2 + 2 * 2, 3 * 2))) return true;
+        const auto material = material_record(section->first, section->second);
+        if (!material) return true;
+        const auto own = file_.name(file_.u64(*material + 8));
+        const auto animations = file_.u64(0x58 + 16);
+        for (uint32_t i = 0; i < file_.u16(0xe2 + 2); ++i) {
+            const auto animation = animations + i * 0x70ull;
+            if (file_.u32(animation) != 0x41414d46u) return true;  // "FMAA"
+            const auto entries = file_.u64(animation + 0x28);
+            for (uint32_t entry = 0; entry < file_.u16(animation + 0x62); ++entry) {
+                const auto target = file_.name(file_.u64(entries + entry * 0x40ull));
+                if (target.empty() || target == own) return true;
+            }
+        }
+        return false;
     }
 
     std::optional<AuthoredTextureSequence> animated_texture_names(const AnimatedTextureProfile& profile) const {
@@ -4652,7 +4675,8 @@ public:
                 if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
         } else {
             if ((!sampler_texture(*material, assignment, "_e0").empty() && fingerprint != park_opaque_emissive &&
-                 fingerprint != park_opaque_tinted && fingerprint != park_opaque_lobby) ||
+                 fingerprint != park_opaque_tinted && fingerprint != park_opaque_lobby &&
+                 fingerprint != park_opaque_furniture_emissive) ||
                 !sampler_texture(*material, assignment, "_op0").empty())
                 return std::nullopt;
             if (influences && !posed &&
@@ -5628,7 +5652,8 @@ private:
                    fingerprint == park_opaque_tinted || fingerprint == park_opaque_vertex_tinted ||
                    fingerprint == park_opaque_lobby;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
-        case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
+        case ParkOpaqueProfile::furniture:
+            return fingerprint == 0x0aa885c8d4328133ull || fingerprint == park_opaque_furniture_emissive;
         case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;
         }
         return false;
@@ -8351,12 +8376,15 @@ std::optional<ParkSurfaceInputs> decode_park_surface_inputs(const ModelFile& fil
                                                            const ParkSurfaceSource& source,
                                                            const TextureRecord* normal_record,
                                                            const TextureRecord* mix_record, bool pack_rgb_mix = false) {
-    if (!normal_record || !mix_record || mix_record->file.u32(mix_record->info + 0x1c) != 0x1a01 ||
+    // Packed furniture mixes are BC1 (roughness in blue) or, for some remakes, BC7 RGBA (roughness in alpha).
+    const auto mix_format = mix_record ? mix_record->file.u32(mix_record->info + 0x1c) : 0;
+    const bool bc7_mix = pack_rgb_mix && mix_format == 0x2001;
+    if (!normal_record || !mix_record || (mix_format != 0x1a01 && !bc7_mix) ||
         mix_record->file.u16(mix_record->info + 0x18) != 1)
         return std::nullopt;
     auto normal = decode_surface_normal(*normal_record, true);
     if (!normal) return std::nullopt;
-    auto mix = pack_rgb_mix ? decode_park_color_blocks(*mix_record) : decode_color(*mix_record, false);
+    auto mix = pack_rgb_mix ? decode_park_color_blocks(*mix_record, bc7_mix) : decode_color(*mix_record, false);
     if (!pack_rgb_mix) {
         attach_authored_mips(mix, mix_record);
         if (!apply_park_texture_alpha(mix, mix_record->file.u32(mix_record->info + 0x58))) return std::nullopt;
@@ -8581,10 +8609,15 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
     const bool plaza = archive_->name == "PlazaA01" && model_name == "PlazaA01";
     const bool board = archive_->name == model_name && bulletin_board(model_name);
     const bool furniture = archive_->name == model_name && model_name.starts_with("Ftr");
+    // Furniture edge emission keeps its surface emission entry, whose intensity, UV and edge the indexed
+    // Park emissive variant reads per draw, including the producer's motion for its section ordinal.
+    const bool edge_emission = furniture && mesh.surface_emission && mesh.surface_emission->edge &&
+        !mesh.surface_emission->opacity && !mesh.surface_emission->alpha_mask_color;
     if ((!facility && !house_shell && !plaza && !board && !furniture) || !mesh.texture ||
         *mesh.texture >= scene.textures.size() ||
         mesh.alpha_cutoff || mesh.alpha_blend || mesh.foliage || mesh.emissive ||
-        (mesh.surface_emission && (mesh.surface_emission->edge || mesh.surface_emission->opacity ||
+        (mesh.surface_emission && !edge_emission &&
+                                  (mesh.surface_emission->edge || mesh.surface_emission->opacity ||
                                    mesh.surface_emission->alpha_mask_color ||
                                    // Field emissions carry their section ordinal for motion, which the
                                    // producer sends only for event models and furniture.
@@ -8602,11 +8635,14 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         const ModelFile file(model_member(archive_->members));
         const auto model = file.model_record(model_name), shape = file.shape_record(model, shape_name);
         const bool posed = !mesh.skin.empty();
-        if (furniture && ((!posed && !file.skeleton(model, 1)) || file.has_uncaptured_animations(posed))) return;
+        if (furniture && ((!posed && !file.skeleton(model, 1)) ||
+                          file.has_uncaptured_animations(posed, std::pair{model, shape}))) return;
         auto surface = file.park_opaque_surface(model, shape, albedo_name, profile, posed);
         if (!surface) return;
         // Only the emissive exterior program adds the emission map; other variants have none to add.
-        if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f && surface->fingerprint != park_opaque_emissive)
+        if (edge_emission != (surface->fingerprint == park_opaque_furniture_emissive) ||
+            (mesh.surface_emission && mesh.surface_emission->intensity != 0.f && !edge_emission &&
+             surface->fingerprint != park_opaque_emissive))
             return;
 
         const auto original_texture = [&](std::string_view name, uint32_t format, uint32_t swizzle,
@@ -8635,7 +8671,10 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         const auto* color = original_texture(albedo_name, 0x1a06, 0x05040302, 1024, 11);
         const auto* normal = original_texture(surface->maps.normal, 0x1e02, 0x01000302, 1024, 11);
         const auto* mix = original_texture(surface->maps.mix, 0x1a01, furniture ? 0x04040302 : 0x01040302, 512, 10);
+        // Remade furniture bodies can author an RGBA BC7 mix whose alpha is the selected roughness channel.
+        const bool bc7_mix = furniture && !mix && (mix = original_texture(surface->maps.mix, 0x2001, 0x05040302, 0, 0));
         if (!color || !normal || !mix) return;
+        if (bc7_mix) surface->material.roughness_channel = 3;
 
         // Park shades RGB for both maps. Keep the original blocks and the
         // already decoded fallback in its original slot.
@@ -8675,7 +8714,10 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         }
         mesh.surface_normals = std::move(inputs->basis.surface_normals);
         mesh.surface_tangents = std::move(inputs->basis.surface_tangents);
-        if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f) {
+        if (edge_emission) {
+            material.emission = mesh.surface_emission->texture;
+            material.indexed_emission = true;
+        } else if (mesh.surface_emission && mesh.surface_emission->intensity != 0.f) {
             material.emission = mesh.surface_emission->texture;
             material.emission_intensity = mesh.surface_emission->intensity;
             mesh.surface_emission.reset();

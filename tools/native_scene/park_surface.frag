@@ -22,6 +22,22 @@ layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 #ifdef NATIVE_SCENE_PARK_EMISSIVE
 layout(set = 1, binding = 2) uniform sampler2D emission_texture;
 #endif
+#ifdef NATIVE_SCENE_PARK_INDEXED_EMISSION
+// The surface emission entry of this draw, animated by the producer's emission motion (surface_emission.frag).
+struct EmissionParameters {
+    vec4 uv_transform;
+    float intensity;
+    float edge_sharpness;
+    float edge_intensity;
+    float alpha_cutoff;
+    vec4 alpha_mask_color;
+};
+layout(set = 4, binding = 0, std430) readonly buffer EmissionMaterials {
+    vec4 eye;
+    layout(offset = 48)
+    EmissionParameters emission_materials[];
+};
+#endif
 #ifdef NATIVE_SCENE_PARK_TINT
 // Stock 8fd3c4f2e0249eda and 80026a8fbed1b81a multiply albedo by clamp(mix(c14, c13, mask)). The
 // instance color is the live slot (c13 when fixed_color.w is 1, else c14); fixed_color is the other.
@@ -98,6 +114,11 @@ layout(push_constant) uniform ParkSurfacePush {
     float view_axis_x;
     float view_axis_y;
     float view_axis_z;
+#elif defined(NATIVE_SCENE_PARK_INDEXED_EMISSION)
+    // The indexed emissive variant carries its surface emission entry in the feature slot.
+    uint emission_material;
+    uint grazing_profile;
+    float probe_roughness_floor;
 #elif defined(NATIVE_SCENE_PARK_EMISSIVE)
     // Exterior Park draws always push feature 1; the emissive variant carries the emission intensity there.
     float emission_intensity;
@@ -156,14 +177,17 @@ void main() {
 #ifdef NATIVE_SCENE_PARK_WEARABLE
     vec4 mix_sample = texture(mix_texture, uv);
 #else
-    if (material.grazing_profile < park_surface_grazing_capacity) {
-        ParkSurfaceGrazing grazing = scene.grazing[material.grazing_profile];
+    // The top bit of the grazing profile marks an RGBA mix with roughness in alpha.
+    uint grazing_profile = material.grazing_profile & 0x7fffffffu;
+    bool alpha_roughness = (material.grazing_profile & 0x80000000u) != 0u;
+    if (grazing_profile < park_surface_grazing_capacity) {
+        ParkSurfaceGrazing grazing = scene.grazing[grazing_profile];
         vec3 grazing_color = mix(grazing.first_color_exponent.rgb, grazing.second_color_gain.rgb, scene.surface_controls.w);
         float weight = pow(1.0 - ndotv, grazing.first_color_exponent.w);
         source_albedo = clamp(source_albedo + clamp(grazing_color * weight, 0.0, 1.0), 0.0, 1.0);
         output_gain = grazing.second_color_gain.w * grazing.second_color_gain.w;
     }
-    vec3 mix_sample = texture(mix_texture, uv).rgb;
+    vec4 mix_sample = texture(mix_texture, uv);
 #endif
     float metalness = mix_sample.r;
 #if defined(NATIVE_SCENE_PARK_WEARABLE) || defined(NATIVE_SCENE_PARK_EMISSIVE)
@@ -178,7 +202,7 @@ void main() {
 #ifdef NATIVE_SCENE_PARK_WEARABLE
     float roughness = park_roughness(mix_sample.a, 0.9, feature, scene.feature_targets.z);
 #else
-    float roughness = park_roughness(mix_sample.b, 0.9, feature, scene.feature_targets.z);
+    float roughness = park_roughness(alpha_roughness ? mix_sample.a : mix_sample.b, 0.9, feature, scene.feature_targets.z);
 #endif
 
     // Authored AO and the independent feature AO still apply without projected World AO.
@@ -230,7 +254,7 @@ void main() {
     float probe_roughness = roughness;
 #else
     float probe_roughness = material.probe_roughness_floor >= 0.0
-        ? max(mix_sample.b, material.probe_roughness_floor) : roughness;
+        ? max(alpha_roughness ? mix_sample.a : mix_sample.b, material.probe_roughness_floor) : roughness;
 #endif
     vec3 probe_specular = park_sample_specular_probe(probe_atlas, reflection, 3.0 * probe_roughness);
     vec3 edge = park_probe_edge_radiance(light_normal, to_viewer, ndotv, scene.edge_direction.xyz,
@@ -255,7 +279,14 @@ void main() {
         scene.scatter_color, scene.scatter_range, vec2(-1.89999997616, 0.05038760975),
         vec2(0.5866109729, 0.1144779995));
     vec3 radiance = (diffuse + PARK_SHADOWED_DIRECT(primary.specular) + environment_specular + scattering) * output_gain;
-#ifdef NATIVE_SCENE_PARK_EMISSIVE
+#ifdef NATIVE_SCENE_PARK_INDEXED_EMISSION
+    // Stock c91d4451a6f97857 adds tcb_E x c6[17].w x (1 - min(pow(1 - N.V, c6[10].z), c6[10].w)) x c6[8].w;
+    // the entry's intensity already carries const_color4.a and the producer's motion.
+    EmissionParameters emission = emission_materials[material.emission_material];
+    float edge_curve = emission.edge_sharpness == 0.0 ? 1.0 : pow(1.0 - ndotv, emission.edge_sharpness);
+    radiance += texture(emission_texture, uv * emission.uv_transform.xy + emission.uv_transform.zw).rgb *
+                emission.intensity * (1.0 - clamp(edge_curve, 0.0, emission.edge_intensity));
+#elif defined(NATIVE_SCENE_PARK_EMISSIVE)
     // Stock bc449fbb2be39f27 adds tcb_E times material_emission_intensity (c6[8].w) to the lit color.
     radiance += texture(emission_texture, uv).rgb * material.emission_intensity;
 #endif

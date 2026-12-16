@@ -532,6 +532,10 @@ compile_native_scene_shader(park_surface.frag park_surface_emissive_frag
     DEFINES NATIVE_SCENE_PARK_EMISSIVE=1
     INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
              park_wearable_edge.glsl)
+compile_native_scene_shader(park_surface.frag park_surface_indexed_emissive_frag
+    DEFINES NATIVE_SCENE_PARK_EMISSIVE=1 NATIVE_SCENE_PARK_INDEXED_EMISSION=1
+    INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
+             park_wearable_edge.glsl)
 compile_native_scene_shader(park_surface.frag park_surface_tint_frag
     DEFINES NATIVE_SCENE_PARK_TINT=1
     INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
@@ -551,6 +555,9 @@ compile_native_scene_shader(park_surface.frag material_shadow_park_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_emissive_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_EMISSIVE=1 INCLUDES ${material_shadow_park_includes})
+compile_native_scene_shader(park_surface.frag material_shadow_park_indexed_emissive_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_EMISSIVE=1 NATIVE_SCENE_PARK_INDEXED_EMISSION=1
+    INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_tint_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_TINT=1 INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_vertex_tint_frag

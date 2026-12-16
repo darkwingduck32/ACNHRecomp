@@ -854,3 +854,8 @@ Swim-route timing in score mode (232/232 presented in every run):
 | Previous, run 2 | 10.8 | 38.7 | +12.0 | +2.9 | 0 |
 
 The first run with the fix was an outlier.
+
+### Player face (open, 2026-12-16)
+
+At land F2880, with native downsampled to stock's 854 × 480, native's face skin is pale and blotchy where the eye and mouth decals sit. The lower cheek is (251, 237, 214) against stock (255, 214, 173). The nose is (255, 78, 21) against stock (255, 169, 123) ([comparison](/H:/ACNH/ACNHRecomp/private/parity-water/face-480.png)). The eyes and mouth draw through `resident_face.frag` with the skin baked in by `bake_resident_expression`. The surrounding `mSkin` and the nose use `tint_resident_skin` on the generic lit path. The face therefore uses two lighting models on adjacent skin. Stock programs: `mNose` `f9030291c4765889`, `mSkin` `a3de5b10f5949b03`, `mEye` `149b606125dfc4b4`, `mCheek` `48d92d4242a67c37`. In the nose program the albedo is `clamp(tcb_8 + (1 - _184) * c6[13])`, a rim colour added toward the edges with `c6[13]` = (0.991, 0.247, 0.150). `c6[8].x` = 0, so `_416` is a 0.07 specular base, not the albedo. ROMFS `mNose_Alb` is solid red-orange, mean sRGB (204, 70, 0), so stock probably binds a different nose texture at run time. Next: run `private/parity-water/stock-face/stock-face.exe` (built; it snapshots every texture these five programs sample at F2880) on `route.py stock face-tex --window 2870 2882`. Then move face, skin and nose onto one Park-style skin path.
+

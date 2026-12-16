@@ -967,10 +967,10 @@ inline std::optional<std::array<float, 4>> find_furnishing_texture_motion(
 
 // Reads the live RGB of a field structure's runtime TEV color (field_material_tint.h).
 inline std::optional<std::array<float, 4>> find_field_material_tint(
-    const native_scene::field_material_tint::Profile& profile, const native_models::EvaluatedModel& model, U wrapper) {
+    const native_scene::field_material_tint::Profile& profile, U resource, U wrapper) {
     U materials{}, label{};
     uint16_t material_count{};
-    if (!read(material_count, model.resource + 108) || !material_count || material_count > 64 ||
+    if (!read(material_count, resource + 108) || !material_count || material_count > 64 ||
         !read(materials, wrapper + 0x120) || !materials) return {};
     for (uint16_t slot = 0; slot < material_count; ++slot) {
         const auto parameters = material_parameters(materials + 0x80 * slot);
@@ -1016,7 +1016,8 @@ inline std::optional<AssetPose> find_asset_pose(const native_models::EvaluatedMo
     pose.mesh = *reference;
     if (field)
         if (const auto* tint = native_scene::field_material_tint::profile(evaluated.name()))
-            if (const auto live = find_field_material_tint(*tint, evaluated, wrapper)) pose.instance_parameters = *live;
+            if (const auto live = find_field_material_tint(*tint, evaluated.resource, wrapper))
+                pose.instance_parameters = *live;
     if (const auto binding = find_animated_texture_binding(evaluated, wrapper))
         if (const auto animated = native_furniture_source::animated_texture_reference(
                 evaluated.name(), evaluated.bone_count, *reference, *binding)) pose.mesh = *animated;
@@ -2162,6 +2163,12 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                          visibility ? visibility->shapes[0] : 0, unsigned(visibility.has_value()));
         bool published = false;
         uint32_t palette_offset = UINT32_MAX;
+        // World models with a runtime TEV color send it on every section; the viewer keeps it on tinted ones.
+        std::array<float, 4> color{1, 1, 1, 1};
+#ifdef NX_LIVE_FURNITURE
+        if (const auto* tint = native_scene::field_material_tint::profile(model->name))
+            if (const auto live = find_field_material_tint(*tint, resource, wrapper)) color = *live;
+#endif
 #ifdef NX_LIVE_FURNITURE
         const auto signs = view ? frame.field_signs.end() : frame.field_signs.find(wrapper);
 #endif
@@ -2198,7 +2205,7 @@ inline RoomCounts append(U id, const std::optional<Affine>& view, std::vector<Na
                                  static_cast<unsigned long long>(id), int(model->name.size()), model->name.data(),
                                  int(animation.name.size()), animation.name.data(), mesh, frame ? frame->texture_info : 0);
             }
-            NativeSceneLiveInstance instance{mesh, {1, 1, 1, 1}, {}};
+            NativeSceneLiveInstance instance{mesh, {color[0], color[1], color[2], color[3]}, {}};
             std::ranges::copy(skinned ? identity : transform, instance.model);
             instances.push_back(instance);
             palette_offsets.push_back(skinned ? palette_offset : UINT32_MAX);

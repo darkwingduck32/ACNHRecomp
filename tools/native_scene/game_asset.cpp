@@ -1987,6 +1987,9 @@ constexpr uint64_t park_opaque_emissive = 0xf9913864d9db7fc5ull;
 constexpr uint64_t park_opaque_tinted = 0x94117e2585b861ffull;
 // 80026a8fbed1b81a: a30679e7f8e12246 with albedo times clamp(mix(const_color1, const_color0, vertex red)).
 constexpr uint64_t park_opaque_vertex_tinted = 0xb7dba66cf8e2e460ull;
+// c00bdd7202fc831d (airport and museum lobby): bc449fbb2be39f27 with the emission added before the final
+// term rather than after it; the two agree when the emission intensity is zero.
+constexpr uint64_t park_opaque_lobby = 0x462d07c0eb0f697eull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
@@ -4649,7 +4652,7 @@ public:
                 if (file_.u8(joints.offset + i * joints.stride) != 9) return std::nullopt;
         } else {
             if ((!sampler_texture(*material, assignment, "_e0").empty() && fingerprint != park_opaque_emissive &&
-                 fingerprint != park_opaque_tinted) ||
+                 fingerprint != park_opaque_tinted && fingerprint != park_opaque_lobby) ||
                 !sampler_texture(*material, assignment, "_op0").empty())
                 return std::nullopt;
             if (influences && !posed &&
@@ -4665,7 +4668,7 @@ public:
         const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
         const auto output_alpha = material_parameter(*material, "gsys_xlu_zprepass_alpha", 15, 16);
         if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f) ||
-            (facade && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
+            ((facade || fingerprint == park_opaque_lobby) && scalar("material_emission_intensity") != 0.f) || scalar("material_game_fill_ratio") != 0.f ||
             scalar("model_env_instance_intensity") != 1.f || scalar("material_force_alpha") != 1.f ||
             file_.f32(output_alpha) != 1.f)
             return std::nullopt;
@@ -5622,7 +5625,8 @@ private:
         // sections take it only when that intensity is zero, which park_opaque_surface checks.
         case ParkOpaqueProfile::exterior:
             return fingerprint == 0x5d229200df881600ull || fingerprint == park_opaque_emissive ||
-                   fingerprint == park_opaque_tinted || fingerprint == park_opaque_vertex_tinted;
+                   fingerprint == park_opaque_tinted || fingerprint == park_opaque_vertex_tinted ||
+                   fingerprint == park_opaque_lobby;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
         case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
         case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;

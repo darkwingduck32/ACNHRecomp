@@ -173,6 +173,8 @@ public:
                 if (section.shadow_alias != UINT32_MAX &&
                     shadow_placements.contains(shadow_placement(section.shadow_anchor, instance)))
                     instance.mesh = section.shadow_alias;
+                // A tinted world model sends its live TEV color on every section; only tinted sections read it.
+                if (world_ && !section.park_tint) std::ranges::fill(instance.rgba, 1.f);
                 ++loaded;
                 if (!frame.foliage_v.empty() && frame.foliage_v[read] != no_foliage) ++foliage;
             }
@@ -253,7 +255,7 @@ private:
     struct Batch {
         std::vector<uint32_t> ids;
         std::vector<Mesh> meshes;
-        std::vector<bool> shadow_fallbacks;
+        std::vector<bool> shadow_fallbacks, park_tints;
         std::vector<std::pair<uint32_t, Scene>> shadow_companions;
     };
 
@@ -335,6 +337,7 @@ private:
                               std::make_move_iterator(section.textures.end()));
         digests.insert(digests.end(), section.digests.begin(), section.digests.end());
         batch.shadow_fallbacks.push_back(section.mesh.directional_shadow_fallback && !section.mesh.alpha_blend);
+        batch.park_tints.push_back(section.mesh.park_surface && section.mesh.park_surface->tint.has_value());
         batch.meshes.push_back(std::move(section.mesh));
         if (!section.shadow_companions.meshes.empty())
             batch.shadow_companions.emplace_back(section.id, std::move(section.shadow_companions));
@@ -359,6 +362,7 @@ private:
                 auto& section = resident_[slot];
                 section.mesh = first + static_cast<uint32_t>(i);
                 section.shadow_fallback = batch.shadow_fallbacks[i];
+                section.park_tint = batch.park_tints[i];
             }
             for (const auto slot : batch.ids)
                 register_shadow_alias(renderer, meshes, resident_[slot]);
@@ -512,6 +516,7 @@ private:
         uint32_t shadow_anchor{UINT32_MAX}, shadow_alias{UINT32_MAX};
         uint32_t shadow_first{}, shadow_count{};
         bool shadow_fallback{}, finished{}, bounds_known{};
+        bool park_tint{};  // Reads the world model's instance color as its live TEV tint (field_material_tint.h).
         std::optional<rigid_bounds::Bounds> upload_bounds;
     };
 

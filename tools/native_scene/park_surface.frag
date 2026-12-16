@@ -238,6 +238,13 @@ void main() {
         shadow_visibility -= park_saturate(receiver_shadow.parameters.x) * coverage;
     }
 #endif
+#ifdef NATIVE_SCENE_MATERIAL_SHADOWS
+    // Stock _440 is the same shadowed fraction; _474 scales it by 0.7 to 0.85 and removes that share of
+    // the probe reflection, so shadowed surfaces lose most of their sky reflection, not only direct light.
+    float probe_shadow = 1.0 - shadow_visibility;
+#else
+    const float probe_shadow = 0.0;
+#endif
 
     vec3 probe_diffuse = park_sample_diffuse_probe(probe_atlas, mapped_normal);
     vec3 hemisphere = mix(scene.hemisphere_bottom.rgb, scene.hemisphere_top.rgb, fma(light_normal.y, 0.5, 0.5));
@@ -283,7 +290,7 @@ void main() {
                                        wearable.controls.z, wearable.controls.w);
 #endif
     vec3 environment_specular = park_specular_environment(probe_specular, fresnel0, ndotv, roughness,
-        dot(light_normal, to_light), metalness, shadow_strength, scene.surface_controls.x,
+        dot(light_normal, to_light), metalness, probe_shadow, scene.surface_controls.x,
         scene.probe_controls.z, scene.probe_controls.x, occlusion, edge);
 
     // The outdoor perspective projection uses clip W = -view Z.

@@ -19,6 +19,9 @@ layout(location = 11) in vec4 vertex_color;
 layout(location = 10) out float vertex_tint_mask;
 #else
 layout(location = 5) in vec3 texcoord_coverage;
+// Only the masked hair variant reads it.
+layout(location = 10) out float vertex_coverage;
+#define NATIVE_SCENE_PARK_COVERAGE_OUT 1
 #endif
 #ifdef NATIVE_SCENE_PARK_TINT
 // The live TEV color the producer reads for this field structure (field_material_tint.h).
@@ -57,6 +60,9 @@ void main() {
     original_z = posed.z;
     original_y = posed.y;
     surface_uv = texcoord_coverage.xy;
+#ifdef NATIVE_SCENE_PARK_COVERAGE_OUT
+    vertex_coverage = texcoord_coverage.z;
+#endif
 #ifdef NATIVE_SCENE_PARK_TINT
     live_tint = instance_color.rgb;
 #endif

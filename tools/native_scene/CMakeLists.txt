@@ -551,6 +551,10 @@ compile_native_scene_shader(park_surface.frag park_surface_masked_wearable_frag
 
 set(material_shadow_park_includes display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl
     park_surface_brdf.glsl park_wearable_edge.glsl directional_shadow.glsl)
+compile_native_scene_shader(park_surface.frag park_surface_masked_hair_frag
+    DEFINES NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_HAIR=1
+    INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
+             park_wearable_edge.glsl)
 compile_native_scene_shader(park_surface.frag material_shadow_park_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_emissive_frag
@@ -565,6 +569,9 @@ compile_native_scene_shader(park_surface.frag material_shadow_park_vertex_tint_f
     INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_wearable_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 INCLUDES ${material_shadow_park_includes})
+compile_native_scene_shader(park_surface.frag material_shadow_park_masked_hair_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_HAIR=1
+    INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_masked_wearable_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_WEARABLE=1
     INCLUDES ${material_shadow_park_includes})

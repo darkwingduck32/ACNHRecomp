@@ -212,7 +212,8 @@ struct ParkGrazingDiffuse {
     }
 };
 
-enum class ParkEquipmentProfile : uint8_t { opaque_tool, opaque_wearable, masked_wearable };
+// masked_hair: the player hair program (8e9a64af7390f043), cut out by vertex coverage, without edge light.
+enum class ParkEquipmentProfile : uint8_t { opaque_tool, opaque_wearable, masked_wearable, masked_hair };
 
 struct ParkEquipmentMaterial {
     ParkEquipmentProfile profile;

@@ -19,6 +19,10 @@ layout(set = 1, binding = 2, std140) uniform ParkWearableEdge {
 #ifdef NATIVE_SCENE_PARK_MASKED_WEARABLE
 layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 #endif
+#ifdef NATIVE_SCENE_PARK_MASKED_HAIR
+// Stock hair discards below its vertex alpha reference c6[12].w (0.5) and draws front faces only.
+layout(location = 10) in float vertex_coverage;
+#endif
 #ifdef NATIVE_SCENE_PARK_EMISSIVE
 layout(set = 1, binding = 2) uniform sampler2D emission_texture;
 #endif
@@ -149,6 +153,10 @@ void main() {
     // The two-sided profile reverses only the normal axis of the authored basis.
     vec3 shading_normal = gl_FrontFacing ? normal : -normal;
     vec3 mapped_normal = park_tangent_normal(texture(normal_texture, uv).xy, shading_normal, tangent, bitangent);
+#elif defined(NATIVE_SCENE_PARK_MASKED_HAIR)
+    if (!gl_FrontFacing || vertex_coverage < 0.5)
+        discard;
+    vec3 mapped_normal = park_tangent_normal(texture(normal_texture, uv).xy, normal, tangent, bitangent);
 #else
     // Stock bc449fbb2be39f27 uses CCW front faces, backface culling and unflipped N/T/B.
     vec3 mapped_normal = park_tangent_normal(texture(normal_texture, uv).xy, normal, tangent, bitangent);
@@ -189,7 +197,12 @@ void main() {
     }
     vec4 mix_sample = texture(mix_texture, uv);
 #endif
+#ifdef NATIVE_SCENE_PARK_MASKED_HAIR
+    // The hair program selects no metalness map (material_select_metalness 1000); its mix red is the hair mask.
+    float metalness = 0.0;
+#else
     float metalness = mix_sample.r;
+#endif
 #if defined(NATIVE_SCENE_PARK_WEARABLE) || defined(NATIVE_SCENE_PARK_EMISSIVE)
     float feature = park_feature_amount(scene.drum_feature.w, 1.0);
 #else

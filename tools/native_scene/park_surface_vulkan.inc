@@ -90,7 +90,8 @@ bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
     }
     for (size_t masked = 0; masked < park_wearables_.size(); ++masked) {
         auto& material = park_wearables_[masked];
-        const auto pass = masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
+        const auto pass = masked == 2 ? MaterialPass::park_masked_hair :
+                          masked ? MaterialPass::park_masked_wearable : MaterialPass::park_wearable;
         for (size_t skinned = 0; skinned < material.pipeline.size(); ++skinned)
             if (material.used[skinned]) prepare(material.pipeline[skinned], pass, skinned != 0);
     }
@@ -291,7 +292,7 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
     const auto& skylight = surface.indoor_skylight;
     const auto& program = skylight ? indoor_skylight_ : surface.indoor_light_mask ? indoor_light_mask_ :
                           indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
-                          wearable ? park_wearables_[masked].pipeline[skinned] :
+                          wearable ? park_wearables_[surface.masked_hair() ? 2 : masked].pipeline[skinned] :
                           surface.indexed_emission ?
                               (skinned ? skinned_park_indexed_emissive_surface_ : park_indexed_emissive_surface_) :
                           surface.emission ? (skinned ? skinned_park_emissive_surface_ : park_emissive_surface_) :

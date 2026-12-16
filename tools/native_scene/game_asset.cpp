@@ -1995,10 +1995,18 @@ constexpr uint64_t park_opaque_lobby = 0x462d07c0eb0f697eull;
 // min(pow(1 - N.V, emission_edge_gradation_sharpness), emission_edge_intensity) on the mapped normal.
 constexpr uint64_t park_opaque_furniture_emissive = 0x4a49a6804964078eull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
+// Player hair mHair: the shared character program 8e9a64af7390f043 with enable_hair.
+constexpr uint64_t park_masked_hair = 0xf38fea9dedea4cbfull;
 
 struct HairSection {
     Mesh mesh;
     std::string_view albedo;
+    uint64_t shape{};
+};
+
+struct ParkHairSurface {
+    ParkSurfaceMaterial material;
+    std::string_view normal, mix;
 };
 
 enum class BlendFaces { none, front, back, both };
@@ -2804,7 +2812,7 @@ public:
             mesh.front_faces_only = true;
             mesh.vertex_coverage = hair_coverage(file_.u64(shape + 16), mask, mesh.positions.size());
             attach_skin(mesh, shape, skeleton, bindings, authored_bindings);
-            sections.push_back({std::move(mesh), albedo});
+            sections.push_back({std::move(mesh), albedo, shape});
         }
         if (has_scalp != has_scalp_colors || sections.empty())
             throw std::invalid_argument("authored hair sections differ from live hair coverage");
@@ -4741,6 +4749,25 @@ public:
             result.tint = ParkSurfaceMaterial::Tint{0u, color, false};
         }
         return ParkOpaqueSurface{*surface, result, fingerprint, tint_mask};
+    }
+
+    // Hair shades like a masked wearable without edge light: roughness in mix alpha, occlusion in green.
+    std::optional<ParkHairSurface> park_hair_surface(uint64_t model, uint64_t shape) const {
+        const auto material = material_record(model, shape);
+        if (!material) return std::nullopt;
+        const auto assignment = file_.u64(*material + 32);
+        if (!assignment || park_shader_fingerprint(assignment) != park_masked_hair ||
+            sampler_texture(*material, assignment, "_a0") != "mHair_AlbGry")
+            return std::nullopt;
+        const auto normal = sampler_texture(*material, assignment, "_n0");
+        const auto mix = sampler_texture(*material, assignment, "_s0");
+        if (normal.empty() || mix.empty()) return std::nullopt;
+        const auto scalar = [&](std::string_view key) { return file_.f32(material_parameter(*material, key, 12, 4)); };
+        const float f0 = scalar("material_fresnel_offset"), ambient = scalar("material_tc_ambient");
+        if (!(f0 >= 0.f && f0 <= 1.f) || !(ambient > 0.f && ambient <= 16.f)) return std::nullopt;
+        return ParkHairSurface{ParkSurfaceMaterial{.roughness_channel = 3u, .dielectric_f0 = f0, .ambient = ambient,
+                                                   .equipment = ParkEquipmentMaterial{ParkEquipmentProfile::masked_hair}},
+                               normal, mix};
     }
 
     std::optional<ParkOpaqueSurface> park_masked_garment_surface(uint64_t model, const ModelSection& part) const {
@@ -10488,6 +10515,43 @@ Scene GameAssetArchive::resident_face_paint(std::span<const uint8_t> pixels) con
     return textured_surface(file.resident_head_mesh("Paint__mPaint", 0, "mPaint"), design_texture(pixels));
 }
 
+// Hair takes the Park wearable shading with its authored normal and mix maps and the dye-tinted gray
+// albedo, so it is lit by the probe like stock rather than by the generic hemisphere.
+template <class Lookup>
+static void attach_park_hair(Scene& scene, HairSection& section, const ModelFile& file, uint64_t model,
+                             const std::array<float, 3>& dye, const Lookup& texture) {
+    try {
+        auto surface = file.park_hair_surface(model, section.shape);
+        if (!surface) return;
+        const auto* gray = texture("mHair_AlbGry");
+        const auto* normal = texture(surface->normal);
+        const auto* mix = texture(surface->mix);
+        if (!gray || !normal || !mix || !complete_park_room_texture(normal, 0x1e02, 0x01000302) ||
+            !complete_park_room_texture(mix, 0x2001, mix->file.u32(mix->info + 0x58)) ||
+            !complete_park_room_texture(gray, 0x1d01, gray->file.u32(gray->info + 0x58)))
+            return;
+        auto albedo = tint_hair_albedo(decode_color(*gray, false), dye);
+        for (uint32_t level = 1, levels = gray->file.u16(gray->info + 0x16); level < levels; ++level)
+            albedo.lower_mips.push_back(tint_hair_albedo(decode_color(*gray, false, level), dye).rgba);
+        albedo.srgb = true;  // tint_hair_albedo writes display-encoded bytes.
+        auto decoded_normal = decode_surface_normal(*normal, true);
+        if (!decoded_normal) return;
+        std::array maps{std::move(albedo), std::move(*decoded_normal), decode_park_color_blocks(*mix, true)};
+        if (!std::ranges::all_of(maps, valid_texture_mips)) return;
+        for (auto& map : maps) map.anisotropic_4x = true;
+        auto& mesh = section.mesh;
+        file.attach_surface_basis(mesh, section.shape, true);
+        auto& material = surface->material;
+        material.albedo = static_cast<uint32_t>(scene.textures.size());
+        material.normal = material.albedo + 1;
+        material.mix = material.albedo + 2;
+        for (auto& map : maps) scene.textures.push_back(std::move(map));
+        mesh.park_surface = material;
+    } catch (const std::invalid_argument&) {
+        // Unsupported hair keeps the generic textured draw.
+    }
+}
+
 DecodedGameModel GameAssetArchive::resident_hair(uint32_t bones, uint32_t coverage, std::string_view hair_color,
                                                 std::string_view scalp_colors) const {
     constexpr std::string_view prefix = "PlayerHair";
@@ -10525,6 +10589,8 @@ DecodedGameModel GameAssetArchive::resident_hair(uint32_t bones, uint32_t covera
                 tint_hair_albedo(std::move(color), section.albedo == "mHair_AlbGry" ? *hair : primary));
         }
         section.mesh.texture = slot->second;
+        if (section.albedo == "mHair_AlbGry") attach_park_hair(result.scene, section, file, model, *hair,
+                                                              [&](std::string_view name) { return archive_->texture(name); });
         result.scene.meshes.push_back(std::move(section.mesh));
     }
     result.attachment = result.bindings.empty() ? 0 : -1;

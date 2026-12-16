@@ -55,6 +55,7 @@
 #include "park_surface_emissive_frag_spv.h"
 #include "park_surface_indexed_emissive_frag_spv.h"
 #include "park_surface_masked_wearable_frag_spv.h"
+#include "park_surface_masked_hair_frag_spv.h"
 #include "park_indoor_surface_frag_spv.h"
 #include "park_indoor_skylight_frag_spv.h"
 #include "park_indoor_skylight_vert_spv.h"
@@ -132,6 +133,7 @@
 #include "material_shadow_park_tint_frag_spv.h"
 #include "material_shadow_park_vertex_tint_frag_spv.h"
 #include "material_shadow_park_masked_wearable_frag_spv.h"
+#include "material_shadow_park_masked_hair_frag_spv.h"
 #include "water_surface_frag_spv.h"
 #include "ocean_stock_frag_spv.h"
 #include "ocean_fish_stock_frag_spv.h"
@@ -423,7 +425,11 @@ struct ParkSurfaceBinding {
 
     bool wearable() const {
         return equipment && (equipment->profile == ParkEquipmentProfile::opaque_wearable ||
-                             equipment->profile == ParkEquipmentProfile::masked_wearable);
+                             equipment->profile == ParkEquipmentProfile::masked_wearable ||
+                             equipment->profile == ParkEquipmentProfile::masked_hair);
+    }
+    bool masked_hair() const {
+        return equipment && equipment->profile == ParkEquipmentProfile::masked_hair;
     }
 };
 
@@ -632,7 +638,7 @@ enum class MaterialPass {
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, seabed_stock, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    park_wearable, park_masked_wearable, park_emissive_surface, park_indexed_emissive_surface, park_tint_surface, park_vertex_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
+    park_wearable, park_masked_wearable, park_masked_hair, park_emissive_surface, park_indexed_emissive_surface, park_tint_surface, park_vertex_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
     park_grass, shoreline_foam, waterfall, riverbed, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv,
     masked_furnishing_uv
@@ -1618,7 +1624,7 @@ private:
         std::array<Pipeline, 2> pipeline;
         std::array<bool, 2> used{};
     };
-    std::array<ParkWearablePipelines, 2> park_wearables_;
+    std::array<ParkWearablePipelines, 3> park_wearables_;  // Opaque, masked by opacity, masked hair.
     VkDescriptorSetLayout park_wearable_map_layout_{};
     std::vector<std::pair<std::array<float, 4>, Buffer>> wearable_edge_uniforms_;
     Pipeline indoor_surface_, skinned_indoor_surface_, indoor_skylight_, indoor_light_mask_;
@@ -3510,7 +3516,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool indoor_light_mask = material == MaterialPass::park_indoor_light_mask;
     const bool indoor_surface = material == MaterialPass::park_indoor_surface || indoor_skylight || indoor_light_mask;
     const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
-    const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
+    const bool park_masked_hair = material == MaterialPass::park_masked_hair;
+    const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable || park_masked_hair;
     const bool park_indexed_emissive = material == MaterialPass::park_indexed_emissive_surface;
     const bool park_emissive = material == MaterialPass::park_emissive_surface || park_indexed_emissive;
     const bool park_vertex_tint = material == MaterialPass::park_vertex_tint_surface;
@@ -3581,6 +3588,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                          indoor_light_mask ? Bytecode(park_indoor_light_mask_frag_spv) :
                          indoor_surface ? Bytecode(park_indoor_surface_frag_spv) :
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
+                         park_masked_hair ? Bytecode(park_surface_masked_hair_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_indexed_emissive ? Bytecode(park_surface_indexed_emissive_frag_spv) :
                          park_emissive ? Bytecode(park_surface_emissive_frag_spv) :
@@ -3664,6 +3672,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
             grass_detail ? Bytecode(material_shadow_grass_detail_frag_spv) : Bytecode(material_shadow_grass_frag_spv);
     } else if (material_shadow_receiver) {
         fragment_code = park_masked_wearable ? Bytecode(material_shadow_park_masked_wearable_frag_spv) :
+            park_masked_hair ? Bytecode(material_shadow_park_masked_hair_frag_spv) :
             park_wearable ? Bytecode(material_shadow_park_wearable_frag_spv) :
             park_indexed_emissive ? Bytecode(material_shadow_park_indexed_emissive_frag_spv) :
             park_emissive ? Bytecode(material_shadow_park_emissive_frag_spv) :
@@ -6225,7 +6234,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             const auto& surface = *mesh.park_surface;
             const auto& textures = asset.textures;
             const bool masked_wearable = surface.equipment && surface.equipment->profile == ParkEquipmentProfile::masked_wearable;
-            const bool wearable = masked_wearable ||
+            const bool masked_hair = surface.equipment && surface.equipment->profile == ParkEquipmentProfile::masked_hair;
+            const bool wearable = masked_wearable || masked_hair ||
                 (surface.equipment && surface.equipment->profile == ParkEquipmentProfile::opaque_wearable);
             // The ordinary fallback uses a zero cutoff to cull back faces on opaque museum meshes.
             const bool room_front_only = surface.indoor_environment_intensity && mesh.front_faces_only && mesh.alpha_cutoff == 0.f;
@@ -6233,7 +6243,9 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
             const bool valid_skylight = !skylight || (surface.indoor_roughness_scale && !mesh.joint_count &&
                 skylight->texture < textures.size() && textures[skylight->texture].srgb &&
                 !textures[skylight->texture].repeat_v && !textures[skylight->texture].clamp_v && finite(skylight->uv));
-            const bool valid_opacity = masked_wearable ?
+            const bool valid_opacity = masked_hair ?
+                mesh.alpha_cutoff == .5f && mesh.front_faces_only && !surface.opacity &&
+                    mesh.vertex_coverage.size() == mesh.positions.size() : masked_wearable ?
                 mesh.alpha_cutoff == .5f && !mesh.front_faces_only && mesh.vertex_coverage.empty() &&
                     surface.opacity && *surface.opacity < textures.size() && !textures[*surface.opacity].srgb &&
                     !textures[*surface.opacity].bc5_signed : (!mesh.alpha_cutoff || room_front_only) && !surface.opacity;
@@ -6249,7 +6261,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                 (!surface.indoor_light_mask || textures[surface.mix].bc7) &&
                 !textures[surface.mix].srgb && !textures[surface.mix].bc5_signed && (surface.roughness_channel == (wearable ? 3u : 2u) ||
                  (!wearable && surface.roughness_channel == 3 && textures[surface.mix].bc7 && !surface.indoor_roughness_scale)) &&
-                (!wearable || (textures[surface.albedo].bc7 && textures[surface.mix].bc7)) &&
+                // Hair albedo is the gray map tinted by the live dye on the CPU, not original blocks.
+                (!wearable || ((textures[surface.albedo].bc7 || masked_hair) && textures[surface.mix].bc7)) &&
                 surface.dielectric_f0 >= 0.f && surface.dielectric_f0 <= 1.f &&
                 (!surface.indoor_environment_intensity || (surface.indoor_roughness_scale &&
                     std::isfinite(*surface.indoor_environment_intensity))) &&
@@ -6519,7 +6532,8 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
     });
     for (const auto& mesh : offsets)
         if (mesh.park_surface && mesh.park_surface->wearable())
-            park_wearables_[mesh.park_surface->opacity.has_value()].used[mesh.joint_count != 0] = true;
+            park_wearables_[mesh.park_surface->masked_hair() ? 2 : mesh.park_surface->opacity.has_value()]
+                .used[mesh.joint_count != 0] = true;
     if (!surface_emission_materials.empty()) {
         upload_surface_emission(surface_emission_materials);
         surface_emission_materials_.insert(surface_emission_materials_.end(),

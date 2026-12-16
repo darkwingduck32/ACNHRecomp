@@ -495,11 +495,14 @@ foreach(stage IN ITEMS vert frag)
     list(APPEND shader_headers "${header}")
 endforeach()
 
-foreach(variant IN ITEMS vert skinned_vert tint_vert skinned_tint_vert frag)
+foreach(variant IN ITEMS vert skinned_vert tint_vert skinned_tint_vert vertex_tint_vert skinned_vertex_tint_vert frag)
     set(stage vert)
     set(defines -DNATIVE_SCENE_STANDALONE_DRUM=1)
     if(variant MATCHES "tint")
         list(APPEND defines -DNATIVE_SCENE_PARK_TINT=1)
+    endif()
+    if(variant MATCHES "vertex_tint")
+        list(APPEND defines -DNATIVE_SCENE_PARK_VERTEX_TINT=1)
     endif()
     if(variant MATCHES "skinned")
         list(APPEND defines -DNATIVE_SCENE_SKINNING=1 -DNATIVE_SCENE_PALETTE_SET=3)
@@ -533,6 +536,10 @@ compile_native_scene_shader(park_surface.frag park_surface_tint_frag
     DEFINES NATIVE_SCENE_PARK_TINT=1
     INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
              park_wearable_edge.glsl)
+compile_native_scene_shader(park_surface.frag park_surface_vertex_tint_frag
+    DEFINES NATIVE_SCENE_PARK_TINT=1 NATIVE_SCENE_PARK_VERTEX_TINT=1
+    INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
+             park_wearable_edge.glsl)
 compile_native_scene_shader(park_surface.frag park_surface_masked_wearable_frag
     DEFINES NATIVE_SCENE_PARK_WEARABLE=1 NATIVE_SCENE_PARK_MASKED_WEARABLE=1
     INCLUDES display_color.glsl scene_tone.glsl park_atmosphere.glsl park_surface_probe.glsl park_surface_brdf.glsl
@@ -546,6 +553,9 @@ compile_native_scene_shader(park_surface.frag material_shadow_park_emissive_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_EMISSIVE=1 INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_tint_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_TINT=1 INCLUDES ${material_shadow_park_includes})
+compile_native_scene_shader(park_surface.frag material_shadow_park_vertex_tint_frag
+    DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_TINT=1 NATIVE_SCENE_PARK_VERTEX_TINT=1
+    INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_wearable_frag
     DEFINES NATIVE_SCENE_MATERIAL_SHADOWS=1 NATIVE_SCENE_PARK_WEARABLE=1 INCLUDES ${material_shadow_park_includes})
 compile_native_scene_shader(park_surface.frag material_shadow_park_masked_wearable_frag

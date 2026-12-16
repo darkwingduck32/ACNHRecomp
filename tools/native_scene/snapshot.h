@@ -240,11 +240,13 @@ struct ParkSurfaceMaterial {
     // Park exterior emission (bc449fbb2be39f27): the emission map times material_emission_intensity.
     std::optional<uint32_t> emission;
     float emission_intensity{};
-    // Park TEV albedo tint (8fd3c4f2e0249eda): albedo times mix(c14, c13, mask). The instance color
-    // supplies the live c14 (field_material_tint.h); fixed is the authored c13.
+    // Park TEV albedo tint: albedo times mix(c14, c13, mask), from a BC4 mask (8fd3c4f2e0249eda) or
+    // vertex red (80026a8fbed1b81a) when mask is empty. The instance color supplies the live slot
+    // (field_material_tint.h), c13 when live_c13 and c14 otherwise; fixed is the other, authored slot.
     struct Tint {
-        uint32_t mask;
+        std::optional<uint32_t> mask;
         std::array<float, 3> fixed;
+        bool live_c13{};
     };
     std::optional<Tint> tint;
 };

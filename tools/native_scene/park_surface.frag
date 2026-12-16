@@ -23,13 +23,17 @@ layout(set = 1, binding = 3) uniform sampler2D opacity_texture;
 layout(set = 1, binding = 2) uniform sampler2D emission_texture;
 #endif
 #ifdef NATIVE_SCENE_PARK_TINT
-// Stock 8fd3c4f2e0249eda multiplies albedo by mix(c14, c13, mask): c14 is the live instance color and
-// c13 the authored const_color0.
+// Stock 8fd3c4f2e0249eda and 80026a8fbed1b81a multiply albedo by clamp(mix(c14, c13, mask)). The
+// instance color is the live slot (c13 when fixed_color.w is 1, else c14); fixed_color is the other.
 layout(set = 1, binding = 2) uniform ParkTint {
     vec4 fixed_color;
 } tint;
-layout(set = 1, binding = 3) uniform sampler2D tint_mask;
 layout(location = 9) flat in vec3 live_tint;
+#ifdef NATIVE_SCENE_PARK_VERTEX_TINT
+layout(location = 10) in float vertex_tint_mask;
+#else
+layout(set = 1, binding = 3) uniform sampler2D tint_mask;
+#endif
 #endif
 layout(set = 2, binding = 0) uniform sampler2D probe_atlas;
 #ifdef NATIVE_SCENE_MATERIAL_SHADOWS
@@ -137,7 +141,15 @@ void main() {
     vec3 source_albedo = texture(albedo_texture, uv).rgb;
 #endif
 #ifdef NATIVE_SCENE_PARK_TINT
-    source_albedo *= mix(live_tint, tint.fixed_color.rgb, texture(tint_mask, uv).r);
+#ifdef NATIVE_SCENE_PARK_VERTEX_TINT
+    float tint_amount = vertex_tint_mask;
+#else
+    float tint_amount = texture(tint_mask, uv).r;
+#endif
+    bool live_c13 = tint.fixed_color.w != 0.0;
+    vec3 tint_c13 = live_c13 ? live_tint : tint.fixed_color.rgb;
+    vec3 tint_c14 = live_c13 ? tint.fixed_color.rgb : live_tint;
+    source_albedo *= clamp(mix(tint_c14, tint_c13, tint_amount), 0.0, 1.0);
 #endif
     float ndotv = park_saturate(dot(mapped_normal, to_viewer));
     float output_gain = 1.0;

@@ -13,7 +13,9 @@ struct Profile {
 };
 
 // StrcPlaneA00 draws mPlane with 8fd3c4f2e0249eda: albedo times mix(const_color1, const_color0, AlbGry).
-inline constexpr std::array profiles{Profile{"StrcPlaneA00", "mPlane", "const_color1"}};
+// StrcAirPortA00 draws mWall with 80026a8fbed1b81a: albedo times mix(const_color1, const_color0, vertex red).
+inline constexpr std::array profiles{Profile{"StrcPlaneA00", "mPlane", "const_color1"},
+                                     Profile{"StrcAirPortA00", "mWall", "const_color0"}};
 
 inline constexpr const Profile* profile(std::string_view model) {
     for (const auto& entry : profiles)

@@ -47,6 +47,9 @@
 #include "park_surface_tint_vert_spv.h"
 #include "park_surface_skinned_tint_vert_spv.h"
 #include "park_surface_tint_frag_spv.h"
+#include "park_surface_vertex_tint_vert_spv.h"
+#include "park_surface_skinned_vertex_tint_vert_spv.h"
+#include "park_surface_vertex_tint_frag_spv.h"
 #include "park_surface_frag_spv.h"
 #include "park_surface_wearable_frag_spv.h"
 #include "park_surface_emissive_frag_spv.h"
@@ -125,6 +128,7 @@
 #include "material_shadow_park_wearable_frag_spv.h"
 #include "material_shadow_park_emissive_frag_spv.h"
 #include "material_shadow_park_tint_frag_spv.h"
+#include "material_shadow_park_vertex_tint_frag_spv.h"
 #include "material_shadow_park_masked_wearable_frag_spv.h"
 #include "water_surface_frag_spv.h"
 #include "ocean_stock_frag_spv.h"
@@ -532,6 +536,9 @@ bool valid_textured_vertex_colors(const Mesh& mesh) {
                    return std::ranges::none_of(coordinates, [](uint16_t value) { return (value & 0x7c00) == 0x7c00; });
                });
     if (!mesh.indoor_light_uv.empty()) return false;
+    // A vertex-masked Park tint (80026a8fbed1b81a) reads vertex red as its TEV mask.
+    if (mesh.park_surface && mesh.park_surface->tint && !mesh.park_surface->tint->mask)
+        return !skylight && mesh.texture && mesh.vertex_colors.size() == mesh.positions.size();
     if (!skylight) return mesh.vertex_colors.empty();
     // The skylight packs the original vertex RGBA into the opaque fallback's unused coverage word.
     return mesh.park_surface->indoor_environment_intensity && !mesh.joint_count && mesh.texture &&
@@ -621,7 +628,7 @@ enum class MaterialPass {
     river_wave, river_wave_fish,
     ocean, ocean_fish, ocean_translucent, fish_mask, furnishing_water,
     furnishing_flow, fountain_jet, furnishing_ring, swimming_wake, furnishing_splash, seabed, seabed_stock, wisp_outer, wisp_inner, wisp_flame, park_surface,
-    park_wearable, park_masked_wearable, park_emissive_surface, park_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
+    park_wearable, park_masked_wearable, park_emissive_surface, park_tint_surface, park_vertex_tint_surface, park_indoor_surface, park_indoor_skylight, park_indoor_light_mask,
     mapped_particle, additive_mapped_particle, depth_biased_particle, underwater_ring, museum_water,
     park_grass, shoreline_foam, waterfall, riverbed, field_grass, camera_filter, animated_furnishing_uv, rotating_furnishing_uv,
     masked_furnishing_uv
@@ -1599,6 +1606,7 @@ private:
     Pipeline park_emissive_surface_, skinned_park_emissive_surface_;
     // Exterior Park surfaces with a TEV albedo tint (stock 8fd3c4f2e0249eda).
     Pipeline park_tint_surface_, skinned_park_tint_surface_;
+    Pipeline park_vertex_tint_surface_, skinned_park_vertex_tint_surface_;
     VkDescriptorSetLayout park_emissive_map_layout_{};
     struct ParkWearablePipelines {
         std::array<Pipeline, 2> pipeline;
@@ -1620,7 +1628,7 @@ private:
     bool indoor_local_lights_active_{};
     VkImageView indoor_surface_probe_view_{};
     bool indoor_surface_ready_{}, indoor_surface_probe_ready_{}, indoor_surface_initialized_{};
-    bool has_park_surfaces_{}, has_park_emission_{}, has_park_tint_{};
+    bool has_park_surfaces_{}, has_park_emission_{}, has_park_tint_{}, has_park_vertex_tint_{};
     struct ParkCloudResources {
         struct Geometry {
             Buffer vertices, indices;
@@ -1903,6 +1911,8 @@ OffscreenRenderer::Impl::~Impl() {
         destroy_pipeline(skinned_park_emissive_surface_);
         destroy_pipeline(skinned_park_tint_surface_);
         destroy_pipeline(park_tint_surface_);
+        destroy_pipeline(skinned_park_vertex_tint_surface_);
+        destroy_pipeline(park_vertex_tint_surface_);
         destroy_pipeline(park_emissive_surface_);
         vkDestroyDescriptorSetLayout(device_, park_emissive_map_layout_, nullptr);
         for (auto& material : park_wearables_)
@@ -3494,7 +3504,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool park_masked_wearable = material == MaterialPass::park_masked_wearable;
     const bool park_wearable = material == MaterialPass::park_wearable || park_masked_wearable;
     const bool park_emissive = material == MaterialPass::park_emissive_surface;
-    const bool park_tint = material == MaterialPass::park_tint_surface;
+    const bool park_vertex_tint = material == MaterialPass::park_vertex_tint_surface;
+    const bool park_tint = material == MaterialPass::park_tint_surface || park_vertex_tint;
     const bool park_surface = material == MaterialPass::park_surface || park_emissive || park_tint || park_wearable ||
                               indoor_surface;
     const bool view_glass = material == MaterialPass::view_glass;
@@ -3537,6 +3548,8 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
     const bool material_shadow_receiver = material_shadows_ && (ground || (park_surface && !indoor_surface));
     auto vertex_code = park_grass ? Bytecode(park_grass_vert_spv) : indoor_skylight ? Bytecode(park_indoor_skylight_vert_spv) :
                        indoor_light_mask ? Bytecode(park_indoor_light_mask_vert_spv) :
+                             park_vertex_tint ? (skinned ? Bytecode(park_surface_skinned_vertex_tint_vert_spv) :
+                                                           Bytecode(park_surface_vertex_tint_vert_spv)) :
                              park_tint ? (skinned ? Bytecode(park_surface_skinned_tint_vert_spv) : Bytecode(park_surface_tint_vert_spv)) :
                              park_surface ? (skinned ? Bytecode(park_surface_skinned_vert_spv) : Bytecode(park_surface_vert_spv)) :
                              sprite ? Bytecode(sprite_vert_spv) :
@@ -3561,6 +3574,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
                          park_masked_wearable ? Bytecode(park_surface_masked_wearable_frag_spv) :
                          park_wearable ? Bytecode(park_surface_wearable_frag_spv) :
                          park_emissive ? Bytecode(park_surface_emissive_frag_spv) :
+                         park_vertex_tint ? Bytecode(park_surface_vertex_tint_frag_spv) :
                          park_tint ? Bytecode(park_surface_tint_frag_spv) :
                          park_surface ? Bytecode(park_surface_frag_spv) : sprite ? Bytecode(sprite_frag_spv) : foliage ? Bytecode(terrain_foliage_frag_spv) :
                                      shoreline_foam ? Bytecode(shoreline_foam_frag_spv) :
@@ -3642,6 +3656,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         fragment_code = park_masked_wearable ? Bytecode(material_shadow_park_masked_wearable_frag_spv) :
             park_wearable ? Bytecode(material_shadow_park_wearable_frag_spv) :
             park_emissive ? Bytecode(material_shadow_park_emissive_frag_spv) :
+            park_vertex_tint ? Bytecode(material_shadow_park_vertex_tint_frag_spv) :
             park_tint ? Bytecode(material_shadow_park_tint_frag_spv) : Bytecode(material_shadow_park_frag_spv);
     }
     program.vertex = create_shader(vertex_code);
@@ -3721,7 +3736,7 @@ void OffscreenRenderer::Impl::create_pipeline(Pipeline& program, MaterialPass ma
         surface_attributes[basis + 1] = {10, 4, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SurfaceBasis, tangent)};
         vertex_input.vertexBindingDescriptionCount = static_cast<uint32_t>(bindings.size());
         vertex_input.vertexAttributeDescriptionCount = basis + 2;
-        if (indoor_skylight || indoor_light_mask || waterfall || riverbed) {
+        if (indoor_skylight || indoor_light_mask || waterfall || riverbed || park_vertex_tint) {
             surface_attributes[5].format = VK_FORMAT_R32G32_SFLOAT;
             surface_attributes[vertex_input.vertexAttributeDescriptionCount++] = {11, 2,
                 indoor_light_mask ? VK_FORMAT_R32_UINT : VK_FORMAT_R8G8B8A8_UNORM, 2 * sizeof(float)};
@@ -6242,11 +6257,14 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
                         offsets.back().park_surface->emission_intensity = surface.emission_intensity;
                     }
                     if (const auto& tint = surface.tint) {
-                        const auto& mask = tint->mask < asset.textures.size() ? asset.textures[tint->mask] : Texture{};
-                        if (!mask.bc4 || mask.srgb || wearable || surface.emission || surface.indoor_roughness_scale ||
+                        const bool mask_valid = tint->mask ? *tint->mask < asset.textures.size() &&
+                            asset.textures[*tint->mask].bc4 && !asset.textures[*tint->mask].srgb :
+                            mesh.vertex_colors.size() == mesh.positions.size();
+                        if (!mask_valid || wearable || surface.emission || surface.indoor_roughness_scale ||
                             !std::ranges::all_of(tint->fixed, [](float value) { return value >= 0.f && value <= 1.f; }))
                             throw std::invalid_argument("invalid Park surface tint");
-                        offsets.back().park_surface->tint = ParkSurfaceMaterial::Tint{tint->mask + first_texture, tint->fixed};
+                        offsets.back().park_surface->tint = ParkSurfaceMaterial::Tint{
+                            tint->mask ? std::optional{*tint->mask + first_texture} : std::nullopt, tint->fixed, tint->live_c13};
                     }
                     ++surface_map_count;
                 }
@@ -6467,7 +6485,10 @@ std::optional<uint32_t> OffscreenRenderer::Impl::register_asset(const Scene& ass
         return mesh.park_surface && mesh.park_surface->emission;
     });
     has_park_tint_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
-        return mesh.park_surface && mesh.park_surface->tint;
+        return mesh.park_surface && mesh.park_surface->tint && mesh.park_surface->tint->mask;
+    });
+    has_park_vertex_tint_ |= std::ranges::any_of(offsets, [](const auto& mesh) {
+        return mesh.park_surface && mesh.park_surface->tint && !mesh.park_surface->tint->mask;
     });
     for (const auto& mesh : offsets)
         if (mesh.park_surface && mesh.park_surface->wearable())
@@ -6642,10 +6663,11 @@ void OffscreenRenderer::Impl::append_surface_maps(std::span<MeshOffsets> meshes,
             check(vkAllocateDescriptorSets(device_, &allocation, &surface->maps), "allocate Park tint material set");
             write_texture_descriptor(surface->maps, 0, surface->normal, sampler_for(textures[surface->normal - first_texture]));
             write_texture_descriptor(surface->maps, 1, surface->mix, sampler_for(textures[surface->mix - first_texture]));
-            write_texture_descriptor(surface->maps, 3, surface->tint->mask,
-                                     sampler_for(textures[surface->tint->mask - first_texture]));
+            // The vertex-masked variant reads no mask texture; its binding repeats the mix map.
+            const auto mask = surface->tint->mask.value_or(surface->mix);
+            write_texture_descriptor(surface->maps, 3, mask, sampler_for(textures[mask - first_texture]));
             const auto& fixed = surface->tint->fixed;
-            const auto& uniform = park_vec4_uniform({fixed[0], fixed[1], fixed[2], 1.f});
+            const auto& uniform = park_vec4_uniform({fixed[0], fixed[1], fixed[2], surface->tint->live_c13 ? 1.f : 0.f});
             write_buffer_descriptor(surface->maps, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform, sizeof(std::array<float, 4>), 2);
             continue;
         }

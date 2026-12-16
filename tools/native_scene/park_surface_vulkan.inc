@@ -66,6 +66,10 @@ bool OffscreenRenderer::Impl::prepare_park_surface_pipelines() {
     };
     prepare(park_surface_, MaterialPass::park_surface);
     if (palette_layout_) prepare(skinned_park_surface_, MaterialPass::park_surface, true);
+    if (has_park_vertex_tint_) {
+        prepare(park_vertex_tint_surface_, MaterialPass::park_vertex_tint_surface);
+        if (palette_layout_) prepare(skinned_park_vertex_tint_surface_, MaterialPass::park_vertex_tint_surface, true);
+    }
     if (has_park_tint_) {
         prepare(park_tint_surface_, MaterialPass::park_tint_surface);
         if (palette_layout_) prepare(skinned_park_tint_surface_, MaterialPass::park_tint_surface, true);
@@ -278,6 +282,8 @@ void OffscreenRenderer::Impl::draw_park_surface(const VertexConstants& constants
                           indoors ? (skinned ? skinned_indoor_surface_ : indoor_surface_) :
                           wearable ? park_wearables_[masked].pipeline[skinned] :
                           surface.emission ? (skinned ? skinned_park_emissive_surface_ : park_emissive_surface_) :
+                          surface.tint && !surface.tint->mask ?
+                              (skinned ? skinned_park_vertex_tint_surface_ : park_vertex_tint_surface_) :
                           surface.tint ? (skinned ? skinned_park_tint_surface_ : park_tint_surface_) :
                           (skinned ? skinned_park_surface_ : park_surface_);
     static_assert(park_surface_material_offset == light_offset);

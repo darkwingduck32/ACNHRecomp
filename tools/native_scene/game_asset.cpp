@@ -2,6 +2,7 @@
 #include "held_item_family.h"
 #include "minimap_infrastructure.h"
 #include "field_model_names.h"
+#include "field_material_tint.h"
 #include "field_excavation.h"
 #include "tree_fruits.h"
 #include "harvested_produce.h"
@@ -1984,6 +1985,8 @@ constexpr uint64_t park_opaque_wearable = 0x85d047a106469680ull;
 constexpr uint64_t park_opaque_emissive = 0xf9913864d9db7fc5ull;
 // 8fd3c4f2e0249eda: bc449fbb2be39f27 with albedo times mix(const_color1, const_color0, _ex0).
 constexpr uint64_t park_opaque_tinted = 0x94117e2585b861ffull;
+// 80026a8fbed1b81a: a30679e7f8e12246 with albedo times clamp(mix(const_color1, const_color0, vertex red)).
+constexpr uint64_t park_opaque_vertex_tinted = 0xb7dba66cf8e2e460ull;
 constexpr uint64_t park_masked_wearable = 0x1c448af9a9447fcdull;
 
 struct HairSection {
@@ -4690,6 +4693,17 @@ public:
             result.grazing_diffuse = grazing;
         }
         std::string_view tint_mask;
+        const auto authored_rgb = [&](std::string_view name) -> std::optional<std::array<float, 3>> {
+            const auto parameter = material_parameter(*material, name, 15, 16);
+            const std::array color{file_.f32(parameter), file_.f32(parameter + 4), file_.f32(parameter + 8)};
+            if (!std::ranges::all_of(color, [](float value) { return value >= 0.f && value <= 1.f; })) return {};
+            return color;
+        };
+        if (fingerprint == park_opaque_vertex_tinted) {
+            const auto fixed = authored_rgb("const_color1");
+            if (!fixed || vertex_stream(file_.u64(shape + 16), "_c0").format != VertexFormat::unorm8x4) return std::nullopt;
+            result.tint = ParkSurfaceMaterial::Tint{std::nullopt, *fixed, true};
+        }
         if (fingerprint == park_opaque_tinted) {
             tint_mask = sampler_texture(*material, assignment, "_ex0");  // Material sampler _albgry0.
             const auto fixed = material_parameter(*material, "const_color0", 15, 16);
@@ -4697,7 +4711,7 @@ public:
             if (tint_mask.empty() || !linear_anisotropic_sampler(*material, assignment, "_ex0", tint_mask, address, true) ||
                 !std::ranges::all_of(color, [](float value) { return value >= 0.f && value <= 1.f; }))
                 return std::nullopt;
-            result.tint = ParkSurfaceMaterial::Tint{0, color};
+            result.tint = ParkSurfaceMaterial::Tint{0u, color, false};
         }
         return ParkOpaqueSurface{*surface, result, fingerprint, tint_mask};
     }
@@ -5608,7 +5622,7 @@ private:
         // sections take it only when that intensity is zero, which park_opaque_surface checks.
         case ParkOpaqueProfile::exterior:
             return fingerprint == 0x5d229200df881600ull || fingerprint == park_opaque_emissive ||
-                   fingerprint == park_opaque_tinted;
+                   fingerprint == park_opaque_tinted || fingerprint == park_opaque_vertex_tinted;
         case ParkOpaqueProfile::plaza: return fingerprint == 0xfc4f711b64b15c0bull;
         case ParkOpaqueProfile::furniture: return fingerprint == 0x0aa885c8d4328133ull;
         case ParkOpaqueProfile::equipment: return fingerprint == park_opaque_tool || fingerprint == park_opaque_wearable;
@@ -8621,6 +8635,15 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
 
         // Park shades RGB for both maps. Keep the original blocks and the
         // already decoded fallback in its original slot.
+        if (const auto& tint = surface->material.tint) {
+            // Only the live slot the game overwrites differs from the authored material.
+            const auto* live = field_material_tint::profile(model_name);
+            if (!live || !shape_name.ends_with(live->material) ||
+                shape_name.size() < live->material.size() + 2 ||
+                shape_name.substr(shape_name.size() - live->material.size() - 2, 2) != "__" ||
+                live->parameter != (tint->live_c13 ? "const_color0" : "const_color1"))
+                return;
+        }
         std::optional<Texture> tint_mask;
         if (!surface->tint_mask.empty()) {
             const auto* record = archive_->texture(surface->tint_mask);
@@ -8643,6 +8666,8 @@ void GameAssetArchive::attach_park_surface(Scene& scene, Mesh& mesh, std::string
         if (tint_mask) {
             material.tint->mask = static_cast<uint32_t>(scene.textures.size());
             scene.textures.push_back(std::move(*tint_mask));
+        } else if (material.tint) {
+            mesh.vertex_colors = file.unorm_vertex_colors(shape, mesh.positions.size());
         }
         mesh.surface_normals = std::move(inputs->basis.surface_normals);
         mesh.surface_tangents = std::move(inputs->basis.surface_tangents);

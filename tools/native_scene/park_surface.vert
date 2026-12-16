@@ -12,6 +12,11 @@ layout(location = 7) out vec3 skylight_tint;
 layout(location = 5) in vec2 texcoord_coverage;
 layout(location = 11) in uint light_mask_uv;
 layout(location = 6) out vec2 surface_light_mask_uv;
+#elif defined(NATIVE_SCENE_PARK_VERTEX_TINT)
+// 80026a8fbed1b81a takes its TEV mask from vertex red.
+layout(location = 5) in vec2 texcoord_coverage;
+layout(location = 11) in vec4 vertex_color;
+layout(location = 10) out float vertex_tint_mask;
 #else
 layout(location = 5) in vec3 texcoord_coverage;
 #endif
@@ -54,6 +59,9 @@ void main() {
     surface_uv = texcoord_coverage.xy;
 #ifdef NATIVE_SCENE_PARK_TINT
     live_tint = instance_color.rgb;
+#endif
+#ifdef NATIVE_SCENE_PARK_VERTEX_TINT
+    vertex_tint_mask = vertex_color.r;
 #endif
 #ifdef NATIVE_SCENE_INDOOR_SKYLIGHT
     // The original skylight projection uses the world position before the Drum bend.
